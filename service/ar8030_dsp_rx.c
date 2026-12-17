@@ -127,6 +127,423 @@ size_t ar8030_resample_ci16_to_cf(const ar8030_resampler *r,
     return max_out;
 }
 
+void ar8030_nco_shift_ci16(ar8030_ci16 *iq, size_t len, double freq_hz, double fs_hz) {
+    if (!iq || len == 0 || fs_hz <= 0.0 || freq_hz == 0.0) return;
+    const double step = 2.0 * PI_D * freq_hz / fs_hz;
+    const double cr_step = cos(step);
+    const double ci_step = sin(step);
+    double cr = 1.0, ci = 0.0;
+
+    for (size_t n = 0; n < len; n++) {
+        if ((n & 1023u) == 0u && n > 0u) {
+            double phi = step * (double)n;
+            cr = cos(phi);
+            ci = sin(phi);
+        }
+        double xr = (double)iq[n].i;
+        double xi = (double)iq[n].q;
+        long yr = lround(xr * cr - xi * ci);
+        long yi = lround(xr * ci + xi * cr);
+        if (yr > 32767) yr = 32767;
+        if (yr < -32768) yr = -32768;
+        if (yi > 32767) yi = 32767;
+        if (yi < -32768) yi = -32768;
+        iq[n].i = (int16_t)yr;
+        iq[n].q = (int16_t)yi;
+
+        double ncr = cr * cr_step - ci * ci_step;
+        double nci = cr * ci_step + ci * cr_step;
+        cr = ncr;
+        ci = nci;
+    }
+}
+
+void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]) {
+    uint8_t seq[2047] = { 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0 };
+    for (int n = 11; n < 2047; n++) {
+        seq[n] = (uint8_t)(seq[n - 2] ^ seq[n - 3] ^ seq[n - 10] ^ seq[n - 11]);
+    }
+    for (int s = 0; s < (int)AR8030_DL_DATA_SYMBOLS; s++) {
+        int j = s + 2;
+        int p = j / 2;
+        int phi, parity;
+        if ((j & 1) == 0) {
+            phi = 1903 + (1364 * p) / 3;
+            parity = (p % 3 != 2) ? 1 : 0;
+        } else {
+            phi = 1903 + (1364 * (p - 1)) / 3 - ((p % 3 == 1) ? 1 : 0);
+            parity = (p % 3 == 2) ? 1 : 0;
+        }
+        int want9 = (8 + 3 * p) % 9;
+        int m = 0, np = 0, nd = 0;
+        for (int t = -216; t <= 216; t++) {
+            if (t == 0) continue;
+            uint16_t idx = (uint16_t)((t < 0) ? (t + 216) : (t + 215));
+            int tmod9 = ((t % 9) + 9) % 9;
+            if (tmod9 == want9) {
+                if ((t & 1) == parity && np < AR8030_WIDE_PILOTS) {
+                    if (pilots_out) pilots_out[s * AR8030_WIDE_PILOTS + np] = idx;
+                    if (signs_out) signs_out[s * AR8030_WIDE_PILOTS + np] = seq[(phi + 144 + m) % 2047] ? 1 : -1;
+                    np++;
+                }
+                m++;
+            } else if (data_out && nd < AR8030_WIDE_DATA_TONES) {
+                data_out[s * AR8030_WIDE_DATA_TONES + nd++] = idx;
+            }
+        }
+    }
+}
+
+static int shift_tone_idx_5m(uint16_t idx, int shift) {
+    int t = ar8030_tone_5m((int)idx) + shift;
+    if (t == 0 || t < -216 || t > 216) return -1;
+    return (t < 0) ? (t + 216) : (t + 215);
+}
+
+void ar8030_pilot_equalize_symbol_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT], int n_ant,
+                                     const uint16_t pilots[AR8030_WIDE_PILOTS],
+                                     const int8_t   signs[AR8030_WIDE_PILOTS],
+                                     int tone_shift,
+                                     ar8030_cf y_out[AR8030_TONES_5M]) {
+    if (!sym_in || !pilots || !signs || !y_out || n_ant <= 0 || n_ant > AR8030_MAX_ANT) return;
+
+    int p_idx[AR8030_WIDE_PILOTS];
+    int p_t[AR8030_WIDE_PILOTS];
+    float p_sg[AR8030_WIDE_PILOTS];
+    int np = 0;
+
+    for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+        int idx = shift_tone_idx_5m(pilots[j], tone_shift);
+        if (idx < 0) continue;
+        p_idx[np] = idx;
+        p_t[np] = ar8030_tone_5m(idx);
+        p_sg[np] = (float)signs[j];
+        np++;
+    }
+    if (np < 2) {
+        memset(y_out, 0, sizeof(ar8030_cf) * AR8030_TONES_5M);
+        return;
+    }
+
+    /* Insertion sort by subcarrier index p_t (normally already ascending). */
+    for (int i = 1; i < np; i++) {
+        int ti = p_t[i], ii = p_idx[i];
+        float si = p_sg[i];
+        int k = i - 1;
+        while (k >= 0 && p_t[k] > ti) {
+            p_t[k + 1] = p_t[k];
+            p_idx[k + 1] = p_idx[k];
+            p_sg[k + 1] = p_sg[k];
+            k--;
+        }
+        p_t[k + 1] = ti;
+        p_idx[k + 1] = ii;
+        p_sg[k + 1] = si;
+    }
+
+    ar8030_cf H[AR8030_MAX_ANT][AR8030_TONES_5M];
+    for (int a = 0; a < n_ant; a++) {
+        double pmag[AR8030_WIDE_PILOTS];
+        double pang[AR8030_WIDE_PILOTS];
+        double prev = 0.0, unwrapped = 0.0;
+        for (int k = 0; k < np; k++) {
+            ar8030_cf v = sym_in[a][p_idx[k]];
+            double re = (double)v.re * (double)p_sg[k];
+            double im = (double)v.im * (double)p_sg[k];
+            pmag[k] = sqrt(re * re + im * im);
+            double ang = atan2(im, re);
+            if (k == 0) {
+                prev = ang;
+                unwrapped = ang;
+            } else {
+                double d = ang - prev;
+                while (d > PI_D) d -= 2.0 * PI_D;
+                while (d < -PI_D) d += 2.0 * PI_D;
+                unwrapped += d;
+                prev = ang;
+            }
+            pang[k] = unwrapped;
+        }
+        int seg = 0;
+        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+            int t = ar8030_tone_5m(i);
+            double mag, ang;
+            if (t <= p_t[0]) {
+                mag = pmag[0];
+                ang = pang[0];
+            } else if (t >= p_t[np - 1]) {
+                mag = pmag[np - 1];
+                ang = pang[np - 1];
+            } else {
+                while (seg + 1 < np - 1 && p_t[seg + 1] < t) seg++;
+                double frac = (double)(t - p_t[seg]) / (double)(p_t[seg + 1] - p_t[seg]);
+                mag = pmag[seg] + frac * (pmag[seg + 1] - pmag[seg]);
+                ang = pang[seg] + frac * (pang[seg + 1] - pang[seg]);
+            }
+            H[a][i].re = (float)(mag * cos(ang));
+            H[a][i].im = (float)(mag * sin(ang));
+        }
+    }
+
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+        float den = 1e-20f;
+        float sr = 0.0f, si = 0.0f;
+        for (int a = 0; a < n_ant; a++) {
+            ar8030_cf h = H[a][i];
+            ar8030_cf s = sym_in[a][i];
+            den += h.re * h.re + h.im * h.im;
+            /* s * conj(h) */
+            sr += s.re * h.re + s.im * h.im;
+            si += s.im * h.re - s.re * h.im;
+        }
+        y_out[i].re = sr / den;
+        y_out[i].im = si / den;
+    }
+}
+
+float ar8030_find_pilot_lock_5m(const ar8030_cf *sym_ant0, int avail_syms,
+                                const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                                const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                                int tone_shift,
+                                int *out_ds_off) {
+    if (!sym_ant0 || !pilots || !signs || avail_syms < 7) return 0.0f;
+
+    float best_score = 0.0f;
+    int best_off = 0;
+
+    for (int ds_off = -4; ds_off <= 17; ds_off++) {
+        double sum_re = 0.0, sum_im = 0.0, sum_abs = 0.0;
+        int pairs = 0;
+        for (int s = 0; s + 6 < avail_syms; s++) {
+            int ds = s + ds_off;
+            if (ds < 0 || ds + 6 >= (int)AR8030_DL_DATA_SYMBOLS) continue;
+            const ar8030_cf *s0 = sym_ant0 + (size_t)s * AR8030_TONES_5M;
+            const ar8030_cf *s6 = sym_ant0 + (size_t)(s + 6) * AR8030_TONES_5M;
+            for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+                int idx = shift_tone_idx_5m(pilots[ds * AR8030_WIDE_PILOTS + j], tone_shift);
+                if (idx < 0) continue;
+                double sg = (double)signs[(ds + 6) * AR8030_WIDE_PILOTS + j] *
+                            (double)signs[ds * AR8030_WIDE_PILOTS + j];
+                /* s6 * conj(s0) * sg */
+                double pr = (s6[idx].re * s0[idx].re + s6[idx].im * s0[idx].im) * sg;
+                double pi = (s6[idx].im * s0[idx].re - s6[idx].re * s0[idx].im) * sg;
+                sum_re += pr;
+                sum_im += pi;
+                sum_abs += sqrt(pr * pr + pi * pi);
+                pairs++;
+            }
+        }
+        if (pairs < 96 || sum_abs <= 1e-12) continue;
+        float score = (float)(sqrt(sum_re * sum_re + sum_im * sum_im) / sum_abs);
+        if (score > best_score) {
+            best_score = score;
+            best_off = ds_off;
+        }
+    }
+    if (out_ds_off) *out_ds_off = best_off;
+    return best_score;
+}
+
+static float qam_level(float x, int four, float inner, float border) {
+    float a = (four && fabsf(x) > border) ? (3.0f * inner) : inner;
+    return (x < 0.0f) ? -a : a;
+}
+
+static int8_t clamp_i8(float v) {
+    if (v > 127.0f) return 127;
+    if (v < -127.0f) return -127;
+    return (int8_t)lroundf(v);
+}
+
+void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
+                          const float sure[AR8030_TONES_5M],
+                          const uint16_t data_tones[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES],
+                          const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          int bits_per_tone,
+                          uint8_t *block_bits_out[2],
+                          int8_t  *soft_out[2],
+                          int      bad_out[2]) {
+    if (!y_in || !data_tones || !pilots || !signs || (bits_per_tone != 2 && bits_per_tone != 4)) return;
+
+    const int four = (bits_per_tone == 4);
+    const float inner = four ? (float)(1.0 / sqrt(10.0)) : (float)(1.0 / sqrt(2.0));
+    const float border = four ? (2.0f * inner) : 0.0f;
+    const float margin = inner / 6.0f;
+
+    ar8030_cf *z = calloc((size_t)AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES, sizeof(ar8030_cf));
+    if (!z) return;
+    float sym_power[AR8030_DL_DATA_SYMBOLS];
+
+    for (int s = 0; s < (int)AR8030_DL_DATA_SYMBOLS; s++) {
+        const ar8030_cf *y = y_in + (size_t)(s + 3) * AR8030_TONES_5M;
+        ar8030_cf q[AR8030_WIDE_PILOTS];
+        int pt[AR8030_WIDE_PILOTS];
+        for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+            uint16_t pidx = pilots[s * AR8030_WIDE_PILOTS + j];
+            float sg = (float)signs[s * AR8030_WIDE_PILOTS + j];
+            q[j].re = y[pidx].re * sg;
+            q[j].im = y[pidx].im * sg;
+            pt[j] = ar8030_tone_5m((int)pidx);
+        }
+
+        /* Coarse-to-fine pilot slope search (401 slopes, step 5e-5 rad/tone). */
+        int best_k = 200;
+        float best_mag2 = -1.0f;
+        float best_re = 1.0f, best_im = 0.0f;
+        for (int pass = 0; pass < 2; pass++) {
+            int k_lo = (pass == 0) ? 0 : (best_k - 19 > 0 ? best_k - 19 : 0);
+            int k_hi = (pass == 0) ? 400 : (best_k + 19 < 400 ? best_k + 19 : 400);
+            int k_step = (pass == 0) ? 20 : 1;
+            for (int k = k_lo; k <= k_hi; k += k_step) {
+                double sl = 5e-5 * (double)(k - 200);
+                double sr = 0.0, si = 0.0;
+                for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+                    double a = -sl * (double)pt[j];
+                    double c = cos(a), sn = sin(a);
+                    sr += (double)q[j].re * c - (double)q[j].im * sn;
+                    si += (double)q[j].re * sn + (double)q[j].im * c;
+                }
+                float m2 = (float)(sr * sr + si * si);
+                if (m2 > best_mag2) {
+                    best_mag2 = m2;
+                    best_k = k;
+                    best_re = (float)sr;
+                    best_im = (float)si;
+                }
+            }
+        }
+        double slope = 5e-5 * (double)(best_k - 200);
+        double phase = atan2((double)best_im, (double)best_re);
+
+        ar8030_cf *d = z + (size_t)s * AR8030_WIDE_DATA_TONES;
+        const uint16_t *tlist = data_tones + (size_t)s * AR8030_WIDE_DATA_TONES;
+        float power = 1e-20f;
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            int t = ar8030_tone_5m((int)tlist[j]);
+            double a = -(phase + slope * (double)t);
+            float c = (float)cos(a), sn = (float)sin(a);
+            ar8030_cf v = y[tlist[j]];
+            d[j].re = v.re * c - v.im * sn;
+            d[j].im = v.re * sn + v.im * c;
+            power += d[j].re * d[j].re + d[j].im * d[j].im;
+        }
+        sym_power[s] = power / (float)AR8030_WIDE_DATA_TONES;
+        float gain = 1.0f / sqrtf(sym_power[s]);
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            d[j].re *= gain;
+            d[j].im *= gain;
+        }
+
+        /* 2 iterations of decision-directed phase, tilt, and amplitude refinement. */
+        for (int it = 0; it < 2; it++) {
+            double sw = 0.0, sx = 0.0, sa = 0.0, sxx = 0.0, sxa = 0.0;
+            for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+                float rr = qam_level(d[j].re, four, inner, border);
+                float ri = qam_level(d[j].im, four, inner, border);
+                double wt = (double)(rr * rr + ri * ri);
+                double err_re = (double)d[j].re * (double)rr + (double)d[j].im * (double)ri;
+                double err_im = (double)d[j].im * (double)rr - (double)d[j].re * (double)ri;
+                double a = atan2(err_im, err_re);
+                double x = (double)ar8030_tone_5m((int)tlist[j]);
+                sw += wt;
+                sx += wt * x;
+                sa += wt * a;
+                sxx += wt * x * x;
+                sxa += wt * x * a;
+            }
+            double denom = sw * sxx - sx * sx;
+            double tilt = (fabs(denom) > 1e-12) ? ((sw * sxa - sx * sa) / denom) : 0.0;
+            double shift = (sw > 1e-12) ? ((sa - tilt * sx) / sw) : 0.0;
+
+            double along = 0.0, size = 0.0;
+            for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+                double a = -(shift + tilt * (double)ar8030_tone_5m((int)tlist[j]));
+                float c = (float)cos(a), sn = (float)sin(a);
+                float nr = d[j].re * c - d[j].im * sn;
+                float ni = d[j].re * sn + d[j].im * c;
+                d[j].re = nr;
+                d[j].im = ni;
+                float rr = qam_level(nr, four, inner, border);
+                float ri = qam_level(ni, four, inner, border);
+                along += (double)(rr * nr + ri * ni);
+                size += (double)(rr * rr + ri * ri);
+            }
+            if (along > 1e-9) {
+                float back = (float)(size / along);
+                for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+                    d[j].re *= back;
+                    d[j].im *= back;
+                }
+            }
+        }
+    }
+
+    float mean_sure = 1.0f;
+    if (sure) {
+        double ms = 1e-20;
+        for (int i = 0; i < (int)AR8030_TONES_5M; i++) ms += (double)sure[i];
+        mean_sure = (float)(ms / (double)AR8030_TONES_5M);
+    }
+
+    /* Median symbol power to erase dropped/corrupted symbols. */
+    float sp_sorted[AR8030_DL_DATA_SYMBOLS];
+    memcpy(sp_sorted, sym_power, sizeof sp_sorted);
+    for (int i = 1; i < (int)AR8030_DL_DATA_SYMBOLS; i++) {
+        float v = sp_sorted[i];
+        int k = i - 1;
+        while (k >= 0 && sp_sorted[k] > v) { sp_sorted[k + 1] = sp_sorted[k]; k--; }
+        sp_sorted[k + 1] = v;
+    }
+    float usual_power = sp_sorted[AR8030_DL_DATA_SYMBOLS / 2];
+
+    const size_t blk_tones = (AR8030_DL_DATA_SYMBOLS / 2u) * AR8030_WIDE_DATA_TONES;
+    const size_t blk_bytes = (blk_tones * (size_t)bits_per_tone) / 8u;
+
+    for (int h = 0; h < 2; h++) {
+        uint8_t *bits = block_bits_out ? block_bits_out[h] : NULL;
+        int8_t  *soft = soft_out ? soft_out[h] : NULL;
+        if (bits) memset(bits, 0, blk_bytes);
+        int bad = 0;
+        size_t nb = 0;
+
+        for (size_t k = 0; k < blk_tones; k++) {
+            size_t idx = (size_t)h * blk_tones + k;
+            float re = z[idx].re;
+            float im = z[idx].im;
+            int d_re = fabsf(re) < margin || (four && fabsf(fabsf(re) - border) < margin);
+            int d_im = fabsf(im) < margin || (four && fabsf(fabsf(im) - border) < margin);
+            if (d_re || d_im) bad++;
+
+            float snr_w = sure ? (sure[data_tones[idx]] / mean_sure) : 1.0f;
+            if (snr_w > 2.0f) snr_w = 2.0f;
+            int sym_idx = (int)(idx / AR8030_WIDE_DATA_TONES);
+            float scale = (sym_power[sym_idx] < 0.6f * usual_power) ? 0.0f : (snr_w * (32.0f / inner));
+
+            if (bits && re > 0.0f) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
+            if (soft) soft[nb] = clamp_i8(re * scale);
+            nb++;
+            if (four) {
+                if (bits && fabsf(re) < border) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
+                if (soft) soft[nb] = clamp_i8((border - fabsf(re)) * scale);
+                nb++;
+            }
+            if (bits && im > 0.0f) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
+            if (soft) soft[nb] = clamp_i8(im * scale);
+            nb++;
+            if (four) {
+                if (bits && fabsf(im) < border) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
+                if (soft) soft[nb] = clamp_i8((border - fabsf(im)) * scale);
+                nb++;
+            }
+        }
+        if (bad_out) bad_out[h] = bad;
+    }
+    free(z);
+}
+
 static void fft_core(ar8030_cf *x, int n, int inverse) {
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;
@@ -484,6 +901,170 @@ size_t ar8030_wide_layout_apply(const ar8030_wide_layout *l, int block,
     while (len > 0 && payload[len - 1] == 0u) len--;
     if (len == 0) return 0;
     return (l->payload_bytes - len >= 4) ? (size_t)len : (size_t)l->payload_bytes;
+}
+
+static int read_l1_check(FILE *f, ar8030_l1_check *c) {
+    uint16_t n = 0;
+    if (fread(&n, 2, 1, f) != 1 || n > AR8030_BASE_BLOCK_BITS) return -1;
+    c->len = n;
+    c->at = n ? malloc((size_t)n * sizeof(uint16_t)) : NULL;
+    if (n && !c->at) return -2;
+    if ((n && fread(c->at, 2, n, f) != n) || fread(c->parity, 1, 2, f) != 2) {
+        free(c->at);
+        c->at = NULL;
+        c->len = 0;
+        return -3;
+    }
+    for (size_t i = 0; i < c->len; i++) {
+        if (c->at[i] >= AR8030_BASE_BLOCK_BITS) {
+            free(c->at);
+            c->at = NULL;
+            c->len = 0;
+            return -4;
+        }
+    }
+    return 0;
+}
+
+int ar8030_base_layout_load(ar8030_base_layout *l, const char *path) {
+    if (!l || !path) return -1;
+    memset(l, 0, sizeof *l);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -2;
+
+    char magic[8];
+    int ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, "AR8030L1", 8) == 0 &&
+             fread(l->reference, sizeof(ar8030_cf), AR8030_TONES_5M, f) == AR8030_TONES_5M &&
+             fread(l->pattern, 1, sizeof l->pattern, f) == sizeof l->pattern &&
+             fread(l->tones, 2, sizeof(l->tones) / 2, f) == sizeof(l->tones) / 2 &&
+             fread(l->bit_at, 2, AR8030_BASE_PAYLOAD * 8, f) == AR8030_BASE_PAYLOAD * 8 &&
+             fread(l->bit_inv[0], 1, AR8030_BASE_PAYLOAD * 8, f) == AR8030_BASE_PAYLOAD * 8 &&
+             fread(l->bit_inv[1], 1, AR8030_BASE_PAYLOAD * 8, f) == AR8030_BASE_PAYLOAD * 8;
+
+    uint16_t n_unsent = 0;
+    ok = ok && fread(&n_unsent, 2, 1, f) == 1 && n_unsent <= AR8030_BASE_PAYLOAD * 8;
+    if (ok && n_unsent > 0) {
+        l->unsent = calloc(n_unsent, sizeof(*l->unsent));
+        if (!l->unsent) ok = 0;
+        else l->unsent_count = n_unsent;
+    }
+    for (size_t i = 0; ok && i < l->unsent_count; i++) {
+        uint8_t nc = 0;
+        ok = fread(&l->unsent[i].bit, 2, 1, f) == 1 &&
+             fread(&nc, 1, 1, f) == 1 &&
+             l->unsent[i].bit < AR8030_BASE_PAYLOAD * 8;
+        if (ok && nc > 0) {
+            l->unsent[i].checks = calloc(nc, sizeof(ar8030_l1_check));
+            if (!l->unsent[i].checks) ok = 0;
+            else l->unsent[i].check_count = nc;
+            for (size_t j = 0; ok && j < l->unsent[i].check_count; j++) {
+                if (read_l1_check(f, &l->unsent[i].checks[j]) != 0) ok = 0;
+            }
+        }
+    }
+
+    uint16_t n_video = 0;
+    ok = ok && fread(&n_video, 2, 1, f) == 1 && n_video < 1000;
+    if (ok && n_video > 0) {
+        l->video = calloc(n_video, sizeof(ar8030_l1_check));
+        if (!l->video) ok = 0;
+        else l->video_count = n_video;
+        for (size_t i = 0; ok && i < l->video_count; i++) {
+            if (read_l1_check(f, &l->video[i]) != 0) ok = 0;
+        }
+    }
+    fclose(f);
+
+    for (size_t i = 0; ok && i < sizeof(l->tones) / 2; i++) ok = l->tones[i] < AR8030_TONES_5M;
+    for (size_t i = 0; ok && i < AR8030_BASE_PAYLOAD * 8; i++) ok = l->bit_at[i] < AR8030_BASE_BLOCK_BITS;
+
+    if (!ok) {
+        ar8030_base_layout_free(l);
+        return -3;
+    }
+    return 0;
+}
+
+void ar8030_base_layout_free(ar8030_base_layout *l) {
+    if (!l) return;
+    for (size_t i = 0; i < l->unsent_count; i++) {
+        for (size_t j = 0; j < l->unsent[i].check_count; j++) free(l->unsent[i].checks[j].at);
+        free(l->unsent[i].checks);
+    }
+    free(l->unsent);
+    for (size_t i = 0; i < l->video_count; i++) free(l->video[i].at);
+    free(l->video);
+    memset(l, 0, sizeof *l);
+}
+
+static inline int l1_bit_of(const uint8_t *bits, uint16_t i) {
+    return (bits[i >> 3] >> (7 - (i & 7))) & 1;
+}
+
+static int l1_check_parity(const ar8030_l1_check *c, const uint8_t *bits, int block) {
+    int p = 0;
+    for (size_t i = 0; i < c->len; i++) p ^= l1_bit_of(bits, c->at[i]);
+    return p ^ (int)c->parity[block];
+}
+
+size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
+                                const uint8_t block_bits[AR8030_BASE_BLOCK_BITS / 8],
+                                int require_video_checks,
+                                uint8_t payload[AR8030_BASE_PAYLOAD]) {
+    if (!l || !block_bits || !payload || (block != 0 && block != 1)) return 0;
+
+    int failed[8] = { 0 };
+    int shorter = 0;
+    for (size_t i = 0; i < l->video_count; i++) {
+        int f = l1_check_parity(&l->video[i], block_bits, block);
+        if (i < 8) {
+            failed[i] = f;
+            shorter |= f;
+        } else if (f && require_video_checks) {
+            return 0;
+        }
+    }
+    if (!require_video_checks) shorter = 1;
+
+    memset(payload, 0, AR8030_BASE_PAYLOAD);
+    for (int i = 0; i < AR8030_BASE_PAYLOAD * 8; i++) {
+        int v = l1_bit_of(block_bits, l->bit_at[i]) ^ (int)l->bit_inv[block][i];
+        if (v) payload[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
+    }
+
+    for (size_t i = 0; i < l->unsent_count; i++) {
+        const ar8030_l1_unsent *u = &l->unsent[i];
+        size_t ones = 0;
+        for (size_t j = 0; j < u->check_count; j++) {
+            ones += (size_t)l1_check_parity(&u->checks[j], block_bits, block);
+        }
+        int v = (ones * 2u > u->check_count) ? 1 : 0;
+        if (shorter) {
+            if (u->bit == 63 * 8 + 7 && u->check_count > 3) v = l1_check_parity(&u->checks[3], block_bits, block);
+            if (u->bit == 82 * 8 + 7 && u->check_count > 1) v = l1_check_parity(&u->checks[1], block_bits, block) ^ failed[2];
+            if (u->bit == 117 * 8 + 3 && u->check_count > 0) v = l1_check_parity(&u->checks[0], block_bits, block);
+        }
+        uint8_t mask = (uint8_t)(0x80u >> (u->bit & 7));
+        if (v) payload[u->bit >> 3] |= mask;
+        else payload[u->bit >> 3] &= (uint8_t)(~mask);
+    }
+
+    size_t len = AR8030_BASE_PAYLOAD;
+    if (shorter) {
+        for (size_t i = 0; i < l->unsent_count; i++) {
+            uint16_t b = l->unsent[i].bit;
+            size_t byte = b >> 3;
+            uint8_t mask = (uint8_t)(0x80u >> (b & 7));
+            if (byte >= 3 && payload[byte] == mask &&
+                !payload[byte - 1] && !payload[byte - 2] && !payload[byte - 3]) {
+                payload[byte] = 0;
+            }
+        }
+        while (len > 0 && payload[len - 1] == 0) len--;
+    }
+    if (len == 0) return 0;
+    if (require_video_checks && payload[0] == 0xfeu && payload[1] == 0xa5u) return 0;
+    return len;
 }
 
 int ar8030_ldpc_map_load(ar8030_ldpc_map *m, const char *path) {

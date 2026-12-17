@@ -31,6 +31,9 @@ extern "C" {
 #define AR8030_WIDE_DATA_TONES  384
 #define AR8030_WIDE_PILOTS      24
 #define AR8030_WIDE_MAX_PAYLOAD 1116
+#define AR8030_BASE_DATA_TONES  400
+#define AR8030_BASE_BLOCK_BITS  (12 * 432)
+#define AR8030_BASE_PAYLOAD     260
 #define AR8030_LDPC_MAX_WORDS   16
 
 typedef struct {
@@ -59,6 +62,49 @@ void   ar8030_resampler_free(ar8030_resampler *r);
 size_t ar8030_resample_ci16_to_cf(const ar8030_resampler *r,
                                   const ar8030_ci16 *in, size_t in_len,
                                   ar8030_cf *out, size_t out_cap);
+
+/* Mix complex int16 I/Q in-place by exp(+j * 2*pi * freq_hz * n / fs_hz).
+ * Used to remove Sparrow2's RFIC LO half-step (+480,062.5 Hz for 5 MHz, +240,000 Hz for 2.5 MHz). */
+void ar8030_nco_shift_ci16(ar8030_ci16 *iq, size_t len, double freq_hz, double fs_hz);
+
+/* Generate the universal AR8030 5 MHz / 2.5 MHz pilot comb & x^11+x^10+x^3+x^2+1 PRBS signs
+ * (offset 144, matching mh1412/Artosyn-Reverse-Engineering and verified 576/576 on live VTX).
+ * `pilots_out`: [24 * 24] used-tone indices (0..431)
+ * `signs_out`:  [24 * 24] pilot polarity (+1 or -1)
+ * `data_out`:   optional [24 * 384] non-reserved data tone indices (0..431), may be NULL. */
+void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]);
+
+/* Pilot-interpolated multi-antenna (1..4) MRC equalization of a single extracted 432-tone symbol.
+ * Works without header symbols (e.g., partial 2.5 MHz bind bursts) and tracks per-symbol CPE/slope.
+ * `tone_shift`: 0 for standard W2/W3 frame, -1 for L1 (wifi.layout) frame. */
+void ar8030_pilot_equalize_symbol_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT], int n_ant,
+                                     const uint16_t pilots[AR8030_WIDE_PILOTS],
+                                     const int8_t   signs[AR8030_WIDE_PILOTS],
+                                     int tone_shift,
+                                     ar8030_cf y_out[AR8030_TONES_5M]);
+
+/* Channel-free pilot sequence lock on `avail_syms` extracted symbols (using S[s+6]*conj(S[s])).
+ * Returns peak coherence [0..1] and outputs best `ds_off` (data-symbol index of symbol 0). */
+float ar8030_find_pilot_lock_5m(const ar8030_cf *sym_ant0, int avail_syms,
+                                const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                                const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                                int tone_shift,
+                                int *out_ds_off);
+
+/* Track and demodulate 24 equalized data symbols (Y[3..26]) for QPSK (bits=2) or 16-QAM (bits=4).
+ * Outputs packed hard bits (`block_bits[2][...]`) and soft int8 LLRs (`soft_out[2][...]`, positive = 1)
+ * matching ar8030_wide_layout_apply and ar8030_ldpc_decode_word. */
+void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
+                          const float sure[AR8030_TONES_5M],
+                          const uint16_t data_tones[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES],
+                          const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                          int bits_per_tone,
+                          uint8_t *block_bits_out[2],
+                          int8_t  *soft_out[2],
+                          int      bad_out[2]);
 
 /* Radix-2 in-place complex FFT / IFFT (n must be power of two, <= 2048). */
 void ar8030_fft(ar8030_cf *x, int n);
@@ -113,6 +159,41 @@ void ar8030_wide_layout_free(ar8030_wide_layout *l);
 size_t ar8030_wide_layout_apply(const ar8030_wide_layout *l, int block,
                                 const uint8_t *block_bits,
                                 uint8_t payload[AR8030_WIDE_MAX_PAYLOAD]);
+
+/* AR8030L1 layout (5 MHz / 2.5 MHz MCS 0/2 base rate, 260-byte payload blocks) */
+typedef struct {
+    uint16_t *at;
+    size_t    len;
+    uint8_t   parity[2];
+} ar8030_l1_check;
+
+typedef struct {
+    uint16_t         bit;
+    ar8030_l1_check *checks;
+    size_t           check_count;
+} ar8030_l1_unsent;
+
+typedef struct {
+    ar8030_cf         reference[AR8030_TONES_5M];
+    uint8_t           pattern[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES];
+    uint16_t          tones[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES];
+    uint16_t          bit_at[AR8030_BASE_PAYLOAD * 8];
+    uint8_t           bit_inv[2][AR8030_BASE_PAYLOAD * 8];
+    ar8030_l1_unsent *unsent;
+    size_t            unsent_count;
+    ar8030_l1_check  *video;
+    size_t            video_count;
+} ar8030_base_layout;
+
+int  ar8030_base_layout_load(ar8030_base_layout *l, const char *path);
+void ar8030_base_layout_free(ar8030_base_layout *l);
+/* Decode a 5,184-bit (648-byte) MCS 0/2 block into a 260-byte payload.
+ * If `require_video_checks` is 0, extracts raw MAC/beacon payload even when video checks do not match.
+ * Returns payload length in bytes (0 if filtered out or all-zero). */
+size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
+                                const uint8_t block_bits[AR8030_BASE_BLOCK_BITS / 8],
+                                int require_video_checks,
+                                uint8_t payload[AR8030_BASE_PAYLOAD]);
 
 /* AR8030C1 LDPC codeword bit-map loader (used with ar8030_ldpc_decode_word). */
 typedef struct {

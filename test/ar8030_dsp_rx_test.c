@@ -250,10 +250,228 @@ static void test_s2_dsp_record_chain(void) {
     assert(end2 == 44 + 52 && recs == 2);
 }
 
+static void test_nco_and_2m5_resampler(void) {
+    /* Generate a complex tone at -240 kHz sampled at 15.36 MS/s, mix by +240 kHz to DC,
+     * and resample 35/192 -> 2.8 MS/s (exact 2.5 MHz bind mode rate). */
+    const size_t n_in = 15360; /* 1.0 ms */
+    ar8030_ci16 *iq = calloc(n_in, sizeof(ar8030_ci16));
+    assert(iq != NULL);
+    for (size_t n = 0; n < n_in; n++) {
+        double phi = -2.0 * PI_D * 240000.0 * (double)n / 15.36e6;
+        iq[n].i = (int16_t)lround(12000.0 * cos(phi));
+        iq[n].q = (int16_t)lround(12000.0 * sin(phi));
+    }
+    ar8030_nco_shift_ci16(iq, n_in, +240000.0, 15.36e6);
+
+    ar8030_resampler rs;
+    assert(ar8030_resampler_init(&rs, 35, 192, 16) == 0);
+    ar8030_cf *out = calloc(3000, sizeof(ar8030_cf));
+    assert(out != NULL);
+    size_t got = ar8030_resample_ci16_to_cf(&rs, iq, n_in, out, 3000);
+    assert(got == 2800);
+
+    /* Steady-state middle samples should sit tightly at (12000, 0). */
+    double err_re = 0.0, err_im = 0.0;
+    for (size_t i = 200; i < 2600; i++) {
+        double dr = fabs((double)out[i].re - 12000.0);
+        double di = fabs((double)out[i].im);
+        if (dr > err_re) err_re = dr;
+        if (di > err_im) err_im = di;
+    }
+    printf("ar8030_dsp_rx_test: NCO+2.5MHz (35/192) got=%zu max_err=(%.2f, %.2f)\n", got, err_re, err_im);
+    assert(err_re < 8.0 && err_im < 8.0);
+
+    free(out);
+    free(iq);
+    ar8030_resampler_free(&rs);
+}
+
+static void test_universal_pilots_and_pilot_mrc(void) {
+    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    uint16_t data[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES];
+    ar8030_gen_pilots_5m(pilots, signs, data);
+
+    /* Check exact comb structure on sym 0 and sym 1 and disjointness from data tones. */
+    assert(ar8030_tone_5m(pilots[0]) == -205);
+    assert(ar8030_tone_5m(pilots[AR8030_WIDE_PILOTS - 1]) == 209);
+    assert(ar8030_tone_5m(pilots[AR8030_WIDE_PILOTS]) == -214);
+    for (int s = 0; s < (int)AR8030_DL_DATA_SYMBOLS; s++) {
+        uint8_t seen[AR8030_TONES_5M] = { 0 };
+        for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+            uint16_t idx = pilots[s * AR8030_WIDE_PILOTS + j];
+            assert(idx < AR8030_TONES_5M && !seen[idx]);
+            seen[idx] = 1;
+            assert(signs[s * AR8030_WIDE_PILOTS + j] == 1 || signs[s * AR8030_WIDE_PILOTS + j] == -1);
+            if (j > 0) assert(ar8030_tone_5m(idx) - ar8030_tone_5m(pilots[s * AR8030_WIDE_PILOTS + j - 1]) == 18);
+        }
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            uint16_t idx = data[s * AR8030_WIDE_DATA_TONES + j];
+            assert(idx < AR8030_TONES_5M && !seen[idx]);
+            seen[idx] = 2;
+        }
+    }
+
+    /* Build a partial 16-symbol burst starting at data symbol 6 (ds_off = 6) with
+     * smooth frequency-selective channels on 2 antennas and verify pilot lock + pilot-MRC recovery. */
+    const int avail = 16;
+    const int true_dsoff = 6;
+    ar8030_cf *s0 = calloc((size_t)avail * AR8030_TONES_5M, sizeof(ar8030_cf));
+    ar8030_cf *s1 = calloc((size_t)avail * AR8030_TONES_5M, sizeof(ar8030_cf));
+    ar8030_cf *tx = calloc((size_t)avail * AR8030_TONES_5M, sizeof(ar8030_cf));
+    assert(s0 && s1 && tx);
+
+    for (int s = 0; s < avail; s++) {
+        int ds = s + true_dsoff;
+        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+            float bi = (xorshift32() & 1u) ? 0.70710678f : -0.70710678f;
+            float bq = (xorshift32() & 1u) ? 0.70710678f : -0.70710678f;
+            tx[s * (int)AR8030_TONES_5M + i] = (ar8030_cf){ bi, bq };
+        }
+        for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+            uint16_t idx = pilots[ds * AR8030_WIDE_PILOTS + j];
+            tx[s * (int)AR8030_TONES_5M + idx] = (ar8030_cf){ (float)signs[ds * AR8030_WIDE_PILOTS + j], 0.0f };
+        }
+        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+            double t = (double)ar8030_tone_5m(i);
+            /* Smooth per-antenna channel with linear delay slope + slow phase + CPE per symbol */
+            double ph0 = 0.7 + 0.004 * t + 0.15 * (double)s;
+            double ph1 = -1.2 - 0.003 * t + 0.15 * (double)s;
+            double g0 = 1.4 + 0.1 * cos(0.01 * t);
+            double g1 = 0.9 + 0.1 * sin(0.01 * t);
+            ar8030_cf x = tx[s * (int)AR8030_TONES_5M + i];
+            s0[s * (int)AR8030_TONES_5M + i] = (ar8030_cf){
+                (float)(g0 * (x.re * cos(ph0) - x.im * sin(ph0))),
+                (float)(g0 * (x.re * sin(ph0) + x.im * cos(ph0)))
+            };
+            s1[s * (int)AR8030_TONES_5M + i] = (ar8030_cf){
+                (float)(g1 * (x.re * cos(ph1) - x.im * sin(ph1))),
+                (float)(g1 * (x.re * sin(ph1) + x.im * cos(ph1)))
+            };
+        }
+    }
+
+    int found_dsoff = -99;
+    float coh = ar8030_find_pilot_lock_5m(s0, avail, pilots, signs, 0, &found_dsoff);
+    printf("ar8030_dsp_rx_test: universal pilot lock coh=%.4f ds_off=%d (true=%d)\n",
+           (double)coh, found_dsoff, true_dsoff);
+    assert(coh > 0.99f && found_dsoff == true_dsoff);
+
+    int errs = 0, total = 0;
+    for (int s = 0; s < avail; s++) {
+        int ds = s + found_dsoff;
+        const ar8030_cf *in_a[AR8030_MAX_ANT] = {
+            s0 + (size_t)s * AR8030_TONES_5M,
+            s1 + (size_t)s * AR8030_TONES_5M,
+            NULL, NULL
+        };
+        ar8030_cf eq[AR8030_TONES_5M];
+        ar8030_pilot_equalize_symbol_5m(in_a, 2,
+                                        pilots + ds * AR8030_WIDE_PILOTS,
+                                        signs + ds * AR8030_WIDE_PILOTS,
+                                        0, eq);
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            uint16_t idx = data[ds * AR8030_WIDE_DATA_TONES + j];
+            ar8030_cf want = tx[s * (int)AR8030_TONES_5M + idx];
+            if ((eq[idx].re > 0.0f) != (want.re > 0.0f)) errs++;
+            if ((eq[idx].im > 0.0f) != (want.im > 0.0f)) errs++;
+            total += 2;
+        }
+    }
+    assert(errs == 0 && total == avail * AR8030_WIDE_DATA_TONES * 2);
+
+    free(tx); free(s1); free(s0);
+}
+
+static void test_demod_wide_qpsk_and_16qam(void) {
+    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    uint16_t data[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES];
+    ar8030_gen_pilots_5m(pilots, signs, data);
+
+    float sure[AR8030_TONES_5M];
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) sure[i] = 10.0f;
+
+    for (int bpt = 2; bpt <= 4; bpt += 2) {
+        const int four = (bpt == 4);
+        const float inner = four ? (float)(1.0 / sqrt(10.0)) : (float)(1.0 / sqrt(2.0));
+        const size_t blk_tones = (AR8030_DL_DATA_SYMBOLS / 2u) * AR8030_WIDE_DATA_TONES;
+        const size_t blk_bits = blk_tones * (size_t)bpt;
+        const size_t blk_bytes = blk_bits / 8u;
+
+        ar8030_cf *Y = calloc(AR8030_DL_SYMBOLS * AR8030_TONES_5M, sizeof(ar8030_cf));
+        uint8_t *want[2] = { calloc(blk_bytes, 1), calloc(blk_bytes, 1) };
+        uint8_t *got[2]  = { calloc(blk_bytes, 1), calloc(blk_bytes, 1) };
+        int8_t  *soft[2] = { calloc(blk_bits, 1),  calloc(blk_bits, 1) };
+        assert(Y && want[0] && want[1] && got[0] && got[1] && soft[0] && soft[1]);
+
+        for (int s = 0; s < (int)AR8030_DL_DATA_SYMBOLS; s++) {
+            int h = s / 12;
+            size_t base_k = (size_t)(s % 12) * AR8030_WIDE_DATA_TONES;
+            double ph = 0.35 - 0.04 * (double)s;
+            double sl = 0.0025 * ((s & 1) ? 1.0 : -1.0);
+            ar8030_cf *y = Y + (size_t)(s + 3) * AR8030_TONES_5M;
+
+            for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+                uint16_t idx = pilots[s * AR8030_WIDE_PILOTS + j];
+                double a = ph + sl * (double)ar8030_tone_5m(idx);
+                float sg = (float)signs[s * AR8030_WIDE_PILOTS + j];
+                y[idx] = (ar8030_cf){ (float)(sg * cos(a)), (float)(sg * sin(a)) };
+            }
+            for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+                uint16_t idx = data[s * AR8030_WIDE_DATA_TONES + j];
+                size_t nb = (base_k + (size_t)j) * (size_t)bpt;
+                int b0 = (int)(xorshift32() & 1u);
+                int b1 = four ? (int)(xorshift32() & 1u) : 1;
+                int b2 = (int)(xorshift32() & 1u);
+                int b3 = four ? (int)(xorshift32() & 1u) : 1;
+                if (b0) want[h][nb >> 3] |= (uint8_t)(0x80u >> (nb & 7));
+                nb++;
+                if (four) {
+                    if (b1) want[h][nb >> 3] |= (uint8_t)(0x80u >> (nb & 7));
+                    nb++;
+                }
+                if (b2) want[h][nb >> 3] |= (uint8_t)(0x80u >> (nb & 7));
+                nb++;
+                if (four) {
+                    if (b3) want[h][nb >> 3] |= (uint8_t)(0x80u >> (nb & 7));
+                    nb++;
+                }
+                float re = (b0 ? 1.0f : -1.0f) * (b1 ? inner : 3.0f * inner);
+                float im = (b2 ? 1.0f : -1.0f) * (b3 ? inner : 3.0f * inner);
+                double a = ph + sl * (double)ar8030_tone_5m(idx);
+                float c = (float)cos(a), sn = (float)sin(a);
+                y[idx] = (ar8030_cf){ re * c - im * sn, re * sn + im * c };
+            }
+        }
+
+        int bad[2] = { -1, -1 };
+        ar8030_demod_wide_5m(Y, sure, data, pilots, signs, bpt, got, soft, bad);
+        printf("ar8030_dsp_rx_test: demod_wide (%s) bad=[%d,%d]\n",
+               four ? "16-QAM" : "QPSK", bad[0], bad[1]);
+        assert(bad[0] == 0 && bad[1] == 0);
+        assert(memcmp(got[0], want[0], blk_bytes) == 0);
+        assert(memcmp(got[1], want[1], blk_bytes) == 0);
+        for (int h = 0; h < 2; h++) {
+            for (size_t i = 0; i < blk_bits; i++) {
+                int wbit = (want[h][i >> 3] >> (7 - (i & 7))) & 1;
+                assert((soft[h][i] > 0) == (wbit == 1));
+            }
+        }
+        free(Y);
+        free(want[0]); free(want[1]);
+        free(got[0]); free(got[1]);
+        free(soft[0]); free(soft[1]);
+    }
+}
+
 int main(void) {
     test_4ant_15m36_rx_chain();
     test_uplink_ifft_synthesis();
     test_s2_dsp_record_chain();
+    test_nco_and_2m5_resampler();
+    test_universal_pilots_and_pilot_mrc();
+    test_demod_wide_qpsk_and_16qam();
     printf("ar8030_dsp_rx_test: all tests passed\n");
     return 0;
 }
