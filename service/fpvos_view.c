@@ -7,6 +7,7 @@
  *               fpvOS 0x80-framed record file (--width=W --height=H --fps=N --raw-hevc)
  *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)
  *   probe-dsp   Volatile AP+DSP bring-up proof: run CEVA-XC scalar+VPU probe & restore stock O4
+ *   scan        Sweep 5 GHz fpvOS channels for a live VTX, capture I/Q burst, and check OFDM CP sync
  *   status      Print effective config and resolved channel frequency
  *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
  *
@@ -14,6 +15,7 @@
  */
 #define _DEFAULT_SOURCE
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -525,6 +527,243 @@ static int cmd_probe_dsp(int argc, char **argv) {
     return rc;
 }
 
+static int cmd_scan(int argc, char **argv) {
+    const char *save_best = "/data/local/tmp/vtx_best.iq";
+    int only_ch = -1;
+    int captures = 1;
+    for (int i = 2; i < argc; i++) {
+        if (!strncmp(argv[i], "--save-best=", 12)) save_best = argv[i] + 12;
+        else if (!strncmp(argv[i], "--channel=", 10)) only_ch = atoi(argv[i] + 10);
+        else if (!strncmp(argv[i], "--captures=", 11)) captures = atoi(argv[i] + 11);
+    }
+    if (captures < 1) captures = 1;
+    if (captures > 6) captures = 6;
+
+    size_t ap_len = 0, dsp_len = 0;
+    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !dsp_bin) {
+        free(ap_hook);
+        free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    static const uint8_t k_scan_order[] = {
+        15, 23, 24, 25, 26, 27, 28, 16, 17, 18, 19, 20, 21, 22, 7, 8, 9
+    };
+
+    int rc = 1;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        const size_t cap_len = 704512u; /* ~5.73 ms @ 15.36 MS/s x 2 antennas (stride 2 words/sample) */
+        uint8_t *iq = malloc(cap_len);
+        uint8_t *best_iq = malloc(cap_len);
+        ar8030_ci16 *ant0 = malloc((cap_len / 8u) * sizeof(ar8030_ci16));
+        ar8030_ci16 *ant1 = malloc((cap_len / 8u) * sizeof(ar8030_ci16));
+        ar8030_cf *r0 = malloc(40960u * sizeof(ar8030_cf));
+        ar8030_cf *r1 = malloc(40960u * sizeof(ar8030_cf));
+        ar8030_resampler rs;
+        memset(&rs, 0, sizeof rs);
+        int rs_ok = (ar8030_resampler_init(&rs, 35, 96, 16) == 0);
+        size_t best_got = 0;
+        int best_ch = -1;
+        double best_score = -1.0;
+
+        if (iq && best_iq && ant0 && ant1 && r0 && r1 && rs_ok) {
+            printf("Phase 1: Fast 5 GHz RF power sweep across 17 fpvOS channels (bw=10 MHz)...\n");
+            uint32_t ch_top[sizeof k_scan_order];
+            uint32_t ch_mask[sizeof k_scan_order];
+            memset(ch_top, 0, sizeof ch_top);
+            memset(ch_mask, 0, sizeof ch_mask);
+
+            for (size_t idx = 0; idx < sizeof k_scan_order && !g_stop; idx++) {
+                uint8_t ch = k_scan_order[idx];
+                if (only_ch >= 0 && (int)ch != only_ch) continue;
+                uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+
+                s2_rx_stats st;
+                memset(&st, 0, sizeof st);
+                /* bit 8 = 0x100: fast scan without search_hold */
+                if (s2_bridge_tune_5g(freq_mhz, 0x104u, &st, 4000) != 0) {
+                    printf("  CH %2u (%u MHz): tune failed (cur_nf=0x%04x)\n",
+                           ch, freq_mhz, st.cur_nf & 0xffffu);
+                    continue;
+                }
+
+                uint32_t max_p[4] = { st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3] };
+                for (int t = 0; t < 4; t++) {
+                    usleep(5000);
+                    s2_rx_stats s2;
+                    if (s2_bridge_rx_stats(&s2, 1000) == 0) {
+                        for (int a = 0; a < 4; a++) {
+                            if (s2.rx_power[a] > max_p[a]) max_p[a] = s2.rx_power[a];
+                        }
+                    }
+                }
+                int a0 = 0, a1 = 1;
+                for (int a = 0; a < 4; a++) if (max_p[a] > max_p[a0]) a0 = a;
+                a1 = (a0 == 0) ? 1 : 0;
+                for (int a = 0; a < 4; a++) if (a != a0 && max_p[a] > max_p[a1]) a1 = a;
+                ch_top[idx] = max_p[a0];
+                ch_mask[idx] = (1u << a0) | (1u << a1);
+
+                printf("  CH %2u (%u MHz): pwr=[%7u,%7u,%7u,%7u] top_ants=0x%x\n",
+                       ch, freq_mhz, max_p[0], max_p[1], max_p[2], max_p[3], ch_mask[idx]);
+                fflush(stdout);
+            }
+
+            /* Pick up to 3 strongest channels for deep 4 ms I/Q burst capture + AR8030 CP sync */
+            printf("Phase 2: Deep 4 ms 2-antenna I/Q capture & AR8030 5 MHz CP sync on top channels...\n");
+            int picked[3] = { -1, -1, -1 };
+            for (int k = 0; k < 3; k++) {
+                uint32_t best_p = 0;
+                for (size_t idx = 0; idx < sizeof k_scan_order; idx++) {
+                    int used = 0;
+                    for (int j = 0; j < k; j++) if (picked[j] == (int)idx) used = 1;
+                    if (!used && ch_top[idx] > best_p) {
+                        best_p = ch_top[idx];
+                        picked[k] = (int)idx;
+                    }
+                }
+            }
+
+            for (int k = 0; k < 3 && !g_stop; k++) {
+                if (picked[k] < 0) continue;
+                size_t idx = (size_t)picked[k];
+                uint8_t ch = k_scan_order[idx];
+                uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+                uint32_t mask = ch_mask[idx] ? ch_mask[idx] : 0x0cu;
+
+                s2_rx_stats st;
+                memset(&st, 0, sizeof st);
+                if (s2_bridge_tune_5g(freq_mhz, 4u, &st, 4000) != 0) {
+                    printf("  CH %2u (%u MHz): hold-tune failed\n", ch, freq_mhz);
+                    continue;
+                }
+
+                for (int cap_i = 0; cap_i < captures && !g_stop; cap_i++) {
+                    size_t got = 0;
+                    int32_t peak = 0;
+                    double burst_ratio = 1.0;
+                    int cp_off = -1;
+                    float cp_eps = 0.0f;
+                    double cp_metric = 0.0;
+
+                    if (s2_bridge_capture_iq(mask, iq, cap_len, &got, 4000) == 0 && got >= 122880u) {
+                        const uint32_t *w = (const uint32_t *)iq;
+                        size_t nsamp = got / 8u;
+                        double min_win = 1e30, max_win = 0.0;
+                        const size_t win = 1536u; /* 100 us window */
+                        for (size_t i = 0; i < nsamp; i++) {
+                            ant0[i].i = (int16_t)(w[2u * i] & 0xffffu);
+                            ant0[i].q = (int16_t)(w[2u * i] >> 16);
+                            ant1[i].i = (int16_t)(w[2u * i + 1u] & 0xffffu);
+                            ant1[i].q = (int16_t)(w[2u * i + 1u] >> 16);
+                            int32_t vals[4] = { ant0[i].i, ant0[i].q, ant1[i].i, ant1[i].q };
+                            for (int v = 0; v < 4; v++) {
+                                int32_t av = vals[v] < 0 ? -vals[v] : vals[v];
+                                if (av > peak) peak = av;
+                            }
+                        }
+                        for (size_t base = 0; base + win <= nsamp; base += win) {
+                            double wp = 0.0;
+                            for (size_t j = 0; j < win; j++) {
+                                double a0r = ant0[base + j].i, a0q = ant0[base + j].q;
+                                double a1r = ant1[base + j].i, a1q = ant1[base + j].q;
+                                wp += a0r * a0r + a0q * a0q + a1r * a1r + a1q * a1q;
+                            }
+                            if (wp > max_win) max_win = wp;
+                            if (wp < min_win) min_win = wp;
+                        }
+                        burst_ratio = (min_win > 1.0) ? (max_win / min_win) : (max_win > 1.0 ? 999.0 : 1.0);
+
+                        size_t n0 = ar8030_resample_ci16_to_cf(&rs, ant0, nsamp, r0, 40960u);
+                        size_t n1 = ar8030_resample_ci16_to_cf(&rs, ant1, nsamp, r1, 40960u);
+                        size_t n56 = (n0 < n1) ? n0 : n1;
+                        if (n56 > (size_t)(AR8030_DL_SYMBOLS * AR8030_SYM_5M + 16)) {
+                            const ar8030_cf *ap[AR8030_MAX_ANT] = { r0, r1, NULL, NULL };
+                            int slen = (int)n56 - AR8030_DL_SYMBOLS * AR8030_SYM_5M;
+                            if (ar8030_cp_sync_5m(ap, 2, n56, 0, slen, &cp_off, &cp_eps) == 0 && cp_off >= 0) {
+                                double cr = 0.0, ci = 0.0, e = 1e-9;
+                                for (int sym = 1; sym < 26; sym++) {
+                                    size_t sb = (size_t)cp_off + (size_t)sym * (size_t)AR8030_SYM_5M;
+                                    if (sb + 544u > n56) break;
+                                    for (int j = 0; j < 32; j++) {
+                                        double x0r = r0[sb + j].re, x0i = r0[sb + j].im;
+                                        double y0r = r0[sb + j + 512].re, y0i = r0[sb + j + 512].im;
+                                        double x1r = r1[sb + j].re, x1i = r1[sb + j].im;
+                                        double y1r = r1[sb + j + 512].re, y1i = r1[sb + j + 512].im;
+                                        cr += (x0r * y0r + x0i * y0i) + (x1r * y1r + x1i * y1i);
+                                        ci += (x0i * y0r - x0r * y0i) + (x1i * y1r - x1r * y1i);
+                                        e += 0.5 * (x0r * x0r + x0i * x0i + y0r * y0r + y0i * y0i +
+                                                    x1r * x1r + x1i * x1i + y1r * y1r + y1i * y1i);
+                                    }
+                                }
+                                cp_metric = sqrt(cr * cr + ci * ci) / e;
+                            }
+                        }
+
+                        char ch_path[128];
+                        snprintf(ch_path, sizeof ch_path, "/data/local/tmp/vtx_ch%u_%d.iq", ch, cap_i);
+                        FILE *cf = fopen(ch_path, "wb");
+                        if (cf) { fwrite(iq, 1, got, cf); fclose(cf); }
+                    }
+
+                    printf("  CH %2u #%d (%u MHz, mask=0x%x): got=%zu peak=%5d burst=%6.1fx cp26=%.3f off=%5d eps=%+.3f\n",
+                           ch, cap_i, freq_mhz, mask, got, peak, burst_ratio, cp_metric, cp_off, (double)cp_eps);
+                    fflush(stdout);
+
+                    double score = cp_metric * 1000.0 + (burst_ratio > 2.0 ? burst_ratio : 0.0);
+                    if (got > 0u && score > best_score) {
+                        best_score = score;
+                        best_ch = ch;
+                        best_got = got;
+                        memcpy(best_iq, iq, got);
+                    }
+                    if (cap_i + 1 < captures) usleep(2000);
+                }
+            }
+
+            if (best_ch >= 0 && best_got > 0u && save_best) {
+                FILE *f = fopen(save_best, "wb");
+                if (f) {
+                    fwrite(best_iq, 1, best_got, f);
+                    fclose(f);
+                    printf("Best candidate: CH %d (%u MHz) -> saved %zu B (2-ant 15.36 MS/s) to %s\n",
+                           best_ch, open8030_channel_freq_khz((uint8_t)best_ch) / 1000u, best_got, save_best);
+                }
+                rc = 0;
+            }
+        }
+        if (rs_ok) ar8030_resampler_free(&rs);
+        free(iq);
+        free(best_iq);
+        free(ant0);
+        free(ant1);
+        free(r0);
+        free(r1);
+    }
+
+    free(ap_hook);
+    free(dsp_bin);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    return rc;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -621,6 +860,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "serve")) return cmd_serve(run_dir, cfg_path);
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
     if (!strcmp(cmd, "probe-dsp")) return cmd_probe_dsp(argc, argv);
+    if (!strcmp(cmd, "scan")) return cmd_scan(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
         fpvos_config cfg;
@@ -631,6 +871,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp [--keep]|stock|status|self-test]\n");
+    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|stock|status|self-test]\n");
     return 2;
 }

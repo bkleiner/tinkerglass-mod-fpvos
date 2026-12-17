@@ -681,7 +681,7 @@ int s2_bridge_rx_stats(s2_rx_stats *out, int timeout_ms) {
 }
 
 int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms) {
-    if (!out || len < 64u || len > 491520u) return -1;
+    if (!out || len < 64u || len > 733184u) return -1;
     uint32_t got = 0;
     if (bridge_xfer_ex(FPVS_CMD_CAPTURE_IQ, ant_mask, (uint32_t)len, NULL, 0u, out, len, &got, NULL, timeout_ms) < 0)
         return -1;

@@ -89,7 +89,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define IQ_RING_BASE        0x732f0000u
 #define IQ_RING_SUBFRAME    122880u
 #define IQ_RING_LEN         (6u * IQ_RING_SUBFRAME) /* 737,280 B (0xb4000 -> 0x733a4000) */
-#define IQ_CAPTURE_MAX      (4u * IQ_RING_SUBFRAME) /* 491,520 B single non-wrapping capture */
+#define IQ_CAPTURE_MAX      (6u * IQ_RING_SUBFRAME - 4096u) /* 733,184 B (~5.97 ms) */
 
 #define FPVS_MAGIC          0x53565046u /* 'FPVS' */
 #define BRIDGE_VERSION      0x00020000u /* v2.0 */
@@ -169,7 +169,10 @@ static void search_hold(void) {
     }
 }
 
-static uint32_t tune_5g(uint32_t nf, uint32_t bw, uint32_t *out_ms) {
+static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
+    uint32_t bw = bw_arg & 0xffu;
+    uint32_t do_hold = (bw_arg & 0x100u) ? 0u : 1u; /* bit 8 = no-hold fast scan mode */
+
     search_release();
     if (REG32(L1C_RX_COUNT) == L1C_RX_COUNT_STOCK) {
         REG32(L1C_RX_COUNT) = L1C_RX_COUNT_ALL;
@@ -198,7 +201,17 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw, uint32_t *out_ms) {
     }
     if (cur == nf) {
         VTASK_DELAY(35u); /* wait for RFIC PLL/AGC unmute */
-        search_hold();
+        if (do_hold) {
+            /* Wait until RXDFE_TICKS(0) advances 3 consecutive ms (inside an active RX window) */
+            uint32_t last_t = REG32(RXDFE_TICKS(0u)), run = 0u;
+            for (uint32_t w = 0u; w < 150u && run < 3u; w++) {
+                VTASK_DELAY(1u);
+                uint32_t t = REG32(RXDFE_TICKS(0u));
+                if (t != last_t) { run++; last_t = t; }
+                else run = 0u;
+            }
+            if (run >= 3u) search_hold();
+        }
     }
     if (out_ms) *out_ms = ms;
     return cur;
@@ -247,14 +260,15 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (1u << 8) | ((ant_mask & 0xfu) << 16);
 
-    uint32_t got = 0u;
-    for (uint32_t ms = 0u; ms < 400u; ms++) {
+    uint32_t got = 0u, t0 = XTASK_GET_TICK();
+    while (XTASK_GET_TICK() - t0 < 400u) {
         uint32_t cur = REG32(base + 0x5cu);
         if (cur >= IQ_RING_BASE && cur < IQ_RING_BASE + IQ_RING_LEN) {
             got = cur - IQ_RING_BASE;
             if (got >= want_bytes) break;
         }
-        VTASK_DELAY(1u);
+        /* Tight-poll the last 150 KB (~1.2 ms) so 1 ms VTASK_DELAY never overshoots wrap */
+        if (want_bytes > got + 150000u) VTASK_DELAY(1u);
     }
 
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
