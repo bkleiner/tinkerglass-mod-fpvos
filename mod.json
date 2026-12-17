@@ -42,7 +42,10 @@
       "fpvos_view": {
         "src": [
           "service/fpvos_view.c",
-          "service/open8030_mac.c"
+          "service/open8030_mac.c",
+          "service/ar8030_ldpc.c",
+          "service/ar8030_stream.c",
+          "service/ar8030_osd.c"
         ],
         "include": [
           "include",
@@ -55,12 +58,12 @@
     "channel": {
       "type": "int",
       "label": "Channel index",
-      "default": 23,
+      "default": 15,
       "min": 0,
       "max": 41,
       "step": 1,
       "live": true,
-      "help": "Index into the fpvOS 5 GHz channel table (default 23 = 5740 MHz)."
+      "help": "Index into the fpvOS 5 GHz channel table (default 15 = 5839 MHz)."
     },
     "bandwidth": {
       "type": "enum",

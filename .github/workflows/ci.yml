@@ -17,6 +17,10 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iinclude \
             service/open8030_mac.c test/open8030_mac_test.c -o /tmp/open8030_mac_test
           /tmp/open8030_mac_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude \
+            service/ar8030_ldpc.c service/ar8030_stream.c service/ar8030_osd.c \
+            test/ar8030_codecs_test.c -o /tmp/ar8030_codecs_test
+          /tmp/ar8030_codecs_test
   build:
     if: github.ref_type != 'tag'
     uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86

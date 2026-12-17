@@ -23,7 +23,7 @@ static char g_status_path[256];
 static void publish_idle_status(void) {
     if (!H || !*g_status_path) return;
 
-    char ch_buf[16] = "23";
+    char ch_buf[16] = "15";
     char bw_buf[16] = "10 MHz";
     char prof_buf[24] = "Balanced";
     H->cfg_get(NULL, "channel", ch_buf, sizeof ch_buf);

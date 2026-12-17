@@ -1,0 +1,259 @@
+/*
+ * ar8030_codecs_test.c — host unit tests for IEEE 802.16e QC-LDPC,
+ * H.265 0x80 record/AU framing, and FE A5 MSP OSD / air command codecs.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "ar8030_osd.h"
+#include "ar8030_phy.h"
+#include "ar8030_stream.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void test_ldpc_encode_decode_clean_and_scrambled(void) {
+    uint8_t info[AR8030_LDPC_K];
+    uint8_t cw[AR8030_LDPC_N];
+    uint8_t dec[AR8030_LDPC_N];
+    int16_t llr[AR8030_LDPC_N];
+
+    for (int i = 0; i < AR8030_LDPC_K; i++) {
+        info[i] = (uint8_t)(((i * 73 + 19) ^ (i >> 3)) & 1);
+    }
+    ar8030_ldpc_encode_word(info, cw);
+    assert(ar8030_ldpc_syndrome(cw, NULL, NULL) == 0);
+
+    /* Inject 45 weak bit errors across the 2304-bit codeword. */
+    for (int i = 0; i < AR8030_LDPC_N; i++) {
+        llr[i] = cw[i] ? (int16_t)-32 : (int16_t)32;
+    }
+    for (int e = 0; e < 45; e++) {
+        int pos = (e * 51 + 7) % AR8030_LDPC_N;
+        llr[pos] = cw[pos] ? (int16_t)8 : (int16_t)-8;
+    }
+    int flips = 0;
+    int left = ar8030_ldpc_decode_word(llr, NULL, 12, dec, &flips);
+    assert(left == 0);
+    assert(flips == 45);
+    assert(memcmp(dec, cw, AR8030_LDPC_N) == 0);
+
+    /* Scrambled bits (fixed XOR mask -> nonzero target syndrome, as AR8030 transmits). */
+    uint8_t mask[AR8030_LDPC_N];
+    uint8_t scrambled[AR8030_LDPC_N];
+    uint8_t target[AR8030_LDPC_CHECKS];
+    for (int i = 0; i < AR8030_LDPC_N; i++) {
+        mask[i] = (uint8_t)(((i * 29 + 5) >> 1) & 1);
+        scrambled[i] = (uint8_t)(cw[i] ^ mask[i]);
+    }
+    (void)ar8030_ldpc_syndrome(mask, NULL, target);
+    assert(ar8030_ldpc_syndrome(scrambled, target, NULL) == 0);
+
+    for (int i = 0; i < AR8030_LDPC_N; i++) {
+        llr[i] = scrambled[i] ? (int16_t)-28 : (int16_t)28;
+    }
+    for (int e = 0; e < 30; e++) {
+        int pos = (e * 71 + 3) % AR8030_LDPC_N;
+        llr[pos] = scrambled[pos] ? (int16_t)6 : (int16_t)-6;
+    }
+    flips = 0;
+    left = ar8030_ldpc_decode_word(llr, target, 12, dec, &flips);
+    assert(left == 0);
+    assert(flips == 30);
+    assert(memcmp(dec, scrambled, AR8030_LDPC_N) == 0);
+}
+
+typedef struct {
+    int count;
+    int keys;
+    int damaged;
+    size_t last_len;
+} stream_sink_ctx;
+
+static void on_au(const uint8_t *annexb, size_t len, int is_key, void *vctx) {
+    stream_sink_ctx *c = (stream_sink_ctx *)vctx;
+    assert(len >= 7u);
+    assert(annexb[0] == 0 && annexb[1] == 0 && annexb[2] == 0 && annexb[3] == 1);
+    c->count++;
+    if (is_key) c->keys++;
+    c->last_len = len;
+}
+
+static void on_damage(void *vctx) {
+    stream_sink_ctx *c = (stream_sink_ctx *)vctx;
+    c->damaged++;
+}
+
+static size_t build_record(uint8_t *out, uint16_t pic, const uint8_t *pay, size_t pay_len) {
+    uint8_t *h = out + 3;
+    out[0] = 0; out[1] = 0; out[2] = 1;
+    memset(h, 0x11, 48);
+    h[0] = 0x80;
+    h[4] = (uint8_t)(pay_len & 0xffu);
+    h[5] = (uint8_t)((pay_len >> 8) & 0xffu);
+    h[6] = (uint8_t)((pay_len >> 16) & 0xffu);
+    h[7] = (uint8_t)((pay_len >> 24) & 0xffu);
+    h[12] = (uint8_t)(pic & 0xffu);
+    h[13] = (uint8_t)(pic >> 8);
+    h[31] = 6;
+    h[42] = 6;
+    h[43] = 2;
+
+    uint32_t x = 0;
+    size_t full_words = pay_len & ~(size_t)3u;
+    for (size_t i = 0; i < pay_len; i++) {
+        unsigned shift = (i < full_words) ? (unsigned)(8u * (i & 3u)) : 0u;
+        x ^= (uint32_t)pay[i] << shift;
+    }
+    h[44] = (uint8_t)(x & 0xffu);
+    h[45] = (uint8_t)((x >> 8) & 0xffu);
+    h[46] = (uint8_t)((x >> 16) & 0xffu);
+    h[47] = (uint8_t)((x >> 24) & 0xffu);
+
+    unsigned sum = 0;
+    for (int i = 2; i < 42; i++) sum += h[i];
+    h[1] = (uint8_t)(sum & 0xffu);
+
+    memcpy(h + 48, pay, pay_len);
+    h[48 + pay_len + 0] = 0xee;
+    h[48 + pay_len + 1] = 0x29;
+    h[48 + pay_len + 2] = 0x55;
+    h[48 + pay_len + 3] = 0x9f;
+    return 3u + 48u + pay_len + 4u;
+}
+
+static void test_video_stream_records_and_framing(void) {
+    /* Build keyframe payload: VPS (type 32) + IDR (type 19, first slice) */
+    uint8_t key_pay[64];
+    size_t kp = 0;
+    key_pay[kp++] = 0; key_pay[kp++] = 0; key_pay[kp++] = 0; key_pay[kp++] = 1;
+    key_pay[kp++] = (32u << 1); key_pay[kp++] = 1; key_pay[kp++] = 0x0c;
+    key_pay[kp++] = 0; key_pay[kp++] = 0; key_pay[kp++] = 0; key_pay[kp++] = 1;
+    key_pay[kp++] = (19u << 1); key_pay[kp++] = 1; key_pay[kp++] = 0x80;
+    memset(key_pay + kp, 0xa5, 20); kp += 20;
+
+    /* Build P-frame payload (type 1, first slice) */
+    uint8_t p_pay[32];
+    p_pay[0] = 0; p_pay[1] = 0; p_pay[2] = 0; p_pay[3] = 1;
+    p_pay[4] = (1u << 1); p_pay[5] = 1; p_pay[6] = 0x80;
+    memset(p_pay + 7, 0x5a, 20);
+
+    uint8_t wire[1024];
+    size_t off = 0;
+    size_t r1 = build_record(wire + off, 1, key_pay, kp);
+    assert(ar8030_record_validate(wire + off + 3, r1 - 3) == 0);
+    off += r1;
+    off += build_record(wire + off, 2, p_pay, 27);
+    off += build_record(wire + off, 3, p_pay, 27);
+    off += build_record(wire + off, 4, p_pay, 27);
+
+    /* Push in small 7-byte chunks */
+    ar8030_video_stream vs;
+    stream_sink_ctx ctx = { 0 };
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    for (size_t i = 0; i < off; i += 7) {
+        size_t chunk = (off - i < 7) ? (off - i) : 7;
+        ar8030_stream_push(&vs, wire + i, chunk);
+    }
+    assert(vs.records == 3);
+    assert(vs.bad_records == 0);
+    assert(ctx.count == 3);
+    assert(ctx.keys == 1);
+    assert(ctx.damaged == 0);
+    ar8030_stream_free(&vs);
+
+    /* Flip one byte inside record 2 payload -> must be flagged as bad_record */
+    wire[r1 + 3 + 48 + 10] ^= 0x01u;
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(vs.bad_records == 1);
+    assert(ctx.damaged >= 1);
+    ar8030_stream_free(&vs);
+}
+
+static uint8_t msp_crc8(const uint8_t *buf, size_t len) {
+    uint8_t crc = 0;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            unsigned v2 = (unsigned)crc << 1;
+            crc = (uint8_t)((crc & 0x80u) ? (v2 ^ 0xd5u) : v2);
+        }
+    }
+    return crc;
+}
+
+static void test_osd_and_air_commands(void) {
+    ar8030_osd_parser p;
+    ar8030_osd_init(&p);
+
+    /* Type 5 air unit report */
+    uint8_t rep[48];
+    memset(rep, 0, sizeof rep);
+    rep[0] = 0xfe; rep[1] = 0xa5;
+    uint16_t rlen = (uint16_t)(34u << 4);
+    rep[4] = (uint8_t)(rlen & 0xffu);
+    rep[5] = (uint8_t)(rlen >> 8);
+    rep[6] = 5;
+    rep[7] = 52;          /* 52 C */
+    rep[15] = 100;        /* power = 100 */
+    rep[35] = 1;          /* low_power = 1 */
+    rep[36] = 84;         /* 84 / 4 = 21.0 dBm */
+    assert(ar8030_osd_push(&p, rep, sizeof rep) == 0);
+    assert(p.air.count == 1);
+    assert(p.air.temp_c == 52);
+    assert(p.air.power == 100);
+    assert(p.air.low_power == 1);
+    assert(p.air.dbm > 20.9f && p.air.dbm < 21.1f);
+
+    /* Type 2 MSP v2 cmd=182 DisplayPort screen writing "FPV" at (row=2, col=5) */
+    uint8_t msp[32];
+    size_t mp = 0;
+    msp[mp++] = '$'; msp[mp++] = 'X'; msp[mp++] = '>';
+    msp[mp++] = 0;             /* flag */
+    msp[mp++] = 182; msp[mp++] = 0;
+    msp[mp++] = 10; msp[mp++] = 0; /* payload size: 3 + (4 + 3) */
+    msp[mp++] = 0x35; msp[mp++] = 0; msp[mp++] = 0;
+    msp[mp++] = 7; msp[mp++] = 2; msp[mp++] = 5; msp[mp++] = 0;
+    msp[mp++] = 'F'; msp[mp++] = 'P'; msp[mp++] = 'V';
+    msp[mp] = msp_crc8(msp + 3, mp - 3);
+    mp++;
+
+    uint8_t tel[64];
+    memset(tel, 0, sizeof tel);
+    tel[0] = 0xfe; tel[1] = 0xa5;
+    uint16_t tlen = (uint16_t)(mp << 4);
+    tel[4] = (uint8_t)(tlen & 0xffu);
+    tel[5] = (uint8_t)(tlen >> 8);
+    tel[6] = 2;
+    memcpy(tel + 7, msp, mp);
+    assert(ar8030_osd_push(&p, tel, 7 + mp + 4) == 1);
+    assert(p.screen.count == 1);
+    assert(p.screen.cell[2][5] == 'F');
+    assert(p.screen.cell[2][6] == 'P');
+    assert(p.screen.cell[2][7] == 'V');
+
+    /* Ground -> air command: width = 10 MHz (0x24, payload [4]) */
+    uint8_t cmd[32];
+    uint8_t w = 4;
+    int cn = ar8030_build_air_cmd(7, AR8030_CMD_WIDTH, &w, 1, cmd, sizeof cmd);
+    assert(cn == 13);
+    assert(cmd[0] == 0xfe && cmd[1] == 0xa5);
+    assert(cmd[3] == 7);
+    assert(cmd[4] == 0x20 && cmd[5] == 0x00); /* (1+1)<<4 = 32 */
+    assert(cmd[2] == (uint8_t)(7 + 0x20));
+    assert(cmd[6] == AR8030_CMD_WIDTH && cmd[7] == 4 && cmd[8] == 0);
+    uint32_t crc = ar8030_crc32c_raw(cmd, 9);
+    assert(cmd[9] == (uint8_t)(crc & 0xffu));
+    assert(cmd[12] == (uint8_t)(crc >> 24));
+}
+
+int main(void) {
+    test_ldpc_encode_decode_clean_and_scrambled();
+    test_video_stream_records_and_framing();
+    test_osd_and_air_commands();
+    printf("ar8030_codecs_test: all tests passed\n");
+    return 0;
+}

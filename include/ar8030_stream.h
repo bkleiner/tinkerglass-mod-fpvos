@@ -1,0 +1,76 @@
+/*
+ * ar8030_stream.h — fpvOS / AR8030 H.265 video record validator and Access Unit
+ * (AU) framer for feeding Goggles 3's VC8000D hardware decoder.
+ *
+ * Stream framing (confirmed in apoorv1in/fpvDROID native/ar8030/stream.h):
+ *   - Start code 00 00 01 + 0x80 record header (42 B; byte 1 = sum(bytes 2..41),
+ *     bytes 4..7 = LE payload length, bytes 12..13 = LE picture counter,
+ *     byte 31 = extension length)
+ *   - Optional TLV extension (kind 2, len 6: 32-bit wordwise XOR of payload)
+ *   - H.265 NAL units (VPS/SPS/PPS/IDR/slices)
+ *   - Record trailer: EE 29 55 9F
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef FPVOS_AR8030_STREAM_H
+#define FPVOS_AR8030_STREAM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AR8030_REC_HEADER_MAGIC  0x80u
+#define AR8030_REC_HEADER_LEN    42u
+#define AR8030_STREAM_MAX_BUF    (256u * 1024u)
+
+typedef void (*ar8030_au_cb)(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx);
+typedef void (*ar8030_damage_cb)(void *ctx);
+
+typedef struct {
+    ar8030_au_cb     on_au;
+    ar8030_damage_cb on_damage;
+    void            *ctx;
+
+    uint64_t records;
+    uint64_t bad_records;
+    uint64_t frames_out;
+
+    uint8_t *in_buf;
+    size_t   in_len;
+    size_t   in_cap;
+    size_t   scan_from;
+
+    uint8_t *au_buf;
+    size_t   au_len;
+    size_t   au_cap;
+
+    uint8_t *rec_buf;
+    size_t   rec_len;
+    size_t   rec_cap;
+
+    int32_t  pic_counter;
+    uint8_t  started;
+    uint8_t  has_slice;
+    uint8_t  is_key;
+    uint8_t  has_vps;
+    uint8_t  stream_open;
+    uint8_t  hurt;
+} ar8030_video_stream;
+
+int  ar8030_stream_init(ar8030_video_stream *s, ar8030_au_cb on_au,
+                        ar8030_damage_cb on_damage, void *ctx);
+void ar8030_stream_free(ar8030_video_stream *s);
+void ar8030_stream_reset(ar8030_video_stream *s);
+void ar8030_stream_push(ar8030_video_stream *s, const uint8_t *data, size_t len);
+
+/* Validate a single complete 0x80 record (starting at byte 0x80, without 00 00 01). */
+int  ar8030_record_validate(const uint8_t *rec, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FPVOS_AR8030_STREAM_H */

@@ -7,8 +7,9 @@ later (AGPL-3.0-or-later); see LICENSE.
 Based on tinkerglass-mod-template from tinkerglass-org/tinkerglass
 (AGPL-3.0-or-later).
 
-Wireless protocol definitions follow the clean-room documentation in
-gehee/Open8030 (MIT) and gehee/fpvOS (GPL-3.0).
+AR8030 PHY geometry, WiMAX IEEE 802.16e QC-LDPC decoder, H.265 0x80 record
+framing, and FE A5 OSD/command codecs are derived from apoorv1in/fpvDROID
+(GPL-2.0-or-later) and gehee/Open8030 (MIT) / gehee/fpvOS (GPL-3.0).
 
 Not affiliated with, authorized, or endorsed by DJI, Artosyn, Caddx, BETAFPV,
 or Skyzone.

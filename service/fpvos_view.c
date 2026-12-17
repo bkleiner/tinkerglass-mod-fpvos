@@ -19,6 +19,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "ar8030_osd.h"
+#include "ar8030_phy.h"
+#include "ar8030_stream.h"
 #include "open8030_mac.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
@@ -129,7 +132,27 @@ static int cmd_self_test(void) {
         fprintf(stderr, "fpvos_view: Open8030 MAC parse failed\n");
         return 1;
     }
-    printf("fpvos_view: self-test OK (MAC codec verified, DSP base 0x%08x)\n",
+    /* Quick WiMAX LDPC encode/decode sanity check */
+    uint8_t info[AR8030_LDPC_K], cw[AR8030_LDPC_N], dec[AR8030_LDPC_N];
+    int16_t llr[AR8030_LDPC_N];
+    for (int i = 0; i < AR8030_LDPC_K; i++) info[i] = (uint8_t)((i * 37 + 11) & 1);
+    ar8030_ldpc_encode_word(info, cw);
+    for (int i = 0; i < AR8030_LDPC_N; i++) llr[i] = cw[i] ? (int16_t)-24 : (int16_t)24;
+    for (int i = 0; i < 20; i++) llr[i * 97] = (int16_t)(-llr[i * 97] / 3);
+    int flips = 0;
+    if (ar8030_ldpc_decode_word(llr, NULL, 0, dec, &flips) != 0 ||
+        memcmp(dec, cw, sizeof cw) != 0 || flips != 20) {
+        fprintf(stderr, "fpvos_view: WiMAX LDPC self-test failed\n");
+        return 1;
+    }
+
+    uint8_t cmd_buf[32], w_arg = 4;
+    if (ar8030_build_air_cmd(1, AR8030_CMD_WIDTH, &w_arg, 1, cmd_buf, sizeof cmd_buf) != 13) {
+        fprintf(stderr, "fpvos_view: air command build failed\n");
+        return 1;
+    }
+
+    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + air-cmd verified, DSP base 0x%08x)\n",
            (unsigned)TG_S2DSP_RECORD_CHAIN_BASE);
     return 0;
 }
