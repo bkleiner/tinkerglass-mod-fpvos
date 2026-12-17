@@ -66,9 +66,9 @@ typedef struct {
     uint32_t dsp_heartbeat;
 } s2_dsp_job_result;
 
-#define S2_DSP_SLOT_X       0x733f8100u
-#define S2_DSP_SLOT_Y       0x733f9100u
-#define S2_DSP_SLOT_Z       0x733fa100u
+#define S2_DSP_SLOT_X       0x733a4000u
+#define S2_DSP_SLOT_Y       0x733a5000u
+#define S2_DSP_SLOT_Z       0x733a6000u
 
 #define S2_DSP_JOB_CMPY     1u   /* Z = X * conj(Y) >> 11 (SHARERAM slots X/Y -> Z) */
 #define S2_DSP_JOB_IQ_ENER  2u   /* Z = IQ * conj(IQ) >> 11 (IQ_RING 0x732f0000 -> Z) */
@@ -78,6 +78,13 @@ typedef struct {
 #define S2_DSP_JOB_IQ_DOT   6u   /* Z[0..15] = sum(IQ * conj(IQ) >> 11) (64 B reduced) */
 #define S2_DSP_JOB_EXIT     0xffu
 
+typedef struct {
+    uint32_t dwt_arm;        /* AP Cortex-M7 DWT_CYCCNT (624.00 MHz) right before IQ_DUMP arm */
+    uint32_t dwt_first_wr;   /* DWT_CYCCNT when IQ_DUMP write pointer first advanced */
+    uint32_t dwt_done;       /* DWT_CYCCNT when capture completed */
+    uint32_t first_wr_bytes; /* bytes already written at dwt_first_wr */
+} s2_iq_capture_meta;
+
 /* Query our volatile AP bridge on 2ca3:1020 interface 10 (usb0bulk10). */
 int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms);
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
@@ -85,7 +92,10 @@ int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
 int s2_bridge_rx_stats(s2_rx_stats *out, int timeout_ms);
 int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms);
+int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
+                               s2_iq_capture_meta *out_meta, int timeout_ms);
 int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms);
+int s2_bridge_timers(uint32_t out[10], int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */

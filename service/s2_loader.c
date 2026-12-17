@@ -540,8 +540,10 @@ done:
 #define FPVS_CMD_TUNE_5G    4u
 #define FPVS_CMD_RX_STATS   5u
 #define FPVS_CMD_CAPTURE_IQ 6u
-#define FPVS_CMD_DSP_JOB    7u
-#define FPVS_CMD_WRSHM      8u
+#define FPVS_CMD_DSP_JOB       7u
+#define FPVS_CMD_WRSHM         8u
+#define FPVS_CMD_TIMERS        9u
+#define FPVS_CMD_CAPTURE_TIMED 10u
 
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
@@ -583,6 +585,7 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
         if (fd >= 0) {
             struct fpvs_req req = { FPVS_MAGIC, cmd, a0, a1 };
             struct fpvs_rsp rsp;
+            memset(&rsp, 0, sizeof rsp);
             int ok = usb_bulk(fd, ep_out, &req, (unsigned)sizeof req, 1500) == (int)sizeof req;
             if (ok && tx_data && tx_len > 0u) {
                 size_t sent = 0u;
@@ -594,14 +597,21 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
                 }
             }
             if (ok) {
-                ok = usb_bulk(fd, ep_in, &rsp, (unsigned)sizeof rsp, 4000) == (int)sizeof rsp &&
+                int rn = 0;
+                for (int z = 0; z < 4; z++) {
+                    rn = usb_bulk(fd, ep_in, &rsp, (unsigned)sizeof rsp, 4000);
+                    if (rn != 0) break; /* skip trailing 0-byte ZLP after 512B-aligned IN transfers */
+                }
+                ok = rn == (int)sizeof rsp &&
                      rsp.magic == FPVS_MAGIC && rsp.cmd == cmd && rsp.len <= rx_cap;
             }
             if (ok && rsp.len > 0u && rx_data) {
                 size_t got = 0u;
+                int zlp_skips = 0;
                 while (got < rsp.len) {
                     unsigned chunk = (rsp.len - got > 16384u) ? 16384u : (unsigned)(rsp.len - got);
                     int k = usb_bulk(fd, ep_in, (uint8_t *)rx_data + got, chunk, 4000);
+                    if (k == 0 && ++zlp_skips <= 8) continue;
                     if (k <= 0) { ok = 0; break; }
                     got += (size_t)k;
                 }
@@ -611,6 +621,9 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
                 if (out_len) *out_len = rsp.len;
                 if (out_status) *out_status = rsp.status;
                 if (rsp.status == 0u || out_status != NULL) return 0;
+            } else {
+                fprintf(stderr, "s2_loader: bridge_xfer cmd=%u a0=0x%x a1=0x%x fail (rsp magic=0x%x cmd=%u st=0x%x len=%u)\n",
+                        cmd, a0, a1, rsp.magic, rsp.cmd, rsp.status, rsp.len);
             }
         }
         usleep(100000);
@@ -689,6 +702,31 @@ int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_g
     return (got > 0u) ? 0 : -1;
 }
 
+int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
+                               s2_iq_capture_meta *out_meta, int timeout_ms) {
+    if (!out || len < 64u || len > 733184u) return -1;
+    uint8_t *tmp = malloc(len + 16u);
+    if (!tmp) return -1;
+    uint32_t got = 0;
+    int rc = bridge_xfer_ex(FPVS_CMD_CAPTURE_TIMED, ant_mask, (uint32_t)len,
+                            NULL, 0u, tmp, len + 16u, &got, NULL, timeout_ms);
+    if (rc < 0 || got <= 16u) {
+        free(tmp);
+        return -1;
+    }
+    if (out_meta) {
+        out_meta->dwt_arm        = rd_le32(tmp + 0);
+        out_meta->dwt_first_wr   = rd_le32(tmp + 4);
+        out_meta->dwt_done       = rd_le32(tmp + 8);
+        out_meta->first_wr_bytes = rd_le32(tmp + 12);
+    }
+    size_t iq_len = (size_t)(got - 16u);
+    memcpy(out, tmp + 16u, iq_len);
+    free(tmp);
+    if (out_got) *out_got = iq_len;
+    return 0;
+}
+
 int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms) {
     uint32_t w[4] = { 0 };
     uint32_t got = 0, st = 0;
@@ -701,6 +739,13 @@ int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out,
         out->dsp_heartbeat = w[3];
     }
     return (st == 0u && got == sizeof w) ? 0 : -1;
+}
+
+int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
+    if (!out) return -1;
+    uint32_t got = 0;
+    return (bridge_xfer_ex(FPVS_CMD_TIMERS, 0u, 0u, NULL, 0u, out, 40u, &got, NULL, timeout_ms) == 0 &&
+            got == 40u) ? 0 : -1;
 }
 
 #else /* Non-Android host stub */
@@ -747,8 +792,19 @@ int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_g
     return -1;
 }
 
+int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
+                               s2_iq_capture_meta *out_meta, int timeout_ms) {
+    (void)ant_mask; (void)out; (void)len; (void)out_got; (void)out_meta; (void)timeout_ms;
+    return -1;
+}
+
 int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms) {
     (void)mode; (void)len_bytes; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
+    (void)out; (void)timeout_ms;
     return -1;
 }
 

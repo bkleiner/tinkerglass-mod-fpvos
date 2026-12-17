@@ -8,6 +8,7 @@
  *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)
  *   probe-dsp   Volatile AP+DSP bring-up proof: run CEVA-XC scalar+VPU probe & restore stock O4
  *   scan        Sweep 5 GHz fpvOS channels for a live VTX, capture I/Q burst, and check OFDM CP sync
+ *   lock        Stage A multi-burst TDD rhythm lock on Sparrow2 624/122.88 MHz hardware clock
  *   decode-iq   Offline-decode a Sparrow2 15.36 MS/s 2-ant .iq capture (5 MHz or 2.5 MHz bind mode)
  *   status      Print effective config and resolved channel frequency
  *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
@@ -30,6 +31,7 @@
 #include "ar8030_osd.h"
 #include "ar8030_phy.h"
 #include "ar8030_stream.h"
+#include "ar8030_tx.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
 #include "tg_contract.h"
@@ -272,7 +274,23 @@ static int cmd_self_test(void) {
         return 1;
     }
 
-    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + S2 record + air-cmd, DSP base 0x%08x)\n",
+    /* Quick rhythm tracker + UL DEV frame sanity check */
+    ar8030_rhythm_tracker rt;
+    ar8030_rhythm_init(&rt, 0.0, 0.0, 0.0);
+    for (int k = 0; k < 6; k++) {
+        uint32_t tk = (uint32_t)(0xfffff000u + (uint32_t)llround((double)k * AR8030_TDD_CYCLE_5M_US * AR8030_S2_TICKS_PER_US));
+        if (ar8030_rhythm_observe_u32(&rt, tk) != 1) {
+            fprintf(stderr, "fpvos_view: rhythm tracker observe failed\n");
+            return 1;
+        }
+    }
+    ar8030_ul_slot uls;
+    if (!rt.locked || ar8030_rhythm_next_ul_u32(&rt, rt.last_tick32 + 1000u, 1000u, &uls) != 0) {
+        fprintf(stderr, "fpvos_view: rhythm tracker lock/predict failed\n");
+        return 1;
+    }
+
+    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + S2 record + air-cmd + rhythm, DSP base 0x%08x)\n",
            (unsigned)TG_S2DSP_RECORD_CHAIN_BASE);
     return 0;
 }
@@ -319,16 +337,39 @@ static uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *ou
     return NULL;
 }
 
-static int32_t asr11(int32_t v) {
-    return (v >= 0) ? (v >> 11) : -(((-v) + 2047) >> 11);
+static int32_t asr_i64(int64_t v, int shift) {
+    int64_t mask = ((int64_t)1 << shift) - 1;
+    return (int32_t)((v >= 0) ? (v >> shift) : -(((-v) + mask) >> shift));
+}
+
+static uint32_t ref_cmpy_conj_shift(uint32_t a, uint32_t b, int shift) {
+    int64_t ra = (int16_t)(a & 0xffffu), ia = (int16_t)(a >> 16);
+    int64_t rb = (int16_t)(b & 0xffffu), ib = (int16_t)(b >> 16);
+    int32_t re = asr_i64(ra * rb + ia * ib, shift);
+    int32_t im = asr_i64(ia * rb - ra * ib, shift);
+    return ((uint32_t)(uint16_t)(int16_t)im << 16) | (uint32_t)(uint16_t)(int16_t)re;
 }
 
 static uint32_t ref_cmpy_conj_s11(uint32_t a, uint32_t b) {
-    int32_t ra = (int16_t)(a & 0xffffu), ia = (int16_t)(a >> 16);
-    int32_t rb = (int16_t)(b & 0xffffu), ib = (int16_t)(b >> 16);
-    int32_t re = asr11(ra * rb + ia * ib);
-    int32_t im = asr11(ia * rb - ra * ib);
-    return ((uint32_t)(uint16_t)(int16_t)im << 16) | (uint32_t)(uint16_t)(int16_t)re;
+    return ref_cmpy_conj_shift(a, b, 11);
+}
+
+static uint32_t ref_add16_wrap(uint32_t a, uint32_t b) {
+    uint16_t re = (uint16_t)((uint16_t)(a & 0xffffu) + (uint16_t)(b & 0xffffu));
+    uint16_t im = (uint16_t)((uint16_t)(a >> 16) + (uint16_t)(b >> 16));
+    return ((uint32_t)im << 16) | (uint32_t)re;
+}
+
+static int16_t sat_i16(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
+static uint32_t ref_add16_sat(uint32_t a, uint32_t b) {
+    int32_t re = (int32_t)(int16_t)(a & 0xffffu) + (int32_t)(int16_t)(b & 0xffffu);
+    int32_t im = (int32_t)(int16_t)(a >> 16) + (int32_t)(int16_t)(b >> 16);
+    return ((uint32_t)(uint16_t)sat_i16(im) << 16) | (uint32_t)(uint16_t)sat_i16(re);
 }
 
 static int cmd_probe_dsp(int argc, char **argv) {
@@ -433,8 +474,108 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         jres.ack_seq, jres.ack_status, jres.dsp_heartbeat);
             }
 
-            /* Check 3: Tune 5 GHz RFIC to fpvOS channel + capture live RXDFE IQ + DSP energy scan */
-            int rf_ok = 0;
+            /* Check 2b: DSP v2.1 OP 2 — Q15 complex NCO mixer (vps0=1, >>15) over 64 samples */
+            int nco_ok = 0, dot_ok = 0, add16_ok = 0;
+            uint32_t vec_x64[64], vec_y64[64], vec_z64[64];
+            for (int i = 0; i < 64; i++) {
+                /* Representative baseband tone + pre-conjugated +480,062.5 Hz @ 15.36 MS/s NCO */
+                double sig_phi = 2.0 * 3.14159265358979323846 * (double)i * 0.07;
+                int16_t xr = (int16_t)lround(12000.0 * cos(sig_phi));
+                int16_t xi = (int16_t)lround(12000.0 * sin(sig_phi));
+                double nco_phi = -2.0 * 3.14159265358979323846 * 480062.5 * (double)i / 15.36e6;
+                int16_t yr = (int16_t)lround(32767.0 * cos(nco_phi));
+                int16_t yi = (int16_t)lround(32767.0 * sin(nco_phi));
+                vec_x64[i] = ((uint32_t)(uint16_t)xi << 16) | (uint32_t)(uint16_t)xr;
+                vec_y64[i] = ((uint32_t)(uint16_t)yi << 16) | (uint32_t)(uint16_t)yr;
+            }
+            memset(&jres, 0, sizeof jres);
+            memset(vec_z64, 0, sizeof vec_z64);
+            if (s2_bridge_write_shm(S2_DSP_SLOT_X, vec_x64, sizeof vec_x64, 3000) == 0 &&
+                s2_bridge_write_shm(S2_DSP_SLOT_Y, vec_y64, sizeof vec_y64, 3000) == 0 &&
+                s2_bridge_dsp_job(S2_DSP_JOB_NCO_Q15, sizeof vec_x64, &jres, 3000) == 0 &&
+                s2_bridge_read_shm(S2_DSP_SLOT_Z, vec_z64, sizeof vec_z64, 3000) == 0) {
+                int mismatches = 0;
+                for (int i = 0; i < 64; i++) {
+                    uint32_t exp = ref_cmpy_conj_shift(vec_x64[i], vec_y64[i], 15);
+                    if (vec_z64[i] != exp) mismatches++;
+                }
+                nco_ok = (mismatches == 0);
+                printf("DSP OP 2 NCO_Q15 (>>15): seq=%u dt=%u ms hb=%u %08x ... %08x (%d/64 MATCH)\n",
+                       jres.ack_seq, jres.elapsed_ticks, jres.dsp_heartbeat,
+                       vec_z64[0], vec_z64[63], 64 - mismatches);
+            } else {
+                fprintf(stderr, "fpvos_view: DSP OP 2 NCO_Q15 failed (ack_seq=%u status=0x%x hb=%u)\n",
+                        jres.ack_seq, jres.ack_status, jres.dsp_heartbeat);
+            }
+
+            /* Check 2c: DSP v2.1 OP 3 — vectorized dot/CP accumulator (4x16 -> 16 reduced lanes) */
+            uint32_t dot_x[64], dot_y[64], dot_z[16];
+            for (int i = 0; i < 64; i++) {
+                dot_x[i] = k_vec_x[i & 15];
+                dot_y[i] = k_vec_y[(i + (i >> 4)) & 15];
+            }
+            memset(&jres, 0, sizeof jres);
+            memset(dot_z, 0, sizeof dot_z);
+            if (s2_bridge_write_shm(S2_DSP_SLOT_X, dot_x, sizeof dot_x, 3000) == 0 &&
+                s2_bridge_write_shm(S2_DSP_SLOT_Y, dot_y, sizeof dot_y, 3000) == 0 &&
+                s2_bridge_dsp_job(S2_DSP_JOB_DOT_ACC, sizeof dot_x, &jres, 3000) == 0 &&
+                s2_bridge_read_shm(S2_DSP_SLOT_Z, dot_z, sizeof dot_z, 3000) == 0) {
+                int mismatches = 0;
+                for (int lane = 0; lane < 16; lane++) {
+                    uint32_t acc = 0;
+                    for (int k = 0; k < 4; k++) {
+                        uint32_t p = ref_cmpy_conj_s11(dot_x[k * 16 + lane], dot_y[k * 16 + lane]);
+                        acc = ref_add16_wrap(acc, p);
+                    }
+                    if (dot_z[lane] != acc) mismatches++;
+                }
+                dot_ok = (mismatches == 0);
+                printf("DSP OP 3 DOT_ACC (4x16): seq=%u dt=%u ms hb=%u %08x ... %08x (%d/16 MATCH)\n",
+                       jres.ack_seq, jres.elapsed_ticks, jres.dsp_heartbeat,
+                       dot_z[0], dot_z[15], 16 - mismatches);
+            } else {
+                fprintf(stderr, "fpvos_view: DSP OP 3 DOT_ACC failed (ack_seq=%u status=0x%x hb=%u)\n",
+                        jres.ack_seq, jres.ack_status, jres.dsp_heartbeat);
+            }
+
+            /* Check 2d: DSP v2.1 OP 4 — 512-bit VB.vadd16 complex lane add over 64 samples */
+            uint32_t add_x[64], add_y[64], add_z[64];
+            for (int i = 0; i < 64; i++) {
+                int16_t xr = (int16_t)((i * 211 - 6400));
+                int16_t xi = (int16_t)((-i * 173 + 5100));
+                int16_t yr = (int16_t)((i * 139 + 1200));
+                int16_t yi = (int16_t)((i * 97 - 2300));
+                add_x[i] = ((uint32_t)(uint16_t)xi << 16) | (uint32_t)(uint16_t)xr;
+                add_y[i] = ((uint32_t)(uint16_t)yi << 16) | (uint32_t)(uint16_t)yr;
+            }
+            memset(&jres, 0, sizeof jres);
+            memset(add_z, 0, sizeof add_z);
+            if (s2_bridge_write_shm(S2_DSP_SLOT_X, add_x, sizeof add_x, 3000) == 0 &&
+                s2_bridge_write_shm(S2_DSP_SLOT_Y, add_y, sizeof add_y, 3000) == 0 &&
+                s2_bridge_dsp_job(S2_DSP_JOB_ADD16, sizeof add_x, &jres, 3000) == 0 &&
+                s2_bridge_read_shm(S2_DSP_SLOT_Z, add_z, sizeof add_z, 3000) == 0) {
+                int mismatches = 0;
+                for (int i = 0; i < 64; i++) {
+                    if (add_z[i] != ref_add16_wrap(add_x[i], add_y[i])) mismatches++;
+                }
+                add16_ok = (mismatches == 0);
+                printf("DSP OP 4 ADD16 (64 smp): seq=%u dt=%u ms hb=%u %08x ... %08x (%d/64 MATCH)\n",
+                       jres.ack_seq, jres.elapsed_ticks, jres.dsp_heartbeat,
+                       add_z[0], add_z[63], 64 - mismatches);
+            } else {
+                fprintf(stderr, "fpvos_view: DSP OP 4 ADD16 failed (ack_seq=%u status=0x%x hb=%u)\n",
+                        jres.ack_seq, jres.ack_status, jres.dsp_heartbeat);
+            }
+
+            uint32_t tm[10] = { 0 };
+            if (s2_bridge_timers(tm, 3000) == 0) {
+                printf("AP timers (dt=%u ms): DWT_CYCCNT=%u (+%u -> %.2f MHz) 52000000=%08x->%08x 5200c000=%08x->%08x 52040000=%08x->%08x\n",
+                       tm[1], tm[2], tm[3], tm[1] ? (double)tm[3] / ((double)tm[1] * 1000.0) : 0.0,
+                       tm[4], tm[5], tm[6], tm[7], tm[8], tm[9]);
+            }
+
+            /* Check 3: Tune 5 GHz RFIC to fpvOS channel + capture live RXDFE IQ + DSP energy/dot scan */
+            int rf_ok = 0, iq_dot_ok = 0;
             s2_rx_stats st;
             memset(&st, 0, sizeof st);
             if (s2_bridge_tune_5g(freq_mhz, bw_code, &st, 4000) == 0) {
@@ -448,7 +589,9 @@ static int cmd_probe_dsp(int argc, char **argv) {
                 const size_t cap_len = 122880u; /* 1 ms @ 15.36 MS/s x 2 ant or 2 ms x 1 ant */
                 uint8_t *iq = malloc(cap_len);
                 size_t got = 0;
-                if (iq && s2_bridge_capture_iq(0x01u, iq, cap_len, &got, 4000) == 0 && got >= 4096u) {
+                s2_iq_capture_meta cap_meta;
+                memset(&cap_meta, 0, sizeof cap_meta);
+                if (iq && s2_bridge_capture_iq_timed(0x01u, iq, cap_len, &got, &cap_meta, 4000) == 0 && got >= 4096u) {
                     const uint32_t *w = (const uint32_t *)iq;
                     size_t nsamp = got / 4u;
                     int64_t sum_i = 0, sum_q = 0, sum_p = 0;
@@ -464,9 +607,13 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         if (a > peak) peak = a;
                         if (b > peak) peak = b;
                     }
-                    printf("IQ_DUMP capture: %zu B (%zu complex samples) dc=(%lld,%lld) peak=%d mean_pwr=%lld\n",
+                    double arm_to_wr_us = (double)(uint32_t)(cap_meta.dwt_first_wr - cap_meta.dwt_arm) / 624.0;
+                    double cap_dur_us = (double)(uint32_t)(cap_meta.dwt_done - cap_meta.dwt_first_wr) / 624.0;
+                    printf("IQ_DUMP capture: %zu B (%zu complex samples) dc=(%lld,%lld) peak=%d mean_pwr=%lld "
+                           "(arm->wr=%.1f us @ %u B, dur=%.1f us)\n",
                            got, nsamp, (long long)(sum_i / (int64_t)nsamp),
-                           (long long)(sum_q / (int64_t)nsamp), peak, (long long)(sum_p / (int64_t)nsamp));
+                           (long long)(sum_q / (int64_t)nsamp), peak, (long long)(sum_p / (int64_t)nsamp),
+                           arm_to_wr_us, cap_meta.first_wr_bytes, cap_dur_us);
 
                     if (iq_out_path) {
                         FILE *f = fopen(iq_out_path, "wb");
@@ -492,6 +639,35 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         printf("DSP live-IQ energy (1024 samples): dt=%u ms sum=%lld (%d/1024 bit-exact)\n",
                                jres.elapsed_ticks, (long long)dsp_sum, 1024 - emismatches);
                         rf_ok = (emismatches == 0 && peak > 0);
+
+                        /* Verify DSP v2.1 IQ_DOT (64 B reduced accumulator directly over live RF IQ) */
+                        uint32_t iq_dot[16] = { 0 };
+                        memset(&jres, 0, sizeof jres);
+                        if (s2_bridge_dsp_job(S2_DSP_JOB_IQ_DOT, 4096u, &jres, 3000) == 0 &&
+                            s2_bridge_read_shm(S2_DSP_SLOT_Z, iq_dot, sizeof iq_dot, 3000) == 0) {
+                            int wrap_mis = 0, sat_mis = 0;
+                            int64_t dot_sum = 0;
+                            for (int lane = 0; lane < 16; lane++) {
+                                uint32_t acc_w = 0, acc_s = 0;
+                                for (int k = 0; k < 64; k++) {
+                                    uint32_t p = ref_cmpy_conj_s11(w[k * 16 + lane], w[k * 16 + lane]);
+                                    acc_w = ref_add16_wrap(acc_w, p);
+                                    acc_s = ref_add16_sat(acc_s, p);
+                                }
+                                if (iq_dot[lane] != acc_w) wrap_mis++;
+                                if (iq_dot[lane] != acc_s) sat_mis++;
+                                dot_sum += (int16_t)(iq_dot[lane] & 0xffffu);
+                            }
+                            int best_mis = (wrap_mis <= sat_mis) ? wrap_mis : sat_mis;
+                            iq_dot_ok = (best_mis == 0);
+                            printf("DSP live-IQ IQ_DOT (1024->16 lanes): dt=%u ms sum=%lld (%d/16 bit-exact, mode=%s)\n",
+                                   jres.elapsed_ticks, (long long)dot_sum, 16 - best_mis,
+                                   (wrap_mis == 0 && sat_mis == 0) ? "exact" :
+                                   (wrap_mis == 0) ? "wrap" : (sat_mis == 0) ? "sat" : "mismatch");
+                        } else {
+                            fprintf(stderr, "fpvos_view: DSP live-IQ IQ_DOT failed (ack_seq=%u status=0x%x)\n",
+                                    jres.ack_seq, jres.ack_status);
+                        }
                     }
                 } else {
                     fprintf(stderr, "fpvos_view: IQ_DUMP capture failed (got=%zu)\n", got);
@@ -502,12 +678,12 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         freq_mhz, st.cur_nf & 0xffffu);
             }
 
-            if (boot_ok && cmpy_ok && rf_ok) {
-                printf("fpvos_view: FULL DSP + VA.vmpyxp + 5 GHz RFIC + IQ_DUMP probe PASSED\n");
+            if (boot_ok && cmpy_ok && nco_ok && dot_ok && add16_ok && rf_ok && iq_dot_ok) {
+                printf("fpvos_view: FULL DSP v2.1 (CMPY/NCO/DOT/ADD16/IQ_DOT) + 5 GHz RFIC + IQ_DUMP probe PASSED\n");
                 rc = 0;
             } else {
-                fprintf(stderr, "fpvos_view: summary boot_ok=%d cmpy_ok=%d rf_ok=%d\n",
-                        boot_ok, cmpy_ok, rf_ok);
+                fprintf(stderr, "fpvos_view: summary boot=%d cmpy=%d nco=%d dot=%d add16=%d rf=%d iq_dot=%d\n",
+                        boot_ok, cmpy_ok, nco_ok, dot_ok, add16_ok, rf_ok, iq_dot_ok);
             }
         } else {
             fprintf(stderr, "fpvos_view: AP bridge ping timed out on usb0bulk10\n");
@@ -1138,6 +1314,677 @@ static int cmd_decode_iq(int argc, char **argv) {
     return rc;
 }
 
+typedef struct {
+    int    valid;
+    int    mode_2m5;
+    int    best_o;
+    int    dsoff;
+    int    k_cfo;
+    double ds0_off;
+    double blen_ms;
+    double max_pw;
+    double cp_coh;
+    float  pcoh;
+    float  eps;
+    int    n_segs;
+    double seg_ms[4][2];
+} lock_burst_res;
+
+static double iq_corr_abs(const int16_t *raw, size_t n_in, size_t word_off) {
+    /* Fast strided |corr(I, Q)| on active 32-bit slot to reject Sparrow2 internal cal pulses (~0.95). */
+    size_t step = (n_in > 2048u) ? (n_in / 2048u) : 1u;
+    double mx = 0.0, my = 0.0;
+    size_t cnt = 0;
+    for (size_t i = 0; i < n_in; i += step) {
+        mx += (double)raw[4u * i + word_off + 0u];
+        my += (double)raw[4u * i + word_off + 1u];
+        cnt++;
+    }
+    if (cnt < 16u) return 0.0;
+    mx /= (double)cnt;
+    my /= (double)cnt;
+    double sxx = 0.0, syy = 0.0, sxy = 0.0;
+    for (size_t i = 0; i < n_in; i += step) {
+        double dx = (double)raw[4u * i + word_off + 0u] - mx;
+        double dy = (double)raw[4u * i + word_off + 1u] - my;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+    }
+    double den = sqrt(sxx * syy);
+    return (den > 1e-6) ? fabs(sxy / den) : 0.0;
+}
+
+static void analyze_lock_burst(const int16_t *raw, size_t n_slots, int n_ant, int decim2, int mode_2m5,
+                               const ar8030_resampler *rs,
+                               ar8030_ci16 *ant0, ar8030_ci16 *ant1,
+                               ar8030_cf *r0, ar8030_cf *r1, size_t out_cap,
+                               const uint16_t u_pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                               const int8_t   u_signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                               lock_burst_res *out) {
+    memset(out, 0, sizeof *out);
+    out->mode_2m5 = mode_2m5;
+
+    /* For 1-ant IQ_DUMP, each 8-byte slot is [I,Q,0,0] or [0,0,I,Q]; detect active half. */
+    size_t woff = 0u;
+    if (n_ant == 1) {
+        double e0 = 0.0, e1 = 0.0;
+        size_t st = (n_slots > 1024u) ? (n_slots / 1024u) : 1u;
+        for (size_t i = 0; i < n_slots; i += st) {
+            e0 += fabs((double)raw[4u * i + 0u]) + fabs((double)raw[4u * i + 1u]);
+            e1 += fabs((double)raw[4u * i + 2u]) + fabs((double)raw[4u * i + 3u]);
+        }
+        if (e1 > e0) woff = 2u;
+    }
+
+    if (iq_corr_abs(raw, n_slots, woff) > 0.65) return;
+
+    const double off_hz = mode_2m5 ? 240000.0 : 480062.5;
+    const double fs_out = mode_2m5 ? 2.8e6 : 5.6e6;
+    const size_t stride_slots = decim2 ? 2u : 1u;
+    const size_t n_in = n_slots / stride_slots;
+    if (n_in < 4096u) return;
+
+    double m0i = 0.0, m0q = 0.0, m1i = 0.0, m1q = 0.0;
+    if (n_ant == 1) {
+        for (size_t i = 0; i < n_in; i++) {
+            size_t base = 4u * (i * stride_slots) + woff;
+            m0i += raw[base + 0u];
+            m0q += raw[base + 1u];
+        }
+        int32_t d0i = (int32_t)llround(m0i / (double)n_in);
+        int32_t d0q = (int32_t)llround(m0q / (double)n_in);
+        for (size_t i = 0; i < n_in; i++) {
+            size_t base = 4u * (i * stride_slots) + woff;
+            int32_t v0i = (int32_t)raw[base + 0u] - d0i;
+            int32_t v0q = (int32_t)raw[base + 1u] - d0q;
+            if (v0i > 32767) v0i = 32767; else if (v0i < -32768) v0i = -32768;
+            if (v0q > 32767) v0q = 32767; else if (v0q < -32768) v0q = -32768;
+            ant0[i].i = (int16_t)v0i;
+            ant0[i].q = (int16_t)v0q;
+        }
+        ar8030_nco_shift_ci16(ant0, n_in, off_hz, 15.36e6);
+    } else {
+        for (size_t i = 0; i < n_in; i++) {
+            size_t base = 4u * (i * stride_slots);
+            m0i += raw[base + 0u];
+            m0q += raw[base + 1u];
+            m1i += raw[base + 2u];
+            m1q += raw[base + 3u];
+        }
+        int32_t d0i = (int32_t)llround(m0i / (double)n_in);
+        int32_t d0q = (int32_t)llround(m0q / (double)n_in);
+        int32_t d1i = (int32_t)llround(m1i / (double)n_in);
+        int32_t d1q = (int32_t)llround(m1q / (double)n_in);
+        for (size_t i = 0; i < n_in; i++) {
+            size_t base = 4u * (i * stride_slots);
+            int32_t v0i = (int32_t)raw[base + 0u] - d0i;
+            int32_t v0q = (int32_t)raw[base + 1u] - d0q;
+            int32_t v1i = (int32_t)raw[base + 2u] - d1i;
+            int32_t v1q = (int32_t)raw[base + 3u] - d1q;
+            if (v0i > 32767) v0i = 32767; else if (v0i < -32768) v0i = -32768;
+            if (v0q > 32767) v0q = 32767; else if (v0q < -32768) v0q = -32768;
+            if (v1i > 32767) v1i = 32767; else if (v1i < -32768) v1i = -32768;
+            if (v1q > 32767) v1q = 32767; else if (v1q < -32768) v1q = -32768;
+            ant0[i].i = (int16_t)v0i;
+            ant0[i].q = (int16_t)v0q;
+            ant1[i].i = (int16_t)v1i;
+            ant1[i].q = (int16_t)v1q;
+        }
+        ar8030_nco_shift_ci16(ant0, n_in, off_hz, 15.36e6);
+        ar8030_nco_shift_ci16(ant1, n_in, off_hz, 15.36e6);
+    }
+    size_t n_out = ar8030_resample_ci16_to_cf(rs, ant0, n_in, r0, out_cap);
+    if (n_ant == 2) {
+        (void)ar8030_resample_ci16_to_cf(rs, ant1, n_in, r1, out_cap);
+    } else {
+        memcpy(r1, r0, n_out * sizeof(ar8030_cf));
+    }
+    if (n_out < 4500u) return;
+
+    double max_pw = 0.0, acc = 0.0;
+    double *pw = calloc(n_out, sizeof(double));
+    if (!pw) return;
+    const size_t win = 256u;
+    for (size_t i = 0; i < n_out; i++) {
+        double p = (double)r0[i].re * r0[i].re + (double)r0[i].im * r0[i].im +
+                   (double)r1[i].re * r1[i].re + (double)r1[i].im * r1[i].im;
+        acc += p;
+        if (i >= win) {
+            size_t j = i - win;
+            acc -= (double)r0[j].re * r0[j].re + (double)r0[j].im * r0[j].im +
+                   (double)r1[j].re * r1[j].re + (double)r1[j].im * r1[j].im;
+        }
+        pw[i] = acc / (double)win;
+        if (pw[i] > max_pw) max_pw = pw[i];
+    }
+    size_t best_start = 0, best_end = 0;
+    double thr = max_pw * 0.12;
+    for (size_t i = 0; i < n_out; ) {
+        if (pw[i] > thr) {
+            size_t j = i;
+            while (j < n_out && pw[j] > thr) j++;
+            if ((j - i) >= 512u && out->n_segs < 4) {
+                out->seg_ms[out->n_segs][0] = (double)i * 1000.0 / fs_out;
+                out->seg_ms[out->n_segs][1] = (double)j * 1000.0 / fs_out;
+                out->n_segs++;
+            }
+            if (j - i > best_end - best_start) { best_start = i; best_end = j; }
+            i = j;
+        } else {
+            i++;
+        }
+    }
+    free(pw);
+
+    size_t blen = best_end - best_start;
+    out->max_pw = max_pw;
+    out->blen_ms = (double)blen * 1000.0 / fs_out;
+    if (blen < 4000u) return;
+
+    int n_cp_syms = (int)(blen / AR8030_SYM_5M) - 1;
+    if (n_cp_syms < 4) return;
+    if (n_cp_syms > 18) n_cp_syms = 18;
+    size_t o_hi = best_start + AR8030_SYM_5M;
+    if (o_hi + (size_t)n_cp_syms * AR8030_SYM_5M > best_end) {
+        o_hi = best_end - (size_t)n_cp_syms * AR8030_SYM_5M;
+    }
+    if (o_hi <= best_start) return;
+
+    int best_o = (int)best_start;
+    double best_m2 = -1.0, best_cr = 0.0, best_ci = 0.0, best_cp_coh = 0.0;
+    for (size_t o = best_start; o < o_hi; o++) {
+        double cr = 0.0, ci = 0.0, en = 1e-12;
+        for (int s = 0; s < n_cp_syms; s++) {
+            size_t sb = o + (size_t)s * AR8030_SYM_5M;
+            for (int i = 0; i < (int)AR8030_CP_5M; i++) {
+                double h0r = r0[sb + i].re, h0i = r0[sb + i].im;
+                double t0r = r0[sb + AR8030_FFT_5M + i].re, t0i = r0[sb + AR8030_FFT_5M + i].im;
+                double h1r = r1[sb + i].re, h1i = r1[sb + i].im;
+                double t1r = r1[sb + AR8030_FFT_5M + i].re, t1i = r1[sb + AR8030_FFT_5M + i].im;
+                cr += (t0r * h0r + t0i * h0i) + (t1r * h1r + t1i * h1i);
+                ci += (t0r * h0i - t0i * h0r) + (t1r * h1i - t1i * h1r);
+                en += 0.5 * (h0r * h0r + h0i * h0i + t0r * t0r + t0i * t0i +
+                             h1r * h1r + h1i * h1i + t1r * t1r + t1i * t1i);
+            }
+        }
+        double m2 = cr * cr + ci * ci;
+        if (m2 > best_m2) {
+            best_m2 = m2; best_o = (int)o; best_cr = cr; best_ci = ci;
+            best_cp_coh = sqrt(m2) / en;
+        }
+    }
+    while (best_o >= (int)AR8030_SYM_5M && (size_t)(best_o - (int)AR8030_SYM_5M) + 50u >= best_start) {
+        best_o -= (int)AR8030_SYM_5M;
+    }
+
+    int avail = (int)((best_end - (size_t)best_o) / AR8030_SYM_5M);
+    if (avail > 32) avail = 32;
+    if (avail < 7) return;
+
+    /* Pick stronger antenna inside the burst window for pilot lock */
+    double p0 = 0.0, p1 = 0.0;
+    for (size_t i = (size_t)best_o; i < best_end; i += 4u) {
+        p0 += (double)r0[i].re * r0[i].re + (double)r0[i].im * r0[i].im;
+        p1 += (double)r1[i].re * r1[i].re + (double)r1[i].im * r1[i].im;
+    }
+    const ar8030_cf *ra = (p1 > p0) ? r1 : r0;
+
+    float eps = (float)(-atan2(best_ci, best_cr) / (2.0 * 3.14159265358979323846));
+    ar8030_cf *S = calloc((size_t)avail * AR8030_TONES_5M, sizeof(ar8030_cf));
+    if (!S) return;
+
+    float best_pcoh = -1.0f;
+    int best_dsoff = 0;
+    int best_kcfo = 0;
+    for (int k_cfo = -1; k_cfo <= 1; k_cfo++) {
+        double step = -2.0 * 3.14159265358979323846 * ((double)eps + (double)k_cfo) / 512.0;
+        for (int s = 0; s < avail; s++) {
+            ar8030_cf x[AR8030_FFT_5M];
+            int at = s * (int)AR8030_SYM_5M + 16;
+            for (int i = 0; i < (int)AR8030_FFT_5M; i++) {
+                double phi = step * (double)(at + i);
+                float c = (float)cos(phi), sn = (float)sin(phi);
+                ar8030_cf v = ra[best_o + at + i];
+                x[i].re = v.re * c - v.im * sn;
+                x[i].im = v.re * sn + v.im * c;
+            }
+            ar8030_fft(x, (int)AR8030_FFT_5M);
+            for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+                int bin = (ar8030_tone_5m(i) + 512) & 511;
+                S[s * (int)AR8030_TONES_5M + i] = x[bin];
+            }
+        }
+        int dsoff = 0;
+        float pcoh = ar8030_find_pilot_lock_5m(S, avail, u_pilots, u_signs, -1, &dsoff);
+        if (pcoh > best_pcoh) {
+            best_pcoh = pcoh;
+            best_dsoff = dsoff;
+            best_kcfo = k_cfo;
+        }
+    }
+    free(S);
+
+    out->valid = 1;
+    out->best_o = best_o;
+    out->dsoff = best_dsoff;
+    out->k_cfo = best_kcfo;
+    out->ds0_off = (double)best_o - (double)best_dsoff * (double)AR8030_SYM_5M;
+    out->cp_coh = best_cp_coh;
+    out->pcoh = best_pcoh;
+    out->eps = eps;
+}
+
+static int lock_is_hit(const lock_burst_res *r) {
+    return r && r->valid && r->cp_coh >= 0.45 && r->pcoh >= 0.70f;
+}
+
+static uint32_t probe_top_ants(const s2_rx_stats *initial, uint32_t max_p[4], int n_probes) {
+    for (int a = 0; a < 4; a++) max_p[a] = initial ? initial->rx_power[a] : 0u;
+    for (int t = 0; t < n_probes; t++) {
+        usleep(3000);
+        s2_rx_stats s2;
+        if (s2_bridge_rx_stats(&s2, 1000) == 0) {
+            /* Ignore all-equal saturated RFIC cal glitch (e.g. 8380418 on all 4 chains). */
+            if (s2.rx_power[0] > 4000000u &&
+                s2.rx_power[0] == s2.rx_power[1] &&
+                s2.rx_power[1] == s2.rx_power[2] &&
+                s2.rx_power[2] == s2.rx_power[3]) {
+                continue;
+            }
+            for (int a = 0; a < 4; a++) {
+                if (s2.rx_power[a] > max_p[a]) max_p[a] = s2.rx_power[a];
+            }
+        }
+    }
+    int a0 = 0, a1 = 1;
+    for (int a = 0; a < 4; a++) if (max_p[a] > max_p[a0]) a0 = a;
+    a1 = (a0 == 0) ? 1 : 0;
+    for (int a = 0; a < 4; a++) if (a != a0 && max_p[a] > max_p[a1]) a1 = a;
+    return (1u << a0) | (1u << a1);
+}
+
+static double mono_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static int cmd_lock(int argc, char **argv) {
+    int req_ch = -1; /* -1 = auto-discover across 5 GHz fpvOS channels */
+    int req_mode = -1; /* -1 = auto, 0 = 5m, 1 = 2.5m */
+    int n_bursts = 10;
+    int one_ant = 1; /* 1-ant IQ_DUMP gives 5.97 ms @ 15.36 MS/s (> 5.634 ms cycle -> 100% burst hit!) */
+    const char *save_best = "/data/local/tmp/lock_best.iq";
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--channel=auto")) {
+            req_ch = -1;
+        } else if (!strncmp(argv[i], "--channel=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) req_ch = v;
+        } else if (!strcmp(argv[i], "--mode=2.5m") || !strcmp(argv[i], "--mode=bind")) {
+            req_mode = 1;
+        } else if (!strcmp(argv[i], "--mode=5m")) {
+            req_mode = 0;
+        } else if (!strcmp(argv[i], "--mode=auto")) {
+            req_mode = -1;
+        } else if (!strcmp(argv[i], "--1ant")) {
+            one_ant = 1;
+        } else if (!strcmp(argv[i], "--2ant")) {
+            one_ant = 0;
+        } else if (!strncmp(argv[i], "--bursts=", 9)) {
+            n_bursts = atoi(argv[i] + 9);
+        } else if (!strncmp(argv[i], "--save-best=", 12)) {
+            save_best = argv[i] + 12;
+        }
+    }
+    if (n_bursts < 4) n_bursts = 4;
+    if (n_bursts > 32) n_bursts = 32;
+
+    size_t ap_len = 0, dsp_len = 0;
+    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !dsp_bin) {
+        free(ap_hook);
+        free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    static const uint8_t k_auto_chs[] = {
+        15, 23, 24, 25, 26, 27, 28, 16, 17, 18, 19, 20, 21, 22
+    };
+
+    int rc = 1;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        const int n_ant = one_ant ? 1 : 2;
+        const size_t cap_len = 733184u; /* 733,184 B = 91,648 x 8-byte slots (5.97 ms 1-ant @ 15.36 MS/s) */
+        const size_t max_in = cap_len / 8u;
+        uint8_t *iq = malloc(cap_len);
+        uint8_t *best_iq = malloc(cap_len);
+        size_t best_iq_got = 0;
+        double best_iq_score = -1.0;
+
+        ar8030_ci16 *ant0 = malloc(max_in * sizeof(ar8030_ci16));
+        ar8030_ci16 *ant1 = malloc(max_in * sizeof(ar8030_ci16));
+        size_t out_cap = (size_t)(((uint64_t)max_in * 35u) / 96u) + 64u;
+        ar8030_cf *r0 = calloc(out_cap, sizeof(ar8030_cf));
+        ar8030_cf *r1 = calloc(out_cap, sizeof(ar8030_cf));
+
+        ar8030_resampler rs5, rs2;
+        memset(&rs5, 0, sizeof rs5);
+        memset(&rs2, 0, sizeof rs2);
+        int rs5_ok = (ar8030_resampler_init(&rs5, 35, 96, 16) == 0);
+        int rs2_ok = (ar8030_resampler_init(&rs2, 35, 192, 16) == 0);
+
+        uint16_t u_pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+        int8_t   u_signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+        ar8030_gen_pilots_5m(u_pilots, u_signs, NULL);
+
+        int active_mode = req_mode; /* locked to 0 or 1 once detected */
+        uint8_t ch = (req_ch >= 0) ? (uint8_t)req_ch : (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+        uint32_t mask = 0x04u;
+        uint32_t max_p[4] = { 0, 0, 0, 0 };
+        int tuned = 0;
+
+        if (iq && best_iq && ant0 && ant1 && r0 && r1 && rs5_ok && rs2_ok) {
+            if (req_ch < 0) {
+                /* Auto-discover VTX channel & mode using 1-ant 5.97 ms captures + AR8030 universal pilot lock. */
+                printf("lock: auto-discovering fpvOS VTX across %zu 5 GHz channels...\n", sizeof k_auto_chs);
+                fflush(stdout);
+                uint32_t ch_top[sizeof k_auto_chs];
+                uint32_t ch_mask[sizeof k_auto_chs];
+                memset(ch_top, 0, sizeof ch_top);
+                memset(ch_mask, 0, sizeof ch_mask);
+                int found_ch = -1;
+
+                /* Fast power sweep first; also immediately pilot-check CH 15 if above noise. */
+                for (size_t idx = 0; idx < sizeof k_auto_chs && !g_stop && found_ch < 0; idx++) {
+                    uint8_t c = k_auto_chs[idx];
+                    uint32_t fmhz = open8030_channel_freq_khz(c) / 1000u;
+                    s2_rx_stats st;
+                    memset(&st, 0, sizeof st);
+                    if (s2_bridge_tune_5g(fmhz, (idx == 0) ? 4u : 0x104u, &st, 4000) != 0) continue;
+                    uint32_t mp[4];
+                    uint32_t m2 = probe_top_ants(NULL, mp, 3);
+                    int a0 = 0;
+                    for (int a = 0; a < 4; a++) if (mp[a] > mp[a0]) a0 = a;
+                    uint32_t top = mp[a0];
+                    uint32_t m1 = 1u << a0;
+                    ch_top[idx] = top;
+                    ch_mask[idx] = m2;
+                    printf("  scan CH %2u (%u MHz): top_pwr=%7u ant=0x%x\n", c, fmhz, top, m1);
+                    fflush(stdout);
+                    if (idx == 0) {
+                        for (int tries = 0; tries < 2 && found_ch < 0; tries++) {
+                            size_t got = 0;
+                            if (s2_bridge_capture_iq(m1, iq, cap_len, &got, 3000) == 0 && got >= 122880u) {
+                                const int16_t *raw = (const int16_t *)iq;
+                                size_t n_slots = got / 8u;
+                                lock_burst_res r5, r2, best;
+                                memset(&r5, 0, sizeof r5);
+                                memset(&r2, 0, sizeof r2);
+                                if (req_mode != 1) analyze_lock_burst(raw, n_slots, 1, 0, 0, &rs5, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &r5);
+                                if (req_mode != 0) analyze_lock_burst(raw, n_slots, 1, 0, 1, &rs2, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &r2);
+                                best = (r2.pcoh > r5.pcoh) ? r2 : r5;
+                                printf("  probe CH %2u (%u MHz) #%d: %s cp=%.3f pcoh=%.3f blen=%.2f ms\n",
+                                       c, fmhz, tries, best.mode_2m5 ? "2.5m" : "5m",
+                                       best.cp_coh, (double)best.pcoh, best.blen_ms);
+                                fflush(stdout);
+                                if (lock_is_hit(&best)) {
+                                    found_ch = c;
+                                    active_mode = best.mode_2m5;
+                                    mask = one_ant ? m1 : m2;
+                                    memcpy(max_p, mp, sizeof max_p);
+                                    tuned = 1;
+                                    printf("  -> FOUND fpvOS on CH %u (%u MHz) %s (cp=%.3f pcoh=%.4f cfo=%+d)\n",
+                                           c, fmhz, active_mode ? "2.5MHz" : "5MHz",
+                                           best.cp_coh, (double)best.pcoh, best.k_cfo);
+                                    fflush(stdout);
+                                }
+                            }
+                            if (tries == 0 && found_ch < 0) usleep(2500);
+                        }
+                    }
+                }
+
+                /* Pilot-verify up to 6 strongest channels (sorted descending, skipping CH 15 if already tested). */
+                int tried[sizeof k_auto_chs];
+                memset(tried, 0, sizeof tried);
+                if (ch_top[0] > 5000u) tried[0] = 1;
+                for (int rank = 0; rank < 6 && found_ch < 0 && !g_stop; rank++) {
+                    int bi = -1;
+                    uint32_t bp = 3500u;
+                    for (size_t idx = 0; idx < sizeof k_auto_chs; idx++) {
+                        if (!tried[idx] && ch_top[idx] > bp) {
+                            bp = ch_top[idx];
+                            bi = (int)idx;
+                        }
+                    }
+                    if (bi < 0) break;
+                    tried[bi] = 1;
+                    uint8_t c = k_auto_chs[bi];
+                    uint32_t fmhz = open8030_channel_freq_khz(c) / 1000u;
+                    s2_rx_stats st;
+                    memset(&st, 0, sizeof st);
+                    if (s2_bridge_tune_5g(fmhz, 4u, &st, 4000) != 0) continue;
+                    uint32_t mp[4];
+                    uint32_t m2 = probe_top_ants(NULL, mp, 2);
+                    int a0 = 0;
+                    for (int a = 0; a < 4; a++) if (mp[a] > mp[a0]) a0 = a;
+                    uint32_t m1 = 1u << a0;
+                    for (int tries = 0; tries < 2 && found_ch < 0; tries++) {
+                        size_t got = 0;
+                        if (s2_bridge_capture_iq(m1, iq, cap_len, &got, 3000) == 0 && got >= 122880u) {
+                            const int16_t *raw = (const int16_t *)iq;
+                            size_t n_slots = got / 8u;
+                            lock_burst_res r5, r2, best;
+                            memset(&r5, 0, sizeof r5);
+                            memset(&r2, 0, sizeof r2);
+                            if (req_mode != 1) analyze_lock_burst(raw, n_slots, 1, 0, 0, &rs5, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &r5);
+                            if (req_mode != 0) analyze_lock_burst(raw, n_slots, 1, 0, 1, &rs2, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &r2);
+                            best = (r2.pcoh > r5.pcoh) ? r2 : r5;
+                            printf("  probe CH %2u (%u MHz) #%d: %s cp=%.3f pcoh=%.3f blen=%.2f ms\n",
+                                   c, fmhz, tries, best.mode_2m5 ? "2.5m" : "5m",
+                                   best.cp_coh, (double)best.pcoh, best.blen_ms);
+                            fflush(stdout);
+                            if (lock_is_hit(&best)) {
+                                found_ch = c;
+                                active_mode = best.mode_2m5;
+                                mask = one_ant ? m1 : m2;
+                                memcpy(max_p, mp, sizeof max_p);
+                                tuned = 1;
+                                printf("  -> FOUND fpvOS on CH %u (%u MHz) %s (cp=%.3f pcoh=%.4f cfo=%+d)\n",
+                                       c, fmhz, active_mode ? "2.5MHz" : "5MHz",
+                                       best.cp_coh, (double)best.pcoh, best.k_cfo);
+                                fflush(stdout);
+                            }
+                        }
+                        if (tries == 0 && found_ch < 0) usleep(2500);
+                    }
+                }
+
+                if (found_ch >= 0) {
+                    ch = (uint8_t)found_ch;
+                } else {
+                    printf("lock: no fpvOS AR8030 pilot signal found on any 5 GHz channel\n");
+                    fflush(stdout);
+                }
+            } else {
+                uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+                s2_rx_stats st;
+                memset(&st, 0, sizeof st);
+                if (s2_bridge_tune_5g(freq_mhz, 4u, &st, 5000) == 0) {
+                    mask = probe_top_ants(&st, max_p, 4);
+                    tuned = 1;
+                } else {
+                    fprintf(stderr, "fpvos_view: lock tune failed for CH %u (%u MHz)\n", ch, freq_mhz);
+                }
+            }
+
+            if (tuned) {
+                if (one_ant) {
+                    int a0 = 0;
+                    for (int a = 0; a < 4; a++) if (max_p[a] > max_p[a0]) a0 = a;
+                    mask = (1u << a0);
+                }
+                uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+                const char *mname = (active_mode < 0) ? "auto(5m/2.5m)" : (active_mode ? "2.5MHz" : "5MHz");
+                printf("lock: CH %u (%u MHz) mode=%s %dant mask=0x%x pwr=[%u,%u,%u,%u] capturing %d timed bursts...\n",
+                       ch, freq_mhz, mname, n_ant, mask,
+                       max_p[0], max_p[1], max_p[2], max_p[3], n_bursts);
+                fflush(stdout);
+
+                int rt_ready = 0;
+                ar8030_rhythm_tracker rt;
+                memset(&rt, 0, sizeof rt);
+                if (active_mode >= 0) {
+                    ar8030_rhythm_init(&rt, active_mode ? (2.0 * AR8030_TDD_CYCLE_5M_US) : 0.0, 0.0, 0.0);
+                    rt_ready = 1;
+                }
+
+                int dwt_init = 0;
+                uint32_t last_dwt32 = 0;
+                int64_t last_dwt64 = 0;
+                int have_prev_tick = 0;
+                int64_t prev_burst_tick = 0;
+                double prev_mono_us = 0.0;
+
+                for (int b = 0; b < n_bursts && !g_stop; b++) {
+                    size_t got = 0;
+                    s2_iq_capture_meta meta;
+                    memset(&meta, 0, sizeof meta);
+                    if (s2_bridge_capture_iq_timed(mask, iq, cap_len, &got, &meta, 4000) != 0 || got < 122880u) {
+                        printf("  #%02d: timed capture failed (got=%zu)\n", b, got);
+                        continue;
+                    }
+                    double now_mono = mono_now_us();
+
+                    /* Unwrap 32-bit 624.00 MHz DWT_CYCCNT and measure exact byte rate (122.88 vs 245.76 MB/s). */
+                    int64_t dwt64 = dwt_init
+                                        ? (last_dwt64 + (int64_t)(int32_t)(meta.dwt_first_wr - last_dwt32))
+                                        : (int64_t)(uint64_t)meta.dwt_first_wr;
+                    dwt_init = 1;
+                    last_dwt32 = meta.dwt_first_wr;
+                    last_dwt64 = dwt64;
+                    double dur_us = (double)(uint32_t)(meta.dwt_done - meta.dwt_first_wr) / 624.0;
+                    size_t n_slots = got / 8u;
+                    int decim2 = (dur_us > 100.0 && dur_us < 0.75 * ((double)n_slots / 15.36)) ? 1 : 0;
+                    double bytes_per_us = decim2 ? 245.76 : 122.88;
+                    double first_wr_us = (double)meta.first_wr_bytes / bytes_per_us;
+                    double samp0_dwt = (double)dwt64 - first_wr_us * 624.0;
+                    int64_t cap_tick122 = (int64_t)llround(samp0_dwt * (64.0 / 325.0));
+
+                    const int16_t *raw = (const int16_t *)iq;
+                    lock_burst_res res;
+                    if (active_mode == 0) {
+                        analyze_lock_burst(raw, n_slots, n_ant, decim2, 0, &rs5, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &res);
+                    } else if (active_mode == 1) {
+                        analyze_lock_burst(raw, n_slots, n_ant, decim2, 1, &rs2, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &res);
+                    } else {
+                        lock_burst_res r5, r2;
+                        analyze_lock_burst(raw, n_slots, n_ant, decim2, 0, &rs5, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &r5);
+                        analyze_lock_burst(raw, n_slots, n_ant, decim2, 1, &rs2, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &r2);
+                        res = (r2.pcoh > r5.pcoh) ? r2 : r5;
+                        if (lock_is_hit(&res)) {
+                            active_mode = res.mode_2m5;
+                            ar8030_rhythm_init(&rt, active_mode ? (2.0 * AR8030_TDD_CYCLE_5M_US) : 0.0, 0.0, 0.0);
+                            rt_ready = 1;
+                            printf("  -> auto-detected %s mode (decim2=%d)\n", active_mode ? "2.5MHz" : "5MHz", decim2);
+                        }
+                    }
+
+                    double iq_score = (lock_is_hit(&res) ? (double)res.pcoh * 1e6 : 0.0) + res.max_pw;
+                    if (iq_score > best_iq_score) {
+                        best_iq_score = iq_score;
+                        best_iq_got = got;
+                        memcpy(best_iq, iq, got);
+                    }
+
+                    if (!lock_is_hit(&res)) {
+                        printf("  #%02d: %s cp_coh=%.3f pcoh=%.3f blen=%.2f ms max_pw=%.0f wrB=%u dur=%.1f us",
+                               b, res.mode_2m5 ? "2.5m" : "5m",
+                               res.cp_coh, (double)res.pcoh, res.blen_ms, res.max_pw,
+                               meta.first_wr_bytes, dur_us);
+                        for (int sg = 0; sg < res.n_segs; sg++) {
+                            printf(" [%.2f..%.2f]", res.seg_ms[sg][0], res.seg_ms[sg][1]);
+                        }
+                        putchar('\n');
+                        fflush(stdout);
+                        continue;
+                    }
+
+                    ar8030_ul_mode ul_mode = res.mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
+                    int64_t burst_tick = ar8030_burst_tick_from_sym0(cap_tick122, res.ds0_off, ul_mode);
+                    double dt_us = have_prev_tick ? ((double)(burst_tick - prev_burst_tick) / AR8030_S2_TICKS_PER_US) : 0.0;
+                    double mdt_us = have_prev_tick ? (now_mono - prev_mono_us) : 0.0;
+                    prev_burst_tick = burst_tick;
+                    prev_mono_us = now_mono;
+                    have_prev_tick = 1;
+
+                    int acc_ok = rt_ready ? ar8030_rhythm_observe_u64(&rt, burst_tick) : 0;
+                    printf("  #%02d: %s pcoh=%.4f cfo=%+d o=%d dsoff=%+d dt=%8.1f us (mono=%8.1f wrB=%u dur=%.1f) acc=%d k=%lld err=%+.2f T=%.4f rms=%.3f %s\n",
+                           b, res.mode_2m5 ? "2.5m" : "5m", (double)res.pcoh, res.k_cfo,
+                           res.best_o, res.dsoff,
+                           dt_us, mdt_us, meta.first_wr_bytes, dur_us,
+                           acc_ok, (long long)rt.last_k, rt.last_err_us,
+                           rt.cycle_ticks / AR8030_S2_TICKS_PER_US, rt.rms_us,
+                           rt.locked ? "[LOCKED]" : "");
+                    fflush(stdout);
+                }
+
+                if (save_best && *save_best && best_iq_got > 0u) {
+                    FILE *bf = fopen(save_best, "wb");
+                    if (bf) {
+                        fwrite(best_iq, 1, best_iq_got, bf);
+                        fclose(bf);
+                        printf("lock: saved best burst (%zu B) to %s\n", best_iq_got, save_best);
+                    }
+                }
+
+                if (rt_ready && rt.locked) {
+                    ar8030_ul_slot slot;
+                    int64_t now122 = (int64_t)llround((double)last_dwt64 * (64.0 / 325.0));
+                    if (ar8030_rhythm_next_ul(&rt, now122, 12288u, &slot) == 0) {
+                        printf("lock: CONVERGED (CH %u %s) T_cycle=%.4f us rms=%.3f us -> next UL slot k=%lld "
+                               "dl=%u pre=%u txdfe=%u ul=%u off=%u\n",
+                               ch, active_mode ? "2.5MHz-bind" : "5MHz",
+                               rt.cycle_ticks / AR8030_S2_TICKS_PER_US, rt.rms_us,
+                               (long long)slot.cycle_k, slot.dl_tick32, slot.pre_slot_tick32,
+                               slot.txdfe_tick32, slot.ul_tick32, slot.tx_off_tick32);
+                        rc = 0;
+                    }
+                } else {
+                    printf("lock: unlocked (accepted=%u rejected=%u rms=%.3f us)\n",
+                           rt.accepted, rt.rejected, rt.rms_us);
+                }
+            }
+        }
+        if (rs5_ok) ar8030_resampler_free(&rs5);
+        if (rs2_ok) ar8030_resampler_free(&rs2);
+        free(r1); free(r0); free(ant1); free(ant0); free(best_iq); free(iq);
+    }
+
+    free(ap_hook);
+    free(dsp_bin);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    return rc;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -1235,6 +2082,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
     if (!strcmp(cmd, "probe-dsp")) return cmd_probe_dsp(argc, argv);
     if (!strcmp(cmd, "scan")) return cmd_scan(argc, argv);
+    if (!strcmp(cmd, "lock")) return cmd_lock(argc, argv);
     if (!strcmp(cmd, "decode-iq")) return cmd_decode_iq(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
@@ -1246,6 +2094,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|decode-iq <file>|stock|status|self-test]\n");
+    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|lock|decode-iq <file>|stock|status|self-test]\n");
     return 2;
 }
