@@ -7,22 +7,29 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - Loaded volatilely into free DSP PMEM (`0x0002c000`) by walking and
      patching the plaintext `0x73200000` record chain immediately after
      `modem-sparrow-dsp` and before `modem-sparrow-l1c` boots the DSP.
-   - **Verified on live Goggles 3 silicon (`fpvos_dsp_phy.s` -> `assets/fpvos_dsp_probe.bin`, 4,240 B, v2.1):**
+   - **Verified on live Goggles 3 silicon (`fpvos_dsp_phy.s` -> `assets/fpvos_dsp_probe.bin`, 8,944 B, v2.1):**
      - Assembled with the AGPL-3.0
        [E420Z CEVA-X DSP SDK](https://github.com/E420Z/Dji-N3-G3-ceva-x-dsp-sdk-asm-dsm)
        (`cevasm.py --layout line --base 0x2c000`).
      - Patches L1OS Task 0 entry (`0x733f0d9c`: stock `0x00003e92` -> `0x0002c000`),
        stamps `'FPV1'` v2.1 mailbox at `0x733f8000`, passes the 512-bit VPU+DDMA
        boot self-test (`16 x 0x55aa1234` at `0x733f8040`), and runs a persistent
-       SHARERAM job loop (`heartbeat` ticking at `0x733f8030`).
+       SHARERAM job loop (`heartbeat` ticking at `0x733f8030`) with local DMEM
+       scratch buffers in the quiet `0x64000..0x6703f` window.
+     - Wraps each `~18 µs` job in an `SQ.dint` / `SQ.eint` critical section
+       (restoring VPU/CPM control regs on entry) so stock L1C RFIC-tune IRQs
+       continue uninterrupted while idle in `poll_loop` and cannot clobber
+       in-flight DDMA/VPU state, with deterministic `SQ.bkrep` + `cpm 0x24`
+       bit-29 DDMA waits.
      - Executes on-demand batched **`VA.vmpyxp{8op,conj}`** (`OP 1` `>>11`, `OP 2`
        Q15 NCO mixer `>>15`, `OP 3` vectorized dot/CP accumulator, `OP 4`
        `VB.vadd16` complex lane add, `OP 0xFF` clean exit back to stock Task 0)
        with single-DMA optimization when `src_b == src_a` and quiet work slots at
-       `0x733a4000..0x733a6fff`: **all 7/7 checks verified bit-exact on live
-       Goggles 3 silicon at ≤ 1 ms** (`16/16` CMPY, `64/64` NCO_Q15, `16/16`
-       DOT_ACC, `64/64` ADD16, `1024/1024` live RF IQ_ENER, `16/16` live RF
-       IQ_DOT) and cycle-accurately simulated with 0 hazards via `test/ceva_sim_test.py`.
+       `0x733a4000..0x733a6fff`: **all 8/8 checks verified bit-exact (3/3 runs)
+       on live Goggles 3 silicon** (`16/16` CMPY, `64/64` NCO_Q15, `16/16`
+       DOT_ACC, `64/64` ADD16, **`1024/1024` 4 KiB two-source NCO_Q15**,
+       `1024/1024` live RF IQ_ENER, `16/16` live RF IQ_DOT) and cycle-accurately
+       simulated with 0 hazards via `test/ceva_sim_test.py`.
    - **Simulated Stage B prototype kernels (`test/ceva_sim_test.py`, 0 timing hazards):**
      - `dsp/ceva/fpvos_fft512_proto.s` (2,080 B): complete 9-stage 512-pt radix-2
        DIT complex FFT (scalar stages 0..3 + 512-bit SIMD stages 4..8 via
@@ -32,19 +39,26 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
        `35/96` polyphase FIR decimator (`15.36 -> 5.6 MS/s`, `vps0=3` `>>14`
        with 4-byte-aligned `LS0.vlddw`), verified at `62.99 dB` SNR.
 2. **Cortex-M7 AP bridge (`dsp/m7/`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 3,888 B
+   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 7,264 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
    - Maps SHARERAM `0x73000000..0x733fffff` RW Non-Cacheable via MPU Region 12,
-     calls stock `omc_init`, and serves the receive-only `FPVS` v2.0 protocol
-     over unused USB bulk interface 10 (`usb0bulk10`):
-     - `CMD_PING`, `CMD_READ_SHM`, `CMD_WRITE_SHM`, `CMD_WRITE_MBOX`
+     calls stock `omc_init`, and serves the `FPVS` v2.1 protocol over unused USB
+     bulk interface 10 (`usb0bulk10`):
+     - `CMD_PING`, `CMD_READ_SHM`, `CMD_WRITE_SHM`, `CMD_WRITE_MBOX`, `CMD_TIMERS`
      - `CMD_TUNE_5G` & `CMD_RX_STATS`: verified live tuning to fpvOS CH 15
        (`5839 MHz`, `cur_nf=0x0a5d`, `bw=4` = 10 MHz / 15.36 MS/s, search held,
        all 4 antennas active)
-     - `CMD_CAPTURE_IQ`: verified live `IQ_DUMP` (`0x50020000`) capture into
-       quiet SHARERAM `0x732f0000` (`122,880 B` = `30,720` complex samples)
-     - `CMD_DSP_JOB`: submits synchronous `VA.vmpyxp{8op,conj}` / live-IQ energy
-       jobs to the persistent CEVA-XC worker.
+     - `CMD_CAPTURE_IQ` & `CMD_CAPTURE_TIMED`: verified live `IQ_DUMP` (`0x50020000`)
+       capture into quiet SHARERAM `0x732f0000` (up to `733,184 B` = `5.97 ms`
+       1-ant @ `15.36 MS/s`) with lock-free bracketed `624.00 MHz` `DWT_CYCCNT`
+       timestamps (live CH 15 VTX rhythm lock: `T_cycle = 5,633.9595 µs`, `RMS = 0.221 µs`)
+     - `CMD_DSP_JOB`: submits synchronous `VA.vmpyxp{8op,conj}` / NCO / dot /
+       live-IQ jobs to the persistent CEVA-XC worker
+     - `CMD_TX_INFO`, `CMD_TX_STAGE`, `CMD_TX_ARM`: volatile TX staging into
+       quiet SHARERAM `0x733a8000` (`<= 30,720` samples = `2.000 ms` hard cap),
+       Band 4 minimum TX gain readback (`rf_nvram.bin`), AP watchdog (`<= 500 ms`),
+       and `624.00 MHz` `DWT_CYCCNT` `DRYRUN` timed trigger (`+0.03..0.07 µs`
+       measured error; live RF gate locked until TXDFE/RFC slot bring-up).
 
 ## Rules
 

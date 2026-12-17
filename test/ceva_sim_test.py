@@ -231,6 +231,8 @@ def make_sim_class(cevax_sim):
                 self.p[a[2]] = bool((val >> bit) & 1)
                 self.ready[a[2]] = self.t + 2
                 return
+            if op in ("SQ.dint", "SQ.eint"):
+                return
             super().do(op, a, pred)
 
     return CevaVecSim
@@ -469,6 +471,8 @@ def test_dsp_phy_ops(SimClass, repo_dir, sdk_dir):
             self.job_idx = 0
 
         def do(self, op, a, pred):
+            if op in ("SQ.dint", "SQ.eint"):
+                return
             super().do(op, a, pred)
             # Trigger next mailbox request once boot init is complete (heartbeat >= 1)
             if op == "LS0.st{dw}" and self.mem.get(MBOX + 0x30, 0) >= 1:
