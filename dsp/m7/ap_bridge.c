@@ -22,8 +22,11 @@ typedef void     (*vtask_delay_fn)(uint32_t ticks);
 typedef uint32_t (*xtask_tick_fn)(void);
 typedef void    *(*dev_find_name_fn)(const char *name);
 typedef void    *(*dev_open_id_fn)(uint32_t dev_id, uint16_t flags);
+typedef int      (*dev_control_fn)(void *dev, uint32_t cmd, void *arg);
 typedef int      (*dev_read_fn)(void *dev, uint32_t off, void *buf, uint32_t len);
 typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint32_t len);
+typedef void    *(*pkt_init_fn)(void *raw_hdr, void *buf, uint32_t len);
+typedef void     (*pkt_free_fn)(void *pkt);
 
 /* Goggles 3 zv902 fw 01.00.1600 AP M7 entry points (Thumb bit 0 set). */
 #define STOCK_OMC_INIT      ((omc_init_fn)0x0000a625u)
@@ -32,8 +35,12 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define XTASK_GET_TICK      ((xtask_tick_fn)0x000350edu)
 #define DEV_FIND_NAME       ((dev_find_name_fn)0x0000e311u)
 #define DEV_OPEN_ID         ((dev_open_id_fn)0x0000e36du)
+#define DEV_CONTROL         ((dev_control_fn)0x0000e349u)
 #define DEV_READ            ((dev_read_fn)0x0000e399u)
 #define DEV_WRITE           ((dev_write_fn)0x0000e425u)
+#define STOCK_PKT_INIT      ((pkt_init_fn)0x00021b5du)
+#define STOCK_PKT_FREE      ((pkt_free_fn)0x00021ca9u)
+#define IOCTL_USB_BULK_IN_Z 0x1061000du
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -132,7 +139,25 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_TX_STAGE        12u
 #define CMD_TX_ARM          13u
 #define CMD_RF_PROBE        14u
+#define CMD_L1C_STAT        15u
+#define CMD_STREAM_FIQ      16u
 #define MAX_SHM_XFER        4096u
+
+/* L1C continuous 1 kHz FIQ1 ring + 4x 32 KiB AP async USB3 bounce pool (strictly below stock 0x732f7300) */
+#define L1C_CTRL_BASE       0x733f8100u
+#define FIQ_MAGIC           0x31514946u /* 'FIQ1' */
+#define FIQ_RING_BASE       0x73280000u /* 4 x 64 KiB = 0x73280000..0x732bffff */
+#define FIQ_RING_SLOTS      4u
+#define FIQ_SLOT_BYTES      0x10000u    /* 65,536 B (2 x 32 KiB chunks) */
+#define FIQ_CHUNK_BYTES     0x8000u     /* 32,768 B per async USB3 DMA transfer */
+#define FIQ_SEQ_TAIL_OFF    0xfffcu
+#define AP_BOUNCE_BASE      0x732c0000u /* 4 x 32 KiB = 0x732c0000..0x732dffff */
+#define AP_ASYNC_DESC_BASE  0x73072400u /* 4 x 64 B async pkt_hdr descriptors (MPU R10 low SHM) */
+#define AP_ASYNC_NUM_DESCS  4u
+
+struct ap_async_desc {
+    volatile uint32_t w[16];
+};
 
 struct __attribute__((packed)) fpvs_req {
     uint32_t magic;
@@ -269,6 +294,94 @@ static uint32_t g_tx_watchdog_trips;
 static uint32_t g_tx_armed;
 static uint32_t g_tx_last_hb_tick;
 static uint32_t g_tx_watchdog_ms;
+static uint32_t g_stream_tx_ok;
+static uint32_t g_stream_tx_err;
+
+static void async_pkt_free_cb(void *raw_hdr) {
+    struct ap_async_desc *d = (struct ap_async_desc *)raw_hdr;
+    d->w[15] = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
+static void async_pool_init(void) {
+    struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
+    for (uint32_t i = 0u; i < AP_ASYNC_NUM_DESCS; i++) {
+        for (uint32_t j = 0u; j < 16u; j++) pool[i].w[j] = 0u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int async_pool_drain(void) {
+    struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
+    for (uint32_t wait = 0u; wait < 50u; wait++) {
+        uint32_t busy = 0u;
+        for (uint32_t i = 0u; i < AP_ASYNC_NUM_DESCS; i++) {
+            if (pool[i].w[15] != 0u) busy++;
+        }
+        if (busy == 0u) return 0;
+        VTASK_DELAY(1u);
+    }
+    return -1;
+}
+
+static int async_alloc_pair(uint32_t *out_i0, uint32_t *out_i1) {
+    struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
+    for (uint32_t wait = 0u; wait < 40u; wait++) {
+        uint32_t found = 0u, idx[2] = { 0u, 0u };
+        for (uint32_t i = 0u; i < AP_ASYNC_NUM_DESCS && found < 2u; i++) {
+            if (pool[i].w[15] == 0u) idx[found++] = i;
+        }
+        if (found == 2u) {
+            *out_i0 = idx[0];
+            *out_i1 = idx[1];
+            return 0;
+        }
+        VTASK_DELAY(1u);
+    }
+    return -1;
+}
+
+static int async_submit_32k(void *dev, uint32_t desc_idx, uint32_t baddr) {
+    struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
+    struct ap_async_desc *d = &pool[desc_idx];
+    STOCK_PKT_INIT((void *)d, (void *)(uintptr_t)baddr, FIQ_CHUNK_BYTES);
+    d->w[2]  = baddr;
+    d->w[3]  = 0u;
+    d->w[4]  = FIQ_CHUNK_BYTES;
+    d->w[5]  = FIQ_CHUNK_BYTES;
+    d->w[12] = (uint32_t)(uintptr_t)&async_pkt_free_cb;
+    d->w[15] = 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    int rc = DEV_CONTROL(dev, IOCTL_USB_BULK_IN_Z, (void *)&d->w[2]);
+    if (rc != 0) {
+        STOCK_PKT_FREE((void *)&d->w[2]);
+        d->w[15] = 0u;
+        __asm__ volatile("dmb sy" ::: "memory");
+        return -1;
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static void fast_copy32(uint32_t dst_addr, uint32_t src_addr, uint32_t nbytes_mult128) {
+    uint32_t end = src_addr + nbytes_mult128;
+    __asm__ volatile(
+        "1:\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "cmp   %0, %2\n\t"
+        "blo   1b\n\t"
+        : "+r"(src_addr), "+r"(dst_addr)
+        : "r"(end)
+        : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory"
+    );
+}
 
 static void tx_safety_disarm(int is_watchdog) {
     g_tx_armed = 0u;
@@ -771,6 +884,107 @@ static void fpvos_ap_task(void *arg) {
             out[30] = REG32(0x520410b8u);
             out[31] = REG32(0x520410bcu);
             send_rsp(opened, CMD_RF_PROBE, 0u, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_L1C_STAT: {
+            /* Return 16 words of L1C telemetry (0x733f8110..0x733f8147) + AP stream counters */
+            const volatile uint32_t *l1c = (const volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
+            uint32_t out[16];
+            for (uint32_t i = 0u; i < 14u; i++) out[i] = l1c[4u + i];
+            out[14] = g_stream_tx_ok;
+            out[15] = g_stream_tx_err;
+            send_rsp(opened, CMD_L1C_STAT, 0u, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_STREAM_FIQ: {
+            /* a0 = ant_select (0..3 fixed, 0xff auto), a1 = n_frames (1..512, each 65,536 B = 1.000 ms) */
+            uint32_t ant_sel  = req->a0 & 0xffu;
+            uint32_t n_frames = req->a1;
+            if (n_frames == 0u || n_frames > 512u) {
+                send_rsp(opened, CMD_STREAM_FIQ, 0xe0000014u, NULL, 0u);
+                break;
+            }
+            volatile uint32_t *l1c = (volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
+            /* Clear FIQ1 ring headers and arm L1C 1 kHz copy */
+            for (uint32_t s = 0u; s < FIQ_RING_SLOTS; s++) {
+                REG32(FIQ_RING_BASE + s * FIQ_SLOT_BYTES) = 0u;
+            }
+            async_pool_init();
+            uint32_t last_seq = l1c[8u]; /* st->last_seq at +0x20 */
+            l1c[1u] = ant_sel;
+            __asm__ volatile("dsb sy" ::: "memory");
+            l1c[0u] = FIQ_MAGIC;
+            __asm__ volatile("dsb sy" ::: "memory");
+
+            /* Send 16-byte FPVS response header committing exact stream length */
+            struct fpvs_rsp hdr = { FPVS_MAGIC, CMD_STREAM_FIQ, 0u, n_frames * FIQ_SLOT_BYTES };
+            if (usb_send_all(opened, (const uint8_t *)&hdr, (uint32_t)sizeof(hdr)) < 0) {
+                l1c[0u] = 0u;
+                __asm__ volatile("dsb sy" ::: "memory");
+                break;
+            }
+
+            uint32_t sent = 0u, idle_ms = 0u;
+            uint32_t t_start = XTASK_GET_TICK();
+            uint32_t max_ms = n_frames * 4u + 500u;
+            while (sent < n_frames && idle_ms < 250u &&
+                   (uint32_t)(XTASK_GET_TICK() - t_start) < max_ms) {
+                /* Pick the oldest unpublished complete FIQ1 slot with seq > last_seq */
+                uint32_t best_seq = 0u, best_base = 0u;
+                __asm__ volatile("dmb sy" ::: "memory");
+                for (uint32_t s = 0u; s < FIQ_RING_SLOTS; s++) {
+                    uint32_t base = FIQ_RING_BASE + s * FIQ_SLOT_BYTES;
+                    const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)base;
+                    uint32_t sh = p[0];
+                    if (sh == 0u || (int32_t)(sh - last_seq) <= 0) continue;
+                    if (p[1] != FIQ_MAGIC || p[2] != sh || REG32(base + FIQ_SEQ_TAIL_OFF) != sh) continue;
+                    if (best_base == 0u || (int32_t)(sh - best_seq) < 0) {
+                        best_seq = sh;
+                        best_base = base;
+                    }
+                }
+                if (best_base == 0u) {
+                    VTASK_DELAY(1u);
+                    idle_ms++;
+                    continue;
+                }
+                idle_ms = 0u;
+
+                uint32_t i0 = 0u, i1 = 0u;
+                if (async_alloc_pair(&i0, &i1) != 0) {
+                    g_stream_tx_err++;
+                    break;
+                }
+                uint32_t b0 = AP_BOUNCE_BASE + i0 * FIQ_CHUNK_BYTES;
+                uint32_t b1 = AP_BOUNCE_BASE + i1 * FIQ_CHUNK_BYTES;
+                /* Copy active 64 B header + 61,440 B IQ (61,504 B = 32,768 + 28,736; multiple of 128 B) + seq_tail */
+                fast_copy32(b0, best_base, FIQ_CHUNK_BYTES);
+                fast_copy32(b1, best_base + FIQ_CHUNK_BYTES, 28800u);
+                REG32(b1 + (FIQ_CHUNK_BYTES - 4u)) = REG32(best_base + FIQ_SEQ_TAIL_OFF);
+                __asm__ volatile("dmb sy" ::: "memory");
+                const volatile uint32_t *bh = (const volatile uint32_t *)(uintptr_t)b0;
+                uint32_t btail = REG32(b1 + (FIQ_CHUNK_BYTES - 4u));
+                if (bh[0] != best_seq || bh[1] != FIQ_MAGIC || bh[2] != best_seq ||
+                    btail != best_seq || REG32(best_base) != best_seq) {
+                    /* Slot overwritten mid-copy: advance past it & yield to never starve FreeRTOS */
+                    last_seq = best_seq;
+                    VTASK_DELAY(1u);
+                    continue;
+                }
+                if (async_submit_32k(opened, i0, b0) != 0 ||
+                    async_submit_32k(opened, i1, b1) != 0) {
+                    g_stream_tx_err++;
+                    break;
+                }
+                last_seq = best_seq;
+                sent++;
+                g_stream_tx_ok++;
+                if ((sent & 7u) == 0u) VTASK_DELAY(1u); /* feed FreeRTOS watchdog */
+            }
+
+            l1c[0u] = 0u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            (void)async_pool_drain();
             break;
         }
         default:

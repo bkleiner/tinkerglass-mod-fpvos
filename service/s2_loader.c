@@ -93,12 +93,14 @@ int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_recor
 #define CALI_DIR   TG_PATH_RADIO_CALIBRATION "/"
 
 /* Goggles 3 fw 01.00.1600 volatile RAM staging addresses (matches mods/analog). */
-#define S2_HOOK_AT      0x00051000u
-#define S2_HOOK_MAX     0x00006000u
-#define S2_START_SLOT   0x00000898u
-#define S2_START_WORD   0x0000a625u
-#define S2_DOWNLOAD_BUF 0x61128000u
-#define S2_LK_AFTER_AP  0x6110bcc9u
+#define S2_HOOK_AT         0x00051000u
+#define S2_HOOK_MAX        0x00006000u
+#define S2_START_SLOT      0x00000898u
+#define S2_START_WORD      0x0000a625u
+#define S2_L1C_IPC_STOCK   0xfa9df00bu /* bl #0x73062822 at 0x730572e4 (zv902 01.00.1600) */
+#define S2_L1C_IPC_PATCHED 0xfe8cf011u /* bl #0x73069000 at 0x730572e4 */
+#define S2_DOWNLOAD_BUF    0x61128000u
+#define S2_LK_AFTER_AP     0x6110bcc9u
 
 /* Stock staging split around modem-sparrow-dsp: LK kicks L1C as soon as l1c.img
  * lands, and L1C immediately boots the CEVA-XC DSP from 0x73200000 (then reuses
@@ -495,6 +497,37 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
         goto done;
     }
 
+    if (plan->l1c_hook && plan->l1c_hook_len > 0u) {
+        uint32_t ipc_site = (uint32_t)TG_S2DSP_L1C_IPC_HOOK_SITE;
+        uint32_t l1c_base = (uint32_t)TG_S2DSP_L1C_HOOK_BASE;
+        uint32_t l1c_ctrl = (uint32_t)TG_S2DSP_L1C_CTRL_BASE;
+        uint32_t cur_ipc = 0u, cur_tail = 0u;
+        if (lk_read_word(tty, ipc_site, &cur_ipc) < 0 || cur_ipc != S2_L1C_IPC_STOCK) {
+            s2_fail("L1C IPC site 0x%08x mismatch (got 0x%08x, want 0x%08x)",
+                    ipc_site, cur_ipc, S2_L1C_IPC_STOCK);
+            goto done;
+        }
+        if (lk_read_word(tty, l1c_base, &cur_tail) < 0 || cur_tail != 0u) {
+            s2_fail("L1C hook target 0x%08x not empty (got 0x%08x)", l1c_base, cur_tail);
+            goto done;
+        }
+        /* Zero shared L1C control/stat block so stream_en starts disabled (passive). */
+        uint8_t zeros[128];
+        memset(zeros, 0, sizeof zeros);
+        size_t llen = (plan->l1c_hook_len + 0xffu) & ~(size_t)0xffu;
+        if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
+            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_ctrl, (unsigned)sizeof zeros) < 0 ||
+            fb_send(fd, NULL, plan->l1c_hook, plan->l1c_hook_len) < 0 ||
+            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_base, (unsigned)llen) < 0 ||
+            lk_write_word(tty, ipc_site, S2_L1C_IPC_PATCHED) < 0 ||
+            lk_read_word(tty, ipc_site, &cur_ipc) < 0 || cur_ipc != S2_L1C_IPC_PATCHED) {
+            s2_fail("L1C hook staging/verify failed at 0x%08x", l1c_base);
+            goto done;
+        }
+        fprintf(stderr, "s2_loader: staged L1C RXDFE bridge at 0x%08x (%zu B, BL @ 0x%08x)\n",
+                l1c_base, plan->l1c_hook_len, ipc_site);
+    }
+
     if (plan->ap_hook && plan->ap_hook_len > 0u) {
         size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
         if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
@@ -548,6 +581,8 @@ done:
 #define FPVS_CMD_TX_STAGE      12u
 #define FPVS_CMD_TX_ARM        13u
 #define FPVS_CMD_RF_PROBE      14u
+#define FPVS_CMD_L1C_STAT      15u
+#define FPVS_CMD_STREAM_FIQ    16u
 
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
@@ -823,6 +858,123 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
             got == 128u) ? 0 : -1;
 }
 
+int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
+    if (!out) return -1;
+    uint32_t w[16] = { 0 };
+    uint32_t got = 0u;
+    if (bridge_xfer_ex(FPVS_CMD_L1C_STAT, 0u, 0u, NULL, 0u, w, sizeof w, &got, NULL, timeout_ms) < 0 ||
+        got != sizeof w) {
+        return -1;
+    }
+    out->magic       = w[0];
+    out->ipc_calls   = w[1];
+    out->c44b_calls  = w[2];
+    out->iq_frames   = w[3];
+    out->last_seq    = w[4];
+    out->last_bb28   = w[5];
+    out->last_msg_id = w[6];
+    out->last_src    = w[7];
+    for (int i = 0; i < 4; i++) out->last_banks[i] = w[8 + i];
+    out->last_ant    = w[12];
+    out->bad_banks   = w[13];
+    out->ap_tx_ok    = w[14];
+    out->ap_tx_err   = w[15];
+    return 0;
+}
+
+int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
+                         uint8_t *out_buf, size_t out_cap,
+                         uint32_t *out_frames, int timeout_ms) {
+    if (!out_buf || n_frames == 0u || n_frames > 512u ||
+        out_cap < (size_t)n_frames * S2_FIQ_SLOT_BYTES) {
+        return -1;
+    }
+    int ep_in = 0, ep_out = 0;
+    int fd = bridge_open_if10(&ep_in, &ep_out);
+    if (fd < 0) return -1;
+
+    struct fpvs_req req = { FPVS_MAGIC, FPVS_CMD_STREAM_FIQ, ant_select, n_frames };
+    struct fpvs_rsp rsp;
+    memset(&rsp, 0, sizeof rsp);
+    int ok = (usb_bulk(fd, ep_out, &req, (unsigned)sizeof req, 1500) == (int)sizeof req);
+    if (ok) {
+        int rn = 0;
+        for (int z = 0; z < 4; z++) {
+            rn = usb_bulk(fd, ep_in, &rsp, (unsigned)sizeof rsp, timeout_ms);
+            if (rn != 0) break;
+        }
+        ok = (rn == (int)sizeof rsp && rsp.magic == FPVS_MAGIC &&
+              rsp.cmd == FPVS_CMD_STREAM_FIQ && rsp.status == 0u &&
+              rsp.len == n_frames * S2_FIQ_SLOT_BYTES);
+    }
+
+    size_t want_bytes = (size_t)n_frames * S2_FIQ_SLOT_BYTES;
+    size_t got_bytes = 0u;
+    if (ok) {
+        /* 8 queued 32 KiB async URBs with dedicated staging buffers so ZLPs never scramble order */
+        enum { N_URBS = 8, URB_CHUNK = 32768 };
+        struct usbdevfs_urb urbs[N_URBS];
+        uint8_t *ubufs[N_URBS];
+        memset(urbs, 0, sizeof urbs);
+        memset(ubufs, 0, sizeof ubufs);
+        int inflight = 0;
+
+        for (int i = 0; i < N_URBS; i++) {
+            ubufs[i] = malloc(URB_CHUNK);
+            if (!ubufs[i]) { ok = 0; break; }
+            urbs[i].type = USBDEVFS_URB_TYPE_BULK;
+            urbs[i].endpoint = (unsigned char)ep_in;
+            urbs[i].buffer = ubufs[i];
+            urbs[i].buffer_length = URB_CHUNK;
+            urbs[i].usercontext = &urbs[i];
+            if (ioctl(fd, USBDEVFS_SUBMITURB, &urbs[i]) < 0) { ok = 0; break; }
+            inflight++;
+        }
+
+        uint64_t deadline = mono_us() + (uint64_t)timeout_ms * 1000u;
+        while (ok && got_bytes < want_bytes && inflight > 0) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int rem_ms = (int)((deadline > mono_us()) ? ((deadline - mono_us()) / 1000u + 1u) : 0u);
+            if (rem_ms <= 0 || poll(&pfd, 1, rem_ms) <= 0) { ok = 0; break; }
+            while (inflight > 0 && got_bytes < want_bytes) {
+                struct usbdevfs_urb *u = NULL;
+                if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &u) < 0) {
+                    if (errno == EAGAIN || errno == EINTR) break;
+                    ok = 0;
+                    break;
+                }
+                inflight--;
+                if (u->status != 0) { ok = 0; break; }
+                if (u->actual_length > 0) {
+                    size_t take = (size_t)u->actual_length;
+                    if (take > want_bytes - got_bytes) take = want_bytes - got_bytes;
+                    memcpy(out_buf + got_bytes, u->buffer, take);
+                    got_bytes += take;
+                }
+                if (got_bytes < want_bytes) {
+                    u->actual_length = 0;
+                    u->status = 0;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
+                    inflight++;
+                }
+            }
+        }
+        /* Always discard & reap every remaining in-flight URB before freeing staging buffers! */
+        if (inflight > 0) {
+            for (int i = 0; i < N_URBS; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
+            while (inflight > 0) {
+                struct usbdevfs_urb *u = NULL;
+                if (ioctl(fd, USBDEVFS_REAPURB, &u) == 0) inflight--;
+                else if (errno != EINTR) break;
+            }
+        }
+        for (int i = 0; i < N_URBS; i++) free(ubufs[i]);
+    }
+    close(fd);
+    if (out_frames) *out_frames = (uint32_t)(got_bytes / S2_FIQ_SLOT_BYTES);
+    return (ok && got_bytes == want_bytes) ? 0 : -1;
+}
+
 #else /* Non-Android host stub */
 
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
@@ -903,6 +1055,19 @@ int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
 
 int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
     (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
+    (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
+                         uint8_t *out_buf, size_t out_cap,
+                         uint32_t *out_frames, int timeout_ms) {
+    (void)ant_select; (void)n_frames; (void)out_buf;
+    (void)out_cap; (void)out_frames; (void)timeout_ms;
     return -1;
 }
 

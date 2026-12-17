@@ -34,6 +34,8 @@ typedef struct {
 typedef struct {
     const uint8_t *ap_hook;           /* optional AP M7 volatile hook (NULL to skip) */
     size_t         ap_hook_len;
+    const uint8_t *l1c_hook;          /* optional L1C M7 volatile hook @ 0x73069000 (NULL to skip) */
+    size_t         l1c_hook_len;
     const uint8_t *dsp_payload;       /* optional CEVA-XC DSP PMEM/DMEM payload (NULL to skip) */
     size_t         dsp_payload_len;
     uint32_t       dsp_rec_type;      /* S2_DSP_REC_PMEM or S2_DSP_REC_DMEM */
@@ -132,6 +134,34 @@ int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
                      uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
                      s2_tx_arm_res *out, int timeout_ms);
 int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
+
+#define S2_FIQ_MAGIC         0x31514946u /* 'FIQ1' */
+#define S2_L1C_STAT_MAGIC    0x43314c46u /* 'FL1C' */
+#define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
+#define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t ipc_calls;
+    uint32_t c44b_calls;
+    uint32_t iq_frames;
+    uint32_t last_seq;
+    uint32_t last_bb28;
+    uint32_t last_msg_id;
+    uint32_t last_src;
+    uint32_t last_banks[4];
+    uint32_t last_ant;
+    uint32_t bad_banks;
+    uint32_t ap_tx_ok;
+    uint32_t ap_tx_err;
+} s2_l1c_stat;
+
+int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms);
+/* Stream `n_frames` (1..512) consecutive 1.000 ms FIQ1 slots (65,536 B each) over async USB3.
+ * `out_buf` must hold `n_frames * S2_FIQ_SLOT_BYTES` bytes. Returns 0 on success. */
+int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
+                         uint8_t *out_buf, size_t out_cap,
+                         uint32_t *out_frames, int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */

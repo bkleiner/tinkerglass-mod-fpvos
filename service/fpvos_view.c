@@ -391,18 +391,22 @@ static int cmd_probe_dsp(int argc, char **argv) {
         }
     }
 
-    size_t ap_len = 0, dsp_len = 0;
+    size_t ap_len = 0, dsp_len = 0, l1c_len = 0;
     uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
     uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
     if (!ap_hook || !dsp_bin) {
         free(ap_hook);
         free(dsp_bin);
+        free(l1c_hook);
         return 1;
     }
 
     s2_load_plan plan = {
         .ap_hook            = ap_hook,
         .ap_hook_len        = ap_len,
+        .l1c_hook           = l1c_hook,
+        .l1c_hook_len       = l1c_len,
         .dsp_payload        = dsp_bin,
         .dsp_payload_len    = dsp_len,
         .dsp_rec_type       = S2_DSP_REC_PMEM,
@@ -415,8 +419,8 @@ static int cmd_probe_dsp(int argc, char **argv) {
 
     int rc = 1;
     uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
-    fprintf(stderr, "fpvos_view: staging volatile AP bridge (%zu B) + CEVA-XC worker (%zu B @ PMEM 0x2c000)\n",
-            ap_len, dsp_len);
+    fprintf(stderr, "fpvos_view: staging volatile AP (%zu B) + L1C (%zu B) + CEVA-XC (%zu B @ PMEM 0x2c000)\n",
+            ap_len, l1c_len, dsp_len);
     if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
         s2_bridge_ping ping;
         memset(&ping, 0, sizeof ping);
@@ -875,6 +879,69 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         }
                     }
                 }
+
+                /* Check 4: Verify L1C 1 kHz RXDFE hook + 32-frame continuous async USB3 FIQ1 stream */
+                int l1c_stream_ok = (l1c_hook == NULL);
+                if (l1c_hook) {
+                    s2_l1c_stat lst;
+                    memset(&lst, 0, sizeof lst);
+                    if (s2_bridge_l1c_stat(&lst, 2000) == 0) {
+                        printf("L1C hook pre-stream: magic=%08x ipc=%u c44b=%u iq=%u bb28=%u:%u banks=[%08x,%08x,%08x,%08x]\n",
+                               lst.magic, lst.ipc_calls, lst.c44b_calls, lst.iq_frames,
+                               lst.last_bb28 >> 20, lst.last_bb28 & 0xfffffu,
+                               lst.last_banks[0], lst.last_banks[1], lst.last_banks[2], lst.last_banks[3]);
+                    }
+                    const uint32_t n_frames = 32u;
+                    size_t sbytes = (size_t)n_frames * S2_FIQ_SLOT_BYTES;
+                    uint8_t *sbuf = malloc(sbytes);
+                    uint32_t got_f = 0u;
+                    double t_st0 = (double)mono_us();
+                    if (sbuf && s2_bridge_stream_fiq(0xffu, n_frames, sbuf, sbytes, &got_f, 4000) == 0 &&
+                        got_f == n_frames) {
+                        double dt_ms = ((double)mono_us() - t_st0) / 1000.0;
+                        uint32_t valid = 0u, drops = 0u, prev_seq = 0u, prev_bb = 0u;
+                        double sum_dt_us = 0.0, min_dt_us = 1e9, max_dt_us = 0.0;
+                        int32_t max_pk = 0;
+                        for (uint32_t f = 0u; f < got_f; f++) {
+                            const uint32_t *h = (const uint32_t *)(sbuf + (size_t)f * S2_FIQ_SLOT_BYTES);
+                            uint32_t tail = h[(S2_FIQ_SLOT_BYTES / 4u) - 1u];
+                            if (h[1] == S2_FIQ_MAGIC && h[0] != 0u && h[0] == h[2] && h[0] == tail) {
+                                valid++;
+                                if (prev_seq != 0u) {
+                                    uint32_t ds = h[0] - prev_seq;
+                                    if (ds > 1u) drops += (ds - 1u);
+                                    double bdt = (double)ar8030_bb28_diff_ticks(h[3], prev_bb) / AR8030_S2_TICKS_PER_US;
+                                    sum_dt_us += bdt;
+                                    if (bdt < min_dt_us) min_dt_us = bdt;
+                                    if (bdt > max_dt_us) max_dt_us = bdt;
+                                }
+                                prev_seq = h[0];
+                                prev_bb  = h[3];
+                                const int16_t *iqs = (const int16_t *)(sbuf + (size_t)f * S2_FIQ_SLOT_BYTES + 64u);
+                                for (size_t k = 0u; k < 512u; k++) {
+                                    int32_t a = iqs[k] < 0 ? -iqs[k] : iqs[k];
+                                    if (a > max_pk) max_pk = a;
+                                }
+                            }
+                        }
+                        double avg_dt_us = (valid > 1u) ? (sum_dt_us / (double)(valid - 1u)) : 0.0;
+                        double mbps = (dt_ms > 0.0) ? ((double)sbytes / (dt_ms * 1000.0)) : 0.0;
+                        l1c_stream_ok = (valid == n_frames && drops == 0u && max_pk > 0);
+                        printf("L1C->AP async USB3 FIQ1 stream (%u frames = %.2f MiB in %.1f ms, %.1f MB/s): "
+                               "valid=%u/%u drops=%u bb_dt=%.1f us [%.1f..%.1f] peak=%d\n",
+                               got_f, (double)sbytes / (1024.0 * 1024.0), dt_ms, mbps,
+                               valid, n_frames, drops, avg_dt_us, min_dt_us, max_dt_us, max_pk);
+                    } else {
+                        fprintf(stderr, "fpvos_view: L1C FIQ1 async stream failed (got_frames=%u)\n", got_f);
+                    }
+                    free(sbuf);
+                    if (s2_bridge_l1c_stat(&lst, 2000) == 0) {
+                        printf("L1C hook post-stream: ipc=%u c44b=%u iq=%u bad=%u ap_tx=%u/%u\n",
+                               lst.ipc_calls, lst.c44b_calls, lst.iq_frames, lst.bad_banks,
+                               lst.ap_tx_ok, lst.ap_tx_err);
+                    }
+                }
+                if (!l1c_stream_ok) rf_ok = 0;
             } else {
                 fprintf(stderr, "fpvos_view: RFIC tune to %u MHz failed (cur_nf=0x%04x)\n",
                         freq_mhz, st.cur_nf & 0xffffu);
@@ -894,6 +961,7 @@ static int cmd_probe_dsp(int argc, char **argv) {
 
     free(ap_hook);
     free(dsp_bin);
+    free(l1c_hook);
 
     if (!keep) {
         fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");

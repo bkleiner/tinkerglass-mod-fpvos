@@ -38,27 +38,46 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      - `dsp/ceva/fpvos_fir35_96_proto.s` (992 B): 512-bit SIMD 16-tap Q15
        `35/96` polyphase FIR decimator (`15.36 -> 5.6 MS/s`, `vps0=3` `>>14`
        with 4-byte-aligned `LS0.vlddw`), verified at `62.99 dB` SNR.
-2. **Cortex-M7 AP bridge (`dsp/m7/`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 7,264 B
+2. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
+   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 9,696 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
    - Maps SHARERAM `0x73000000..0x733fffff` RW Non-Cacheable via MPU Region 12,
      calls stock `omc_init`, and serves the `FPVS` v2.1 protocol over unused USB
      bulk interface 10 (`usb0bulk10`):
-     - `CMD_PING`, `CMD_READ_SHM`, `CMD_WRITE_SHM`, `CMD_WRITE_MBOX`, `CMD_TIMERS`
+     - `CMD_PING`, `CMD_READ_SHM`, `CMD_WRITE_SHM`, `CMD_WRITE_MBOX`, `CMD_TIMERS`, `CMD_RF_PROBE`
      - `CMD_TUNE_5G` & `CMD_RX_STATS`: verified live tuning to fpvOS CH 15
        (`5839 MHz`, `cur_nf=0x0a5d`, `bw=4` = 10 MHz / 15.36 MS/s, search held,
        all 4 antennas active)
      - `CMD_CAPTURE_IQ` & `CMD_CAPTURE_TIMED`: verified live `IQ_DUMP` (`0x50020000`)
-       capture into quiet SHARERAM `0x732f0000` (up to `733,184 B` = `5.97 ms`
-       1-ant @ `15.36 MS/s`) with lock-free bracketed `624.00 MHz` `DWT_CYCCNT`
-       timestamps (live CH 15 VTX rhythm lock: `T_cycle = 5,633.9595 µs`, `RMS = 0.221 µs`)
+       capture with lock-free bracketed `624.00 MHz` `DWT_CYCCNT` + native `122.88 MHz`
+       `bb28` (`0x52000028`) timestamps (live CH 15 VTX rhythm lock: `T_cycle = 5,633.957 µs`,
+       `RMS = 0.045 µs` on `DWT_CYCCNT` / `0.057 µs` on native `bb28`)
      - `CMD_DSP_JOB`: submits synchronous `VA.vmpyxp{8op,conj}` / NCO / dot /
        live-IQ jobs to the persistent CEVA-XC worker
      - `CMD_TX_INFO`, `CMD_TX_STAGE`, `CMD_TX_ARM`: volatile TX staging into
        quiet SHARERAM `0x733a8000` (`<= 30,720` samples = `2.000 ms` hard cap),
-       Band 4 minimum TX gain readback (`rf_nvram.bin`), AP watchdog (`<= 500 ms`),
-       and `624.00 MHz` `DWT_CYCCNT` `DRYRUN` timed trigger (`+0.03..0.07 µs`
-       measured error; live RF gate locked until TXDFE/RFC slot bring-up).
+       Band 4 minimum-power TX gain clamp (`0x80..0x82`), AP watchdog (`<= 500 ms`),
+       and `DRYRUN` timed trigger (8/8 live on-time, `RMS = 0.044 µs`; live RF gate
+       locked until TXDFE/RFC slot bring-up)
+     - `CMD_L1C_STAT` & `CMD_STREAM_FIQ`: drains the 4-slot `FIQ1` continuous IQ ring
+       via 8-word AXI burst copy + 4-descriptor 32 KiB async USB3 DMA
+       (`IOCTL_USB_BULK_IN_Z = 0x1061000d`, bounce pool `0x732c0000..0x732dffff`,
+       descriptors `0x73072400`).
+3. **Cortex-M7 L1C 1 kHz RXDFE bridge (`dsp/m7/l1c_bridge.c`):**
+   - Built via tinkerglass's `build.images` target (`fpvos_l1c_hook.bin`, 728 B
+     linked at `0x73069000` inside L1C MPU Region 8 RWX, zero `.data`/`.bss`,
+     control/telemetry at `0x733f8100`).
+   - Hooked volatilely via a single verified Thumb-2 `BL` at `0x730572e4`
+     (`0xfa9df00b -> 0xfe8cf011`), always chaining untouched to
+     `STOCK_L1C_DSP_IPC_SEND` (`0x00044535`) so the stock `0xC44B -> 0xD00D`
+     credit loop runs at full 1 kHz.
+   - When armed (`FIQ1`), invalidates Cortex-M7 D-cache (`SCB->DCIMVAC`) and copies
+     `61,440 B` (`15,360` complex `int16` = `1.000 ms @ 15.36 MS/s`) into the
+     4-slot × 64 KiB seqlock ring (`0x73280000..0x732bffff`, strictly below stock
+     `0x732f7300`) stamped with live `122.88 MHz` `0x52000028` ticks.
+   - **Verified live on Goggles 3 silicon:** `32/32` consecutive `1.000 ms` frames
+     (`2.00 MiB` in `34.1 ms` = **`61.6 MB/s`** sustained async USB3 DMA, **`0` drops**,
+     `bb_dt = 1000.0 µs [998.9..1001.1]`, `ap_tx = 32/0`).
 
 ## Rules
 

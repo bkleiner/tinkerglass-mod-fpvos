@@ -68,7 +68,12 @@
       "fpvos_ap_hook.bin": {
         "src": "dsp/m7/ap_bridge.c",
         "ld": "dsp/m7/ap_bridge.ld",
-        "max": 8192
+        "max": 12288
+      },
+      "fpvos_l1c_hook.bin": {
+        "src": "dsp/m7/l1c_bridge.c",
+        "ld": "dsp/m7/l1c_bridge.ld",
+        "max": 4096
       }
     }
   },
