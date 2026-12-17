@@ -422,15 +422,35 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_DSP_JOB: {
-            /* a0 = mode: 1 = X(0x733f8100)*conj(Y(0x733f9100)) -> Z(0x733fa100)
-             *            2 = live IQ(0x732f0000)*conj(IQ(0x732f0000)) -> Z(0x733fa100)
+            /* a0 = mode: 1 = X*conj(Y)>>11 -> Z (len B)
+             *            2 = live IQ*conj(IQ)>>11 -> Z (len B)
+             *            3 = Q15 NCO mixer: X*conj(Y)>>15 -> Z (len B)
+             *            4 = complex dot/CP acc: sum(X*conj(Y)>>11) -> Z (64 B)
+             *            5 = complex int16 lane add: X + Y -> Z (len B)
+             *            6 = live IQ energy acc: sum(IQ*conj(IQ)>>11) -> Z (64 B)
              *            0xFF = exit DSP worker to stock Task 0
              * a1 = len_bytes (multiple of 64, 64..4096) */
             uint32_t mode = req->a0;
             uint32_t len  = req->a1 & ~63u;
-            uint32_t dsp_op = (mode == 0xffu) ? 0xffu : 1u;
-            uint32_t src_a = (mode == 2u) ? IQ_RING_BASE : DSP_SLOT_X;
-            uint32_t src_b = (mode == 2u) ? IQ_RING_BASE : DSP_SLOT_Y;
+            uint32_t dsp_op = 1u;
+            uint32_t src_a = DSP_SLOT_X;
+            uint32_t src_b = DSP_SLOT_Y;
+            if (mode == 2u) {
+                dsp_op = 1u; src_a = IQ_RING_BASE; src_b = IQ_RING_BASE;
+            } else if (mode == 3u) {
+                dsp_op = 2u;
+            } else if (mode == 4u) {
+                dsp_op = 3u;
+            } else if (mode == 5u) {
+                dsp_op = 4u;
+            } else if (mode == 6u) {
+                dsp_op = 3u; src_a = IQ_RING_BASE; src_b = IQ_RING_BASE;
+            } else if (mode == 0xffu) {
+                dsp_op = 0xffu;
+            } else if (mode != 1u) {
+                send_rsp(opened, CMD_DSP_JOB, 0xe0000007u, NULL, 0u);
+                break;
+            }
             if (mode != 0xffu && (len == 0u || len > MAX_SHM_XFER)) {
                 send_rsp(opened, CMD_DSP_JOB, 0xe0000007u, NULL, 0u);
                 break;

@@ -72,6 +72,10 @@ typedef struct {
 
 #define S2_DSP_JOB_CMPY     1u   /* Z = X * conj(Y) >> 11 (SHARERAM slots X/Y -> Z) */
 #define S2_DSP_JOB_IQ_ENER  2u   /* Z = IQ * conj(IQ) >> 11 (IQ_RING 0x732f0000 -> Z) */
+#define S2_DSP_JOB_NCO_Q15  3u   /* Z = X * conj(Y) >> 15 (Q15 NCO shift, X/Y -> Z) */
+#define S2_DSP_JOB_DOT_ACC  4u   /* Z[0..15] = sum(X * conj(Y) >> 11) (64 B reduced) */
+#define S2_DSP_JOB_ADD16    5u   /* Z = X + Y (16-bit complex lane add, X/Y -> Z) */
+#define S2_DSP_JOB_IQ_DOT   6u   /* Z[0..15] = sum(IQ * conj(IQ) >> 11) (64 B reduced) */
 #define S2_DSP_JOB_EXIT     0xffu
 
 /* Query our volatile AP bridge on 2ca3:1020 interface 10 (usb0bulk10). */
