@@ -1,29 +1,28 @@
 /*
- * l1c_bridge.c — Volatile Sparrow2 L1C Cortex-M7 1 kHz RXDFE IQ ring bridge
+ * l1c_bridge.c — Volatile Sparrow2 L1C Cortex-M7 1 kHz RXDFE + RFC sequencer bridge
  * (DJI Goggles 3 zv902, fw 01.00.1600 / build 38460).
  *
- * Linked at 0x73069000 (empty L1C2 tail, MPU R8 RWX), hooked via single
- * volatile Thumb-2 BL patch at 0x730572e4 (bl 0x73062822 -> bl 0x73069000).
+ * Linked at 0x73069000 (empty L1C2 tail, MPU R8 RWX) with fixed Thumb-2 entry vectors:
+ *   0x73069000: b.w fpvos_l1c_ipc_body  (BL @ 0x730572e4 -> 0x73069000)
+ *   0x73069004: b.w fpvos_l1c_rfc_body  (BLLK veneer @ 0x0004d000 -> 0x73069005, BL @ 0x00017abc)
  *
  * Design invariants (adapted from MIT helmi-mod/device/s2 primitives):
- *   - Zero .data/.bss (all state in SHARERAM 0x733f8100..0x733f81ff).
- *   - Tiny stack frame (L1C DSP-IPC task has minimal stack headroom).
- *   - Always invalidates Cortex-M7 D-cache (SCB->DCIMVAC) before reading
- *     RXDFE hardware DMA banks (0x73200000..0x7327ffff).
- *   - Always chains untouched to STOCK_L1C_DSP_IPC_SEND (0x00044535) so the
- *     1 kHz 0xC44B -> 0xD00D RXDFE credit loop runs continuously at ~1000 Hz.
- *   - When ctrl->stream_en == FPVOS_STREAM_MAGIC ('FIQ1'), copies 61,440 B
- *     (15,360 complex int16 = 1.000 ms @ 15.36 MS/s) from the selected live
- *     RXDFE bank into a 4-slot x 64 KiB seqlock ring at 0x73280000..0x732bffff
- *     stamped with Sparrow2's live 122.88 MHz baseband timer (0x52000028).
+ *   - Zero .data/.bss (all state in SHARERAM 0x733f8100..0x733f83ff; save buffer @ 0x7306d000).
+ *   - Tiny stack frame (L1C DSP-IPC and RFC tasks have minimal stack headroom).
+ *   - Always invalidates Cortex-M7 D-cache (SCB->DCIMVAC) before reading RXDFE banks.
+ *   - Always chains untouched to STOCK_L1C_DSP_IPC_SEND (0x00044535) and
+ *     STOCK_L1C_RFC_COMMIT (0x0000d331), restoring the DTCM RFC request verbatim after
+ *     any in-place idle-slot splice.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include <stdint.h>
 
 typedef void (*fn_dsp_ipc_send_t)(void *msg);
+typedef void (*fn_rfc_commit_t)(void *req);
 
 #define STOCK_L1C_DSP_IPC_SEND  ((fn_dsp_ipc_send_t)0x00044535u)
+#define STOCK_L1C_RFC_COMMIT    ((fn_rfc_commit_t)0x0000d331u)
 #define M7_SCB_DCIMVAC          (*(volatile uint32_t *)0xe000ef5cu)
 #define REG32(addr)             (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -34,17 +33,23 @@ typedef void (*fn_dsp_ipc_send_t)(void *msg);
 #define RXDFE_POOL_MIN          0x73200000u
 #define RXDFE_POOL_MAX          0x73270000u
 
-/* Shared SHARERAM control/telemetry block (0x733f8100..0x733f81ff) */
+/* Shared SHARERAM control/telemetry (0x733f8100) + one-shot RFC cmd mailbox (0x733f8200) */
 #define L1C_CTRL_BASE           0x733f8100u
+#define L1C_RFC_CMD_BASE        0x733f8200u
+#define L1C_RFC_SAVE_BASE       0x7306d000u /* L1C private save buffer for in-place RFC splice */
 #define L1C_STAT_MAGIC          0x43314c46u /* 'FL1C' */
 #define FIQ_MAGIC               0x31514946u /* 'FIQ1' */
+#define RFC_ARM_MAGIC           0x31434652u /* 'RFC1' */
 
-/* 4-slot x 64 KiB continuous IQ ring (0x73280000..0x732bffff, 256 KiB = 4 ms; stays strictly below stock 0x732f7300) */
+#define RFC_MAX_SPI_WORDS       64u
+#define RFC_MAX_DESC_WORDS      32u
+
+/* 4-slot x 64 KiB continuous IQ ring (0x73280000..0x732bffff, 256 KiB = 4 ms; strictly below stock 0x732f7300) */
 #define FIQ_RING_BASE           0x73280000u
 #define FIQ_RING_SLOTS          4u
-#define FIQ_SLOT_BYTES          0x10000u    /* 65,536 B (2 x 32 KiB async USB3 chunks) */
+#define FIQ_SLOT_BYTES          0x10000u
 #define FIQ_HDR_BYTES           64u
-#define FIQ_PAYLOAD_BYTES       0xf000u     /* 61,440 B = 15,360 complex int16 = 1.000 ms */
+#define FIQ_PAYLOAD_BYTES       0xf000u
 #define FIQ_SEQ_TAIL_OFF        0xfffcu
 
 struct fpvos_l1c_shm {
@@ -54,7 +59,7 @@ struct fpvos_l1c_shm {
     volatile uint32_t reserved_ctrl0; /* +0x08 */
     volatile uint32_t reserved_ctrl1; /* +0x0c */
 
-    /* L1C -> AP/Host telemetry (+0x10..+0x5f) */
+    /* L1C -> AP/Host telemetry (+0x10..+0x7f) */
     volatile uint32_t magic;          /* +0x10: 'FL1C' */
     volatile uint32_t ipc_calls;      /* +0x14: total calls to 0x730572e4 */
     volatile uint32_t c44b_calls;     /* +0x18: total 0xc44b calls */
@@ -66,12 +71,51 @@ struct fpvos_l1c_shm {
     volatile uint32_t last_banks[4];  /* +0x30..+0x3f: m[7..10] bank pointers */
     volatile uint32_t last_ant;       /* +0x40: active antenna index (0..3) */
     volatile uint32_t bad_banks;      /* +0x44: count of 0xc44b without valid bank */
+    volatile uint32_t rfc_calls;      /* +0x48: total 1 kHz calls to STOCK_L1C_RFC_COMMIT */
+    volatile uint32_t rfc_idle_slots; /* +0x4c: count of idle RFC slots */
+    volatile uint32_t rfc_splices_ok; /* +0x50: completed one-shot RFC splices */
+    volatile uint32_t rfc_splices_err;/* +0x54: rejected RFC splice requests */
+    volatile uint32_t rfc_last_bb28;  /* +0x58: 122.88 MHz bb28 at last RFC splice */
+    volatile uint32_t rfc_last_dcnt;  /* +0x5c: last observed stock RFC desc_cnt */
+    volatile uint32_t rfc_sample[6];  /* +0x60..+0x77: sample stock RFC descriptor words */
 };
 
-#define L1C_SHM ((struct fpvos_l1c_shm *)(uintptr_t)L1C_CTRL_BASE)
+struct fpvos_rfc_cmd {
+    volatile uint32_t arm_magic;                   /* +0x00: 'RFC1' arms one-shot; L1C clears to 0 */
+    volatile uint32_t target_sf;                   /* +0x04: 0 = immediate idle slot, bit31|sf = wait sf */
+    volatile uint32_t spi_cnt;                     /* +0x08: 2..64 SPI words */
+    volatile uint32_t desc_cnt;                    /* +0x0c: 5..32 RFC descriptor words */
+    volatile uint32_t status;                      /* +0x10: 1 = ok, 0xe000xxxx = error */
+    volatile uint32_t exec_bb28;                   /* +0x14: live bb28 when RFC_COMMIT executed */
+    volatile uint32_t reserved[2];                 /* +0x18..+0x1f */
+    volatile uint32_t spi_words[RFC_MAX_SPI_WORDS];  /* +0x20..+0x11f */
+    volatile uint32_t desc_words[RFC_MAX_DESC_WORDS];/* +0x120..+0x19f */
+};
+
+#define L1C_SHM     ((struct fpvos_l1c_shm *)(uintptr_t)L1C_CTRL_BASE)
+#define L1C_RFC_CMD ((struct fpvos_rfc_cmd *)(uintptr_t)L1C_RFC_CMD_BASE)
 
 static inline void dsb_sy(void) {
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void shm_ensure_init(struct fpvos_l1c_shm *st) {
+    if (st->magic != L1C_STAT_MAGIC) {
+        st->magic           = L1C_STAT_MAGIC;
+        st->ipc_calls       = 0u;
+        st->c44b_calls      = 0u;
+        st->iq_frames       = 0u;
+        st->last_seq        = 0u;
+        st->last_src        = 0u;
+        st->last_ant        = 0u;
+        st->bad_banks       = 0u;
+        st->rfc_calls       = 0u;
+        st->rfc_idle_slots  = 0u;
+        st->rfc_splices_ok  = 0u;
+        st->rfc_splices_err = 0u;
+        st->rfc_last_bb28   = 0u;
+        st->rfc_last_dcnt   = 0u;
+    }
 }
 
 static void dcache_inv_range(uint32_t addr, uint32_t len) {
@@ -107,8 +151,8 @@ static void axi_burst_copy(uint32_t dst_addr, uint32_t src_addr, uint32_t nbytes
     );
 }
 
-__attribute__((noinline))
-static void fpvos_l1c_ipc_body(void *msg) {
+__attribute__((noinline, used))
+void fpvos_l1c_ipc_body(void *msg) {
     uint32_t *m = (uint32_t *)msg;
     uint32_t msg_id  = m[3];
     uint32_t desc_ts = m[4];
@@ -116,16 +160,7 @@ static void fpvos_l1c_ipc_body(void *msg) {
     uint32_t bb28 = REG32(BB_TIMER_0);
 
     struct fpvos_l1c_shm *st = L1C_SHM;
-    if (st->magic != L1C_STAT_MAGIC) {
-        st->magic      = L1C_STAT_MAGIC;
-        st->ipc_calls  = 0u;
-        st->c44b_calls = 0u;
-        st->iq_frames  = 0u;
-        st->last_seq   = 0u;
-        st->last_src   = 0u;
-        st->last_ant   = 0u;
-        st->bad_banks  = 0u;
-    }
+    shm_ensure_init(st);
 
     st->ipc_calls++;
     st->last_msg_id   = msg_id;
@@ -166,7 +201,6 @@ static void fpvos_l1c_ipc_body(void *msg) {
                 uint32_t slot_base = FIQ_RING_BASE + slot_idx * FIQ_SLOT_BYTES;
                 volatile uint32_t *hdr = (volatile uint32_t *)(uintptr_t)slot_base;
 
-                /* Seqlock publish: clear seq_head=0, copy 60 KiB IQ, write seq_tail, then seq_head last. */
                 hdr[0] = 0u;
                 dsb_sy();
 
@@ -206,7 +240,91 @@ static void fpvos_l1c_ipc_body(void *msg) {
     STOCK_L1C_DSP_IPC_SEND(msg);
 }
 
-__attribute__((section(".text.entry")))
-void fpvos_l1c_ipc_hook(void *msg) {
-    fpvos_l1c_ipc_body(msg);
+__attribute__((noinline, used))
+void fpvos_l1c_rfc_body(void *req) {
+    struct fpvos_l1c_shm *st = L1C_SHM;
+    shm_ensure_init(st);
+    st->rfc_calls++;
+
+    if (req != 0) {
+        uint32_t *rw = (uint32_t *)req;
+        uint32_t orig_dcnt_w = rw[0x710u / 4u];
+        uint32_t desc_cnt = orig_dcnt_w & 0xffffu;
+        st->rfc_last_dcnt = desc_cnt;
+        if (st->rfc_calls <= 4u) {
+            for (uint32_t i = 0u; i < 6u; i++) {
+                st->rfc_sample[i] = rw[(0x410u / 4u) + i];
+            }
+        }
+
+        int is_idle = (desc_cnt == 5u &&
+                       rw[0x410u / 4u] == 0x383c0028u &&
+                       rw[0x414u / 4u] == 0x0000000au &&
+                       rw[0x418u / 4u] == 0x10000000u);
+        if (is_idle) {
+            st->rfc_idle_slots++;
+            struct fpvos_rfc_cmd *cmd = L1C_RFC_CMD;
+            if (cmd->arm_magic == RFC_ARM_MAGIC) {
+                uint32_t bb28 = REG32(BB_TIMER_0);
+                uint32_t tgt = cmd->target_sf;
+                int fire_now = 1;
+                if (tgt & 0x80000000u) {
+                    uint32_t cur_sf = (bb28 >> 20) & 0x3ffu;
+                    uint32_t want_sf = tgt & 0x3ffu;
+                    uint32_t diff = (cur_sf - want_sf) & 0x3ffu;
+                    fire_now = (diff <= 1u);
+                }
+                if (fire_now) {
+                    uint32_t sc = cmd->spi_cnt;
+                    uint32_t dc = cmd->desc_cnt;
+                    if (sc < 2u || sc > RFC_MAX_SPI_WORDS ||
+                        dc < 5u || dc > RFC_MAX_DESC_WORDS) {
+                        cmd->status = 0xe0000001u;
+                        cmd->arm_magic = 0u;
+                        st->rfc_splices_err++;
+                        dsb_sy();
+                    } else {
+                        /* Mandatory in-place save/splice/commit/restore of DTCM req */
+                        volatile uint32_t *sv = (volatile uint32_t *)(uintptr_t)L1C_RFC_SAVE_BASE;
+                        uint32_t orig_scnt_w = rw[0x08u / 4u];
+                        for (uint32_t i = 0u; i < sc; i++) sv[i] = rw[(0x0cu / 4u) + i];
+                        for (uint32_t i = 0u; i < dc; i++) sv[RFC_MAX_SPI_WORDS + i] = rw[(0x410u / 4u) + i];
+
+                        rw[0x08u / 4u]  = (orig_scnt_w & 0xffff0000u) | sc;
+                        rw[0x710u / 4u] = (orig_dcnt_w & 0xffff0000u) | dc;
+                        for (uint32_t i = 0u; i < sc; i++) rw[(0x0cu / 4u) + i] = cmd->spi_words[i] & 0xffffu;
+                        for (uint32_t i = 0u; i < dc; i++) rw[(0x410u / 4u) + i] = cmd->desc_words[i];
+                        dsb_sy();
+
+                        uint32_t exec_bb = REG32(BB_TIMER_0);
+                        STOCK_L1C_RFC_COMMIT(req);
+
+                        for (uint32_t i = 0u; i < sc; i++) rw[(0x0cu / 4u) + i] = sv[i];
+                        for (uint32_t i = 0u; i < dc; i++) rw[(0x410u / 4u) + i] = sv[RFC_MAX_SPI_WORDS + i];
+                        rw[0x08u / 4u]  = orig_scnt_w;
+                        rw[0x710u / 4u] = orig_dcnt_w;
+                        dsb_sy();
+
+                        cmd->exec_bb28 = exec_bb;
+                        cmd->status = 1u;
+                        cmd->arm_magic = 0u;
+                        st->rfc_last_bb28 = exec_bb;
+                        st->rfc_splices_ok++;
+                        dsb_sy();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    STOCK_L1C_RFC_COMMIT(req);
+}
+
+__attribute__((section(".text.entry"), naked))
+void fpvos_l1c_vectors(void) {
+    __asm__ volatile(
+        "b.w fpvos_l1c_ipc_body\n\t"
+        "b.w fpvos_l1c_rfc_body\n\t"
+    );
 }

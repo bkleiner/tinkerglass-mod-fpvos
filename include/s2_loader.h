@@ -153,13 +153,35 @@ typedef struct {
     uint32_t last_banks[4];
     uint32_t last_ant;
     uint32_t bad_banks;
+    uint32_t rfc_calls;
+    uint32_t rfc_idle_slots;
+    uint32_t rfc_splices_ok;
+    uint32_t rfc_splices_err;
+    uint32_t rfc_last_bb28;
+    uint32_t rfc_last_dcnt;
+    uint32_t rfc_sample[6];
     uint32_t ap_tx_ok;
     uint32_t ap_tx_err;
 } s2_l1c_stat;
 
+typedef struct {
+    uint32_t status;
+    uint32_t exec_bb28;
+    uint32_t rfc_calls;
+    uint32_t rfc_idle_slots;
+    uint32_t rfc_splices_ok;
+    uint32_t rfc_splices_err;
+} s2_rfc_splice_res;
+
 typedef int (*s2_fiq_slot_cb)(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx);
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms);
+/* Submit a one-shot slot-synchronous RFC timed-sequencer SPI program via L1C's RFC hook.
+ * `target_sf`: 0 = fire on next idle 1 ms slot; `0x80000000 | sf` = fire on exact bb28 subframe. */
+int s2_bridge_rfc_splice(uint32_t target_sf,
+                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *desc_words, size_t desc_cnt,
+                         s2_rfc_splice_res *out, int timeout_ms);
 /* Stream `n_frames` (1..S2_FIQ_MAX_FRAMES) consecutive 1.000 ms FIQ1 slots over async USB3,
  * invoking `cb(slot, ctx)` for each complete 65,536-byte slot as it arrives.
  * Returning nonzero from `cb` or setting `*stop != 0` aborts early. Returns 0 if all

@@ -2772,6 +2772,158 @@ static int cmd_rx_live(int argc, char **argv) {
     return rc;
 }
 
+static void dump_hex_words(const char *label, uint32_t base, const uint32_t *w, size_t n) {
+    printf("%s @ 0x%08x (%zu words):\n", label, base, n);
+    for (size_t i = 0; i < n; i += 4u) {
+        printf("  +%03zx:", i * 4u);
+        for (size_t j = 0; j < 4u && i + j < n; j++) {
+            printf(" %08x", w[i + j]);
+        }
+        putchar('\n');
+    }
+    fflush(stdout);
+}
+
+static int cmd_tx_probe(int argc, char **argv) {
+    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+    for (int i = 2; i < argc; i++) {
+        if (!strncmp(argv[i], "--channel=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) ch = (uint8_t)v;
+        }
+    }
+
+    size_t ap_len = 0, l1c_len = 0, dsp_len = 0;
+    uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
+    uint8_t *dsp_bin  = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !l1c_hook || !dsp_bin) {
+        free(ap_hook); free(l1c_hook); free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .l1c_hook           = l1c_hook,
+        .l1c_hook_len       = l1c_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    int rc = 1;
+    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        s2_rx_stats rst;
+        memset(&rst, 0, sizeof rst);
+        if (s2_bridge_tune_5g(freq_mhz, 4u, &rst, 5000) == 0) {
+            uint32_t w[64];
+            printf("tx-probe: tuned CH %u (%u MHz) cur_nf=0x%04x\n", ch, freq_mhz, rst.cur_nf & 0xffffu);
+            fflush(stdout);
+
+            /* 1. TXDFE global + CH0/CH1 regs + live CFG/status rings in L1C DTCM */
+            if (s2_bridge_read_shm(0x52080000u, w, 128u, 1500) != 0) goto probe_done;
+            dump_hex_words("TXDFE_GLB", 0x52080000u, w, 32u);
+            if (s2_bridge_read_shm(0x52081000u, w, 144u, 1500) != 0) goto probe_done;
+            dump_hex_words("TXDFE_CH0", 0x52081000u, w, 36u);
+            if (s2_bridge_read_shm(0x52084000u, w, 144u, 1500) != 0) goto probe_done;
+            dump_hex_words("TXDFE_CH1", 0x52084000u, w, 36u);
+
+            uint32_t tx_cfg0 = 0u, tx_sts0 = 0u, rx_cfg0 = 0u;
+            uint32_t rfp[32];
+            if (s2_bridge_rf_probe(rfp, 1500) == 0) {
+                tx_cfg0 = rfp[13]; /* 0x52081054 */
+                tx_sts0 = rfp[15]; /* 0x5208105c */
+                rx_cfg0 = rfp[26]; /* 0x520410a4 */
+                printf("  rings: TX0 cfg=0x%08x(n=%u) sts=0x%08x(n=%u) | RX0 cfg=0x%08x(n=%u)\n",
+                       tx_cfg0, rfp[14], tx_sts0, rfp[16], rx_cfg0, rfp[27]);
+                fflush(stdout);
+            }
+            if (tx_cfg0 >= 0x71200000u && tx_cfg0 < 0x712f0000u) {
+                if (s2_bridge_read_shm(tx_cfg0, w, 144u, 1500) != 0) goto probe_done;
+                dump_hex_words("TXDFE0_CFG[0]", tx_cfg0, w, 36u);
+                if (s2_bridge_read_shm(tx_cfg0 + 144u, w, 144u, 1500) != 0) goto probe_done;
+                dump_hex_words("TXDFE0_CFG[1]", tx_cfg0 + 144u, w, 36u);
+            }
+            if (tx_sts0 >= 0x71200000u && tx_sts0 < 0x712f0000u) {
+                if (s2_bridge_read_shm(tx_sts0, w, 64u, 1500) != 0) goto probe_done;
+                dump_hex_words("TXDFE0_STS[0]", tx_sts0, w, 16u);
+            }
+            if (rx_cfg0 >= 0x71200000u && rx_cfg0 < 0x712f0000u) {
+                if (s2_bridge_read_shm(rx_cfg0, w, 160u, 1500) != 0) goto probe_done;
+                dump_hex_words("RXDFE0_CFG[0]", rx_cfg0, w, 40u);
+            }
+
+            /* 2. RFC global + GPIO + live L1C 1 kHz RFC hook + benign SPI0 Bank-0 no-op splice test */
+            if (s2_bridge_read_shm(0x5200c000u, w, 64u, 1500) != 0) goto probe_done;
+            dump_hex_words("RFC_GLB", 0x5200c000u, w, 16u);
+            if (s2_bridge_read_shm(0x5200c800u, w, 64u, 1500) != 0) goto probe_done;
+            dump_hex_words("RFC_GPIO", 0x5200c800u, w, 16u);
+
+            s2_l1c_stat l1;
+            memset(&l1, 0, sizeof l1);
+            if (s2_bridge_l1c_stat(&l1, 2000) == 0) {
+                printf("L1C RFC pre-splice: ipc=%u c44b=%u rfc_calls=%u idle=%u ok=%u err=%u last_dcnt=%u sample=[%08x %08x %08x %08x %08x]\n",
+                       l1.ipc_calls, l1.c44b_calls, l1.rfc_calls, l1.rfc_idle_slots,
+                       l1.rfc_splices_ok, l1.rfc_splices_err, l1.rfc_last_dcnt,
+                       l1.rfc_sample[0], l1.rfc_sample[1], l1.rfc_sample[2],
+                       l1.rfc_sample[3], l1.rfc_sample[4]);
+                fflush(stdout);
+            }
+
+            /* Execute 100% benign 2-word RFIC SPI0 Bank-0 select no-op (0x0780, 0x7c00; zero TX/PA!) */
+            static const uint16_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
+            static const uint32_t k_noop_desc[7] = {
+                0x383c0028u, 0x00000027u, 0x90000000u, /* SPI0, N=2 (N-2=0), off=0 */
+                0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u
+            };
+            s2_rfc_splice_res sres;
+            memset(&sres, 0, sizeof sres);
+            if (s2_bridge_rfc_splice(0u, k_noop_spi, 2u, k_noop_desc, 7u, &sres, 2000) == 0) {
+                printf("L1C RFC no-op splice PASSED: status=%u exec_bb28=%u:%06u rfc_calls=%u idle=%u ok=%u err=%u\n",
+                       sres.status, sres.exec_bb28 >> 20, sres.exec_bb28 & 0xfffffu,
+                       sres.rfc_calls, sres.rfc_idle_slots, sres.rfc_splices_ok, sres.rfc_splices_err);
+                /* Verify exact subframe-targeted splice (target_sf = (exec_sf + 5) & 0x3ff) */
+                uint32_t want_sf = ((sres.exec_bb28 >> 20) + 5u) & 0x3ffu;
+                s2_rfc_splice_res tres;
+                memset(&tres, 0, sizeof tres);
+                if (s2_bridge_rfc_splice(0x80000000u | want_sf, k_noop_spi, 2u, k_noop_desc, 7u, &tres, 2000) == 0) {
+                    uint32_t got_sf = (tres.exec_bb28 >> 20) & 0x3ffu;
+                    printf("L1C RFC timed-sf splice PASSED: want_sf=%u got_sf=%u (%u:%06u) ok=%u\n",
+                           want_sf, got_sf, got_sf, tres.exec_bb28 & 0xfffffu, tres.rfc_splices_ok);
+                    /* Confirm 1 kHz RXDFE keeps ticking cleanly right after both RFC splices */
+                    usleep(10000);
+                    s2_l1c_stat l2;
+                    if (s2_bridge_l1c_stat(&l2, 2000) == 0 && l2.c44b_calls > l1.c44b_calls) {
+                        printf("L1C RFC post-splice RX continuity PASSED: c44b=%u->%u rfc=%u->%u\n",
+                               l1.c44b_calls, l2.c44b_calls, l1.rfc_calls, l2.rfc_calls);
+                        rc = 0;
+                    }
+                } else {
+                    printf("L1C RFC timed-sf splice FAILED (status=0x%08x)\n", tres.status);
+                }
+            } else {
+                printf("L1C RFC no-op splice FAILED (status=0x%08x)\n", sres.status);
+            }
+            fflush(stdout);
+        }
+    }
+probe_done:
+    free(ap_hook);
+    free(l1c_hook);
+    free(dsp_bin);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    return rc;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -2872,6 +3024,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "lock")) return cmd_lock(argc, argv);
     if (!strcmp(cmd, "bind")) return cmd_bind(argc, argv);
     if (!strcmp(cmd, "rx-live")) return cmd_rx_live(argc, argv);
+    if (!strcmp(cmd, "tx-probe")) return cmd_tx_probe(argc, argv);
     if (!strcmp(cmd, "decode-iq")) return cmd_decode_iq(argc, argv);
     if (!strcmp(cmd, "decode-fiq")) return cmd_decode_fiq(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;

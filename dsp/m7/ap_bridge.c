@@ -141,10 +141,13 @@ typedef void     (*pkt_free_fn)(void *pkt);
 #define CMD_RF_PROBE        14u
 #define CMD_L1C_STAT        15u
 #define CMD_STREAM_FIQ      16u
+#define CMD_RFC_SPLICE      17u
 #define MAX_SHM_XFER        4096u
 
 /* L1C continuous 1 kHz FIQ1 ring + 4x 32 KiB AP async USB3 bounce pool (strictly below stock 0x732f7300) */
 #define L1C_CTRL_BASE       0x733f8100u
+#define L1C_RFC_CMD_BASE    0x733f8200u
+#define RFC_ARM_MAGIC       0x31434652u /* 'RFC1' */
 #define FIQ_MAGIC           0x31514946u /* 'FIQ1' */
 #define FIQ_RING_BASE       0x73280000u /* 4 x 64 KiB = 0x73280000..0x732bffff */
 #define FIQ_RING_SLOTS      4u
@@ -560,7 +563,9 @@ static void fpvos_ap_task(void *arg) {
             uint32_t len  = req->a1 & ~3u;
             int in_shm = (addr >= SHM_MIN && addr <= SHM_MAX - len);
             int in_l1c = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
-            if (len == 0u || len > MAX_SHM_XFER || (!in_shm && !in_l1c)) {
+            int in_rf  = (addr >= 0x52000000u && addr <= 0x52090000u - len);
+            int in_afe = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
+            if (len == 0u || len > MAX_SHM_XFER || (!in_shm && !in_l1c && !in_rf && !in_afe)) {
                 send_rsp(opened, CMD_READ_SHM, 0xe0000001u, NULL, 0u);
                 break;
             }
@@ -887,13 +892,63 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_L1C_STAT: {
-            /* Return 16 words of L1C telemetry (0x733f8110..0x733f8147) + AP stream counters */
+            /* Return 28 words: 26 words of L1C telemetry (0x733f8110..0x733f8177) + AP stream counters */
             const volatile uint32_t *l1c = (const volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
-            uint32_t out[16];
-            for (uint32_t i = 0u; i < 14u; i++) out[i] = l1c[4u + i];
-            out[14] = g_stream_tx_ok;
-            out[15] = g_stream_tx_err;
+            uint32_t out[28];
+            for (uint32_t i = 0u; i < 26u; i++) out[i] = l1c[4u + i];
+            out[26] = g_stream_tx_ok;
+            out[27] = g_stream_tx_err;
             send_rsp(opened, CMD_L1C_STAT, 0u, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_RFC_SPLICE: {
+            /* a0 = spi_cnt | (desc_cnt << 16), a1 = target_sf (0 = immediate idle slot, bit31|sf = timed).
+             * Follows with (spi_cnt + desc_cnt) * 4 bytes payload on bulk-OUT. */
+            uint32_t sc = req->a0 & 0xffffu;
+            uint32_t dc = (req->a0 >> 16) & 0xffffu;
+            uint32_t tgt_sf = req->a1;
+            uint32_t pay_len = (sc + dc) * 4u;
+            if (sc < 2u || sc > 64u || dc < 5u || dc > 32u || pay_len > sizeof(g_tx)) {
+                send_rsp(opened, CMD_RFC_SPLICE, 0xe0000015u, NULL, 0u);
+                break;
+            }
+            if (usb_recv_all(opened, g_tx, pay_len) < 0) {
+                send_rsp(opened, CMD_RFC_SPLICE, 0xe0000016u, NULL, 0u);
+                break;
+            }
+            volatile uint32_t *rcmd = (volatile uint32_t *)(uintptr_t)L1C_RFC_CMD_BASE;
+            const uint32_t *pw = (const uint32_t *)g_tx;
+            rcmd[0] = 0u; /* disarm first */
+            __asm__ volatile("dsb sy" ::: "memory");
+            rcmd[1] = tgt_sf;
+            rcmd[2] = sc;
+            rcmd[3] = dc;
+            rcmd[4] = 0u;
+            rcmd[5] = 0u;
+            for (uint32_t i = 0u; i < sc; i++) rcmd[8u + i] = pw[i] & 0xffffu;
+            for (uint32_t i = 0u; i < dc; i++) rcmd[72u + i] = pw[sc + i];
+            __asm__ volatile("dsb sy" ::: "memory");
+            rcmd[0] = RFC_ARM_MAGIC;
+            __asm__ volatile("dsb sy" ::: "memory");
+
+            uint32_t done = 0u;
+            for (uint32_t w = 0u; w < 60u; w++) {
+                if (rcmd[0] == 0u) { done = 1u; break; }
+                VTASK_DELAY(1u);
+            }
+            if (!done) {
+                rcmd[0] = 0u;
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
+            const volatile uint32_t *l1c = (const volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
+            uint32_t out[6];
+            out[0] = done ? rcmd[4] : 0xe0000017u;
+            out[1] = rcmd[5];  /* exec_bb28 */
+            out[2] = l1c[18u]; /* rfc_calls */
+            out[3] = l1c[19u]; /* rfc_idle_slots */
+            out[4] = l1c[20u]; /* rfc_splices_ok */
+            out[5] = l1c[21u]; /* rfc_splices_err */
+            send_rsp(opened, CMD_RFC_SPLICE, (done && rcmd[4] == 1u) ? 0u : out[0], out, (uint32_t)sizeof(out));
             break;
         }
         case CMD_STREAM_FIQ: {

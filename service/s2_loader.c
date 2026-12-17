@@ -99,6 +99,8 @@ int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_recor
 #define S2_START_WORD      0x0000a625u
 #define S2_L1C_IPC_STOCK   0xfa9df00bu /* bl #0x73062822 at 0x730572e4 (zv902 01.00.1600) */
 #define S2_L1C_IPC_PATCHED 0xfe8cf011u /* bl #0x73069000 at 0x730572e4 */
+#define S2_L1C_RFC_STOCK   0xfc38f7f5u /* bl #0x0000d330 at 0x71017abc (zv902 01.00.1600) */
+#define S2_L1C_RFC_PATCHED 0xfaa0f035u /* bl #0x0004d000 at 0x71017abc */
 #define S2_DOWNLOAD_BUF    0x61128000u
 #define S2_LK_AFTER_AP     0x6110bcc9u
 
@@ -511,8 +513,8 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
             s2_fail("L1C hook target 0x%08x not empty (got 0x%08x)", l1c_base, cur_tail);
             goto done;
         }
-        /* Zero shared L1C control/stat block so stream_en starts disabled (passive). */
-        uint8_t zeros[128];
+        /* Zero shared L1C control/stat + RFC cmd blocks (0x733f8100..0x733f83ff). */
+        uint8_t zeros[768];
         memset(zeros, 0, sizeof zeros);
         size_t llen = (plan->l1c_hook_len + 0xffu) & ~(size_t)0xffu;
         if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
@@ -524,8 +526,31 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
             s2_fail("L1C hook staging/verify failed at 0x%08x", l1c_base);
             goto done;
         }
-        fprintf(stderr, "s2_loader: staged L1C RXDFE bridge at 0x%08x (%zu B, BL @ 0x%08x)\n",
-                l1c_base, plan->l1c_hook_len, ipc_site);
+        /* Stage optional 16-byte BLLK ITCM tail veneer @ 0x7104d000 -> 0x73069005 & patch RFC BL @ 0x71017abc. */
+        uint32_t rfc_site = (uint32_t)TG_S2DSP_L1C_RFC_HOOK_SITE;
+        uint32_t rfc_ven  = (uint32_t)TG_S2DSP_L1C_RFC_VENEER_BASE;
+        uint32_t cur_rfc = 0u;
+        if (lk_read_word(tty, rfc_site, &cur_rfc) == 0 && cur_rfc == S2_L1C_RFC_STOCK) {
+            /* movw r12, #0x9005; movt r12, #0x7306; bx r12; nop; nop; nop */
+            static const uint32_t k_veneer[4] = { 0x0c05f249u, 0x3c06f2c7u, 0xbf004760u, 0xbf00bf00u };
+            int vok = 1;
+            for (uint32_t vi = 0u; vi < 4u && vok; vi++) {
+                uint32_t rb = 0u;
+                vok = (lk_write_word(tty, rfc_ven + vi * 4u, k_veneer[vi]) == 0 &&
+                       lk_read_word(tty, rfc_ven + vi * 4u, &rb) == 0 && rb == k_veneer[vi]);
+            }
+            if (!vok ||
+                lk_write_word(tty, rfc_site, S2_L1C_RFC_PATCHED) < 0 ||
+                lk_read_word(tty, rfc_site, &cur_rfc) < 0 || cur_rfc != S2_L1C_RFC_PATCHED) {
+                s2_fail("L1C RFC veneer/BL patch failed at 0x%08x", rfc_site);
+                goto done;
+            }
+            fprintf(stderr, "s2_loader: staged L1C RXDFE+RFC bridge at 0x%08x (%zu B, IPC @ 0x%08x, RFC @ 0x%08x)\n",
+                    l1c_base, plan->l1c_hook_len, ipc_site, rfc_site);
+        } else {
+            fprintf(stderr, "s2_loader: staged L1C RXDFE bridge at 0x%08x (%zu B, BL @ 0x%08x; RFC 0x%08x=0x%08x skipped)\n",
+                    l1c_base, plan->l1c_hook_len, ipc_site, rfc_site, cur_rfc);
+        }
     }
 
     if (plan->ap_hook && plan->ap_hook_len > 0u) {
@@ -583,6 +608,7 @@ done:
 #define FPVS_CMD_RF_PROBE      14u
 #define FPVS_CMD_L1C_STAT      15u
 #define FPVS_CMD_STREAM_FIQ    16u
+#define FPVS_CMD_RFC_SPLICE    17u
 
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
@@ -860,26 +886,64 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     if (!out) return -1;
-    uint32_t w[16] = { 0 };
+    uint32_t w[28] = { 0 };
     uint32_t got = 0u;
     if (bridge_xfer_ex(FPVS_CMD_L1C_STAT, 0u, 0u, NULL, 0u, w, sizeof w, &got, NULL, timeout_ms) < 0 ||
         got != sizeof w) {
         return -1;
     }
-    out->magic       = w[0];
-    out->ipc_calls   = w[1];
-    out->c44b_calls  = w[2];
-    out->iq_frames   = w[3];
-    out->last_seq    = w[4];
-    out->last_bb28   = w[5];
-    out->last_msg_id = w[6];
-    out->last_src    = w[7];
+    out->magic           = w[0];
+    out->ipc_calls       = w[1];
+    out->c44b_calls      = w[2];
+    out->iq_frames       = w[3];
+    out->last_seq        = w[4];
+    out->last_bb28       = w[5];
+    out->last_msg_id     = w[6];
+    out->last_src        = w[7];
     for (int i = 0; i < 4; i++) out->last_banks[i] = w[8 + i];
-    out->last_ant    = w[12];
-    out->bad_banks   = w[13];
-    out->ap_tx_ok    = w[14];
-    out->ap_tx_err   = w[15];
+    out->last_ant        = w[12];
+    out->bad_banks       = w[13];
+    out->rfc_calls       = w[14];
+    out->rfc_idle_slots  = w[15];
+    out->rfc_splices_ok  = w[16];
+    out->rfc_splices_err = w[17];
+    out->rfc_last_bb28   = w[18];
+    out->rfc_last_dcnt   = w[19];
+    for (int i = 0; i < 6; i++) out->rfc_sample[i] = w[20 + i];
+    out->ap_tx_ok        = w[26];
+    out->ap_tx_err       = w[27];
     return 0;
+}
+
+int s2_bridge_rfc_splice(uint32_t target_sf,
+                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *desc_words, size_t desc_cnt,
+                         s2_rfc_splice_res *out, int timeout_ms) {
+    if (!spi_words || !desc_words || spi_cnt < 2u || spi_cnt > 64u ||
+        desc_cnt < 5u || desc_cnt > 32u) {
+        return -1;
+    }
+    uint32_t pay[96];
+    for (size_t i = 0; i < spi_cnt; i++) pay[i] = (uint32_t)spi_words[i];
+    for (size_t i = 0; i < desc_cnt; i++) pay[spi_cnt + i] = desc_words[i];
+
+    uint32_t w[6] = { 0 };
+    uint32_t got = 0u, st = 0u;
+    uint32_t a0 = (uint32_t)spi_cnt | ((uint32_t)desc_cnt << 16);
+    if (bridge_xfer_ex(FPVS_CMD_RFC_SPLICE, a0, target_sf,
+                       pay, (uint32_t)((spi_cnt + desc_cnt) * 4u),
+                       w, sizeof w, &got, &st, timeout_ms) < 0) {
+        return -1;
+    }
+    if (out && got == sizeof w) {
+        out->status          = w[0];
+        out->exec_bb28       = w[1];
+        out->rfc_calls       = w[2];
+        out->rfc_idle_slots  = w[3];
+        out->rfc_splices_ok  = w[4];
+        out->rfc_splices_err = w[5];
+    }
+    return (st == 0u && got == sizeof w && w[0] == 1u) ? 0 : -1;
 }
 
 int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
@@ -1121,6 +1185,15 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_rfc_splice(uint32_t target_sf,
+                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *desc_words, size_t desc_cnt,
+                         s2_rfc_splice_res *out, int timeout_ms) {
+    (void)target_sf; (void)spi_words; (void)spi_cnt;
+    (void)desc_words; (void)desc_cnt; (void)out; (void)timeout_ms;
     return -1;
 }
 

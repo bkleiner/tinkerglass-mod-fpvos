@@ -7,7 +7,7 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
-ENTRY(fpvos_l1c_ipc_hook)
+ENTRY(fpvos_l1c_vectors)
 
 MEMORY
 {
