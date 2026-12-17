@@ -21,6 +21,10 @@ jobs:
             service/ar8030_ldpc.c service/ar8030_stream.c service/ar8030_osd.c \
             test/ar8030_codecs_test.c -o /tmp/ar8030_codecs_test
           /tmp/ar8030_codecs_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen \
+            service/ar8030_dsp_rx.c service/s2_loader.c test/ar8030_dsp_rx_test.c \
+            -lm -o /tmp/ar8030_dsp_rx_test
+          /tmp/ar8030_dsp_rx_test
   build:
     if: github.ref_type != 'tag'
     uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86

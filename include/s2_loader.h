@@ -1,0 +1,66 @@
+/*
+ * s2_loader.h — Volatile Sparrow2 (C5) bootloader/LK staging and stock O4 recovery.
+ *
+ * Loads optional volatile Cortex-M7 (AP/CP) hooks and CEVA-XC DSP record-chain
+ * appendages into Sparrow2 RAM on DJI Goggles 3 (zv902, fw 01.00.1600) without
+ * modifying /system, /vendor, or radio flash. Every error path or exit restores
+ * DJI's stock O4 radio via s2_radio_stock().
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef FPVOS_S2_LOADER_H
+#define FPVOS_S2_LOADER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* CEVA-XC DSP boot-stub (0x73340000) record types in the 0x73200000 chain */
+#define S2_DSP_REC_END   0u
+#define S2_DSP_REC_PMEM  1u
+#define S2_DSP_REC_DMEM  2u
+
+/* 32-byte little-endian record header walked by the CEVA-XC boot stub. */
+typedef struct {
+    uint32_t type;   /* S2_DSP_REC_PMEM (1) or S2_DSP_REC_DMEM (2); 0 terminates */
+    uint32_t length; /* payload bytes (multiple of 4) */
+    uint32_t dst;    /* target PMEM/DMEM/SHARERAM address */
+    uint32_t reserved[5];
+} s2_dsp_record_hdr;
+
+typedef struct {
+    const uint8_t *ap_hook;      /* optional AP M7 volatile hook (NULL to skip) */
+    size_t         ap_hook_len;
+    const uint8_t *dsp_payload;  /* optional CEVA-XC DSP PMEM/DMEM payload (NULL to skip) */
+    size_t         dsp_payload_len;
+    uint32_t       dsp_rec_type; /* S2_DSP_REC_PMEM or S2_DSP_REC_DMEM */
+    uint32_t       dsp_dst_addr; /* destination address in DSP PMEM/DMEM */
+    int            widen_5g_band;/* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
+} s2_load_plan;
+
+/* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
+ * Returns total bytes written, or negative on error. */
+int s2_dsp_record_build(uint32_t type, uint32_t dst_addr,
+                        const uint8_t *payload, size_t payload_len,
+                        uint8_t *out, size_t out_cap);
+
+/* Locate the byte offset of the 32-byte zero terminator in a CEVA-XC record chain image.
+ * Returns offset (>= 0) on success, negative if malformed or unterminated. */
+int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_records);
+
+/* Stop dji_sdrs_agent, reset Sparrow2, stage stock firmware + volatile plan, and start.
+ * Refuses to patch if expected fw 01.00.1600 words do not match. Returns 0 on success. */
+int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop_flag);
+
+/* Reset Sparrow2 and restart DJI's stock dji_sdrs_agent (restores stock O4).
+ * wait != 0 waits for the stock 2ca3:1020 USB device to re-enumerate. */
+int s2_radio_stock(int wait);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FPVOS_S2_LOADER_H */

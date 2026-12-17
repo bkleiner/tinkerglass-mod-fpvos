@@ -1,0 +1,491 @@
+/*
+ * s2_loader.c — Volatile Sparrow2 (C5) bootloader/LK staging and stock recovery.
+ *
+ * Bootloader USB handshake & LK console staging adapted from tinkerglass
+ * mods/analog/view/load.c (AGPL-3.0-or-later) / OpenDJI (MIT).
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#define _DEFAULT_SOURCE
+#include "s2_loader.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/usbdevice_fs.h>
+#include <sys/ioctl.h>
+#endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#include "tg_contract.h"
+#include "tg_fpvos_contract.h"
+#endif
+
+static void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+int s2_dsp_record_build(uint32_t type, uint32_t dst_addr,
+                        const uint8_t *payload, size_t payload_len,
+                        uint8_t *out, size_t out_cap) {
+    if (!out || !payload || payload_len == 0u) return -1;
+    if (type != S2_DSP_REC_PMEM && type != S2_DSP_REC_DMEM) return -2;
+
+    size_t aligned_len = (payload_len + 3u) & ~(size_t)3u;
+    size_t total = 32u + aligned_len + 32u; /* header + payload + zero terminator */
+    if (out_cap < total) return -3;
+
+    memset(out, 0, total);
+    wr_le32(out + 0, type);
+    wr_le32(out + 4, (uint32_t)aligned_len);
+    wr_le32(out + 8, dst_addr);
+    memcpy(out + 32, payload, payload_len);
+    return (int)total;
+}
+
+int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_records) {
+    if (!chain || chain_len < 32u) return -1;
+    size_t off = 0u;
+    int count = 0;
+    while (off + 32u <= chain_len) {
+        uint32_t type = rd_le32(chain + off);
+        uint32_t len = rd_le32(chain + off + 4u);
+        if (type == S2_DSP_REC_END && len == 0u) {
+            if (out_records) *out_records = count;
+            return (int)off;
+        }
+        if ((type != S2_DSP_REC_PMEM && type != S2_DSP_REC_DMEM) || len == 0u) return -2;
+        if (len > chain_len - (off + 32u)) return -3;
+        off += 32u + len;
+        count++;
+    }
+    return -4;
+}
+
+#ifdef __ANDROID__
+
+#define AGENT_PROP "dji.sdrs_agent_service"
+#define AGENT_SVC  "init.svc.dji_sdrs_agent"
+#define AGENT_MS   3000
+
+#define FW_DIR     TG_PATH_RADIO_FIRMWARE "/"
+#define SET_DIR    TG_PATH_RADIO_FIRMWARE_SET "/"
+#define CALI_DIR   TG_PATH_RADIO_CALIBRATION "/"
+
+/* Goggles 3 fw 01.00.1600 volatile RAM staging addresses (matches mods/analog). */
+#define S2_HOOK_AT      0x00051000u
+#define S2_HOOK_MAX     0x00006000u
+#define S2_START_SLOT   0x00000898u
+#define S2_START_WORD   0x0000a625u
+#define S2_DOWNLOAD_BUF 0x61128000u
+#define S2_LK_AFTER_AP  0x6110bcc9u
+
+/* Stock staging order before releasing cores. */
+static const struct { const char *part, *file; } k_stage[] = {
+    { "modem-pub_key",         FW_DIR  "bootarea.img" },
+    { "modem-sparrow-scp",     SET_DIR "scp.img" },
+    { "modem-sparrow-info",    SET_DIR "share_info.bin" },
+    { "modem-sparrow-amt",     CALI_DIR "amt.bin" },
+    { "modem-sparrow-pwr",     SET_DIR "pwr.bin" },
+    { "modem-sparrow-cpnvram", SET_DIR "cp_nvram.bin" },
+    { "modem-sparrow-rfnvram", CALI_DIR "rf_nvram.bin" },
+    { "modem-sparrow-ipc",     SET_DIR "ipc.bin" },
+    { "modem-sparrow-dsp",     SET_DIR "dsp.img" },
+    { "modem-sparrow-l1c",     SET_DIR "l1c.img" },
+    { "modem-sparrow-cp",      SET_DIR "cp.img" },
+    { "modem-sparrow-ap",      SET_DIR "ap.img" },
+};
+
+/* LK jump-table slots for non-DSP data partitions so triggering boot preserves DSP RAM. */
+static const uint32_t k_lk_after_data[] = {
+    0x6110bccau, 0x6110bccbu, 0x6110bcccu, 0x6110bccdu,
+    0x6110bcceu, 0x6110bcd0u, 0x6110bcd1u,
+};
+
+/* Calibrated 5725-5875 MHz RFIC band entry widened to 5470-5970 MHz (fpvOS CH 15..28). */
+static const struct { uint32_t addr, stock, wide; } k_band_5g[] = {
+    { 0x71047078u, 0x09ea08ecu, 0x00000000u }, { 0x71047084u, 0x0a8009ebu, 0x0adf08ecu },
+    { 0x71047088u, 0x00575d3cu, 0x00537924u }, { 0x71047090u, 0x0ab30a81u, 0x00000000u },
+    { 0x710493f4u, 0x08ec0888u, 0x00000888u }, { 0x710493f8u, 0x0a8109ebu, 0x000008ecu },
+    { 0x71049408u, 0x009600ffu, 0x01f40000u }, { 0x7104940cu, 0x02270032u, 0x02270000u },
+};
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static int s2_fail(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "s2_loader: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    return -1;
+}
+
+static int usb_find(int vid, int pid, char path[64]) {
+    DIR *d = opendir(TG_PATH_USB_SYSFS);
+    path[0] = 0;
+    if (!d) return 0;
+    struct dirent *e;
+    while (!path[0] && (e = readdir(d))) {
+        if (e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;
+        static const char *const k_files[4] = { "idVendor", "idProduct", "busnum", "devnum" };
+        long vals[4] = { -1, -1, -1, -1 };
+        for (int i = 0; i < 4; i++) {
+            char p[300], b[24] = "";
+            snprintf(p, sizeof p, TG_PATH_USB_SYSFS "/%s/%s", e->d_name, k_files[i]);
+            int fd = open(p, O_RDONLY | O_CLOEXEC);
+            ssize_t n = (fd >= 0) ? read(fd, b, sizeof b - 1) : -1;
+            if (fd >= 0) close(fd);
+            if (n > 0) vals[i] = strtol(b, NULL, i < 2 ? 16 : 10);
+        }
+        if (vals[0] == vid && vals[1] == pid) {
+            snprintf(path, 64, TG_PATH_USB_NODES "/%03ld/%03ld", vals[2], vals[3]);
+        }
+    }
+    closedir(d);
+    return path[0] != 0;
+}
+
+static int usb_wait(int vid, int pid, int ms, const volatile int *stop) {
+    uint64_t end = mono_us() + (uint64_t)ms * 1000u;
+    do {
+        char path[64];
+        if (usb_find(vid, pid, path)) {
+            int fd = open(path, O_RDWR | O_CLOEXEC);
+            unsigned iface = 0;
+            if (fd >= 0 && (pid == 0x1020 || ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface) == 0)) return fd;
+            if (fd >= 0) close(fd);
+        }
+        usleep(50000);
+    } while (mono_us() < end && (!stop || !*stop));
+    return -1;
+}
+
+static int usb_bulk(int fd, int ep, const void *data, unsigned len, unsigned ms) {
+    struct usbdevfs_bulktransfer b = { .ep = (unsigned)ep, .len = len, .timeout = ms, .data = (void *)data };
+    return ioctl(fd, USBDEVFS_BULK, &b);
+}
+
+static uint8_t *slurp_file(const char *path, size_t max, size_t *out_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    uint8_t *buf = calloc(1, max + 4u);
+    size_t got = 0;
+    ssize_t n = 0;
+    while (buf && got <= max && (n = read(fd, buf + got, max + 1u - got)) > 0) got += (size_t)n;
+    close(fd);
+    if (buf && n >= 0 && got > 0 && got <= max) {
+        *out_len = got;
+        return buf;
+    }
+    free(buf);
+    return NULL;
+}
+
+static int send_bootloader(int fd) {
+    size_t n = 0;
+    uint8_t *b = slurp_file(FW_DIR "bootarea.img", 0x38000u, &n);
+    if (!b) return s2_fail("cannot read bootarea.img");
+
+    uint32_t sum = 0;
+    for (size_t i = 0; i + 3u < n; i += 4u) sum += rd_le32(b + i);
+    uint32_t hello = 0x7c2a5260u;
+    uint32_t hdr[4] = { 0x7c2a5242u, (uint32_t)n, sum, 0x7c2a5242u + (uint32_t)n + sum };
+    uint8_t r[512];
+    int ok = usb_bulk(fd, 0x01, &hello, 4, 2000) == 4 && usb_bulk(fd, 0x81, r, sizeof r, 3000) > 0 && r[0] == 'D' &&
+             usb_bulk(fd, 0x01, hdr, 16, 3000) == 16 && usb_bulk(fd, 0x81, r, sizeof r, 3000) > 0 && r[0] == 'J' &&
+             usb_bulk(fd, 0x01, b, (unsigned)n, 8000) == (int)n && usb_bulk(fd, 0x81, r, sizeof r, 5000) > 0 && r[0] == 'I';
+    free(b);
+    return ok ? 0 : s2_fail("Sparrow2 ROM rejected bootloader");
+}
+
+static int fb_expect(int fd, const char *want, unsigned ms) {
+    char r[513];
+    for (int i = 0; i < 64; i++) {
+        int n = usb_bulk(fd, 0x81, r, sizeof r - 1u, ms);
+        if (n < 4) return -1;
+        r[n] = 0;
+        if (!strncmp(r, want, 4)) return 0;
+        if (strncmp(r, "INFO", 4)) return s2_fail("fastboot: %.60s", r);
+    }
+    return -1;
+}
+
+static int fb_send(int fd, const char *part, const uint8_t *b, size_t n) {
+    char cmd[80];
+    snprintf(cmd, sizeof cmd, "download:%08x", (unsigned)n);
+    if (usb_bulk(fd, 0x01, cmd, (unsigned)strlen(cmd), 3000) < 0 || fb_expect(fd, "DATA", 5000) < 0) return -1;
+    for (size_t off = 0; off < n;) {
+        unsigned chunk = (n - off > 16384u) ? 16384u : (unsigned)(n - off);
+        int k = usb_bulk(fd, 0x01, b + off, chunk, 10000);
+        if (k <= 0) return -1;
+        off += (size_t)k;
+    }
+    if (fb_expect(fd, "OKAY", 10000) < 0) return -1;
+    if (!part) return 0;
+    snprintf(cmd, sizeof cmd, "flash:%s", part);
+    return (usb_bulk(fd, 0x01, cmd, (unsigned)strlen(cmd), 3000) < 0) ? -1 : fb_expect(fd, "OKAY", 15000);
+}
+
+static int fb_file(int fd, const char *part, const char *path) {
+    size_t n = 0;
+    uint8_t *b = slurp_file(path, 0xfffffu, &n);
+    if (!b) return s2_fail("cannot read %s", path);
+    int r = fb_send(fd, part, b, n);
+    free(b);
+    return r < 0 ? s2_fail("fastboot flash:%s failed", part) : 0;
+}
+
+static int lk_open(void) {
+    int fd = open(TG_PATH_RADIO_CONSOLE, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+    struct termios t;
+    if (fd < 0 || tcgetattr(fd, &t) < 0) {
+        if (fd >= 0) close(fd);
+        return s2_fail("open %s: %s", TG_PATH_RADIO_CONSOLE, strerror(errno));
+    }
+    cfmakeraw(&t);
+    cfsetspeed(&t, B921600);
+    t.c_cflag |= CLOCAL | CREAD;
+    tcsetattr(fd, TCSANOW, &t);
+    return fd;
+}
+
+static int lk_read_prompt(int fd, char *out, size_t max, int ms) {
+    uint64_t end = mono_us() + (uint64_t)ms * 1000u;
+    size_t n = 0;
+    while (mono_us() < end) {
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        if (poll(&p, 1, 20) <= 0) {
+            if (n >= 2 && !memcmp(out + n - 2, "] ", 2)) return 1;
+            continue;
+        }
+        ssize_t k = read(fd, out + n, max - 1u - n);
+        if (k > 0) n += (size_t)k;
+        if (n > max - 256u) {
+            memmove(out, out + n - 256u, 256u);
+            n = 256u;
+        }
+        out[n] = 0;
+    }
+    return 0;
+}
+
+static int lk_cmd(int fd, char *out, size_t max, const char *fmt, ...) {
+    char buf[96];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf - 1u, fmt, ap);
+    va_end(ap);
+    buf[n++] = '\r';
+    tcflush(fd, TCIFLUSH);
+    out[0] = 0;
+    if (write(fd, buf, (size_t)n) != n) return -1;
+    return lk_read_prompt(fd, out, max, 600) ? 0 : s2_fail("LK timeout (%.*s)", n - 1, buf);
+}
+
+static int lk_read_word(int fd, uint32_t addr, uint32_t *val) {
+    char out[1024], tag[16];
+    if (lk_cmd(fd, out, sizeof out, "dw 0x%x 4", addr) < 0) return -1;
+    snprintf(tag, sizeof tag, "0x%08x:", addr);
+    for (char *q = out; *q; q++) if (*q >= 'A' && *q <= 'F') *q = (char)(*q + 32);
+    char *p = strstr(out, tag);
+    if (!p) return -1;
+    *val = (uint32_t)strtoul(p + strlen(tag), NULL, 16);
+    return 0;
+}
+
+static int lk_write_word(int fd, uint32_t addr, uint32_t val) {
+    char out[512];
+    return lk_cmd(fd, out, sizeof out, "mw 0x%x 0x%08x", addr, val);
+}
+
+static int set_agent(int on, int ms) {
+    char v[PROP_VALUE_MAX];
+    if (__system_property_set(AGENT_PROP, on ? "1" : "0") != 0)
+        return s2_fail("cannot %s dji_sdrs_agent", on ? "start" : "stop");
+    for (int t = 0;; t += 50) {
+        if (__system_property_get(AGENT_SVC, v) > 0 && !strcmp(v, on ? "running" : "stopped")) return 0;
+        if (t >= ms) return -1;
+        usleep(50000);
+    }
+}
+
+static void ensure_power(const char *pin) {
+    int fd = open(pin, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    char v = '1';
+    if (pread(fd, &v, 1, 0) == 1 && v == '0') (void)pwrite(fd, "1", 1, 0);
+    close(fd);
+}
+
+static int reset_radio(int wait_ms) {
+    int fd = open(TG_PATH_RADIO_RESET, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return s2_fail("open %s: %s", TG_PATH_RADIO_RESET, strerror(errno));
+    int ok = write(fd, "0", 1) == 1;
+    ensure_power(TG_PATH_RADIO_POWER_1);
+    ensure_power(TG_PATH_RADIO_POWER_2);
+    usleep(20000);
+    ok &= write(fd, "1", 1) == 1;
+    close(fd);
+    char path[64];
+    for (int i = 0; i < wait_ms / 20 && usb_find(0x2ca3, 0x1020, path); i++) usleep(20000);
+    return ok ? 0 : -1;
+}
+
+int s2_radio_stock(int wait) {
+    (void)set_agent(0, wait ? AGENT_MS : 500);
+    if (reset_radio(wait ? 2000 : 300) < 0) return -1;
+    if (set_agent(1, wait ? AGENT_MS : 500) < 0) return -1;
+    if (!wait) return 0;
+    int fd = usb_wait(0x2ca3, 0x1020, 20000, NULL);
+    if (fd < 0) return s2_fail("stock radio did not re-enumerate");
+    close(fd);
+    return 0;
+}
+
+int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
+    if (!plan) return -1;
+    if (plan->ap_hook && plan->ap_hook_len > S2_HOOK_MAX) return s2_fail("AP hook exceeds 24 KiB budget");
+    if (set_agent(0, AGENT_MS) < 0) return -1;
+    if (reset_radio(2000) < 0) return -1;
+
+    int fd = usb_wait(0x2ca3, 0x0040, 8000, stop);
+    if (fd < 0) return s2_fail("Sparrow2 ROM did not enumerate");
+    int r = send_bootloader(fd);
+    close(fd);
+    if (r < 0) return -1;
+
+    fd = usb_wait(0x18d1, 0xd00d, 8000, stop);
+    if (fd < 0) return s2_fail("Sparrow2 LK fastboot did not enumerate");
+
+    int tty = lk_open();
+    char out[1024];
+    r = -1;
+    if (tty < 0) goto done;
+
+    for (int i = 0; i < 8 && r < 0; i++) {
+        if (write(tty, "\r", 1) != 1) break;
+        r = lk_read_prompt(tty, out, sizeof out, 300) ? 0 : -1;
+    }
+    if (r < 0) { s2_fail("no LK console prompt"); goto done; }
+    r = -1;
+
+    /* Hold boot after ap.img so we can verify signatures and stage volatile payloads. */
+    if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
+    for (size_t i = 0; i < sizeof k_stage / sizeof *k_stage; i++) {
+        if ((stop && *stop) || fb_file(fd, k_stage[i].part, k_stage[i].file) < 0) goto done;
+    }
+
+    /* Firmware safety gate: verify expected fw 01.00.1600 words before touching RAM. */
+    uint32_t w = 0;
+    int known = lk_read_word(tty, S2_START_SLOT, &w) == 0 && w == S2_START_WORD;
+    for (size_t i = 0; known && i < sizeof k_band_5g / sizeof *k_band_5g; i++) {
+        known = lk_read_word(tty, k_band_5g[i].addr, &w) == 0 && w == k_band_5g[i].stock;
+    }
+    if (!known) {
+        s2_fail("firmware signature mismatch (0x%x=0x%08x); aborting volatile patch", S2_START_SLOT, w);
+        goto done;
+    }
+
+    if (plan->ap_hook && plan->ap_hook_len > 0u) {
+        size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
+        if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
+            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, S2_HOOK_AT, (unsigned)alen) < 0 ||
+            lk_write_word(tty, S2_START_SLOT, S2_HOOK_AT | 1u) < 0) {
+            goto done;
+        }
+    }
+
+    if (plan->dsp_payload && plan->dsp_payload_len > 0u) {
+        /* Walk the plaintext CEVA-XC record chain at 0x73200000 to locate its zero terminator. */
+        uint32_t base = (uint32_t)TG_S2DSP_RECORD_CHAIN_BASE;
+        uint32_t off = 0u;
+        int found_end = 0;
+        for (int rec = 0; rec < 128; rec++) {
+            uint32_t rtype = 0, rlen = 0;
+            if (lk_read_word(tty, base + off, &rtype) < 0 ||
+                lk_read_word(tty, base + off + 4u, &rlen) < 0) goto done;
+            if (rtype == S2_DSP_REC_END && rlen == 0u) { found_end = 1; break; }
+            if ((rtype != S2_DSP_REC_PMEM && rtype != S2_DSP_REC_DMEM) || rlen == 0u || off + 32u + rlen > 0x100000u)
+                break;
+            off += 32u + rlen;
+        }
+        if (!found_end) { s2_fail("could not locate CEVA-XC DSP record-chain end"); goto done; }
+
+        size_t rec_cap = 32u + ((plan->dsp_payload_len + 3u) & ~(size_t)3u) + 32u;
+        uint8_t *rec_buf = malloc(rec_cap);
+        if (!rec_buf) goto done;
+        int rec_len = s2_dsp_record_build(plan->dsp_rec_type, plan->dsp_dst_addr,
+                                          plan->dsp_payload, plan->dsp_payload_len,
+                                          rec_buf, rec_cap);
+        int ok = (rec_len > 0) &&
+                 fb_send(fd, NULL, rec_buf, (size_t)rec_len) == 0 &&
+                 lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x",
+                        S2_DOWNLOAD_BUF, base + off, (unsigned)rec_len) == 0;
+        free(rec_buf);
+        if (!ok) goto done;
+    }
+
+    if (plan->widen_5g_band) {
+        for (size_t i = 0; i < sizeof k_band_5g / sizeof *k_band_5g; i++) {
+            if (lk_write_word(tty, k_band_5g[i].addr, k_band_5g[i].wide) < 0) goto done;
+        }
+    }
+
+    /* Release cores via share_info (preserves our patched 0x73200000 DSP RAM). */
+    for (size_t i = 0; i < sizeof k_lk_after_data / sizeof *k_lk_after_data; i++) {
+        if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x06", k_lk_after_data[i]) < 0) goto done;
+    }
+    r = fb_file(fd, "modem-sparrow-info", SET_DIR "share_info.bin");
+
+done:
+    if (tty >= 0) close(tty);
+    close(fd);
+    if (r < 0) return -1;
+
+    int live = usb_wait(0x2ca3, 0x1020, 10000, stop);
+    if (live < 0) return s2_fail("Sparrow2 did not enumerate after volatile load");
+    close(live);
+    return 0;
+}
+
+#else /* Non-Android host stub */
+
+int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
+    (void)plan; (void)stop;
+    fprintf(stderr, "s2_loader: Sparrow2 hardware unavailable on host\n");
+    return -1;
+}
+
+int s2_radio_stock(int wait) {
+    (void)wait;
+    fprintf(stderr, "s2_loader: Sparrow2 hardware unavailable on host\n");
+    return -1;
+}
+
+#endif /* __ANDROID__ */

@@ -45,11 +45,18 @@
           "service/open8030_mac.c",
           "service/ar8030_ldpc.c",
           "service/ar8030_stream.c",
-          "service/ar8030_osd.c"
+          "service/ar8030_osd.c",
+          "service/ar8030_dsp_rx.c",
+          "service/s2_loader.c",
+          "service/video_out.c"
         ],
         "include": [
           "include",
           "gen"
+        ],
+        "libs": [
+          "dl",
+          "m"
         ]
       }
     }

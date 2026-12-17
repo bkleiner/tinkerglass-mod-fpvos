@@ -1,0 +1,45 @@
+/*
+ * video_out.h — DJI Goggles 3 VC8000D hardware H.265 decode + zero-copy VIDEO0
+ * scan-out + core.display GUI-hide lease.
+ *
+ * Uses dlopen() on libduml_hal.so and libduml_vcodec.so (same path as
+ * tinkerglass mods/pcdisplay/bridge/{hwdec,dispout}.c) so zero vendor headers
+ * or binaries are needed at build time.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef FPVOS_VIDEO_OUT_H
+#define FPVOS_VIDEO_OUT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FPVOS_CODEC_H264 0
+#define FPVOS_CODEC_HEVC 1
+
+typedef struct fpvos_video_out fpvos_video_out;
+
+/* Open VC8000D hardware decoder + VIDEO0 display plane (VOP0) and acquire the
+ * core.display gui_hide lease so the picture is visible beneath the UI.
+ * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
+fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui);
+
+/* Submit one Annex-B Access Unit (H.265/H.264 NAL units with 00 00 00 01). */
+int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us);
+
+/* Release GUI lease, display plane, and decoder resources. */
+void fpvos_video_close(fpvos_video_out *v);
+
+/* Query counters for status/telemetry reporting. */
+void fpvos_video_stats(const fpvos_video_out *v, uint32_t *decoded,
+                       uint32_t *pushed, uint32_t *reclaimed, uint32_t *errors);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FPVOS_VIDEO_OUT_H */

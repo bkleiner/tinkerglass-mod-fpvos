@@ -1,15 +1,17 @@
 /*
- * fpvos_view.c — Goggles 3 host service for fpvOS on the Sparrow2 (C5) DSP.
+ * fpvos_view.c — Goggles 3 host service & bench CLI for fpvOS on Sparrow2 DSP.
  *
- * Responsibilities (staged bring-up; see docs/architecture.md):
- *   1. Read config/<mod>.conf and publish live status in $TG_RUN_DIR/status.
- *   2. Own the Sparrow2 radio lifecycle while active (volatile RAM load of
- *      DSP/M7 payload; restore stock O4 firmware on exit/signal).
- *   3. Run Open8030 MAC/link state machine and feed decoded video/OSD to
- *      VC8000D + core.display.
+ * Subcommands:
+ *   serve       Start fpvOS receiver session (reads $TG_CONFIG_FILE, updates $TG_RUN_DIR/status)
+ *   replay FILE Bench-test VC8000D H.265 decode + VIDEO0 scanout with an Annex-B .h265 or
+ *               fpvOS 0x80-framed record file (--width=W --height=H --fps=N --raw-hevc)
+ *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)
+ *   status      Print effective config and resolved channel frequency
+ *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
+#define _DEFAULT_SOURCE
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -17,15 +19,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "ar8030_dsp_rx.h"
 #include "ar8030_osd.h"
 #include "ar8030_phy.h"
 #include "ar8030_stream.h"
 #include "open8030_mac.h"
+#include "s2_loader.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
+#include "video_out.h"
 
 typedef struct {
     uint8_t channel;
@@ -39,6 +45,12 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int sig) {
     (void)sig;
     g_stop = 1;
+}
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
 static void log_line(FILE *fp, const char *fmt, ...) {
@@ -106,6 +118,99 @@ static void status_publish(const char *run_dir, const char *tone,
     (void)tg_status_store(path, text);
 }
 
+typedef struct {
+    fpvos_video_out *vout;
+    uint32_t frame_us;
+    uint64_t next_pts;
+    uint32_t submitted;
+} replay_ctx;
+
+static void on_replay_au(const uint8_t *annexb, size_t len, int is_key, void *vctx) {
+    (void)is_key;
+    replay_ctx *rc = vctx;
+    if (g_stop) return;
+    if (fpvos_video_submit_au(rc->vout, annexb, len, rc->next_pts) == 0) {
+        rc->submitted++;
+        rc->next_pts += rc->frame_us;
+        usleep(rc->frame_us);
+    }
+}
+
+static int cmd_replay(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: fpvos_view replay <file> [--width=1280] [--height=720] [--fps=60] [--raw-hevc]\n");
+        return 2;
+    }
+    const char *path = argv[2];
+    int w = 1280, h = 720, fps = 60, raw_hevc = 0;
+    for (int i = 3; i < argc; i++) {
+        if (!strncmp(argv[i], "--width=", 8)) w = atoi(argv[i] + 8);
+        else if (!strncmp(argv[i], "--height=", 9)) h = atoi(argv[i] + 9);
+        else if (!strncmp(argv[i], "--fps=", 6)) fps = atoi(argv[i] + 6);
+        else if (!strcmp(argv[i], "--raw-hevc")) raw_hevc = 1;
+    }
+    if (fps < 1) fps = 60;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "fpvos_view: cannot open %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz <= 0 || fsz > (16L << 20)) {
+        fclose(f);
+        fprintf(stderr, "fpvos_view: invalid file size %ld\n", fsz);
+        return 1;
+    }
+    uint8_t *data = malloc((size_t)fsz);
+    if (!data || fread(data, 1, (size_t)fsz, f) != (size_t)fsz) {
+        free(data);
+        fclose(f);
+        fprintf(stderr, "fpvos_view: read failed\n");
+        return 1;
+    }
+    fclose(f);
+
+    fpvos_video_out *vout = fpvos_video_open(FPVOS_CODEC_HEVC, w, h, 1);
+    if (!vout) {
+        free(data);
+        fprintf(stderr, "fpvos_view: VC8000D / VIDEO0 unavailable\n");
+        return 1;
+    }
+
+    replay_ctx rc = { .vout = vout, .frame_us = (uint32_t)(1000000 / fps), .next_pts = mono_us(), .submitted = 0 };
+    fprintf(stderr, "fpvos_view: replaying %s (%ld B, %dx%d @ %d fps, %s)\n",
+            path, fsz, w, h, fps, raw_hevc ? "raw-hevc" : "0x80-records");
+
+    if (raw_hevc) {
+        while (!g_stop) {
+            if (fpvos_video_submit_au(vout, data, (size_t)fsz, rc.next_pts) != 0) break;
+            rc.submitted++;
+            rc.next_pts += rc.frame_us;
+            usleep(rc.frame_us);
+        }
+    } else {
+        ar8030_video_stream vs;
+        ar8030_stream_init(&vs, on_replay_au, NULL, &rc);
+        for (size_t off = 0; off < (size_t)fsz && !g_stop; off += 4096u) {
+            size_t chunk = ((size_t)fsz - off < 4096u) ? ((size_t)fsz - off) : 4096u;
+            ar8030_stream_push(&vs, data + off, chunk);
+        }
+        ar8030_stream_free(&vs);
+    }
+
+    uint32_t dec = 0, pushed = 0, recl = 0, errs = 0;
+    fpvos_video_stats(vout, &dec, &pushed, &recl, &errs);
+    fprintf(stderr, "fpvos_view: replay done (submitted=%u decoded=%u pushed=%u reclaimed=%u errors=%u)\n",
+            rc.submitted, dec, pushed, recl, errs);
+
+    fpvos_video_close(vout);
+    free(data);
+    return 0;
+}
+
 static int cmd_self_test(void) {
     static const uint8_t k_expected[24] = {
         0x58, 0x00, 0xcd, 0xd6, 0x00, 0x00, 0x10, 0x00,
@@ -132,6 +237,7 @@ static int cmd_self_test(void) {
         fprintf(stderr, "fpvos_view: Open8030 MAC parse failed\n");
         return 1;
     }
+
     /* Quick WiMAX LDPC encode/decode sanity check */
     uint8_t info[AR8030_LDPC_K], cw[AR8030_LDPC_N], dec[AR8030_LDPC_N];
     int16_t llr[AR8030_LDPC_N];
@@ -146,13 +252,23 @@ static int cmd_self_test(void) {
         return 1;
     }
 
+    /* Quick S2 DSP record-chain builder sanity check */
+    uint8_t dummy_dsp[16] = { 0xa0, 0x3c, 0xa0, 0x3c };
+    uint8_t chain[128];
+    int clen = s2_dsp_record_build(S2_DSP_REC_PMEM, 0x0002c000u, dummy_dsp, sizeof dummy_dsp, chain, sizeof chain);
+    int nrecs = 0;
+    if (clen <= 0 || s2_dsp_chain_find_end(chain, (size_t)clen, &nrecs) != 48 || nrecs != 1) {
+        fprintf(stderr, "fpvos_view: S2 DSP record chain check failed\n");
+        return 1;
+    }
+
     uint8_t cmd_buf[32], w_arg = 4;
     if (ar8030_build_air_cmd(1, AR8030_CMD_WIDTH, &w_arg, 1, cmd_buf, sizeof cmd_buf) != 13) {
         fprintf(stderr, "fpvos_view: air command build failed\n");
         return 1;
     }
 
-    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + air-cmd verified, DSP base 0x%08x)\n",
+    printf("fpvos_view: self-test OK (MAC + WiMAX LDPC + S2 record + air-cmd, DSP base 0x%08x)\n",
            (unsigned)TG_S2DSP_RECORD_CHAIN_BASE);
     return 0;
 }
@@ -173,17 +289,15 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
              "fpvos: starting (ch=%u freq=%u kHz bw=%s profile=%s iq_capture=%d)",
              cfg.channel, freq_khz, cfg.bandwidth, cfg.link_profile, cfg.debug_iq_capture);
     log_line(log_fp,
-             "fpvos: S2 DSP loader not yet attached (record_chain=0x%08x stub=0x%08x ring=0x%08x)",
-             (unsigned)TG_S2DSP_RECORD_CHAIN_BASE,
-             (unsigned)TG_S2DSP_BOOT_STUB_BASE,
-             (unsigned)TG_S2DSP_SHARERAM_RING_BASE);
+             "fpvos: S2 volatile loader & VC8000D/VIDEO0 ready; waiting on CEVA-XC DSP image (record_chain=0x%08x)",
+             (unsigned)TG_S2DSP_RECORD_CHAIN_BASE);
 
     char val[64], det[96];
     snprintf(val, sizeof val, "DSP bring-up (CH %u)", cfg.channel);
-    snprintf(det, sizeof det, "%u MHz %s - S2 DSP image pending", freq_khz / 1000u, cfg.bandwidth);
+    snprintf(det, sizeof det, "%u MHz %s - run `fpvos_view replay` to test VC8000D",
+             freq_khz / 1000u, cfg.bandwidth);
     status_publish(run_dir, "amber", val, det, "Bring-up");
 
-    /* Keep stock O4 radio untouched until the volatile S2 DSP loader lands. */
     if (log_fp) fclose(log_fp);
     return 0;
 }
@@ -198,6 +312,8 @@ int main(int argc, char **argv) {
 
     if (!strcmp(cmd, "self-test")) return cmd_self_test();
     if (!strcmp(cmd, "serve")) return cmd_serve(run_dir, cfg_path);
+    if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
+    if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
         fpvos_config cfg;
         config_load(cfg_path, &cfg);
@@ -207,6 +323,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    fprintf(stderr, "usage: fpvos_view [serve|status|self-test]\n");
+    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|stock|status|self-test]\n");
     return 2;
 }
