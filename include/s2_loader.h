@@ -85,6 +85,34 @@ typedef struct {
     uint32_t first_wr_bytes; /* bytes already written at dwt_first_wr */
 } s2_iq_capture_meta;
 
+#define S2_TX_FLAG_DRYRUN   0x0001u /* verify DWT trigger timing without PA/FEM TX */
+#define S2_TX_SAFE_GAIN_MAX 3u      /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
+#define S2_TX_MAX_SAMPLES   30720u  /* 2.000 ms @ 15.36 MS/s hard safety cap */
+
+typedef struct {
+    uint32_t tx_buf_base;
+    uint32_t tx_buf_max_bytes;
+    uint32_t dwt_now;
+    uint32_t ap_tick;
+    uint32_t nvram_magic;      /* expected 0x48524453 ('SDRH') */
+    uint32_t nvram_subhdr;     /* expected low16 = 0xcc55 */
+    uint32_t band4_tx_gain[4]; /* lowest 4 Band 4 (5.8 GHz) TX gain codes */
+    uint32_t staged_samples;
+    uint32_t bursts_done;
+    uint32_t watchdog_trips;
+} s2_tx_info;
+
+typedef struct {
+    uint32_t flags;
+    uint32_t late;          /* 0 = on time, 1 = target already passed, 2 = timeout */
+    uint32_t gain_idx;
+    uint32_t target_dwt;
+    uint32_t fire_dwt;
+    uint32_t end_dwt;
+    uint32_t gain_word;
+    uint32_t bursts_done;
+} s2_tx_arm_res;
+
 /* Query our volatile AP bridge on 2ca3:1020 interface 10 (usb0bulk10). */
 int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms);
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
@@ -96,6 +124,11 @@ int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t 
                                s2_iq_capture_meta *out_meta, int timeout_ms);
 int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms);
 int s2_bridge_timers(uint32_t out[10], int timeout_ms);
+int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms);
+int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
+int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
+                     uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
+                     s2_tx_arm_res *out, int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */

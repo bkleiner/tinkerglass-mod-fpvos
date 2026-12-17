@@ -97,8 +97,18 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define IQ_RING_LEN         (6u * IQ_RING_SUBFRAME) /* 737,280 B (0xb4000 -> 0x733a4000) */
 #define IQ_CAPTURE_MAX      (6u * IQ_RING_SUBFRAME - 4096u) /* 733,184 B (~5.97 ms) */
 
+/* Volatile TX waveform staging buffer & safety bounds (0x733a8000..0x733c6000, <= 2.000 ms) */
+#define RF_NVRAM_BASE       0x73002800u
+#define RF_NVRAM_B4_TX_OFF  (0x50u + 0x354u + 4u * 46u * 4u) /* Band 4 (5.8 GHz) TX gain table */
+#define TX_BUF_BASE         0x733a8000u
+#define TX_MAX_SAMPLES      30720u /* 2.000 ms @ 15.36 MS/s hard safety cap */
+#define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u) /* 122,880 B */
+#define TX_SAFE_GAIN_MAX    3u     /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
+#define TX_WATCHDOG_MAX_MS  500u
+#define TX_FLAG_DRYRUN      0x0001u
+
 #define FPVS_MAGIC          0x53565046u /* 'FPVS' */
-#define BRIDGE_VERSION      0x00020000u /* v2.0 */
+#define BRIDGE_VERSION      0x00020100u /* v2.1 */
 
 #define CMD_PING            1u
 #define CMD_READ_SHM        2u
@@ -110,6 +120,9 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_WRITE_SHM       8u
 #define CMD_TIMERS          9u
 #define CMD_CAPTURE_TIMED   10u
+#define CMD_TX_INFO         11u
+#define CMD_TX_STAGE        12u
+#define CMD_TX_ARM          13u
 #define MAX_SHM_XFER        4096u
 
 struct __attribute__((packed)) fpvs_req {
@@ -241,6 +254,18 @@ static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
 }
 
 static uint32_t g_cap_meta[4]; /* [0]=dwt_arm, [1]=dwt_first_wr, [2]=dwt_done, [3]=first_wr_bytes */
+static uint32_t g_tx_staged_samples;
+static uint32_t g_tx_bursts_done;
+static uint32_t g_tx_watchdog_trips;
+static uint32_t g_tx_armed;
+static uint32_t g_tx_last_hb_tick;
+static uint32_t g_tx_watchdog_ms;
+
+static void tx_safety_disarm(int is_watchdog) {
+    g_tx_armed = 0u;
+    if (is_watchdog) g_tx_watchdog_trips++;
+    /* Live RF TX is gated off until TXDFE/RFC slot bring-up; unconditional FEM RX restore goes here. */
+}
 
 static void dwt_enable(void) {
     REG32(COREDEBUG_DEMCR) |= (1u << 24);
@@ -377,6 +402,10 @@ static void fpvos_ap_task(void *arg) {
     }
 
     for (;;) {
+        if (g_tx_armed && g_tx_watchdog_ms > 0u &&
+            (uint32_t)(XTASK_GET_TICK() - g_tx_last_hb_tick) > g_tx_watchdog_ms) {
+            tx_safety_disarm(1);
+        }
         int n = DEV_READ(opened, 0u, g_rx, (uint32_t)sizeof(g_rx));
         if (n < 0) {
             VTASK_DELAY(20u);
@@ -582,6 +611,111 @@ static void fpvos_ap_task(void *arg) {
                 usb_send_all(opened, (const uint8_t *)g_cap_meta, 16u) == 0) {
                 (void)usb_send_all(opened, (const uint8_t *)(uintptr_t)IQ_RING_BASE, got);
             }
+            break;
+        }
+        case CMD_TX_INFO: {
+            dwt_enable();
+            g_tx_last_hb_tick = XTASK_GET_TICK();
+            uint32_t out[12];
+            out[0]  = TX_BUF_BASE;
+            out[1]  = TX_BUF_MAX_BYTES;
+            out[2]  = REG32(DWT_CYCCNT);
+            out[3]  = g_tx_last_hb_tick;
+            out[4]  = REG32(RF_NVRAM_BASE + 0x00u);
+            out[5]  = REG32(RF_NVRAM_BASE + 0x20u);
+            out[6]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 0u);
+            out[7]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 4u);
+            out[8]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 8u);
+            out[9]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 12u);
+            out[10] = g_tx_staged_samples;
+            out[11] = (g_tx_watchdog_trips << 16) | (g_tx_bursts_done & 0xffffu);
+            send_rsp(opened, CMD_TX_INFO, 0u, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_TX_STAGE: {
+            uint32_t off = req->a0;
+            uint32_t len = req->a1;
+            if (len == 0u || len > MAX_SHM_XFER || (off & 3u) != 0u || (len & 3u) != 0u ||
+                off > TX_BUF_MAX_BYTES || len > TX_BUF_MAX_BYTES - off) {
+                send_rsp(opened, CMD_TX_STAGE, 0xe0000010u, NULL, 0u);
+                break;
+            }
+            if (usb_recv_all(opened, g_tx, len) < 0) {
+                send_rsp(opened, CMD_TX_STAGE, 0xe000000au, NULL, 0u);
+                break;
+            }
+            volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)(TX_BUF_BASE + off);
+            const uint32_t *src = (const uint32_t *)g_tx;
+            for (uint32_t i = 0u; i < len / 4u; i++) dst[i] = src[i];
+            __asm__ volatile("dsb sy\n\t" ::: "memory");
+            uint32_t end_samples = (off + len) / 4u;
+            if (off == 0u || end_samples > g_tx_staged_samples) g_tx_staged_samples = end_samples;
+            g_tx_last_hb_tick = XTASK_GET_TICK();
+            send_rsp(opened, CMD_TX_STAGE, 0u, &g_tx_staged_samples, 4u);
+            break;
+        }
+        case CMD_TX_ARM: {
+            uint32_t flags    = req->a0 & 0xffu;
+            uint32_t gain_idx = (req->a0 >> 8) & 0xffu;
+            uint32_t p_len    = req->a1;
+            if (p_len != 16u || usb_recv_all(opened, g_tx, 16u) < 0) {
+                send_rsp(opened, CMD_TX_ARM, 0xe000000au, NULL, 0u);
+                break;
+            }
+            const uint32_t *p = (const uint32_t *)g_tx;
+            uint32_t nsamp   = p[0];
+            uint32_t tgt_dwt = p[1];
+            uint32_t wd_ms   = p[2];
+            if (nsamp == 0u || nsamp > TX_MAX_SAMPLES || nsamp > g_tx_staged_samples) {
+                send_rsp(opened, CMD_TX_ARM, 0xe0000010u, NULL, 0u);
+                break;
+            }
+            if (gain_idx > TX_SAFE_GAIN_MAX) {
+                send_rsp(opened, CMD_TX_ARM, 0xe0000011u, NULL, 0u);
+                break;
+            }
+            if (wd_ms == 0u || wd_ms > TX_WATCHDOG_MAX_MS) wd_ms = TX_WATCHDOG_MAX_MS;
+            if (!(flags & TX_FLAG_DRYRUN)) {
+                /* Live RF emission remains explicitly locked until TXDFE/RFC slot bring-up. */
+                send_rsp(opened, CMD_TX_ARM, 0xe0000012u, NULL, 0u);
+                break;
+            }
+
+            dwt_enable();
+            g_tx_armed = 1u;
+            g_tx_watchdog_ms = wd_ms;
+            g_tx_last_hb_tick = XTASK_GET_TICK();
+
+            /* Wait cleanly for target 624.00 MHz DWT_CYCCNT (bounded <= 50 ms). */
+            uint32_t t0 = XTASK_GET_TICK();
+            uint32_t late = 0u;
+            int32_t rem = (int32_t)(tgt_dwt - REG32(DWT_CYCCNT));
+            if (rem < 0) {
+                late = 1u;
+            } else {
+                while ((int32_t)(tgt_dwt - REG32(DWT_CYCCNT)) > 0) {
+                    if ((uint32_t)(XTASK_GET_TICK() - t0) > 50u) { late = 2u; break; }
+                    if ((int32_t)(tgt_dwt - REG32(DWT_CYCCNT)) > (int32_t)(1500u * 624u)) {
+                        VTASK_DELAY(1u);
+                    }
+                }
+            }
+            uint32_t dwt_fire = REG32(DWT_CYCCNT);
+            /* Exact burst duration in 624 MHz cycles: nsamp * (624 / 15.36) = nsamp * 325 / 8. */
+            uint32_t dur_dwt = (uint32_t)(((uint64_t)nsamp * 325u) / 8u);
+            uint32_t dwt_end = dwt_fire + dur_dwt;
+            uint32_t gain_word = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + gain_idx * 4u);
+            g_tx_bursts_done++;
+            tx_safety_disarm(0);
+
+            uint32_t out[6];
+            out[0] = (flags & 0xffu) | (late << 8) | (gain_idx << 16);
+            out[1] = tgt_dwt;
+            out[2] = dwt_fire;
+            out[3] = dwt_end;
+            out[4] = gain_word;
+            out[5] = g_tx_bursts_done;
+            send_rsp(opened, CMD_TX_ARM, late == 2u ? 0xe0000013u : 0u, out, (uint32_t)sizeof(out));
             break;
         }
         default:

@@ -544,6 +544,9 @@ done:
 #define FPVS_CMD_WRSHM         8u
 #define FPVS_CMD_TIMERS        9u
 #define FPVS_CMD_CAPTURE_TIMED 10u
+#define FPVS_CMD_TX_INFO       11u
+#define FPVS_CMD_TX_STAGE      12u
+#define FPVS_CMD_TX_ARM        13u
 
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
@@ -748,6 +751,68 @@ int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
             got == 40u) ? 0 : -1;
 }
 
+int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
+    if (!out) return -1;
+    uint32_t w[12] = { 0 };
+    uint32_t got = 0;
+    if (bridge_xfer_ex(FPVS_CMD_TX_INFO, 0u, 0u, NULL, 0u, w, sizeof w, &got, NULL, timeout_ms) < 0 ||
+        got != sizeof w) {
+        return -1;
+    }
+    out->tx_buf_base      = w[0];
+    out->tx_buf_max_bytes = w[1];
+    out->dwt_now          = w[2];
+    out->ap_tick          = w[3];
+    out->nvram_magic      = w[4];
+    out->nvram_subhdr     = w[5];
+    for (int i = 0; i < 4; i++) out->band4_tx_gain[i] = w[6 + i];
+    out->staged_samples   = w[10];
+    out->bursts_done      = w[11] & 0xffffu;
+    out->watchdog_trips   = w[11] >> 16;
+    return 0;
+}
+
+int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms) {
+    if (!iq_ci16 || n_samples == 0u || n_samples > S2_TX_MAX_SAMPLES) return -1;
+    size_t total = n_samples * 4u;
+    const uint8_t *src = (const uint8_t *)iq_ci16;
+    for (size_t off = 0u; off < total; ) {
+        size_t chunk = (total - off > 4096u) ? 4096u : (total - off);
+        uint32_t staged = 0u, got = 0u;
+        if (bridge_xfer_ex(FPVS_CMD_TX_STAGE, (uint32_t)off, (uint32_t)chunk,
+                           src + off, chunk, &staged, sizeof staged, &got, NULL, timeout_ms) < 0) {
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
+                     uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
+                     s2_tx_arm_res *out, int timeout_ms) {
+    if (n_samples == 0u || n_samples > S2_TX_MAX_SAMPLES || gain_idx > S2_TX_SAFE_GAIN_MAX) return -1;
+    uint32_t a0 = (flags & 0xffu) | ((gain_idx & 0xffu) << 8) | ((ant_mask & 0xfu) << 16);
+    uint32_t params[4] = { n_samples, target_dwt, watchdog_ms, 0u };
+    uint32_t w[6] = { 0 };
+    uint32_t got = 0u, st = 0u;
+    if (bridge_xfer_ex(FPVS_CMD_TX_ARM, a0, (uint32_t)sizeof params,
+                       params, sizeof params, w, sizeof w, &got, &st, timeout_ms) < 0) {
+        return -1;
+    }
+    if (out && got == sizeof w) {
+        out->flags       = w[0] & 0xffu;
+        out->late        = (w[0] >> 8) & 0xffu;
+        out->gain_idx    = (w[0] >> 16) & 0xffu;
+        out->target_dwt  = w[1];
+        out->fire_dwt    = w[2];
+        out->end_dwt     = w[3];
+        out->gain_word   = w[4];
+        out->bursts_done = w[5];
+    }
+    return (st == 0u && got == sizeof w) ? 0 : -1;
+}
+
 #else /* Non-Android host stub */
 
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
@@ -805,6 +870,24 @@ int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out,
 
 int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
     (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
+    (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms) {
+    (void)iq_ci16; (void)n_samples; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
+                     uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
+                     s2_tx_arm_res *out, int timeout_ms) {
+    (void)flags; (void)gain_idx; (void)ant_mask; (void)n_samples;
+    (void)target_dwt; (void)watchdog_ms; (void)out; (void)timeout_ms;
     return -1;
 }
 

@@ -567,6 +567,120 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         jres.ack_seq, jres.ack_status, jres.dsp_heartbeat);
             }
 
+            /* Check 2e: 4 KiB two-source (src_a != src_b) OP 2 NCO_Q15 over 1024 samples */
+            int nco4k_ok = 0;
+            uint32_t *x1k = malloc(1024u * sizeof(uint32_t));
+            uint32_t *y1k = malloc(1024u * sizeof(uint32_t));
+            uint32_t *z1k = calloc(1024u, sizeof(uint32_t));
+            if (x1k && y1k && z1k) {
+                for (int i = 0; i < 1024; i++) {
+                    double sp = 2.0 * 3.14159265358979323846 * (double)i * 0.037;
+                    int16_t xr = (int16_t)lround(11000.0 * cos(sp));
+                    int16_t xi = (int16_t)lround(11000.0 * sin(sp));
+                    double np = -2.0 * 3.14159265358979323846 * (-480062.5) * (double)i / 15.36e6;
+                    int16_t yr = (int16_t)lround(32767.0 * cos(np));
+                    int16_t yi = (int16_t)lround(32767.0 * sin(np));
+                    x1k[i] = ((uint32_t)(uint16_t)xi << 16) | (uint32_t)(uint16_t)xr;
+                    y1k[i] = ((uint32_t)(uint16_t)yi << 16) | (uint32_t)(uint16_t)yr;
+                }
+                memset(&jres, 0, sizeof jres);
+                if (s2_bridge_write_shm(S2_DSP_SLOT_X, x1k, 4096u, 3000) == 0 &&
+                    s2_bridge_write_shm(S2_DSP_SLOT_Y, y1k, 4096u, 3000) == 0 &&
+                    s2_bridge_dsp_job(S2_DSP_JOB_NCO_Q15, 4096u, &jres, 3000) == 0 &&
+                    s2_bridge_read_shm(S2_DSP_SLOT_Z, z1k, 4096u, 3000) == 0) {
+                    int mis = 0, first_bad = -1, last_bad = -1;
+                    for (int i = 0; i < 1024; i++) {
+                        if (z1k[i] != ref_cmpy_conj_shift(x1k[i], y1k[i], 15)) {
+                            if (first_bad < 0) first_bad = i;
+                            last_bad = i;
+                            mis++;
+                        }
+                    }
+                    nco4k_ok = (mis == 0);
+                    printf("DSP OP 2 NCO_Q15 4KiB (1024 smp): seq=%u dt=%u ms (%d/1024 MATCH",
+                           jres.ack_seq, jres.elapsed_ticks, 1024 - mis);
+                    if (first_bad >= 0) {
+                        printf(", bad=[%d..%d] z=%08x exp=%08x",
+                               first_bad, last_bad, z1k[first_bad],
+                               ref_cmpy_conj_shift(x1k[first_bad], y1k[first_bad], 15));
+                    }
+                    printf(")\n");
+                } else {
+                    fprintf(stderr, "fpvos_view: DSP OP 2 4KiB NCO_Q15 failed\n");
+                }
+            }
+            free(x1k); free(y1k); free(z1k);
+
+            /* Check 2f: Safe TX bridge info, quiet SHARERAM staging, and DRYRUN timed arm */
+            int tx_bridge_ok = 0;
+            s2_tx_info txi;
+            memset(&txi, 0, sizeof txi);
+            if (s2_bridge_tx_info(&txi, 3000) == 0) {
+                printf("TX bridge info: buf=0x%08x (%u B) dwt=%u nvram=%08x/%08x b4_gain=[%08x,%08x,%08x,%08x]\n",
+                       txi.tx_buf_base, txi.tx_buf_max_bytes, txi.dwt_now,
+                       txi.nvram_magic, txi.nvram_subhdr,
+                       txi.band4_tx_gain[0], txi.band4_tx_gain[1],
+                       txi.band4_tx_gain[2], txi.band4_tx_gain[3]);
+
+                /* Synthesize a real 5 MHz DEV pairing uplink burst and stage it to quiet TX SHARERAM. */
+                open8030_dev_report drep;
+                memset(&drep, 0, sizeof drep);
+                drep.state = 1u;
+                drep.slot = OPEN8030_SLOT_UNASSIGNED;
+                drep.pairing = 1u;
+                drep.rx_channel = ch;
+                drep.local_id[0] = 0x46; drep.local_id[1] = 0x50;
+                drep.local_id[2] = 0x56; drep.local_id[3] = 0x03;
+                int16_t ul_tones[AR8030_UL_TONES];
+                ar8030_ul_default_tones(ul_tones);
+                ar8030_cf ul_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
+                ar8030_ci16 *ul_15m = calloc(S2_TX_MAX_SAMPLES, sizeof(ar8030_ci16));
+                size_t n15 = 0u;
+                if (ul_15m &&
+                    ar8030_ul_build_dev_frame(1u, &drep, 0u, NULL, 0u, ul_syms) > 0 &&
+                    (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, AR8030_UL_MODE_5M, 12000.0f,
+                                                    1, ul_15m, S2_TX_MAX_SAMPLES, NULL)) > 0u &&
+                    n15 <= S2_TX_MAX_SAMPLES &&
+                    s2_bridge_tx_stage(ul_15m, n15, 4000) == 0) {
+                    /* Verify quiet SHARERAM integrity on first & last 64 B */
+                    uint32_t rb_head[16] = { 0 }, rb_tail[16] = { 0 };
+                    uint32_t tail_off = (uint32_t)((n15 - 16u) * 4u);
+                    int shm_match = 0;
+                    if (s2_bridge_read_shm(txi.tx_buf_base, rb_head, sizeof rb_head, 2000) == 0 &&
+                        s2_bridge_read_shm(txi.tx_buf_base + tail_off, rb_tail, sizeof rb_tail, 2000) == 0 &&
+                        memcmp(rb_head, ul_15m, sizeof rb_head) == 0 &&
+                        memcmp(rb_tail, ul_15m + (n15 - 16u), sizeof rb_tail) == 0) {
+                        shm_match = 1;
+                    }
+                    /* Verify live-RF gate is locked (flags=0 must fail) and DRYRUN fires accurately (+5 ms). */
+                    s2_tx_arm_res live_res, dry_res;
+                    memset(&live_res, 0, sizeof live_res);
+                    memset(&dry_res, 0, sizeof dry_res);
+                    int live_blocked = (s2_bridge_tx_arm(0u, 0u, 0x04u, (uint32_t)n15,
+                                                         txi.dwt_now + 624u * 5000u, 200u, &live_res, 2000) != 0);
+                    s2_tx_info txi2;
+                    int dry_ok = 0;
+                    double fire_err_us = 0.0;
+                    if (s2_bridge_tx_info(&txi2, 2000) == 0) {
+                        uint32_t tgt = txi2.dwt_now + 624u * 5000u; /* +5.0 ms ahead */
+                        if (s2_bridge_tx_arm(S2_TX_FLAG_DRYRUN, 0u, 0x04u, (uint32_t)n15,
+                                             tgt, 200u, &dry_res, 3000) == 0) {
+                            fire_err_us = (double)(int32_t)(dry_res.fire_dwt - dry_res.target_dwt) / 624.0;
+                            dry_ok = (dry_res.late == 0u && fabs(fire_err_us) < 20.0);
+                        }
+                    }
+                    tx_bridge_ok = (shm_match && live_blocked && dry_ok);
+                    printf("TX stage+DRYRUN (%zu smp = %.2f ms): shm=%s live_gate=%s late=%u err=%+.2f us gain=%08x\n",
+                           n15, (double)n15 / 15360.0,
+                           shm_match ? "OK" : "CLOBBERED",
+                           live_blocked ? "LOCKED" : "OPEN!",
+                           dry_res.late, fire_err_us, dry_res.gain_word);
+                }
+                free(ul_15m);
+            } else {
+                fprintf(stderr, "fpvos_view: CMD_TX_INFO failed\n");
+            }
+
             uint32_t tm[10] = { 0 };
             if (s2_bridge_timers(tm, 3000) == 0) {
                 printf("AP timers (dt=%u ms): DWT_CYCCNT=%u (+%u -> %.2f MHz) 52000000=%08x->%08x 5200c000=%08x->%08x 52040000=%08x->%08x\n",
@@ -629,15 +743,25 @@ static int cmd_probe_dsp(int argc, char **argv) {
                     memset(&jres, 0, sizeof jres);
                     if (s2_bridge_dsp_job(S2_DSP_JOB_IQ_ENER, 4096u, &jres, 3000) == 0 &&
                         s2_bridge_read_shm(S2_DSP_SLOT_Z, dsp_ener, sizeof dsp_ener, 3000) == 0) {
-                        int emismatches = 0;
+                        int emismatches = 0, efirst = -1, elast = -1;
                         int64_t dsp_sum = 0;
                         for (int i = 0; i < 1024; i++) {
                             uint32_t exp = ref_cmpy_conj_s11(w[i], w[i]);
-                            if (dsp_ener[i] != exp) emismatches++;
+                            if (dsp_ener[i] != exp) {
+                                if (efirst < 0) efirst = i;
+                                elast = i;
+                                emismatches++;
+                            }
                             dsp_sum += (int16_t)(dsp_ener[i] & 0xffffu);
                         }
-                        printf("DSP live-IQ energy (1024 samples): dt=%u ms sum=%lld (%d/1024 bit-exact)\n",
+                        printf("DSP live-IQ energy (1024 samples): dt=%u ms sum=%lld (%d/1024 bit-exact",
                                jres.elapsed_ticks, (long long)dsp_sum, 1024 - emismatches);
+                        if (efirst >= 0) {
+                            printf(", bad=[%d..%d] got=%08x exp=%08x w=%08x",
+                                   efirst, elast, dsp_ener[efirst], ref_cmpy_conj_s11(w[efirst], w[efirst]),
+                                   w[efirst]);
+                        }
+                        printf(")\n");
                         rf_ok = (emismatches == 0 && peak > 0);
 
                         /* Verify DSP v2.1 IQ_DOT (64 B reduced accumulator directly over live RF IQ) */
@@ -678,12 +802,12 @@ static int cmd_probe_dsp(int argc, char **argv) {
                         freq_mhz, st.cur_nf & 0xffffu);
             }
 
-            if (boot_ok && cmpy_ok && nco_ok && dot_ok && add16_ok && rf_ok && iq_dot_ok) {
-                printf("fpvos_view: FULL DSP v2.1 (CMPY/NCO/DOT/ADD16/IQ_DOT) + 5 GHz RFIC + IQ_DUMP probe PASSED\n");
+            if (boot_ok && cmpy_ok && nco_ok && nco4k_ok && dot_ok && add16_ok && rf_ok && iq_dot_ok && tx_bridge_ok) {
+                printf("fpvos_view: FULL DSP v2.1 (CMPY/NCO-4K/DOT/ADD16/IQ_DOT) + TX DRYRUN + 5 GHz RFIC PASSED\n");
                 rc = 0;
             } else {
-                fprintf(stderr, "fpvos_view: summary boot=%d cmpy=%d nco=%d dot=%d add16=%d rf=%d iq_dot=%d\n",
-                        boot_ok, cmpy_ok, nco_ok, dot_ok, add16_ok, rf_ok, iq_dot_ok);
+                fprintf(stderr, "fpvos_view: summary boot=%d cmpy=%d nco=%d nco4k=%d dot=%d add16=%d tx=%d rf=%d iq_dot=%d\n",
+                        boot_ok, cmpy_ok, nco_ok, nco4k_ok, dot_ok, add16_ok, tx_bridge_ok, rf_ok, iq_dot_ok);
             }
         } else {
             fprintf(stderr, "fpvos_view: AP bridge ping timed out on usb0bulk10\n");
@@ -1985,6 +2109,199 @@ static int cmd_lock(int argc, char **argv) {
     return rc;
 }
 
+static int cmd_bind(int argc, char **argv) {
+    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+    uint32_t local_id_u32 = 0x46505603u; /* 'FPV\x03' default goggles ID */
+    int n_lock = 8;
+    int n_cycles = 8;
+    for (int i = 2; i < argc; i++) {
+        if (!strncmp(argv[i], "--channel=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) ch = (uint8_t)v;
+        } else if (!strncmp(argv[i], "--local-id=", 11)) {
+            local_id_u32 = (uint32_t)strtoul(argv[i] + 11, NULL, 16);
+        } else if (!strncmp(argv[i], "--cycles=", 9)) {
+            n_cycles = atoi(argv[i] + 9);
+        }
+    }
+    if (n_cycles < 1) n_cycles = 1;
+    if (n_cycles > 32) n_cycles = 32;
+
+    size_t ap_len = 0, dsp_len = 0;
+    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !dsp_bin) {
+        free(ap_hook);
+        free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    int rc = 1;
+    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        s2_rx_stats st;
+        memset(&st, 0, sizeof st);
+        if (s2_bridge_tune_5g(freq_mhz, 4u, &st, 5000) == 0) {
+            uint32_t max_p[4];
+            (void)probe_top_ants(&st, max_p, 4);
+            int a0 = 0;
+            for (int a = 0; a < 4; a++) if (max_p[a] > max_p[a0]) a0 = a;
+            uint32_t mask = 1u << a0;
+
+            printf("bind: CH %u (%u MHz) ant=0x%x local_id=%08x locking TDD rhythm (%d bursts)...\n",
+                   ch, freq_mhz, mask, local_id_u32, n_lock);
+            fflush(stdout);
+
+            const size_t cap_len = 733184u; /* 5.97 ms 1-ant @ 15.36 MS/s */
+            const size_t max_in = cap_len / 8u;
+            uint8_t *iq = malloc(cap_len);
+            ar8030_ci16 *ant0 = malloc(max_in * sizeof(ar8030_ci16));
+            ar8030_ci16 *ant1 = malloc(max_in * sizeof(ar8030_ci16));
+            size_t out_cap = (size_t)(((uint64_t)max_in * 35u) / 96u) + 64u;
+            ar8030_cf *r0 = calloc(out_cap, sizeof(ar8030_cf));
+            ar8030_cf *r1 = calloc(out_cap, sizeof(ar8030_cf));
+            ar8030_resampler rs5;
+            memset(&rs5, 0, sizeof rs5);
+            int rs5_ok = (ar8030_resampler_init(&rs5, 35, 96, 16) == 0);
+
+            uint16_t u_pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+            int8_t   u_signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+            ar8030_gen_pilots_5m(u_pilots, u_signs, NULL);
+
+            ar8030_rhythm_tracker rt;
+            ar8030_rhythm_init(&rt, 0.0, 0.0, 0.0); /* 5 MHz: 5633.9 us, UL +3298 us */
+
+            int dwt_init = 0;
+            uint32_t last_dwt32 = 0;
+            int64_t last_dwt64 = 0;
+
+            if (iq && ant0 && ant1 && r0 && r1 && rs5_ok) {
+                for (int b = 0; b < n_lock && !g_stop; b++) {
+                    size_t got = 0;
+                    s2_iq_capture_meta meta;
+                    memset(&meta, 0, sizeof meta);
+                    if (s2_bridge_capture_iq_timed(mask, iq, cap_len, &got, &meta, 4000) != 0 || got < 122880u)
+                        continue;
+
+                    int64_t dwt64 = dwt_init
+                                        ? (last_dwt64 + (int64_t)(int32_t)(meta.dwt_first_wr - last_dwt32))
+                                        : (int64_t)(uint64_t)meta.dwt_first_wr;
+                    dwt_init = 1;
+                    last_dwt32 = meta.dwt_first_wr;
+                    last_dwt64 = dwt64;
+                    double first_wr_us = (double)meta.first_wr_bytes / 122.88;
+                    int64_t cap_tick122 = (int64_t)llround(((double)dwt64 - first_wr_us * 624.0) * (64.0 / 325.0));
+
+                    lock_burst_res res;
+                    analyze_lock_burst((const int16_t *)iq, got / 8u, 1, 0, 0,
+                                       &rs5, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &res);
+                    if (!lock_is_hit(&res)) continue;
+
+                    int64_t btick = ar8030_burst_tick_from_sym0(cap_tick122, res.ds0_off, AR8030_UL_MODE_5M);
+                    (void)ar8030_rhythm_observe_u64(&rt, btick);
+                    printf("  lock #%02d: pcoh=%.4f k=%lld err=%+.2f us T=%.4f us rms=%.3f us %s\n",
+                           b, (double)res.pcoh, (long long)rt.last_k, rt.last_err_us,
+                           rt.cycle_ticks / AR8030_S2_TICKS_PER_US, rt.rms_us,
+                           rt.locked ? "[LOCKED]" : "");
+                    fflush(stdout);
+                }
+
+                if (rt.locked) {
+                    /* Build & stage Open8030 DEV pairing uplink burst (<= 2.0 ms safety cap). */
+                    open8030_dev_report drep;
+                    memset(&drep, 0, sizeof drep);
+                    drep.state = 1u;
+                    drep.slot = OPEN8030_SLOT_UNASSIGNED;
+                    drep.pairing = 1u;
+                    drep.rx_channel = ch;
+                    drep.local_id[0] = (uint8_t)(local_id_u32 >> 24);
+                    drep.local_id[1] = (uint8_t)(local_id_u32 >> 16);
+                    drep.local_id[2] = (uint8_t)(local_id_u32 >> 8);
+                    drep.local_id[3] = (uint8_t)(local_id_u32 & 0xffu);
+
+                    int16_t ul_tones[AR8030_UL_TONES];
+                    ar8030_ul_default_tones(ul_tones);
+                    ar8030_cf ul_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
+                    ar8030_ci16 *ul_15m = calloc(S2_TX_MAX_SAMPLES, sizeof(ar8030_ci16));
+                    size_t n15 = 0u;
+                    if (ul_15m &&
+                        ar8030_ul_build_dev_frame(1u, &drep, 0u, NULL, 0u, ul_syms) > 0 &&
+                        (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, AR8030_UL_MODE_5M, 12000.0f,
+                                                        1, ul_15m, S2_TX_MAX_SAMPLES, NULL)) > 0u &&
+                        s2_bridge_tx_stage(ul_15m, n15, 4000) == 0) {
+                        printf("bind: staged %zu-sample (%.3f ms) DEV pairing UL burst; running %d timed DRYRUN slots...\n",
+                               n15, (double)n15 / 15360.0, n_cycles);
+                        fflush(stdout);
+
+                        int ok_cnt = 0;
+                        double sum_sq = 0.0;
+                        for (int c = 0; c < n_cycles && !g_stop; c++) {
+                            s2_tx_info txi;
+                            if (s2_bridge_tx_info(&txi, 2000) != 0) break;
+                            int64_t now_dwt64 = last_dwt64 + (int64_t)(int32_t)(txi.dwt_now - last_dwt32);
+                            last_dwt32 = txi.dwt_now;
+                            last_dwt64 = now_dwt64;
+                            int64_t now122 = (int64_t)llround((double)now_dwt64 * (64.0 / 325.0));
+
+                            ar8030_ul_slot slot;
+                            /* Require >= 3.0 ms (368,640 ticks) lead time over USB before UL start */
+                            if (ar8030_rhythm_next_ul(&rt, now122, 368640u, &slot) != 0) break;
+                            int64_t tgt_dwt64 = (int64_t)llround((double)slot.ul_tick64 * (325.0 / 64.0));
+                            uint32_t tgt_dwt32 = (uint32_t)tgt_dwt64;
+
+                            s2_tx_arm_res ares;
+                            memset(&ares, 0, sizeof ares);
+                            if (s2_bridge_tx_arm(S2_TX_FLAG_DRYRUN, 0u, mask, (uint32_t)n15,
+                                                 tgt_dwt32, 200u, &ares, 3000) == 0) {
+                                double err_us = (double)(int32_t)(ares.fire_dwt - ares.target_dwt) / 624.0;
+                                printf("  TX DRYRUN #%02d: k=%lld tgt_dwt=%u fire=%u err=%+.2f us late=%u gain=%08x\n",
+                                       c, (long long)slot.cycle_k, ares.target_dwt, ares.fire_dwt,
+                                       err_us, ares.late, ares.gain_word);
+                                fflush(stdout);
+                                if (ares.late == 0u) {
+                                    ok_cnt++;
+                                    sum_sq += err_us * err_us;
+                                }
+                            }
+                        }
+                        if (ok_cnt > 0) {
+                            printf("bind: DRYRUN complete (%d/%d on-time, trigger RMS=%.3f us)\n",
+                                   ok_cnt, n_cycles, sqrt(sum_sq / (double)ok_cnt));
+                            rc = 0;
+                        }
+                    }
+                    free(ul_15m);
+                } else {
+                    printf("bind: rhythm lock did not converge (accepted=%u rms=%.3f us)\n",
+                           rt.accepted, rt.rms_us);
+                }
+            }
+            if (rs5_ok) ar8030_resampler_free(&rs5);
+            free(r1); free(r0); free(ant1); free(ant0); free(iq);
+        }
+    }
+
+    free(ap_hook);
+    free(dsp_bin);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    return rc;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -2083,6 +2400,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "probe-dsp")) return cmd_probe_dsp(argc, argv);
     if (!strcmp(cmd, "scan")) return cmd_scan(argc, argv);
     if (!strcmp(cmd, "lock")) return cmd_lock(argc, argv);
+    if (!strcmp(cmd, "bind")) return cmd_bind(argc, argv);
     if (!strcmp(cmd, "decode-iq")) return cmd_decode_iq(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
