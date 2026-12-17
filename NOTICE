@@ -1,0 +1,14 @@
+tinkerglass-mod-fpvos
+Copyright (c) 2026 Benedikt Kleiner
+
+This project is licensed under the GNU Affero General Public License v3.0 or
+later (AGPL-3.0-or-later); see LICENSE.
+
+Based on tinkerglass-mod-template from tinkerglass-org/tinkerglass
+(AGPL-3.0-or-later).
+
+Wireless protocol definitions follow the clean-room documentation in
+gehee/Open8030 (MIT) and gehee/fpvOS (GPL-3.0).
+
+Not affiliated with, authorized, or endorsed by DJI, Artosyn, Caddx, BETAFPV,
+or Skyzone.

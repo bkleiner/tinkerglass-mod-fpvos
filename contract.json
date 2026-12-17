@@ -1,0 +1,21 @@
+{
+  "$comment": "fpvOS mod contract: Sparrow2 DSP memory map landmarks, Open8030 framing constants, and run-directory filenames. Regenerate gen/tg_fpvos_contract.h via tinkerglass `./tg dev pack` or `./tg dev build`.",
+  "fpvos": {
+    "log_file": "fpvos.log",
+    "state_file": "fpvos.state",
+    "log_max_bytes": 262144,
+    "open8030_mac_magic": 88,
+    "open8030_cmd_magic": 74,
+    "open8030_channel_count": 42,
+    "open8030_default_channel": 23,
+    "open8030_default_freq_khz": 5740000
+  },
+  "s2dsp": {
+    "$comment": "Volatile Sparrow2 (C5) CEVA-XC DSP and SHARERAM landmarks on Goggles 3 fw 01.00.1600.",
+    "record_chain_base": 1931476992,
+    "boot_stub_base": 1932787712,
+    "shareram_ring_base": 1932001280,
+    "rxdfe_ping_base": 1932132352,
+    "rxdfe_pong_base": 1932263424
+  }
+}

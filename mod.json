@@ -1,0 +1,132 @@
+{
+  "$schema": "https://tinkerglass.org/contract/mod.schema.json",
+  "schema": 3,
+  "platforms": {
+    "zv902": "1.0.1600"
+  },
+  "sdk": "^1.0.0",
+  "id": "fpvos",
+  "name": "fpvOS",
+  "version": "0.1.0",
+  "summary": "Receive fpvOS / Open8030 digital FPV video on the goggles' Sparrow2 DSP.",
+  "description": "Experimental digital FPV receiver for fpvOS / Open8030 air units (Caddx Ascent, BETAFPV P1) running the baseband PHY on the DJI Goggles 3 Sparrow2 (C5) CEVA-XC DSP, with Open8030 MAC/link management and hardware video decode on the goggles.",
+  "authors": [
+    {
+      "name": "Benedikt Kleiner",
+      "github": "https://github.com/bkleiner"
+    }
+  ],
+  "license": "AGPL-3.0-or-later",
+  "maturity": "alpha",
+  "default": false,
+  "requires": {
+    "core.menu": "^1.0.0",
+    "core.display": "^1.0.0"
+  },
+  "capabilities": [
+    "loads a volatile fpvOS/Open8030 receiver image into the Sparrow2 radio's RAM while active and restores DJI's stock firmware on exit",
+    "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
+    "adds an fpvOS page and settings to the tinkerglass console and a live status row on Home"
+  ],
+  "build": {
+    "preload": {
+      "src": [
+        "preload/fpvos_preload.c"
+      ],
+      "include": [
+        "include",
+        "gen"
+      ]
+    },
+    "bins": {
+      "fpvos_view": {
+        "src": [
+          "service/fpvos_view.c",
+          "service/open8030_mac.c"
+        ],
+        "include": [
+          "include",
+          "gen"
+        ]
+      }
+    }
+  },
+  "config": {
+    "channel": {
+      "type": "int",
+      "label": "Channel index",
+      "default": 23,
+      "min": 0,
+      "max": 41,
+      "step": 1,
+      "live": true,
+      "help": "Index into the fpvOS 5 GHz channel table (default 23 = 5740 MHz)."
+    },
+    "bandwidth": {
+      "type": "enum",
+      "label": "Bandwidth",
+      "default": "10 MHz",
+      "options": [
+        "5 MHz",
+        "10 MHz",
+        "20 MHz"
+      ],
+      "live": true,
+      "help": "Downlink channel bandwidth for the Sparrow2 DSP receiver."
+    },
+    "link_profile": {
+      "type": "enum",
+      "label": "Link profile",
+      "default": "Balanced",
+      "options": [
+        "Low Latency",
+        "Balanced",
+        "Quality"
+      ],
+      "live": true,
+      "help": "Open8030 MCS adaptation profile matching fpvOS ground presets."
+    },
+    "debug_iq_capture": {
+      "type": "bool",
+      "label": "Debug raw I/Q capture",
+      "default": false,
+      "help": "Stream raw Sparrow2 RXDFE I/Q blocks instead of demodulating, for PHY bring-up."
+    }
+  },
+  "menu": [
+    {
+      "label": "fpvOS",
+      "subtitle": "Start fpvOS receiver on the Sparrow2 DSP",
+      "run": "fpvos_view",
+      "args": [
+        "serve"
+      ],
+      "page_label": "Start fpvOS",
+      "priority": 210
+    }
+  ],
+  "home": {
+    "order": 26,
+    "glyph": "picture",
+    "idle": "Off",
+    "hint": "Open Mods > fpvOS to start",
+    "card": true,
+    "footer": "fpvOS",
+    "pills": [
+      "picture"
+    ],
+    "logs": [
+      {
+        "label": "fpvOS",
+        "file": "fpvos.log"
+      }
+    ]
+  },
+  "page": {
+    "status": true
+  },
+  "links": {
+    "source": "https://github.com/bkleiner/tinkerglass-mod-fpvos",
+    "issues": "https://github.com/bkleiner/tinkerglass-mod-fpvos/issues"
+  }
+}

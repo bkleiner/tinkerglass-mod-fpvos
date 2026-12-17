@@ -1,0 +1,9 @@
+out/
+build/
+*.o
+*.so
+*.bin
+*.iq
+*.bin.zst
+/test/open8030_mac_test
+.DS_Store

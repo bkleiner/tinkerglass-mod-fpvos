@@ -1,0 +1,7 @@
+tinkerglass-mod-fpvos does not currently bundle third-party binaries or source
+packages.
+
+Protocol specifications and design references:
+- tinkerglass SDK & mod template (AGPL-3.0-or-later) — https://github.com/tinkerglass-org/tinkerglass
+- Open8030 wireless protocol documentation (MIT) — https://github.com/gehee/Open8030
+- fpvOS ground/air architecture (GPL-3.0) — https://github.com/gehee/fpvOS
