@@ -139,6 +139,7 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 #define S2_L1C_STAT_MAGIC    0x43314c46u /* 'FL1C' */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
+#define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */
 
 typedef struct {
     uint32_t magic;
@@ -156,9 +157,18 @@ typedef struct {
     uint32_t ap_tx_err;
 } s2_l1c_stat;
 
+typedef int (*s2_fiq_slot_cb)(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx);
+
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms);
-/* Stream `n_frames` (1..512) consecutive 1.000 ms FIQ1 slots (65,536 B each) over async USB3.
- * `out_buf` must hold `n_frames * S2_FIQ_SLOT_BYTES` bytes. Returns 0 on success. */
+/* Stream `n_frames` (1..S2_FIQ_MAX_FRAMES) consecutive 1.000 ms FIQ1 slots over async USB3,
+ * invoking `cb(slot, ctx)` for each complete 65,536-byte slot as it arrives.
+ * Returning nonzero from `cb` or setting `*stop != 0` aborts early. Returns 0 if all
+ * `n_frames` were delivered cleanly. */
+int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
+                            s2_fiq_slot_cb cb, void *ctx,
+                            const volatile int *stop,
+                            uint32_t *out_frames, int timeout_ms);
+/* Convenience wrapper collecting `n_frames` slots into a contiguous buffer. */
 int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
                          uint8_t *out_buf, size_t out_cap,
                          uint32_t *out_frames, int timeout_ms);

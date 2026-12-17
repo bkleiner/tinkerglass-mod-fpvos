@@ -1,0 +1,114 @@
+/*
+ * fpvos_rx.h — Continuous 1 kHz FIQ1 streaming receiver & AR8030 burst decoder.
+ *
+ * Consumes consecutive 65,536-byte FIQ1 slots (1.000 ms @ 15.36 MS/s stamped
+ * with Sparrow2's 122.88 MHz bb28 timer) from either live async USB3 DMA
+ * (`s2_bridge_stream_fiq_cb`) or offline `.fiq` recordings, detects TDD bursts
+ * across 1 ms slot boundaries, tracks rhythm lock, demodulates AR8030L1/W2
+ * frames, parses 0x58 Open8030 MAC packets, and feeds H.265 Access Units and
+ * OSD telemetry to downstream callbacks (e.g. VC8000D `video_out.c`).
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef FPVOS_RX_H
+#define FPVOS_RX_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ar8030_dsp_rx.h"
+#include "ar8030_osd.h"
+#include "ar8030_stream.h"
+#include "ar8030_tx.h"
+#include "open8030_mac.h"
+#include "s2_loader.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    uint32_t seq;           /* latest FIQ1 sequence number */
+    uint32_t bb28;          /* bb28 at burst onset */
+    int64_t  onset_tick64;  /* linearized 122.88 MHz onset tick */
+    float    cp_coh;        /* cyclic-prefix correlation [0..1] */
+    float    pcoh;          /* universal pilot lock coherence [0..1] */
+    float    eps;           /* fractional CFO (subcarriers) */
+    int      k_cfo;         /* integer CFO (-1, 0, +1) */
+    int      ds_off;        /* data-symbol index of first extracted symbol */
+    int      n_syms;        /* equalized data symbols (0..24) */
+    int      rhythm_locked; /* nonzero once TDD rhythm tracker is locked */
+    double   cycle_us;      /* regressed TDD cycle period (us) */
+    double   rms_us;        /* rhythm lock residual RMS (us) */
+    int      beacon_ok;     /* nonzero if AR8030L1 payload extracted */
+    int      mac_pkts;      /* valid 0x58 MAC packets parsed in this burst */
+} fpvos_rx_burst_info;
+
+typedef void (*fpvos_rx_burst_cb)(const fpvos_rx_burst_info *info, void *ctx);
+typedef void (*fpvos_rx_beacon_cb)(int half, const uint8_t *payload, size_t len, void *ctx);
+typedef void (*fpvos_rx_mac_cb)(const open8030_mac_packet *pkt, void *ctx);
+
+typedef struct {
+    int                mode_2m5;        /* 0 = 5 MHz (5.6 MS/s), 1 = 2.5 MHz bind (2.8 MS/s) */
+    int                offset_override; /* nonzero: use offset_hz instead of mode default */
+    double             offset_hz;       /* custom RX NCO shift in Hz */
+    const char        *assets_dir;      /* optional dir with wifi.layout / wide layouts */
+    ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
+    ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
+    fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
+    fpvos_rx_beacon_cb on_beacon;       /* optional AR8030L1 beacon payload callback */
+    fpvos_rx_mac_cb    on_mac;          /* optional decoded 0x58 MAC packet callback */
+    void              *cb_ctx;          /* opaque user pointer passed to callbacks */
+} fpvos_rx_config;
+
+typedef struct {
+    uint64_t slots_ok;
+    uint64_t slots_bad;
+    uint64_t slots_dropped;
+    uint64_t bursts_detected;
+    uint64_t bursts_locked;
+    uint64_t beacons_ok;
+    uint64_t mac_pkts;
+    uint64_t video_bytes;
+    uint64_t video_frames;
+    uint64_t osd_screens;
+    double   bb_dt_min_us;
+    double   bb_dt_max_us;
+    double   bb_dt_sum_us;
+    uint64_t bb_dt_count;
+    int32_t  peak_iq;
+    double   noise_pwr;
+    int      rhythm_locked;
+    double   cycle_us;
+    double   rms_us;
+} fpvos_rx_stats;
+
+typedef struct fpvos_rx fpvos_rx;
+
+/* Create and initialize a continuous FIQ1 streaming RX pipeline. */
+fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg);
+void      fpvos_rx_destroy(fpvos_rx *rx);
+
+/* Feed one 65,536-byte FIQ1 slot (1.000 ms @ 15.36 MS/s).
+ * Returns 0 if slot header/seqlock is valid, negative if corrupt. */
+int  fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]);
+
+/* Flush any trailing in-progress burst at end of stream / file. */
+void fpvos_rx_flush(fpvos_rx *rx);
+
+/* Query cumulative RX pipeline statistics and latest OSD/air telemetry. */
+void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out);
+const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);
+const ar8030_osd_parser     *fpvos_rx_osd(const fpvos_rx *rx);
+
+/* Pack 15,360 complex int16 samples (1.000 ms @ 15.36 MS/s) into a valid 65,536-byte
+ * FIQ1 slot (useful for offline test synthesis and `.fiq` generators). */
+void fpvos_rx_pack_slot(uint8_t slot_out[S2_FIQ_SLOT_BYTES],
+                        uint32_t seq, uint32_t bb28, uint32_t ant,
+                        const ar8030_ci16 samples[S2_FIQ_PAYLOAD_BYTES / 4u]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FPVOS_RX_H */

@@ -10,6 +10,7 @@
  */
 #include "ar8030_dsp_rx.h"
 #include "ar8030_tx.h"
+#include "fpvos_rx.h"
 #include "s2_loader.h"
 
 #include <assert.h>
@@ -689,6 +690,146 @@ static void test_bb28_and_rfc_tx_builders(void) {
            rt.rms_us, slot.ul_bb28 >> 20, slot.ul_bb28 & 0xfffffu);
 }
 
+typedef struct {
+    int bursts;
+    int last_locked;
+} fiq_test_cb_ctx;
+
+static void fiq_test_on_burst(const fpvos_rx_burst_info *info, void *ctx) {
+    fiq_test_cb_ctx *c = (fiq_test_cb_ctx *)ctx;
+    c->bursts++;
+    if (info->rhythm_locked) c->last_locked = 1;
+}
+
+static void test_fpvos_rx_fiq_stream(void) {
+    /* Synthesize a single 5 MHz downlink OFDM burst (24 data symbols with universal pilots in L1 frame
+     * tone_shift=-1 + QPSK data) at 5.6 MS/s -> upsample 96/35 -> 15.36 MS/s -> shift by -480,062.5 Hz. */
+    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    ar8030_gen_pilots_5m(pilots, signs, NULL);
+
+    const size_t n_td56 = AR8030_DL_DATA_SYMBOLS * AR8030_SYM_5M;
+    ar8030_cf *td56 = calloc(n_td56, sizeof(ar8030_cf));
+    assert(td56 != NULL);
+
+    uint32_t prng = 0x12345678u;
+    for (int ds = 0; ds < (int)AR8030_DL_DATA_SYMBOLS; ds++) {
+        ar8030_cf freq[AR8030_FFT_5M];
+        memset(freq, 0, sizeof freq);
+        /* Fill all 432 active subcarriers with uncorrelated QPSK data */
+        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+            int t = ar8030_tone_5m(i);
+            int bin = (t + 512) & 511;
+            prng ^= prng << 13;
+            prng ^= prng >> 17;
+            prng ^= prng << 5;
+            freq[bin].re = (prng & 1u) ? 0.7071f : -0.7071f;
+            freq[bin].im = (prng & 2u) ? 0.7071f : -0.7071f;
+        }
+        /* Stamp universal pilot PRBS at tone_shift = -1 (L1 frame) */
+        for (int p = 0; p < AR8030_WIDE_PILOTS; p++) {
+            int t = ar8030_tone_5m((int)pilots[ds * AR8030_WIDE_PILOTS + p]) - 1;
+            if (t == 0 || t < -216 || t > 216) continue;
+            int bin = (t + 512) & 511;
+            freq[bin].re = (float)signs[ds * AR8030_WIDE_PILOTS + p] * 1.4f;
+            freq[bin].im = 0.0f;
+        }
+        ar8030_ifft(freq, (int)AR8030_FFT_5M);
+        ar8030_cf *dst = td56 + (size_t)ds * AR8030_SYM_5M;
+        memcpy(dst, freq + (AR8030_FFT_5M - AR8030_CP_5M), AR8030_CP_5M * sizeof(ar8030_cf));
+        memcpy(dst + AR8030_CP_5M, freq, AR8030_FFT_5M * sizeof(ar8030_cf));
+    }
+
+    ar8030_resampler up96;
+    assert(ar8030_resampler_init(&up96, 96, 35, 16) == 0);
+    const size_t burst15_cap = 40000u;
+    ar8030_ci16 *burst15 = calloc(burst15_cap, sizeof(ar8030_ci16));
+    assert(burst15 != NULL);
+    /* Find peak to scale cleanly to ~8000 LSB */
+    float pk = 1e-6f;
+    for (size_t i = 0; i < n_td56; i++) {
+        float ar = fabsf(td56[i].re), ai = fabsf(td56[i].im);
+        if (ar > pk) pk = ar;
+        if (ai > pk) pk = ai;
+    }
+    size_t n15 = ar8030_resample_cf_to_ci16(&up96, td56, n_td56, burst15, burst15_cap, 8000.0f / pk);
+    ar8030_resampler_free(&up96);
+    free(td56);
+    assert(n15 > 35000u && n15 < 37000u);
+    /* Shift burst by -480,062.5 Hz so RX NCO (+480,062.5 Hz) brings it cleanly to DC */
+    ar8030_nco_shift_ci16(burst15, n15, -480062.5, 15.36e6);
+
+    /* Place 6 bursts spaced by exact T_cycle = 5633.95 us across 40 consecutive 1.000 ms FIQ1 slots,
+     * crossing Sparrow2's 1024-subframe bb28 rollover (sf = 1020..1023 -> 0..35). */
+    const size_t n_slots = 40u;
+    const size_t sps = S2_FIQ_PAYLOAD_BYTES / 4u; /* 15,360 samples/ms */
+    const size_t total_smp = n_slots * sps;
+    ar8030_ci16 *stream = calloc(total_smp, sizeof(ar8030_ci16));
+    assert(stream != NULL);
+    for (size_t i = 0; i < total_smp; i++) {
+        stream[i].i = (int16_t)lround(rand_uniform() * 14.0);
+        stream[i].q = (int16_t)lround(rand_uniform() * 14.0);
+    }
+    const double t_cycle_smp = 5633.95 * 15.36;
+    const double start_smp = 22000.0; /* ~1.43 ms into stream (crosses slot 1->2->3->4) */
+    for (int k = 0; k < 6; k++) {
+        size_t pos = (size_t)llround(start_smp + (double)k * t_cycle_smp);
+        assert(pos + n15 < total_smp - 4000u);
+        for (size_t j = 0; j < n15; j++) {
+            int32_t ii = (int32_t)stream[pos + j].i + (int32_t)burst15[j].i;
+            int32_t qq = (int32_t)stream[pos + j].q + (int32_t)burst15[j].q;
+            stream[pos + j].i = (int16_t)(ii > 32767 ? 32767 : (ii < -32768 ? -32768 : ii));
+            stream[pos + j].q = (int16_t)(qq > 32767 ? 32767 : (qq < -32768 ? -32768 : qq));
+        }
+    }
+    free(burst15);
+
+    fiq_test_cb_ctx cb_ctx = { 0, 0 };
+    fpvos_rx_config cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.on_burst = fiq_test_on_burst;
+    cfg.cb_ctx   = &cb_ctx;
+    fpvos_rx *rx = fpvos_rx_create(&cfg);
+    assert(rx != NULL);
+
+    uint8_t *slot = malloc(S2_FIQ_SLOT_BYTES);
+    assert(slot != NULL);
+    int64_t bb_base = (int64_t)1020 * (int64_t)AR8030_BB28_TICKS_PER_SF + 12345;
+    for (size_t s = 0; s < n_slots; s++) {
+        uint32_t bb28 = ar8030_ticks_to_bb28(bb_base + (int64_t)(s + 1u) * (int64_t)AR8030_BB28_TICKS_PER_SF);
+        fpvos_rx_pack_slot(slot, (uint32_t)(s + 1u), bb28, 0u, stream + s * sps);
+        assert(fpvos_rx_push_slot(rx, slot) == 0);
+    }
+    fpvos_rx_flush(rx);
+
+    fpvos_rx_stats st;
+    fpvos_rx_get_stats(rx, &st);
+    assert(st.slots_ok == n_slots && st.slots_bad == 0u && st.slots_dropped == 0u);
+    assert(st.bb_dt_count == n_slots - 1u);
+    assert(fabs(st.bb_dt_sum_us / (double)st.bb_dt_count - 1000.0) < 0.01);
+    assert(st.bursts_detected == 6u && st.bursts_locked == 6u);
+    assert(cb_ctx.bursts == 6 && cb_ctx.last_locked == 1);
+    assert(st.rhythm_locked == 1);
+    assert(fabs(st.cycle_us - 5633.95) < 0.35);
+    assert(st.rms_us < 1.0);
+
+    /* Verify drop accounting and corrupt slot rejection */
+    uint32_t bb_drop = ar8030_ticks_to_bb28(bb_base + (int64_t)(n_slots + 3u) * (int64_t)AR8030_BB28_TICKS_PER_SF);
+    fpvos_rx_pack_slot(slot, (uint32_t)(n_slots + 3u), bb_drop, 0u, stream);
+    assert(fpvos_rx_push_slot(rx, slot) == 0);
+    slot[4] ^= 0xffu; /* corrupt FIQ1 magic */
+    assert(fpvos_rx_push_slot(rx, slot) < 0);
+    fpvos_rx_get_stats(rx, &st);
+    assert(st.slots_dropped == 2u && st.slots_bad == 1u);
+
+    printf("ar8030_dsp_rx_test: FIQ1 40-slot stream -> 6/6 bursts locked (T=%.4f us rms=%.3f us, drop/bad checks OK)\n",
+           st.cycle_us, st.rms_us);
+
+    free(slot);
+    free(stream);
+    fpvos_rx_destroy(rx);
+}
+
 int main(void) {
     test_4ant_15m36_rx_chain();
     test_uplink_ifft_synthesis();
@@ -699,6 +840,7 @@ int main(void) {
     test_rhythm_tracker_and_burst_onset();
     test_uplink_synth_and_dev_roundtrip();
     test_bb28_and_rfc_tx_builders();
+    test_fpvos_rx_fiq_stream();
     printf("ar8030_dsp_rx_test: all tests passed\n");
     return 0;
 }

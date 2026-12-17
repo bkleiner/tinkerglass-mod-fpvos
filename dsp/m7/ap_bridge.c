@@ -897,10 +897,10 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_STREAM_FIQ: {
-            /* a0 = ant_select (0..3 fixed, 0xff auto), a1 = n_frames (1..512, each 65,536 B = 1.000 ms) */
+            /* a0 = ant_select (0..3 fixed, 0xff auto), a1 = n_frames (1..4096, each 65,536 B = 1.000 ms) */
             uint32_t ant_sel  = req->a0 & 0xffu;
             uint32_t n_frames = req->a1;
-            if (n_frames == 0u || n_frames > 512u) {
+            if (n_frames == 0u || n_frames > 4096u) {
                 send_rsp(opened, CMD_STREAM_FIQ, 0xe0000014u, NULL, 0u);
                 break;
             }
@@ -924,7 +924,7 @@ static void fpvos_ap_task(void *arg) {
                 break;
             }
 
-            uint32_t sent = 0u, idle_ms = 0u;
+            uint32_t sent = 0u, idle_ms = 0u, no_yield = 0u;
             uint32_t t_start = XTASK_GET_TICK();
             uint32_t max_ms = n_frames * 4u + 500u;
             while (sent < n_frames && idle_ms < 250u &&
@@ -945,6 +945,7 @@ static void fpvos_ap_task(void *arg) {
                 }
                 if (best_base == 0u) {
                     VTASK_DELAY(1u);
+                    no_yield = 0u;
                     idle_ms++;
                     continue;
                 }
@@ -966,9 +967,13 @@ static void fpvos_ap_task(void *arg) {
                 uint32_t btail = REG32(b1 + (FIQ_CHUNK_BYTES - 4u));
                 if (bh[0] != best_seq || bh[1] != FIQ_MAGIC || bh[2] != best_seq ||
                     btail != best_seq || REG32(best_base) != best_seq) {
-                    /* Slot overwritten mid-copy: advance past it & yield to never starve FreeRTOS */
-                    last_seq = best_seq;
-                    VTASK_DELAY(1u);
+                    /* Slot overwritten mid-copy: snap ahead to freshest L1C slot (full 3 ms margin) */
+                    uint32_t cur_seq = l1c[8u];
+                    last_seq = ((int32_t)(cur_seq - best_seq) > 1) ? (cur_seq - 1u) : best_seq;
+                    if (++no_yield >= 8u) {
+                        VTASK_DELAY(1u);
+                        no_yield = 0u;
+                    }
                     continue;
                 }
                 if (async_submit_32k(opened, i0, b0) != 0 ||
@@ -979,7 +984,10 @@ static void fpvos_ap_task(void *arg) {
                 last_seq = best_seq;
                 sent++;
                 g_stream_tx_ok++;
-                if ((sent & 7u) == 0u) VTASK_DELAY(1u); /* feed FreeRTOS watchdog */
+                if (++no_yield >= 16u) {
+                    VTASK_DELAY(1u); /* feed FreeRTOS watchdog only if we ran 16 frames without idling */
+                    no_yield = 0u;
+                }
             }
 
             l1c[0u] = 0u;

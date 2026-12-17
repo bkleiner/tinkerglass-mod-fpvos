@@ -882,16 +882,22 @@ int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     return 0;
 }
 
-int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
-                         uint8_t *out_buf, size_t out_cap,
-                         uint32_t *out_frames, int timeout_ms) {
-    if (!out_buf || n_frames == 0u || n_frames > 512u ||
-        out_cap < (size_t)n_frames * S2_FIQ_SLOT_BYTES) {
+int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
+                            s2_fiq_slot_cb cb, void *ctx,
+                            const volatile int *stop,
+                            uint32_t *out_frames, int timeout_ms) {
+    if (!cb || n_frames == 0u || n_frames > S2_FIQ_MAX_FRAMES) {
         return -1;
     }
+    uint8_t *slot_buf = malloc(S2_FIQ_SLOT_BYTES);
+    if (!slot_buf) return -1;
+
     int ep_in = 0, ep_out = 0;
     int fd = bridge_open_if10(&ep_in, &ep_out);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        free(slot_buf);
+        return -1;
+    }
 
     struct fpvs_req req = { FPVS_MAGIC, FPVS_CMD_STREAM_FIQ, ant_select, n_frames };
     struct fpvs_rsp rsp;
@@ -910,6 +916,8 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 
     size_t want_bytes = (size_t)n_frames * S2_FIQ_SLOT_BYTES;
     size_t got_bytes = 0u;
+    size_t slot_fill = 0u;
+    uint32_t got_frames = 0u;
     if (ok) {
         /* 8 queued 32 KiB async URBs with dedicated staging buffers so ZLPs never scramble order */
         enum { N_URBS = 8, URB_CHUNK = 32768 };
@@ -932,11 +940,21 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
         }
 
         uint64_t deadline = mono_us() + (uint64_t)timeout_ms * 1000u;
-        while (ok && got_bytes < want_bytes && inflight > 0) {
+        int aborted = 0;
+        while (ok && !aborted && got_bytes < want_bytes && inflight > 0) {
+            if (stop && *stop) { aborted = 1; break; }
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
             int rem_ms = (int)((deadline > mono_us()) ? ((deadline - mono_us()) / 1000u + 1u) : 0u);
-            if (rem_ms <= 0 || poll(&pfd, 1, rem_ms) <= 0) { ok = 0; break; }
-            while (inflight > 0 && got_bytes < want_bytes) {
+            if (rem_ms > 50) rem_ms = 50;
+            if (rem_ms <= 0) { ok = 0; break; }
+            int pr = poll(&pfd, 1, rem_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            if (pr == 0) continue;
+            while (inflight > 0 && got_bytes < want_bytes && !aborted) {
                 struct usbdevfs_urb *u = NULL;
                 if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &u) < 0) {
                     if (errno == EAGAIN || errno == EINTR) break;
@@ -945,13 +963,28 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
                 }
                 inflight--;
                 if (u->status != 0) { ok = 0; break; }
-                if (u->actual_length > 0) {
-                    size_t take = (size_t)u->actual_length;
-                    if (take > want_bytes - got_bytes) take = want_bytes - got_bytes;
-                    memcpy(out_buf + got_bytes, u->buffer, take);
-                    got_bytes += take;
+                const uint8_t *src = (const uint8_t *)u->buffer;
+                size_t rem = (size_t)u->actual_length;
+                if (rem > want_bytes - got_bytes) rem = want_bytes - got_bytes;
+                got_bytes += rem;
+                size_t copy_len = rem;
+                while (copy_len > 0u) {
+                    size_t need = S2_FIQ_SLOT_BYTES - slot_fill;
+                    size_t take = (copy_len < need) ? copy_len : need;
+                    memcpy(slot_buf + slot_fill, src, take);
+                    src += take;
+                    slot_fill += take;
+                    copy_len -= take;
+                    if (slot_fill == S2_FIQ_SLOT_BYTES) {
+                        slot_fill = 0u;
+                        got_frames++;
+                        if (cb(slot_buf, ctx) != 0) {
+                            aborted = 1;
+                            break;
+                        }
+                    }
                 }
-                if (got_bytes < want_bytes) {
+                if (!aborted && got_bytes < want_bytes && !(stop && *stop)) {
                     u->actual_length = 0;
                     u->status = 0;
                     if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
@@ -969,10 +1002,38 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
             }
         }
         for (int i = 0; i < N_URBS; i++) free(ubufs[i]);
+        if (aborted) ok = 0;
     }
     close(fd);
-    if (out_frames) *out_frames = (uint32_t)(got_bytes / S2_FIQ_SLOT_BYTES);
-    return (ok && got_bytes == want_bytes) ? 0 : -1;
+    free(slot_buf);
+    if (out_frames) *out_frames = got_frames;
+    return (ok && got_frames == n_frames) ? 0 : -1;
+}
+
+typedef struct {
+    uint8_t *dst;
+    size_t   cap;
+    size_t   off;
+} fiq_buf_sink;
+
+static int fiq_copy_cb(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx) {
+    fiq_buf_sink *s = (fiq_buf_sink *)ctx;
+    if (s->off + S2_FIQ_SLOT_BYTES > s->cap) return -1;
+    memcpy(s->dst + s->off, slot, S2_FIQ_SLOT_BYTES);
+    s->off += S2_FIQ_SLOT_BYTES;
+    return 0;
+}
+
+int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
+                         uint8_t *out_buf, size_t out_cap,
+                         uint32_t *out_frames, int timeout_ms) {
+    if (!out_buf || n_frames == 0u || n_frames > S2_FIQ_MAX_FRAMES ||
+        out_cap < (size_t)n_frames * S2_FIQ_SLOT_BYTES) {
+        return -1;
+    }
+    fiq_buf_sink sink = { .dst = out_buf, .cap = out_cap, .off = 0u };
+    return s2_bridge_stream_fiq_cb(ant_select, n_frames, fiq_copy_cb, &sink,
+                                   NULL, out_frames, timeout_ms);
 }
 
 #else /* Non-Android host stub */
@@ -1060,6 +1121,15 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
+                            s2_fiq_slot_cb cb, void *ctx,
+                            const volatile int *stop,
+                            uint32_t *out_frames, int timeout_ms) {
+    (void)ant_select; (void)n_frames; (void)cb; (void)ctx;
+    (void)stop; (void)out_frames; (void)timeout_ms;
     return -1;
 }
 

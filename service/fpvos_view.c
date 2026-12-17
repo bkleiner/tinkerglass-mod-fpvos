@@ -9,7 +9,10 @@
  *   probe-dsp   Volatile AP+DSP bring-up proof: run CEVA-XC scalar+VPU probe & restore stock O4
  *   scan        Sweep 5 GHz fpvOS channels for a live VTX, capture I/Q burst, and check OFDM CP sync
  *   lock        Stage A multi-burst TDD rhythm lock on Sparrow2 624/122.88 MHz hardware clock
+ *   bind        Stage A rhythm lock + DEV pairing burst staging + DRYRUN timed trigger
+ *   rx-live     Continuous 1 kHz FIQ1 async USB3 receiver -> AR8030 PHY/MAC -> optional VC8000D video
  *   decode-iq   Offline-decode a Sparrow2 15.36 MS/s 2-ant .iq capture (5 MHz or 2.5 MHz bind mode)
+ *   decode-fiq  Offline-decode a continuous 1 kHz .fiq capture recorded by rx-live --save=FILE
  *   status      Print effective config and resolved channel frequency
  *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
  *
@@ -32,6 +35,7 @@
 #include "ar8030_phy.h"
 #include "ar8030_stream.h"
 #include "ar8030_tx.h"
+#include "fpvos_rx.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
 #include "tg_contract.h"
@@ -2461,6 +2465,313 @@ static int cmd_bind(int argc, char **argv) {
     return rc;
 }
 
+typedef struct {
+    fpvos_rx        *rx;
+    fpvos_video_out *vout;
+    FILE            *save_fp;
+    int              quiet;
+    uint32_t         video_aus;
+    uint32_t         video_keys;
+    uint32_t         beacons_printed;
+} rx_live_ctx;
+
+static void rx_live_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
+    rx_live_ctx *c = (rx_live_ctx *)ctx;
+    c->video_aus++;
+    if (is_keyframe) c->video_keys++;
+    if (c->vout) {
+        (void)fpvos_video_submit_au(c->vout, annexb, len, mono_us());
+    }
+}
+
+static void rx_live_on_burst(const fpvos_rx_burst_info *info, void *ctx) {
+    rx_live_ctx *c = (rx_live_ctx *)ctx;
+    if (c->quiet) return;
+    printf("  burst seq=%u bb28=%u:%06u pcoh=%.4f cp=%.3f eps=%+.4f kcfo=%+d syms=%d%s",
+           info->seq, info->bb28 >> 20, info->bb28 & 0xfffffu,
+           (double)info->pcoh, (double)info->cp_coh, (double)info->eps,
+           info->k_cfo, info->n_syms, info->rhythm_locked ? " [LOCKED]" : "");
+    if (info->rhythm_locked) {
+        printf(" T=%.4f us rms=%.3f us", info->cycle_us, info->rms_us);
+    }
+    if (info->mac_pkts > 0) printf(" mac=%d", info->mac_pkts);
+    putchar('\n');
+    fflush(stdout);
+}
+
+static void rx_live_on_beacon(int half, const uint8_t *payload, size_t len, void *ctx) {
+    rx_live_ctx *c = (rx_live_ctx *)ctx;
+    if (c->quiet || c->beacons_printed >= 4u) return;
+    c->beacons_printed++;
+    printf("  L1 beacon half=%d len=%zu:\n", half, len);
+    print_ap_full_tail(payload, len);
+    fflush(stdout);
+}
+
+static int rx_live_on_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx) {
+    rx_live_ctx *c = (rx_live_ctx *)ctx;
+    if (c->save_fp) {
+        (void)fwrite(slot, 1u, S2_FIQ_SLOT_BYTES, c->save_fp);
+    }
+    (void)fpvos_rx_push_slot(c->rx, slot);
+    return g_stop ? 1 : 0;
+}
+
+static int cmd_decode_fiq(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: fpvos_view decode-fiq <file.fiq> [--mode=5m|2.5m] [--offset-hz=HZ] [--assets=DIR] [--video] [--quiet]\n");
+        return 2;
+    }
+    const char *fiq_path = argv[2];
+    fpvos_rx_config rcfg;
+    memset(&rcfg, 0, sizeof rcfg);
+    int use_video = 0;
+    int quiet = 0;
+
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--mode=2.5m") || !strcmp(argv[i], "--mode=bind")) {
+            rcfg.mode_2m5 = 1;
+        } else if (!strcmp(argv[i], "--mode=5m")) {
+            rcfg.mode_2m5 = 0;
+        } else if (!strncmp(argv[i], "--offset-hz=", 12)) {
+            rcfg.offset_hz = strtod(argv[i] + 12, NULL);
+            rcfg.offset_override = 1;
+        } else if (!strncmp(argv[i], "--assets=", 9)) {
+            rcfg.assets_dir = argv[i] + 9;
+        } else if (!strcmp(argv[i], "--video")) {
+            use_video = 1;
+        } else if (!strcmp(argv[i], "--quiet")) {
+            quiet = 1;
+        }
+    }
+
+    FILE *fp = fopen(fiq_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "decode-fiq: cannot open %s: %s\n", fiq_path, strerror(errno));
+        return 1;
+    }
+
+    rx_live_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.quiet = quiet;
+    if (use_video) {
+        ctx.vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
+        if (!ctx.vout) fprintf(stderr, "decode-fiq: warning: VC8000D video_out unavailable, continuing without display\n");
+    }
+
+    rcfg.on_au     = rx_live_on_au;
+    rcfg.on_burst  = rx_live_on_burst;
+    rcfg.on_beacon = rx_live_on_beacon;
+    rcfg.cb_ctx    = &ctx;
+    ctx.rx = fpvos_rx_create(&rcfg);
+    if (!ctx.rx) {
+        if (ctx.vout) fpvos_video_close(ctx.vout);
+        fclose(fp);
+        return 1;
+    }
+
+    uint8_t *slot = malloc(S2_FIQ_SLOT_BYTES);
+    uint64_t t0 = mono_us();
+    while (slot && !g_stop && fread(slot, 1u, S2_FIQ_SLOT_BYTES, fp) == S2_FIQ_SLOT_BYTES) {
+        (void)fpvos_rx_push_slot(ctx.rx, slot);
+    }
+    fpvos_rx_flush(ctx.rx);
+    double elapsed_ms = (double)(mono_us() - t0) / 1000.0;
+    free(slot);
+    fclose(fp);
+
+    fpvos_rx_stats st;
+    fpvos_rx_get_stats(ctx.rx, &st);
+    double avg_dt = st.bb_dt_count ? (st.bb_dt_sum_us / (double)st.bb_dt_count) : 0.0;
+    printf("decode-fiq: %s slots=%llu (bad=%llu drops=%llu) bb_dt=%.1f us [%.1f..%.1f] peak=%d\n",
+           fiq_path, (unsigned long long)st.slots_ok, (unsigned long long)st.slots_bad,
+           (unsigned long long)st.slots_dropped, avg_dt, st.bb_dt_min_us, st.bb_dt_max_us, st.peak_iq);
+    printf("  bursts=%llu locked=%llu beacons=%llu mac=%llu video_au=%u (key=%u) elapsed=%.1f ms\n",
+           (unsigned long long)st.bursts_detected, (unsigned long long)st.bursts_locked,
+           (unsigned long long)st.beacons_ok, (unsigned long long)st.mac_pkts,
+           ctx.video_aus, ctx.video_keys, elapsed_ms);
+    if (st.rhythm_locked) {
+        printf("  rhythm: LOCKED T_cycle=%.4f us RMS=%.3f us\n", st.cycle_us, st.rms_us);
+    }
+
+    int rc = (st.slots_ok > 0u) ? 0 : 1;
+    fpvos_rx_destroy(ctx.rx);
+    if (ctx.vout) fpvos_video_close(ctx.vout);
+    return rc;
+}
+
+static int cmd_rx_live(int argc, char **argv) {
+    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+    uint32_t ant_select = 0xffu; /* auto strongest */
+    uint32_t frames_per_epoch = 1000u; /* 1.000 s per epoch */
+    uint32_t epochs = 1u;              /* 0 = continuous until SIGINT/SIGTERM */
+    const char *save_path = NULL;
+    int use_video = 0;
+    int quiet = 0;
+    fpvos_rx_config rcfg;
+    memset(&rcfg, 0, sizeof rcfg);
+
+    for (int i = 2; i < argc; i++) {
+        if (!strncmp(argv[i], "--channel=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) ch = (uint8_t)v;
+        } else if (!strcmp(argv[i], "--mode=2.5m") || !strcmp(argv[i], "--mode=bind")) {
+            rcfg.mode_2m5 = 1;
+        } else if (!strcmp(argv[i], "--mode=5m")) {
+            rcfg.mode_2m5 = 0;
+        } else if (!strncmp(argv[i], "--offset-hz=", 12)) {
+            rcfg.offset_hz = strtod(argv[i] + 12, NULL);
+            rcfg.offset_override = 1;
+        } else if (!strncmp(argv[i], "--ant=", 6)) {
+            if (!strcmp(argv[i] + 6, "auto")) ant_select = 0xffu;
+            else ant_select = (uint32_t)atoi(argv[i] + 6) & 3u;
+        } else if (!strncmp(argv[i], "--frames=", 9)) {
+            int v = atoi(argv[i] + 9);
+            if (v >= 1 && v <= (int)S2_FIQ_MAX_FRAMES) frames_per_epoch = (uint32_t)v;
+        } else if (!strncmp(argv[i], "--epochs=", 9)) {
+            int v = atoi(argv[i] + 9);
+            if (v >= 0) epochs = (uint32_t)v;
+        } else if (!strncmp(argv[i], "--seconds=", 10)) {
+            int s = atoi(argv[i] + 10);
+            if (s <= 0) {
+                epochs = 0u;
+                frames_per_epoch = 1000u;
+            } else {
+                epochs = (uint32_t)s;
+                frames_per_epoch = 1000u;
+            }
+        } else if (!strncmp(argv[i], "--assets=", 9)) {
+            rcfg.assets_dir = argv[i] + 9;
+        } else if (!strncmp(argv[i], "--save=", 7)) {
+            save_path = argv[i] + 7;
+        } else if (!strcmp(argv[i], "--video")) {
+            use_video = 1;
+        } else if (!strcmp(argv[i], "--quiet")) {
+            quiet = 1;
+        }
+    }
+
+    size_t ap_len = 0, l1c_len = 0, dsp_len = 0;
+    uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
+    uint8_t *dsp_bin  = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !l1c_hook || !dsp_bin) {
+        free(ap_hook); free(l1c_hook); free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .l1c_hook           = l1c_hook,
+        .l1c_hook_len       = l1c_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    int rc = 1;
+    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        s2_rx_stats rst;
+        memset(&rst, 0, sizeof rst);
+        if (s2_bridge_tune_5g(freq_mhz, 4u, &rst, 5000) == 0) {
+            rx_live_ctx ctx;
+            memset(&ctx, 0, sizeof ctx);
+            ctx.quiet = quiet;
+            if (save_path && *save_path) {
+                ctx.save_fp = fopen(save_path, "wb");
+                if (!ctx.save_fp) {
+                    fprintf(stderr, "rx-live: warning: cannot open %s for writing: %s\n",
+                            save_path, strerror(errno));
+                }
+            }
+            if (use_video) {
+                ctx.vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
+                if (!ctx.vout) {
+                    fprintf(stderr, "rx-live: warning: VC8000D video_out unavailable\n");
+                }
+            }
+
+            rcfg.on_au     = rx_live_on_au;
+            rcfg.on_burst  = rx_live_on_burst;
+            rcfg.on_beacon = rx_live_on_beacon;
+            rcfg.cb_ctx    = &ctx;
+            ctx.rx = fpvos_rx_create(&rcfg);
+            if (ctx.rx) {
+                printf("rx-live: CH %u (%u MHz) mode=%s ant=%s streaming %u frames/epoch (epochs=%u%s)...\n",
+                       ch, freq_mhz, rcfg.mode_2m5 ? "2.5MHz" : "5MHz",
+                       (ant_select == 0xffu) ? "auto" : (ant_select == 0u ? "0" : ant_select == 1u ? "1" : ant_select == 2u ? "2" : "3"),
+                       frames_per_epoch, epochs, epochs == 0u ? " continuous" : "");
+                fflush(stdout);
+
+                uint64_t t0 = mono_us();
+                uint32_t ep = 0u;
+                int stream_ok = 1;
+                while (!g_stop && (epochs == 0u || ep < epochs)) {
+                    uint32_t got = 0u;
+                    int timeout_ms = (int)(frames_per_epoch * 3u + 3000u);
+                    if (s2_bridge_stream_fiq_cb(ant_select, frames_per_epoch,
+                                                rx_live_on_slot, &ctx, &g_stop,
+                                                &got, timeout_ms) != 0) {
+                        if (!g_stop) {
+                            fprintf(stderr, "rx-live: epoch %u ended early (got=%u/%u)\n",
+                                    ep, got, frames_per_epoch);
+                            stream_ok = 0;
+                        }
+                        break;
+                    }
+                    ep++;
+                }
+                fpvos_rx_flush(ctx.rx);
+                double dt_ms = (double)(mono_us() - t0) / 1000.0;
+
+                fpvos_rx_stats st;
+                fpvos_rx_get_stats(ctx.rx, &st);
+                double mb = (double)st.slots_ok * (double)S2_FIQ_SLOT_BYTES / (1024.0 * 1024.0);
+                double mbps = (dt_ms > 0.0) ? ((double)st.slots_ok * (double)S2_FIQ_SLOT_BYTES / (dt_ms * 1000.0)) : 0.0;
+                double avg_dt = st.bb_dt_count ? (st.bb_dt_sum_us / (double)st.bb_dt_count) : 0.0;
+                printf("rx-live: done %llu frames (%.2f MiB in %.1f ms, %.1f MB/s) bad=%llu drops=%llu bb_dt=%.1f us [%.1f..%.1f] peak=%d noise=%.1f\n",
+                       (unsigned long long)st.slots_ok, mb, dt_ms, mbps,
+                       (unsigned long long)st.slots_bad, (unsigned long long)st.slots_dropped,
+                       avg_dt, st.bb_dt_min_us, st.bb_dt_max_us, st.peak_iq, st.noise_pwr);
+                printf("rx-live: bursts=%llu locked=%llu beacons=%llu mac=%llu video_au=%u (key=%u)\n",
+                       (unsigned long long)st.bursts_detected, (unsigned long long)st.bursts_locked,
+                       (unsigned long long)st.beacons_ok, (unsigned long long)st.mac_pkts,
+                       ctx.video_aus, ctx.video_keys);
+                if (st.rhythm_locked) {
+                    printf("rx-live: rhythm LOCKED T_cycle=%.4f us RMS=%.3f us\n",
+                           st.cycle_us, st.rms_us);
+                }
+                s2_l1c_stat lst;
+                if (s2_bridge_l1c_stat(&lst, 2000) == 0) {
+                    printf("rx-live: L1C post-stream ipc=%u c44b=%u iq=%u bad=%u ap_tx=%u/%u\n",
+                           lst.ipc_calls, lst.c44b_calls, lst.iq_frames, lst.bad_banks,
+                           lst.ap_tx_ok, lst.ap_tx_err);
+                }
+                fflush(stdout);
+                if (stream_ok && st.slots_ok > 0u && st.slots_bad == 0u) rc = 0;
+                fpvos_rx_destroy(ctx.rx);
+            }
+            if (ctx.vout) fpvos_video_close(ctx.vout);
+            if (ctx.save_fp) fclose(ctx.save_fp);
+        }
+    }
+
+    free(ap_hook);
+    free(l1c_hook);
+    free(dsp_bin);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    return rc;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -2560,7 +2871,9 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "scan")) return cmd_scan(argc, argv);
     if (!strcmp(cmd, "lock")) return cmd_lock(argc, argv);
     if (!strcmp(cmd, "bind")) return cmd_bind(argc, argv);
+    if (!strcmp(cmd, "rx-live")) return cmd_rx_live(argc, argv);
     if (!strcmp(cmd, "decode-iq")) return cmd_decode_iq(argc, argv);
+    if (!strcmp(cmd, "decode-fiq")) return cmd_decode_fiq(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
         fpvos_config cfg;
@@ -2571,6 +2884,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|lock|decode-iq <file>|stock|status|self-test]\n");
+    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|lock|bind|rx-live|decode-iq <file>|decode-fiq <file>|stock|status|self-test]\n");
     return 2;
 }
