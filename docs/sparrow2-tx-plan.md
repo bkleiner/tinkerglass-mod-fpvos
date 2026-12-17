@@ -1,0 +1,76 @@
+# Sparrow2 Timed Uplink TX & Standalone Binding Plan
+
+This document specifies the hardware architecture, TDD timing budget, and safe bench bring-up plan for adding low-power timed uplink TX on the DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) radio, enabling standalone fpvOS / Open8030 binding and link maintenance without an external USB Wi-Fi adapter or AR8030 ground module.
+
+## 1. Why Direct Baseband TX on Sparrow2
+
+On commodity USB Wi-Fi adapters (as in `fpvDROID`'s `solo.h`), transmitting an AR8030 uplink burst requires approximating the AR8030 OFDM waveform inside an 802.11n MCS7 frame body using conjugate-gradient least-squares and Viterbi coding, and accepting ~100 µs of receiver wedging after each reply.
+
+Sparrow2 already contains a full software-defined baseband transceiver running on a shared `122.88 MHz` tick clock (`1 µs = 122.88` ticks; `1 ms = 122,880` ticks):
+
+- **Direct OFDM synthesis:** `ar8030_synth_uplink_symbols()` generates the exact 14-symbol × 216-tone 512-pt IFFT + 32-sample CP uplink waveform at `5.6 MS/s` (or `2.8 MS/s` in 2.5 MHz bind mode), upsampled `96/35` (or `192/35`) to Sparrow2's native `15.36 MS/s` DAC rate and shifted by `-480,062.5 Hz` (`-240,000 Hz` for 2.5 MHz) using our verified CEVA-XC DSP `OP 2` Q15 NCO mixer.
+- **Deterministic sub-microsecond TDD scheduling:** Sparrow2's RFC timed sequencer schedules RFIC, AFE, and MIPI RFFE FEM RX↔TX switches on the `122.88 MHz` hardware clock (`8.14 ns` granularity) rather than host USB timers.
+- **Volatile safety guarantee:** All TX hooks live strictly in volatile Sparrow2 RAM and are cleared on exit via `s2_radio_stock(1)`.
+
+## 2. Verified Over-the-Air AR8030 Parameters (Live Goggles 3 Captures)
+
+Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inverted I/Q) captures of a live fpvOS VTX on CH 15 (`5839 MHz`):
+
+| Parameter | 5 MHz Normal / Idle (`vtx_ch15_0.iq`) | 2.5 MHz Bind Mode (`vtx_bind_0..3.iq`) |
+|---|---:|---:|
+| Sparrow2 RFIC `nf` (`freq - 3186`) | `0x0a5d` (`5839.500 MHz` LO) | `0x0a5d` (`5839.500 MHz` LO) |
+| Baseband NCO shift (RX → DC) | `+480,062.5 Hz` | `+240,000.0 Hz` |
+| Resample ratio from `15.36 MS/s` | `35 / 96` → `5.600 MS/s` | `35 / 192` → `2.800 MS/s` |
+| OFDM geometry (`NFFT / CP / active`) | `512 / 32 / 432` (`4.725 MHz` BW) | `512 / 32 / 432` (`2.3625 MHz` BW) |
+| Frame structure | STS + LTS + 27 syms (`2.84 ms` burst) | Exact half-clock (`~5.24 ms` burst) |
+| Universal pilot PRBS | `x^11+x^10+x^3+x^2+1`, offset `144` (`0.907` coh) | Identical PRBS & comb (`0.998` coh) |
+| Idle / Bind modulation | MCS 0/2 (`AR8030L1`, `99.41%` match) | MCS 0/2 (`AR8030L1`, `99.87%` match) |
+| Decoded MAC beacon tail | `slot0=0x0001`, `ext=0x0000000c`, `allowed_peers=1` | Identical beacon tail |
+
+### TDD Timing Budget (5 MHz Active Link)
+
+- **TDD cycle period:** `5,633.9 µs` (`692,293.6` Sparrow2 `122.88 MHz` ticks).
+- **Downlink burst (VTX → Goggles):** `2.84 ms` (`~348,979` ticks).
+- **Uplink reply start (Goggles → VTX):** `+3,298 µs` (`+405,258` ticks) after downlink burst onset, leaving `~458 µs` of DL→UL guard interval.
+- **Uplink burst duration:** `~1.675 ms` (`14` data symbols + preamble at `5.6 MS/s`), leaving `~660 µs` of UL→DL guard interval before the next downlink burst.
+- **Hardware turnaround margins on Sparrow2 (`za530_pro`):**
+  - RFC pre-slot RF switch (`type=9`): `5,280` ticks (`42.97 µs`) ahead of UL start, duration `2,208` ticks (`17.97 µs`).
+  - TXDFE digital pipeline advance: `-3,348` ticks (`-27.25 µs`).
+  - Minimum RX→TX turnaround guard: `2,458` ticks (`20.00 µs`).
+  - Total RX→TX switch overhead is `62.97 µs`, comfortably inside AR8030's `~458 µs` DL→UL guard gap (~7× margin).
+
+## 3. Sparrow2 TX Hardware Blocks
+
+| Hardware Block | MMIO Base | Role for Timed Uplink TX |
+|---|---|---|
+| **On-Die AFE TX DAC** | `0x48058000 + 0x1400 + ch*0x100` | Per-chain TX DAC enable/cal; controlled via timed `cmd_type=0x108` slots |
+| **RFIC SPI Masters (4×)** | `0x52008800 / 9000 / 9800 / a000` | Bank `4` `reg 0x77` (TX LPF bandwidth, broadcast `0x783c`); 5 GHz TX gain banks `5/6` `regs 0x25/0x2d` |
+| **MIPI RFFE Masters (4×)** | `0x5200a800 / b000 / b800 / c000` | External 5 GHz FEM TX/RX switch via `reg 0x01` (mode) & `reg 0x1C` (`PM_TRIG=7`) |
+| **RFC Timed Sequencer** | `0x52000800..8400`, `0x5200d000..1c800` | Schedules `reg` / `spi` / `rffe` TX-enable and RX-restore bursts at exact `122.88 MHz` tick offsets |
+| **RFC GPIO** | `0x5200c810 + (pin>>3)*4` | Antenna switch routing (`pins 16, 17, 19, 20, 22, 23`) |
+| **RF Calibration NVRAM** | `rf_nvram.bin` (`0x73002800`) | Per-unit 5.8 GHz Band 4 TX gain table (`+0x354`, `8 × 46 × u32`) and temperature compensation (`+0x12fc`) |
+
+## 4. Two-Stage Bring-Up & Safety Gates
+
+### Mandatory Bench Safety Rules
+
+1. **Never enable PA/FEM TX without antennas attached** (Goggles 3 internal 5 GHz patch antennas are always connected, so never test with RF coax disconnected).
+2. **Minimum TX power first:** Clamp initial TX gain index to the bottom of Band 4's `rf_nvram.bin` TX gain table (~`0..+6 dBm`, `1–4 mW`) — more than enough for 0.5–2 m bench binding without saturating the VTX receiver.
+3. **Hardware-bounded burst duration:** Every TX trigger must pair a timed TX-on slot with an unconditional timed TX-off / FEM-RX-restore slot `<= 2.0 ms` later, backed by an AP watchdog that returns the FEM to RX if Linux stops heartbeating.
+4. **No persistent writes:** All TX code runs from volatile AP ITCM (`0x00051000`), L1C RAM, and DSP PMEM (`0x0002c000`); exit always invokes `s2_radio_stock(1)`.
+
+### Stage A — Rhythm Lock + Timed Low-Power Uplink Proof (Next Hardware Session)
+
+1. **RX rhythm lock on Sparrow2:**
+   - Capture consecutive 5 MHz (or 2.5 MHz bind) downlink bursts while reading the shared `122.88 MHz` baseband frame counter at each `IQ_DUMP` arm.
+   - Use CEVA-XC DSP `OP 3` (`S2_DSP_JOB_IQ_DOT`, 64-byte reduced energy/CP accumulator) to detect burst onsets and regress `(t_0, T_cycle ≈ 5633.9 µs)` to `< 2 µs` jitter.
+2. **Single-shot low-power TX verification:**
+   - Trigger one `1.675 ms` synthesized test burst (`ar8030_synth_uplink_symbols` → `96/35` upsample → CEVA-XC `OP 2` `-480 kHz` NCO shift) via L1C's native `type=9` + `type=2` UL slot path at minimum Band 4 TX gain (`~1 mW`), verifying clean RF emission on a nearby spectrum analyzer / SDR and immediate RX recovery on the next `5,633.9 µs` cycle.
+3. **Standalone pairing & keep-alive (`fpvos_view bind`):**
+   - While the VTX is in 2.5 MHz bind mode (`vtx_bind_*.iq`), lock onto its `2.8 MS/s` downlink bursts, extract the AP full-control channel/slot parameters, and transmit timed Open8030 DEV pairing replies (`open8030_encode_dev_packet` with `pairing = 1` and a goggles-generated 4-byte `local_id`, or `kp::reply` command replies for existing pairs) at `+3,298 µs` after each burst until the VTX admits the goggles' `local_id` in Ext Bit 2 and transitions to 5 MHz active video.
+
+### Stage B — Full On-DSP Baseband Loop (Zero Host IQ Copy)
+
+1. Move the `35/96` polyphase FIR resampler + `512`-pt radix-2 FFT onto the CEVA-XC DSP (`0x0002c000`), reading directly from RXDFE SHARERAM via CPM DDMA (`2.3–3.3 GB/s`) and streaming only demodulated soft LLRs / decoded `0x58` MAC payloads (`~1–4 KiB/burst`) across `usb0bulk10` to `fpvos_view`.
+2. Feed extracted H.265 `0x80` video records directly from `ar8030_stream` into our hardware-verified `video_out.c` VC8000D + `VIDEO0` scanout pipeline, and push OSD MSP/DisplayPort tiles onto `VIDEO0`/overlay.
+3. Run the closed-loop Open8030 DEV state machine (`open8030_mac.c`) + `FE A5` air commands (`AR8030_CMD_WIDTH`, `AR8030_CMD_POWER`, `AR8030_CMD_STANDBY`, `AR8030_CMD_SHARE`) natively on the goggles.
