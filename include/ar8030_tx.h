@@ -44,6 +44,18 @@ extern "C" {
 #define AR8030_S2_TXDFE_ADVANCE       3348u   /* 27.25 us */
 #define AR8030_S2_MIN_TURNAROUND      2458u   /* 20.00 us */
 #define AR8030_S2_MAX_TX_BURST_US     2000.0  /* safety cap: <= 2.0 ms in 5 MHz */
+#define AR8030_S2_MAX_TX_BURST_TICKS  245760u /* 2.000 ms @ 122.88 MHz */
+
+/* Sparrow2 122.88 MHz baseband timer (0x52000028): [31:20]=sf(0..1023), [19:0]=tick(0..122879). */
+#define AR8030_BB28_TICKS_PER_SF      122880u
+#define AR8030_BB28_SF_MOD            1024u
+#define AR8030_BB28_PERIOD_TICKS      (AR8030_BB28_SF_MOD * AR8030_BB28_TICKS_PER_SF)
+
+/* Band-4 5.8 GHz safe minimum-power TX gain clamp (rf_nvram idx 41..44: max attenuation 0x80..0x87). */
+#define AR8030_S2_TX_GAIN_SAFE_MIN    0x80u
+#define AR8030_S2_TX_GAIN_SAFE_MAX    0x87u
+#define AR8030_S2_RFC_MAX_SPI_WORDS   64u
+#define AR8030_S2_RFC_MAX_DESC_WORDS  24u
 
 typedef enum {
     AR8030_UL_MODE_5M  = 0, /* 5.6 MS/s -> 96/35 -> 15.36 MS/s, NCO -480,062.5 Hz */
@@ -93,7 +105,23 @@ typedef struct {
     uint32_t txdfe_tick32;
     uint32_t ul_tick32;
     uint32_t tx_off_tick32;
+    uint32_t dl_bb28;
+    uint32_t pre_slot_bb28;
+    uint32_t txdfe_bb28;
+    uint32_t ul_bb28;
+    uint32_t tx_off_bb28;
 } ar8030_ul_slot;
+
+typedef struct {
+    uint16_t spi_words[AR8030_S2_RFC_MAX_SPI_WORDS];
+    uint32_t desc_words[AR8030_S2_RFC_MAX_DESC_WORDS];
+    uint16_t spi_count;
+    uint16_t desc_count;
+    uint32_t burst_ticks;
+    uint8_t  spi_port;
+    uint8_t  chain_mask;
+    uint8_t  gain_code;
+} ar8030_s2_rfc_tx_prog;
 
 /* Initialize rhythm tracker for given nominal TDD cycle, DL->UL offset, and UL burst duration (us).
  * Pass 0 for any parameter to use 5 MHz defaults (5633.9 us, 3298.0 us, 1675.0 us). */
@@ -122,6 +150,28 @@ int ar8030_rhythm_next_ul_u32(const ar8030_rhythm_tracker *rt,
                               uint32_t now_tick32,
                               uint32_t min_lead_ticks,
                               ar8030_ul_slot *out);
+
+/* Convert Sparrow2 122.88 MHz hardware timer 0x52000028 ([31:20]=sf, [19:0]=tick) <-> linear ticks. */
+uint32_t ar8030_bb28_to_ticks(uint32_t bb28);
+uint32_t ar8030_ticks_to_bb28(int64_t ticks);
+int32_t  ar8030_bb28_diff_ticks(uint32_t newer_bb28, uint32_t older_bb28);
+
+/* Feed a burst onset or predict next UL directly using Sparrow2's 0x52000028 baseband timer. */
+int ar8030_rhythm_observe_bb28(ar8030_rhythm_tracker *rt, uint32_t bb28);
+int ar8030_rhythm_next_ul_bb28(const ar8030_rhythm_tracker *rt,
+                               uint32_t now_bb28,
+                               uint32_t min_lead_ticks,
+                               ar8030_ul_slot *out);
+
+/* Clean-room Band-4 5.8 GHz RFIC TX-on, unconditional RX-restore, and RFC timed-sequencer
+ * slot program builders. Enforces safe min-power clamp (0x80..0x87) and <= 2.000 ms duration. */
+int    ar8030_s2_tx_gain_is_safe(uint8_t gain_code);
+size_t ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
+                                 uint16_t *out_words, size_t max_words);
+size_t ar8030_s2_build_rx_restore_spi(uint8_t chain_mask, uint16_t *out_words, size_t max_words);
+int    ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
+                                   uint8_t gain_code, uint8_t tx_lpf_code,
+                                   uint32_t burst_ticks, ar8030_s2_rfc_tx_prog *out);
 
 /* Reduce a 64-byte CEVA-XC DSP OP 3 (S2_DSP_JOB_IQ_DOT) output (16 packed complex int16 lanes)
  * into a scalar block energy sum. */

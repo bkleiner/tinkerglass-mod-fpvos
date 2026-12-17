@@ -44,6 +44,8 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define DWT_CTRL            0xe0001000u
 #define DWT_CYCCNT          0xe0001004u
 #define DWT_LAR             0xe0001fb0u
+#define BB_TIMER_0          0x52000028u /* Live 122.88 MHz [31:20]=sf(0..1023), [19:0]=tick(0..122879) */
+#define BB_TIMER_0_CYCLE    0x5200002cu
 
 /* SHARERAM & read-only L1C DTCM ranges */
 #define SHM_MIN             0x73000000u
@@ -260,7 +262,7 @@ static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
     out[11] = REG32(MBOX_HEARTBEAT);
 }
 
-static uint32_t g_cap_meta[4]; /* [0]=dwt_arm, [1]=dwt_first_wr, [2]=dwt_done, [3]=first_wr_bytes */
+static uint32_t g_cap_meta[6]; /* [0]=dwt_arm,[1]=dwt_first_wr,[2]=dwt_done,[3]=first_wr_bytes,[4]=bb_first_wr,[5]=bb_done */
 static uint32_t g_tx_staged_samples;
 static uint32_t g_tx_bursts_done;
 static uint32_t g_tx_watchdog_trips;
@@ -308,6 +310,7 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     g_cap_meta[0] = REG32(DWT_CYCCNT);
+    g_cap_meta[4] = REG32(BB_TIMER_0);
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (1u << 8) | ((ant_mask & 0xfu) << 16);
 
     uint32_t got = 0u, first_seen = 0u, t0 = XTASK_GET_TICK();
@@ -318,15 +321,18 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
         if (cur >= IQ_RING_BASE && cur < IQ_RING_BASE + IQ_RING_LEN) {
             got = cur - IQ_RING_BASE;
             if (!first_seen && got > 0u) {
-                /* Lock-free bracket (c1, dwt, c2) so preemption between reg reads
-                 * never skews dwt_first_wr relative to first_wr_bytes. */
-                uint32_t c1 = cur, d1 = REG32(DWT_CYCCNT), c2 = REG32(base + 0x5cu);
+                /* Lock-free bracket (c1, dwt, bb28, c2) so preemption between reg reads
+                 * never skews dwt_first_wr or bb_first_wr relative to first_wr_bytes. */
+                uint32_t c1 = cur, d1 = REG32(DWT_CYCCNT), b1 = REG32(BB_TIMER_0);
+                uint32_t c2 = REG32(base + 0x5cu);
                 for (uint32_t tries = 0u; tries < 8u && (c2 - c1) > 64u; tries++) {
                     c1 = REG32(base + 0x5cu);
                     d1 = REG32(DWT_CYCCNT);
+                    b1 = REG32(BB_TIMER_0);
                     c2 = REG32(base + 0x5cu);
                 }
                 g_cap_meta[1] = d1;
+                g_cap_meta[4] = b1;
                 if (c2 >= IQ_RING_BASE && c2 < IQ_RING_BASE + IQ_RING_LEN) {
                     g_cap_meta[3] = c2 - IQ_RING_BASE;
                 } else {
@@ -340,6 +346,7 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
         if (first_seen && want_bytes > got + 150000u) VTASK_DELAY(1u);
     }
     g_cap_meta[2] = REG32(DWT_CYCCNT);
+    g_cap_meta[5] = REG32(BB_TIMER_0);
 
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
@@ -615,9 +622,9 @@ static void fpvos_ap_task(void *arg) {
                 send_rsp(opened, CMD_CAPTURE_TIMED, 0xe0000006u, NULL, 0u);
                 break;
             }
-            struct fpvs_rsp hdr = { FPVS_MAGIC, CMD_CAPTURE_TIMED, 0u, got + 16u };
+            struct fpvs_rsp hdr = { FPVS_MAGIC, CMD_CAPTURE_TIMED, 0u, got + 24u };
             if (usb_send_all(opened, (const uint8_t *)&hdr, (uint32_t)sizeof(hdr)) == 0 &&
-                usb_send_all(opened, (const uint8_t *)g_cap_meta, 16u) == 0) {
+                usb_send_all(opened, (const uint8_t *)g_cap_meta, 24u) == 0) {
                 (void)usb_send_all(opened, (const uint8_t *)(uintptr_t)IQ_RING_BASE, got);
             }
             break;
@@ -630,8 +637,8 @@ static void fpvos_ap_task(void *arg) {
             out[1]  = TX_BUF_MAX_BYTES;
             out[2]  = REG32(DWT_CYCCNT);
             out[3]  = g_tx_last_hb_tick;
-            out[4]  = REG32(RF_NVRAM_BASE + 0x00u);
-            out[5]  = REG32(RF_NVRAM_BASE + 0x20u);
+            out[4]  = REG32(BB_TIMER_0);
+            out[5]  = REG32(BB_TIMER_0_CYCLE);
             out[6]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 0u) * 4u);
             out[7]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 1u) * 4u);
             out[8]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 2u) * 4u);

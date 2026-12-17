@@ -631,6 +631,64 @@ static void test_uplink_synth_and_dev_roundtrip(void) {
     }
 }
 
+static void test_bb28_and_rfc_tx_builders(void) {
+    /* 1. Exact 0x52000028 (subframe[31:20], tick[19:0]) wrap-around math */
+    uint32_t b0 = (1023u << 20) | 122800u;
+    uint32_t b1 = (0u << 20) | 20u;
+    assert(ar8030_bb28_diff_ticks(b1, b0) == 100);
+    assert(ar8030_bb28_diff_ticks(b0, b1) == -100);
+    assert(ar8030_ticks_to_bb28((int64_t)ar8030_bb28_to_ticks(b0) + 100) == b1);
+    assert(ar8030_ticks_to_bb28(-80) == ((1023u << 20) | 122800u));
+
+    /* 2. Multi-burst rhythm lock crossing the 1.024 s (1024-subframe) bb28 rollover */
+    ar8030_rhythm_tracker rt;
+    ar8030_rhythm_init(&rt, 0.0, 0.0, 0.0);
+    const double true_T = 5633.96 * AR8030_S2_TICKS_PER_US;
+    int64_t base_t = (int64_t)1000 * (int64_t)AR8030_BB28_TICKS_PER_SF + 50000;
+    const int ks[] = { 0, 1, 2, 4, 7, 12, 18, 25 };
+    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++) {
+        int64_t t = base_t + (int64_t)llround(true_T * (double)ks[i]) + ((i & 1u) ? 24 : -18);
+        assert(ar8030_rhythm_observe_bb28(&rt, ar8030_ticks_to_bb28(t)) == 1);
+    }
+    assert(rt.locked == 1 && rt.rms_us < 0.3);
+
+    int64_t now_t = base_t + (int64_t)llround(true_T * 26.2);
+    ar8030_ul_slot slot;
+    assert(ar8030_rhythm_next_ul_bb28(&rt, ar8030_ticks_to_bb28(now_t), 20000u, &slot) == 0);
+    assert(slot.cycle_k == 26 || slot.cycle_k == 27);
+    assert(ar8030_bb28_diff_ticks(slot.ul_bb28, slot.pre_slot_bb28) == (int32_t)AR8030_S2_PRE_SLOT_ADVANCE);
+    assert(ar8030_bb28_diff_ticks(slot.ul_bb28, slot.txdfe_bb28) == (int32_t)AR8030_S2_TXDFE_ADVANCE);
+    int32_t dur_tk = ar8030_bb28_diff_ticks(slot.tx_off_bb28, slot.ul_bb28);
+    assert(dur_tk > 200000 && dur_tk <= (int32_t)AR8030_S2_MAX_TX_BURST_TICKS);
+
+    /* 3. Band-4 TX SPI & RFC slot builder safety clamps */
+    assert(ar8030_s2_tx_gain_is_safe(0x80u) == 1);
+    assert(ar8030_s2_tx_gain_is_safe(0x82u) == 1);
+    assert(ar8030_s2_tx_gain_is_safe(0x16u) == 0); /* max power MUST be rejected */
+    assert(ar8030_s2_tx_gain_is_safe(0x48u) == 0); /* mid power MUST be rejected */
+    assert(ar8030_s2_tx_gain_is_safe(0x7fu) == 0);
+
+    uint16_t spi[32];
+    assert(ar8030_s2_build_tx_on_spi(1u, 0x16u, 0x20u, spi, 32u) == 0u);
+    size_t n_on = ar8030_s2_build_tx_on_spi(1u, 0x80u, 0x20u, spi, 32u);
+    assert(n_on == 11u && spi[0] == 0x0780u && spi[n_on - 1u] == 0x2001u);
+
+    size_t n_rx = ar8030_s2_build_rx_restore_spi(3u, spi, 32u);
+    assert(n_rx == 10u && spi[0] == 0x0780u && spi[2] == 0x2000u && spi[3] == 0x2800u);
+
+    ar8030_s2_rfc_tx_prog prog;
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x16u, 0x20u, 205824u, &prog) < 0); /* bad gain */
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, AR8030_S2_MAX_TX_BURST_TICKS + 1u, &prog) < 0); /* >2ms */
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, 205824u, &prog) == 0);
+    assert(prog.spi_count == 21u && prog.desc_count == 9u);
+    assert((prog.desc_words[2] & 0xf8000000u) == 0x90000000u); /* TX-on SPI0 cmd */
+    assert(prog.desc_words[3] == 205824u);                     /* 1.675 ms bounded wait */
+    assert((prog.desc_words[4] & 0xf8000000u) == 0x90000000u); /* unconditional RX-restore SPI0 cmd */
+
+    printf("ar8030_dsp_rx_test: bb28 rollover lock (rms=%.3f us, ul=%u:%u) + RFC TX safety clamps OK\n",
+           rt.rms_us, slot.ul_bb28 >> 20, slot.ul_bb28 & 0xfffffu);
+}
+
 int main(void) {
     test_4ant_15m36_rx_chain();
     test_uplink_ifft_synthesis();
@@ -640,6 +698,7 @@ int main(void) {
     test_demod_wide_qpsk_and_16qam();
     test_rhythm_tracker_and_burst_onset();
     test_uplink_synth_and_dev_roundtrip();
+    test_bb28_and_rfc_tx_builders();
     printf("ar8030_dsp_rx_test: all tests passed\n");
     return 0;
 }

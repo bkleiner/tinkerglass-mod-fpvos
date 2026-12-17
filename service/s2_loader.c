@@ -709,12 +709,12 @@ int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_g
 int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
                                s2_iq_capture_meta *out_meta, int timeout_ms) {
     if (!out || len < 64u || len > 733184u) return -1;
-    uint8_t *tmp = malloc(len + 16u);
+    uint8_t *tmp = malloc(len + 24u);
     if (!tmp) return -1;
     uint32_t got = 0;
     int rc = bridge_xfer_ex(FPVS_CMD_CAPTURE_TIMED, ant_mask, (uint32_t)len,
-                            NULL, 0u, tmp, len + 16u, &got, NULL, timeout_ms);
-    if (rc < 0 || got <= 16u) {
+                            NULL, 0u, tmp, len + 24u, &got, NULL, timeout_ms);
+    if (rc < 0 || got <= 24u) {
         free(tmp);
         return -1;
     }
@@ -723,9 +723,11 @@ int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t 
         out_meta->dwt_first_wr   = rd_le32(tmp + 4);
         out_meta->dwt_done       = rd_le32(tmp + 8);
         out_meta->first_wr_bytes = rd_le32(tmp + 12);
+        out_meta->bb_first_wr    = rd_le32(tmp + 16);
+        out_meta->bb_done        = rd_le32(tmp + 20);
     }
-    size_t iq_len = (size_t)(got - 16u);
-    memcpy(out, tmp + 16u, iq_len);
+    size_t iq_len = (size_t)(got - 24u);
+    memcpy(out, tmp + 24u, iq_len);
     free(tmp);
     if (out_got) *out_got = iq_len;
     return 0;
@@ -764,8 +766,8 @@ int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
     out->tx_buf_max_bytes = w[1];
     out->dwt_now          = w[2];
     out->ap_tick          = w[3];
-    out->nvram_magic      = w[4];
-    out->nvram_subhdr     = w[5];
+    out->bb_now           = w[4];
+    out->bb_cycle         = w[5];
     for (int i = 0; i < 4; i++) out->band4_tx_gain[i] = w[6 + i];
     out->staged_samples   = w[10];
     out->bursts_done      = w[11] & 0xffffu;

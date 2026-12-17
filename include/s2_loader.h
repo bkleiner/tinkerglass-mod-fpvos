@@ -83,6 +83,8 @@ typedef struct {
     uint32_t dwt_first_wr;   /* DWT_CYCCNT when IQ_DUMP write pointer first advanced */
     uint32_t dwt_done;       /* DWT_CYCCNT when capture completed */
     uint32_t first_wr_bytes; /* bytes already written at dwt_first_wr */
+    uint32_t bb_first_wr;    /* 122.88 MHz BB timer (0x52000028) at first_wr: [31:20]=sf,[19:0]=tick */
+    uint32_t bb_done;        /* 122.88 MHz BB timer (0x52000028) at capture completion */
 } s2_iq_capture_meta;
 
 #define S2_TX_FLAG_DRYRUN   0x0001u /* verify DWT trigger timing without PA/FEM TX */
@@ -94,9 +96,9 @@ typedef struct {
     uint32_t tx_buf_max_bytes;
     uint32_t dwt_now;
     uint32_t ap_tick;
-    uint32_t nvram_magic;      /* expected 0x48524453 ('SDRH') */
-    uint32_t nvram_subhdr;     /* expected low16 = 0xcc55 */
-    uint32_t band4_tx_gain[4]; /* lowest 4 Band 4 (5.8 GHz) TX gain codes */
+    uint32_t bb_now;           /* 122.88 MHz BB timer 0x52000028 ([31:20]=sf, [19:0]=tick) */
+    uint32_t bb_cycle;         /* 122.88 MHz BB cycle 0x5200002c */
+    uint32_t band4_tx_gain[4]; /* lowest-power 4 Band 4 TX gain codes (0x80..0x82) */
     uint32_t staged_samples;
     uint32_t bursts_done;
     uint32_t watchdog_trips;

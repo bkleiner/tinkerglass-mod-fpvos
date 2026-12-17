@@ -616,9 +616,9 @@ static int cmd_probe_dsp(int argc, char **argv) {
             s2_tx_info txi;
             memset(&txi, 0, sizeof txi);
             if (s2_bridge_tx_info(&txi, 3000) == 0) {
-                printf("TX bridge info: buf=0x%08x (%u B) dwt=%u nvram=%08x/%08x b4_gain=[%08x,%08x,%08x,%08x]\n",
+                printf("TX bridge info: buf=0x%08x (%u B) dwt=%u bb=%u:%u b4_gain=[%08x,%08x,%08x,%08x]\n",
                        txi.tx_buf_base, txi.tx_buf_max_bytes, txi.dwt_now,
-                       txi.nvram_magic, txi.nvram_subhdr,
+                       txi.bb_now >> 20, txi.bb_now & 0xfffffu,
                        txi.band4_tx_gain[0], txi.band4_tx_gain[1],
                        txi.band4_tx_gain[2], txi.band4_tx_gain[3]);
 
@@ -751,11 +751,14 @@ static int cmd_probe_dsp(int argc, char **argv) {
                     }
                     double arm_to_wr_us = (double)(uint32_t)(cap_meta.dwt_first_wr - cap_meta.dwt_arm) / 624.0;
                     double cap_dur_us = (double)(uint32_t)(cap_meta.dwt_done - cap_meta.dwt_first_wr) / 624.0;
+                    int32_t bb_dt = ar8030_bb28_diff_ticks(cap_meta.bb_done, cap_meta.bb_first_wr);
+                    double bb_dur_us = (double)bb_dt / AR8030_S2_TICKS_PER_US;
                     printf("IQ_DUMP capture: %zu B (%zu complex samples) dc=(%lld,%lld) peak=%d mean_pwr=%lld "
-                           "(arm->wr=%.1f us @ %u B, dur=%.1f us)\n",
+                           "(arm->wr=%.1f us @ %u B, dur=%.1f us, bb28=%u:%u dur=%.1f us)\n",
                            got, nsamp, (long long)(sum_i / (int64_t)nsamp),
                            (long long)(sum_q / (int64_t)nsamp), peak, (long long)(sum_p / (int64_t)nsamp),
-                           arm_to_wr_us, cap_meta.first_wr_bytes, cap_dur_us);
+                           arm_to_wr_us, cap_meta.first_wr_bytes, cap_dur_us,
+                           cap_meta.bb_first_wr >> 20, cap_meta.bb_first_wr & 0xfffffu, bb_dur_us);
 
                     if (iq_out_path) {
                         FILE *f = fopen(iq_out_path, "wb");
@@ -2071,20 +2074,33 @@ static int cmd_lock(int argc, char **argv) {
                     }
                     double now_mono = mono_now_us();
 
-                    /* Unwrap 32-bit 624.00 MHz DWT_CYCCNT and measure exact byte rate (122.88 vs 245.76 MB/s). */
-                    int64_t dwt64 = dwt_init
-                                        ? (last_dwt64 + (int64_t)(int32_t)(meta.dwt_first_wr - last_dwt32))
-                                        : (int64_t)(uint64_t)meta.dwt_first_wr;
-                    dwt_init = 1;
-                    last_dwt32 = meta.dwt_first_wr;
-                    last_dwt64 = dwt64;
+                    int64_t cap_tick122 = 0;
                     double dur_us = (double)(uint32_t)(meta.dwt_done - meta.dwt_first_wr) / 624.0;
                     size_t n_slots = got / 8u;
                     int decim2 = (dur_us > 100.0 && dur_us < 0.75 * ((double)n_slots / 15.36)) ? 1 : 0;
                     double bytes_per_us = decim2 ? 245.76 : 122.88;
                     double first_wr_us = (double)meta.first_wr_bytes / bytes_per_us;
-                    double samp0_dwt = (double)dwt64 - first_wr_us * 624.0;
-                    int64_t cap_tick122 = (int64_t)llround(samp0_dwt * (64.0 / 325.0));
+                    int32_t bb_dur_tk = ar8030_bb28_diff_ticks(meta.bb_done, meta.bb_first_wr);
+                    if (bb_dur_tk > 10000) {
+                        /* Native 122.88 MHz hardware baseband clock (0x52000028) */
+                        int64_t bb64 = dwt_init
+                                           ? (last_dwt64 + (int64_t)ar8030_bb28_diff_ticks(meta.bb_first_wr, last_dwt32))
+                                           : (int64_t)ar8030_bb28_to_ticks(meta.bb_first_wr);
+                        dwt_init = 1;
+                        last_dwt32 = meta.bb_first_wr;
+                        last_dwt64 = bb64;
+                        cap_tick122 = bb64 - (int64_t)llround(first_wr_us * AR8030_S2_TICKS_PER_US);
+                    } else {
+                        /* Fallback to unwrapped 624.00 MHz DWT_CYCCNT */
+                        int64_t dwt64 = dwt_init
+                                            ? (last_dwt64 + (int64_t)(int32_t)(meta.dwt_first_wr - last_dwt32))
+                                            : (int64_t)(uint64_t)meta.dwt_first_wr;
+                        dwt_init = 1;
+                        last_dwt32 = meta.dwt_first_wr;
+                        last_dwt64 = dwt64;
+                        double samp0_dwt = (double)dwt64 - first_wr_us * 624.0;
+                        cap_tick122 = (int64_t)llround(samp0_dwt * (64.0 / 325.0));
+                    }
 
                     const int16_t *raw = (const int16_t *)iq;
                     lock_burst_res res;
