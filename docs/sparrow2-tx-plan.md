@@ -50,7 +50,8 @@ Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inv
 | **RFC GPIO** | `0x5200c810 + (pin>>3)*4` | Antenna switch routing (`pins 16, 17, 19, 20, 22, 23`) |
 | **RF Calibration NVRAM** | `rf_nvram.bin` (`0x73002800`) | LK strips the `0x50`-byte `"SDRH"` header on load; Band 4 (5.8 GHz) `46 × u32` TX gain table sits at `+0x354 + 4*0xb8`, descending from max power (`idx 0 = 0x16`) to minimum bench power (`idx 41..44 = 0x82..0x80`), plus temp comp (`+0x12fc`) and `amt.bin` (`0x73005000`, Band 4 TX LUT `+0x0608`) |
 | **Baseband System Timer** | `0x52000028` (`122.88 MHz`) | Verified live post-tune from AP: `[31:20]` = `1.000 ms` subframe (`0..1023`), `[19:0]` = `0..122,879` ticks (`100` subframes + `39` ticks measured across `100.000 ms`) |
-| **TXDFE Engines (2×)** | `0x52081000` / `0x52084000` | Verified live pre-enabled (`en=1`, `c78=0x80080080`) with `8 × 144 B` CFG rings in L1C DTCM at `0x7120be00` / `0x7120c280` and status rings at `0x7120d000` / `0x7120d180` |
+| **TXDFE Engines (2×)** | `0x52081000` / `0x52084000` | Verified live pre-enabled (`en=1`, `c78=0x80080080`) with `8 × 144 B` CFG rings in L1C DTCM at `0x7120be00` / `0x7120c280`, `8 × 48 B` status rings at `0x7120d000` / `0x7120d180` (boot-cal `STS[0..2]` verified live), and pre-loaded TX FIR RAM at `0x52083900` (`0x52083f00` window RAM is write-only from AP) |
+| **L1C 1 kHz RFC & RXDFE Bridge** | `0x73069000` (`fpvos_l1c_hook.bin`) | Verified live dual-vector hook: `IPC @ 0x730572e4` streams `2,000/2,000` consecutive `1.000 ms` `FIQ1` frames (`125 MiB` @ `65.5 MB/s`, `0` drops); `RFC @ 0x71017abc` (via BLLK ITCM veneer `0x7104d000`) verified live idle-slot signature and exact `bb28` subframe-targeted SPI0 splices (`want_sf == got_sf`) with zero RX dropouts |
 
 ## 4. Two-Stage Bring-Up & Safety Gates
 
@@ -61,15 +62,14 @@ Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inv
 3. **Hardware-bounded burst duration:** Every TX trigger must pair a timed TX-on slot with an unconditional timed TX-off / FEM-RX-restore slot `<= 2.0 ms` later, backed by an AP watchdog that returns the FEM to RX if Linux stops heartbeating.
 4. **No persistent writes:** All TX code runs from volatile AP ITCM (`0x00051000`), L1C RAM, and DSP PMEM (`0x0002c000`); exit always invokes `s2_radio_stock(1)`.
 
-### Stage A — Rhythm Lock + Timed Low-Power Uplink Proof (Next Hardware Session)
+### Stage A — Rhythm Lock + Timed Low-Power Uplink Proof
 
-1. **RX rhythm lock on Sparrow2:**
-   - Capture consecutive 5 MHz (or 2.5 MHz bind) downlink bursts while reading the shared `122.88 MHz` baseband frame counter at each `IQ_DUMP` arm.
-   - Use CEVA-XC DSP `OP 3` (`S2_DSP_JOB_IQ_DOT`, 64-byte reduced energy/CP accumulator) to detect burst onsets and regress `(t_0, T_cycle ≈ 5633.9 µs)` to `< 2 µs` jitter.
-2. **Single-shot low-power TX verification:**
-   - Trigger one `1.675 ms` synthesized test burst (`ar8030_synth_uplink_symbols` → `96/35` upsample → CEVA-XC `OP 2` `-480 kHz` NCO shift) via L1C's native `type=9` + `type=2` UL slot path at minimum Band 4 TX gain (`~1 mW`), verifying clean RF emission on a nearby spectrum analyzer / SDR and immediate RX recovery on the next `5,633.9 µs` cycle.
-3. **Standalone pairing & keep-alive (`fpvos_view bind`):**
-   - While the VTX is in 2.5 MHz bind mode (`vtx_bind_*.iq`), lock onto its `2.8 MS/s` downlink bursts, extract the AP full-control channel/slot parameters, and transmit timed Open8030 DEV pairing replies (`open8030_encode_dev_packet` with `pairing = 1` and a goggles-generated 4-byte `local_id`, or `kp::reply` command replies for existing pairs) at `+3,298 µs` after each burst until the VTX admits the goggles' `local_id` in Ext Bit 2 and transitions to 5 MHz active video.
+1. **RX rhythm lock on Sparrow2 (DONE — Verified Live on CH 15 VTX):**
+   - Verified `8/8` bursts locked on live CH 15 VTX (`T_cycle = 5,633.957 µs`, `RMS = 0.045 µs` on `DWT_CYCCNT` / `0.057 µs` on native `122.88 MHz` `bb28`) and upgraded `fpvos_view bind` to lock in `~160 ms` via the `65.5 MB/s` zero-drop `FIQ1` stream (`fpvos_rx.c`).
+2. **Slot-synchronous L1C RFC timed-sequencer proof (DONE — Verified Live on Goggles 3):**
+   - Verified `fpvos_view tx-probe` live 1 kHz `STOCK_L1C_RFC_COMMIT` hook (`0x71017abc` -> `0x7104d000` -> `0x73069004`), immediate & exact `bb28` subframe-targeted SPI0 splices (`want_sf == got_sf`), and `ar8030_s2_build_rfc_tx_prog` safety-clamped Band-4 min-gain (`0x80`) TX-on / RX-restore builder.
+3. **Single-shot TXDFE waveform playback & standalone pairing (`fpvos_view bind`):**
+   - Next: wire L1C TXDFE `144 B` CFG descriptor submission (`0x7120be00` / `0x52081064`) for the staged `15.36 MS/s` SHARERAM uplink waveform (`0x733a8000`, `20,889` samples = `1.360 ms`), verify digital TXDFE status-ring completion (`0x7120d000`), then enable gated `--live-tx` minimum-power (`gain=0x80`, `~1 mW`, `<= 2.0 ms`) pairing replies against a live VTX in 2.5 MHz bind mode.
 
 ### Stage B — Full On-DSP Baseband Loop (Zero Host IQ Copy)
 

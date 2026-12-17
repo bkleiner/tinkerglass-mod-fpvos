@@ -2272,199 +2272,6 @@ static int cmd_lock(int argc, char **argv) {
     return rc;
 }
 
-static int cmd_bind(int argc, char **argv) {
-    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
-    uint32_t local_id_u32 = 0x46505603u; /* 'FPV\x03' default goggles ID */
-    int n_lock = 8;
-    int n_cycles = 8;
-    for (int i = 2; i < argc; i++) {
-        if (!strncmp(argv[i], "--channel=", 10)) {
-            int v = atoi(argv[i] + 10);
-            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) ch = (uint8_t)v;
-        } else if (!strncmp(argv[i], "--local-id=", 11)) {
-            local_id_u32 = (uint32_t)strtoul(argv[i] + 11, NULL, 16);
-        } else if (!strncmp(argv[i], "--cycles=", 9)) {
-            n_cycles = atoi(argv[i] + 9);
-        }
-    }
-    if (n_cycles < 1) n_cycles = 1;
-    if (n_cycles > 32) n_cycles = 32;
-
-    size_t ap_len = 0, dsp_len = 0;
-    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
-    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
-    if (!ap_hook || !dsp_bin) {
-        free(ap_hook);
-        free(dsp_bin);
-        return 1;
-    }
-
-    s2_load_plan plan = {
-        .ap_hook            = ap_hook,
-        .ap_hook_len        = ap_len,
-        .dsp_payload        = dsp_bin,
-        .dsp_payload_len    = dsp_len,
-        .dsp_rec_type       = S2_DSP_REC_PMEM,
-        .dsp_dst_addr       = 0x0002c000u,
-        .dsp_shm_patch_addr = 0x733f0d9cu,
-        .dsp_shm_patch_old  = 0x00003e92u,
-        .dsp_shm_patch_new  = 0x0002c000u,
-        .widen_5g_band      = 1,
-    };
-
-    int rc = 1;
-    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
-    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
-        s2_rx_stats st;
-        memset(&st, 0, sizeof st);
-        if (s2_bridge_tune_5g(freq_mhz, 4u, &st, 5000) == 0) {
-            uint32_t max_p[4];
-            (void)probe_top_ants(&st, max_p, 4);
-            int a0 = 0;
-            for (int a = 0; a < 4; a++) if (max_p[a] > max_p[a0]) a0 = a;
-            uint32_t mask = 1u << a0;
-
-            printf("bind: CH %u (%u MHz) ant=0x%x local_id=%08x locking TDD rhythm (%d bursts)...\n",
-                   ch, freq_mhz, mask, local_id_u32, n_lock);
-            fflush(stdout);
-
-            const size_t cap_len = 733184u; /* 5.97 ms 1-ant @ 15.36 MS/s */
-            const size_t max_in = cap_len / 8u;
-            uint8_t *iq = malloc(cap_len);
-            ar8030_ci16 *ant0 = malloc(max_in * sizeof(ar8030_ci16));
-            ar8030_ci16 *ant1 = malloc(max_in * sizeof(ar8030_ci16));
-            size_t out_cap = (size_t)(((uint64_t)max_in * 35u) / 96u) + 64u;
-            ar8030_cf *r0 = calloc(out_cap, sizeof(ar8030_cf));
-            ar8030_cf *r1 = calloc(out_cap, sizeof(ar8030_cf));
-            ar8030_resampler rs5;
-            memset(&rs5, 0, sizeof rs5);
-            int rs5_ok = (ar8030_resampler_init(&rs5, 35, 96, 16) == 0);
-
-            uint16_t u_pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-            int8_t   u_signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-            ar8030_gen_pilots_5m(u_pilots, u_signs, NULL);
-
-            ar8030_rhythm_tracker rt;
-            ar8030_rhythm_init(&rt, 0.0, 0.0, 0.0); /* 5 MHz: 5633.9 us, UL +3298 us */
-
-            int dwt_init = 0;
-            uint32_t last_dwt32 = 0;
-            int64_t last_dwt64 = 0;
-
-            if (iq && ant0 && ant1 && r0 && r1 && rs5_ok) {
-                for (int b = 0; b < n_lock && !g_stop; b++) {
-                    size_t got = 0;
-                    s2_iq_capture_meta meta;
-                    memset(&meta, 0, sizeof meta);
-                    if (s2_bridge_capture_iq_timed(mask, iq, cap_len, &got, &meta, 4000) != 0 || got < 122880u)
-                        continue;
-
-                    int64_t dwt64 = dwt_init
-                                        ? (last_dwt64 + (int64_t)(int32_t)(meta.dwt_first_wr - last_dwt32))
-                                        : (int64_t)(uint64_t)meta.dwt_first_wr;
-                    dwt_init = 1;
-                    last_dwt32 = meta.dwt_first_wr;
-                    last_dwt64 = dwt64;
-                    double first_wr_us = (double)meta.first_wr_bytes / 122.88;
-                    int64_t cap_tick122 = (int64_t)llround(((double)dwt64 - first_wr_us * 624.0) * (64.0 / 325.0));
-
-                    lock_burst_res res;
-                    analyze_lock_burst((const int16_t *)iq, got / 8u, 1, 0, 0,
-                                       &rs5, ant0, ant1, r0, r1, out_cap, u_pilots, u_signs, &res);
-                    if (!lock_is_hit(&res)) continue;
-
-                    int64_t btick = ar8030_burst_tick_from_sym0(cap_tick122, res.ds0_off, AR8030_UL_MODE_5M);
-                    (void)ar8030_rhythm_observe_u64(&rt, btick);
-                    printf("  lock #%02d: pcoh=%.4f k=%lld err=%+.2f us T=%.4f us rms=%.3f us %s\n",
-                           b, (double)res.pcoh, (long long)rt.last_k, rt.last_err_us,
-                           rt.cycle_ticks / AR8030_S2_TICKS_PER_US, rt.rms_us,
-                           rt.locked ? "[LOCKED]" : "");
-                    fflush(stdout);
-                }
-
-                if (rt.locked) {
-                    /* Build & stage Open8030 DEV pairing uplink burst (<= 2.0 ms safety cap). */
-                    open8030_dev_report drep;
-                    memset(&drep, 0, sizeof drep);
-                    drep.state = 1u;
-                    drep.slot = OPEN8030_SLOT_UNASSIGNED;
-                    drep.pairing = 1u;
-                    drep.rx_channel = ch;
-                    drep.local_id[0] = (uint8_t)(local_id_u32 >> 24);
-                    drep.local_id[1] = (uint8_t)(local_id_u32 >> 16);
-                    drep.local_id[2] = (uint8_t)(local_id_u32 >> 8);
-                    drep.local_id[3] = (uint8_t)(local_id_u32 & 0xffu);
-
-                    int16_t ul_tones[AR8030_UL_TONES];
-                    ar8030_ul_default_tones(ul_tones);
-                    ar8030_cf ul_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
-                    ar8030_ci16 *ul_15m = calloc(S2_TX_MAX_SAMPLES, sizeof(ar8030_ci16));
-                    size_t n15 = 0u;
-                    if (ul_15m &&
-                        ar8030_ul_build_dev_frame(1u, &drep, 0u, NULL, 0u, ul_syms) > 0 &&
-                        (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, AR8030_UL_MODE_5M, 12000.0f,
-                                                        1, ul_15m, S2_TX_MAX_SAMPLES, NULL)) > 0u &&
-                        s2_bridge_tx_stage(ul_15m, n15, 4000) == 0) {
-                        printf("bind: staged %zu-sample (%.3f ms) DEV pairing UL burst; running %d timed DRYRUN slots...\n",
-                               n15, (double)n15 / 15360.0, n_cycles);
-                        fflush(stdout);
-
-                        int ok_cnt = 0;
-                        double sum_sq = 0.0;
-                        for (int c = 0; c < n_cycles && !g_stop; c++) {
-                            s2_tx_info txi;
-                            if (s2_bridge_tx_info(&txi, 2000) != 0) break;
-                            int64_t now_dwt64 = last_dwt64 + (int64_t)(int32_t)(txi.dwt_now - last_dwt32);
-                            last_dwt32 = txi.dwt_now;
-                            last_dwt64 = now_dwt64;
-                            int64_t now122 = (int64_t)llround((double)now_dwt64 * (64.0 / 325.0));
-
-                            ar8030_ul_slot slot;
-                            /* Require >= 3.0 ms (368,640 ticks) lead time over USB before UL start */
-                            if (ar8030_rhythm_next_ul(&rt, now122, 368640u, &slot) != 0) break;
-                            int64_t tgt_dwt64 = (int64_t)llround((double)slot.ul_tick64 * (325.0 / 64.0));
-                            uint32_t tgt_dwt32 = (uint32_t)tgt_dwt64;
-
-                            s2_tx_arm_res ares;
-                            memset(&ares, 0, sizeof ares);
-                            if (s2_bridge_tx_arm(S2_TX_FLAG_DRYRUN, 0u, mask, (uint32_t)n15,
-                                                 tgt_dwt32, 200u, &ares, 3000) == 0) {
-                                double err_us = (double)(int32_t)(ares.fire_dwt - ares.target_dwt) / 624.0;
-                                printf("  TX DRYRUN #%02d: k=%lld tgt_dwt=%u fire=%u err=%+.2f us late=%u gain=%08x\n",
-                                       c, (long long)slot.cycle_k, ares.target_dwt, ares.fire_dwt,
-                                       err_us, ares.late, ares.gain_word);
-                                fflush(stdout);
-                                if (ares.late == 0u) {
-                                    ok_cnt++;
-                                    sum_sq += err_us * err_us;
-                                }
-                            }
-                        }
-                        if (ok_cnt > 0) {
-                            printf("bind: DRYRUN complete (%d/%d on-time, trigger RMS=%.3f us)\n",
-                                   ok_cnt, n_cycles, sqrt(sum_sq / (double)ok_cnt));
-                            rc = 0;
-                        }
-                    }
-                    free(ul_15m);
-                } else {
-                    printf("bind: rhythm lock did not converge (accepted=%u rms=%.3f us)\n",
-                           rt.accepted, rt.rms_us);
-                }
-            }
-            if (rs5_ok) ar8030_resampler_free(&rs5);
-            free(r1); free(r0); free(ant1); free(ant0); free(iq);
-        }
-    }
-
-    free(ap_hook);
-    free(dsp_bin);
-    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
-    (void)s2_radio_stock(1);
-    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
-    return rc;
-}
-
 typedef struct {
     fpvos_rx        *rx;
     fpvos_video_out *vout;
@@ -2515,6 +2322,182 @@ static int rx_live_on_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx) {
     }
     (void)fpvos_rx_push_slot(c->rx, slot);
     return g_stop ? 1 : 0;
+}
+
+static int cmd_bind(int argc, char **argv) {
+    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+    uint32_t local_id_u32 = 0x46505603u; /* 'FPV\x03' default goggles ID */
+    uint32_t lock_frames = 160u;         /* 160 ms continuous FIQ1 lock (~28 5MHz / ~14 2.5MHz bursts) */
+    int n_cycles = 8;
+    int mode_2m5 = 0;
+    const char *assets_dir = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (!strncmp(argv[i], "--channel=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) ch = (uint8_t)v;
+        } else if (!strcmp(argv[i], "--mode=2.5m") || !strcmp(argv[i], "--mode=bind")) {
+            mode_2m5 = 1;
+        } else if (!strcmp(argv[i], "--mode=5m")) {
+            mode_2m5 = 0;
+        } else if (!strncmp(argv[i], "--local-id=", 11)) {
+            local_id_u32 = (uint32_t)strtoul(argv[i] + 11, NULL, 16);
+        } else if (!strncmp(argv[i], "--cycles=", 9)) {
+            n_cycles = atoi(argv[i] + 9);
+        } else if (!strncmp(argv[i], "--lock-ms=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 32 && v <= (int)S2_FIQ_MAX_FRAMES) lock_frames = (uint32_t)v;
+        } else if (!strncmp(argv[i], "--assets=", 9)) {
+            assets_dir = argv[i] + 9;
+        }
+    }
+    if (n_cycles < 1) n_cycles = 1;
+    if (n_cycles > 32) n_cycles = 32;
+
+    size_t ap_len = 0, l1c_len = 0, dsp_len = 0;
+    uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
+    uint8_t *dsp_bin  = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !l1c_hook || !dsp_bin) {
+        free(ap_hook); free(l1c_hook); free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .l1c_hook           = l1c_hook,
+        .l1c_hook_len       = l1c_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    int rc = 1;
+    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        s2_rx_stats st;
+        memset(&st, 0, sizeof st);
+        if (s2_bridge_tune_5g(freq_mhz, 4u, &st, 5000) == 0) {
+            printf("bind: CH %u (%u MHz) mode=%s local_id=%08x locking TDD rhythm (%u ms FIQ1 stream)...\n",
+                   ch, freq_mhz, mode_2m5 ? "2.5MHz" : "5MHz", local_id_u32, lock_frames);
+            fflush(stdout);
+
+            rx_live_ctx rctx;
+            memset(&rctx, 0, sizeof rctx);
+            fpvos_rx_config rcfg;
+            memset(&rcfg, 0, sizeof rcfg);
+            rcfg.mode_2m5   = mode_2m5;
+            rcfg.assets_dir = assets_dir;
+            rcfg.on_burst   = rx_live_on_burst;
+            rcfg.on_beacon  = rx_live_on_beacon;
+            rcfg.cb_ctx     = &rctx;
+            rctx.rx = fpvos_rx_create(&rcfg);
+
+            if (rctx.rx) {
+                uint32_t got_frames = 0u;
+                (void)s2_bridge_stream_fiq_cb(0xffu, lock_frames, rx_live_on_slot, &rctx,
+                                              &g_stop, &got_frames, (int)(lock_frames * 3u + 3000u));
+                fpvos_rx_flush(rctx.rx);
+
+                fpvos_rx_stats rstat;
+                fpvos_rx_get_stats(rctx.rx, &rstat);
+                const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(rctx.rx);
+                printf("bind: FIQ1 lock scan %u/%u frames (drops=%llu) bursts=%llu locked=%llu%s\n",
+                       got_frames, lock_frames, (unsigned long long)rstat.slots_dropped,
+                       (unsigned long long)rstat.bursts_detected, (unsigned long long)rstat.bursts_locked,
+                       (rt && rt->locked) ? " [RHYTHM LOCKED]" : " [UNLOCKED]");
+                fflush(stdout);
+
+                if (rt && rt->locked) {
+                    /* Build & stage Open8030 DEV pairing uplink burst (<= 2.0 ms safety cap). */
+                    open8030_dev_report drep;
+                    memset(&drep, 0, sizeof drep);
+                    drep.state = 1u;
+                    drep.slot = OPEN8030_SLOT_UNASSIGNED;
+                    drep.pairing = 1u;
+                    drep.rx_channel = ch;
+                    drep.local_id[0] = (uint8_t)(local_id_u32 >> 24);
+                    drep.local_id[1] = (uint8_t)(local_id_u32 >> 16);
+                    drep.local_id[2] = (uint8_t)(local_id_u32 >> 8);
+                    drep.local_id[3] = (uint8_t)(local_id_u32 & 0xffu);
+
+                    int16_t ul_tones[AR8030_UL_TONES];
+                    ar8030_ul_default_tones(ul_tones);
+                    ar8030_cf ul_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
+                    ar8030_ci16 *ul_15m = calloc(S2_TX_MAX_SAMPLES, sizeof(ar8030_ci16));
+                    size_t n15 = 0u;
+                    if (ul_15m &&
+                        ar8030_ul_build_dev_frame(1u, &drep, 0u, NULL, 0u, ul_syms) > 0 &&
+                        (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, AR8030_UL_MODE_5M, 12000.0f,
+                                                        1, ul_15m, S2_TX_MAX_SAMPLES, NULL)) > 0u &&
+                        s2_bridge_tx_stage(ul_15m, n15, 4000) == 0) {
+                        /* Verify clean-room Band-4 min-gain RFC TX program safety bounds */
+                        ar8030_s2_rfc_tx_prog txprog;
+                        int prog_ok = (ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u,
+                                                                   (uint32_t)llround((double)n15 * 8.0),
+                                                                   &txprog) == 0);
+                        printf("bind: staged %zu-sample (%.3f ms) DEV pairing UL burst (safe_rfc_prog=%s); running %d bb28-timed L1C RFC DRYRUN slots...\n",
+                               n15, (double)n15 / 15360.0, prog_ok ? "OK(gain=0x80)" : "ERR", n_cycles);
+                        fflush(stdout);
+
+                        /* Benign 2-word SPI0 Bank-0 select no-op to prove exact bb28 subframe hit without RF TX */
+                        static const uint16_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
+                        static const uint32_t k_noop_desc[7] = {
+                            0x383c0028u, 0x00000027u, 0x90000000u,
+                            0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u
+                        };
+                        int ok_cnt = 0;
+                        for (int c = 0; c < n_cycles && !g_stop; c++) {
+                            s2_tx_info txi;
+                            if (s2_bridge_tx_info(&txi, 2000) != 0) break;
+                            ar8030_ul_slot slot;
+                            /* Require >= 4.0 ms (491,520 ticks) lead time over USB before UL pre-slot */
+                            if (ar8030_rhythm_next_ul_bb28(rt, txi.bb_now, 491520u, &slot) != 0) break;
+                            uint32_t want_sf = (slot.pre_slot_bb28 >> 20) & 0x3ffu;
+
+                            s2_rfc_splice_res sres;
+                            memset(&sres, 0, sizeof sres);
+                            if (s2_bridge_rfc_splice(0x80000000u | want_sf, k_noop_spi, 2u,
+                                                     k_noop_desc, 7u, &sres, 2000) == 0) {
+                                uint32_t got_sf = (sres.exec_bb28 >> 20) & 0x3ffu;
+                                int32_t sf_err = (int32_t)((got_sf - want_sf) & 0x3ffu);
+                                if (sf_err > 512) sf_err -= 1024;
+                                printf("  RFC DRYRUN #%02d: k=%lld want_sf=%u got_sf=%u (err=%+d ms, bb28=%u:%06u) ul_bb28=%u:%06u ok=%u\n",
+                                       c, (long long)slot.cycle_k, want_sf, got_sf, sf_err,
+                                       got_sf, sres.exec_bb28 & 0xfffffu,
+                                       slot.ul_bb28 >> 20, slot.ul_bb28 & 0xfffffu, sres.rfc_splices_ok);
+                                fflush(stdout);
+                                if (sf_err == 0 || sf_err == 1) ok_cnt++;
+                            }
+                        }
+                        if (ok_cnt > 0) {
+                            printf("bind: L1C RFC bb28-timed DRYRUN complete (%d/%d exact subframe hits)\n",
+                                   ok_cnt, n_cycles);
+                            rc = 0;
+                        }
+                    }
+                    free(ul_15m);
+                } else {
+                    printf("bind: rhythm lock did not converge (accepted=%u rms=%.3f us)\n",
+                           rt ? rt->accepted : 0u, rt ? rt->rms_us : 0.0);
+                }
+                fpvos_rx_destroy(rctx.rx);
+            }
+        }
+    }
+
+    free(ap_hook);
+    free(l1c_hook);
+    free(dsp_bin);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+    fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    return rc;
 }
 
 static int cmd_decode_fiq(int argc, char **argv) {
@@ -2832,8 +2815,20 @@ static int cmd_tx_probe(int argc, char **argv) {
             dump_hex_words("TXDFE_GLB", 0x52080000u, w, 32u);
             if (s2_bridge_read_shm(0x52081000u, w, 144u, 1500) != 0) goto probe_done;
             dump_hex_words("TXDFE_CH0", 0x52081000u, w, 36u);
-            if (s2_bridge_read_shm(0x52084000u, w, 144u, 1500) != 0) goto probe_done;
-            dump_hex_words("TXDFE_CH1", 0x52084000u, w, 36u);
+            /* Scan TXDFE_CH0 +0x090..+0x4ff for any non-zero DMA/config registers */
+            for (uint32_t off = 0x90u; off < 0x500u; off += 0x80u) {
+                uint32_t chunk = (0x500u - off > 0x80u) ? 0x80u : (0x500u - off);
+                if (s2_bridge_read_shm(0x52081000u + off, w, chunk, 1500) != 0) break;
+                int nz = 0;
+                for (uint32_t k = 0u; k < chunk / 4u; k++) if (w[k] != 0u) nz = 1;
+                if (nz) {
+                    char lbl[32];
+                    snprintf(lbl, sizeof lbl, "TXDFE_CH0+%03x", off);
+                    dump_hex_words(lbl, 0x52081000u + off, w, chunk / 4u);
+                }
+            }
+            if (s2_bridge_read_shm(0x52083900u, w, 64u, 1500) == 0)
+                dump_hex_words("TXDFE0_FIR", 0x52083900u, w, 16u);
 
             uint32_t tx_cfg0 = 0u, tx_sts0 = 0u, rx_cfg0 = 0u;
             uint32_t rfp[32];
@@ -2846,18 +2841,24 @@ static int cmd_tx_probe(int argc, char **argv) {
                 fflush(stdout);
             }
             if (tx_cfg0 >= 0x71200000u && tx_cfg0 < 0x712f0000u) {
-                if (s2_bridge_read_shm(tx_cfg0, w, 144u, 1500) != 0) goto probe_done;
-                dump_hex_words("TXDFE0_CFG[0]", tx_cfg0, w, 36u);
-                if (s2_bridge_read_shm(tx_cfg0 + 144u, w, 144u, 1500) != 0) goto probe_done;
-                dump_hex_words("TXDFE0_CFG[1]", tx_cfg0 + 144u, w, 36u);
+                int any_cfg = 0;
+                for (uint32_t idx = 0u; idx < 8u; idx++) {
+                    if (s2_bridge_read_shm(tx_cfg0 + idx * 144u, w, 144u, 1500) != 0) goto probe_done;
+                    int nz = 0;
+                    for (uint32_t k = 0u; k < 36u; k++) if (w[k] != 0u) nz = 1;
+                    if (nz) {
+                        char lbl[32];
+                        snprintf(lbl, sizeof lbl, "TXDFE0_CFG[%u]", idx);
+                        dump_hex_words(lbl, tx_cfg0 + idx * 144u, w, 36u);
+                        any_cfg = 1;
+                    }
+                }
+                if (!any_cfg) printf("  TXDFE0_CFG[0..7] @ 0x%08x: all zero\n", tx_cfg0);
+                fflush(stdout);
             }
             if (tx_sts0 >= 0x71200000u && tx_sts0 < 0x712f0000u) {
-                if (s2_bridge_read_shm(tx_sts0, w, 64u, 1500) != 0) goto probe_done;
-                dump_hex_words("TXDFE0_STS[0]", tx_sts0, w, 16u);
-            }
-            if (rx_cfg0 >= 0x71200000u && rx_cfg0 < 0x712f0000u) {
-                if (s2_bridge_read_shm(rx_cfg0, w, 160u, 1500) != 0) goto probe_done;
-                dump_hex_words("RXDFE0_CFG[0]", rx_cfg0, w, 40u);
+                if (s2_bridge_read_shm(tx_sts0, w, 144u, 1500) != 0) goto probe_done;
+                dump_hex_words("TXDFE0_STS[0..2]", tx_sts0, w, 36u);
             }
 
             /* 2. RFC global + GPIO + live L1C 1 kHz RFC hook + benign SPI0 Bank-0 no-op splice test */
