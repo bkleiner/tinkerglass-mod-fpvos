@@ -40,12 +40,18 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define MPU_RNR             0xe000ed98u
 #define MPU_RBAR            0xe000ed9cu
 #define MPU_RASR            0xe000eda0u
+#define COREDEBUG_DEMCR     0xe000edfcu
+#define DWT_CTRL            0xe0001000u
+#define DWT_CYCCNT          0xe0001004u
+#define DWT_LAR             0xe0001fb0u
 
 /* SHARERAM ranges */
 #define SHM_MIN             0x73200000u
 #define SHM_MAX             0x73400000u
-#define WORK_SHM_MIN        0x733f8000u
-#define WORK_SHM_MAX        0x73400000u
+#define WORK_SHM_MIN        0x733a4000u
+#define WORK_SHM_MAX        0x733a8000u
+#define MBOX_SHM_MIN        0x733f8000u
+#define MBOX_SHM_MAX        0x733f8100u
 
 /* DSP <-> AP persistent worker mailbox in upper SHARERAM */
 #define MBOX_BASE           0x733f8000u
@@ -59,9 +65,9 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define MBOX_ACK_STATUS     (MBOX_BASE + 0x2cu)
 #define MBOX_HEARTBEAT      (MBOX_BASE + 0x30u)
 
-#define DSP_SLOT_X          0x733f8100u
-#define DSP_SLOT_Y          0x733f9100u
-#define DSP_SLOT_Z          0x733fa100u
+#define DSP_SLOT_X          0x733a4000u
+#define DSP_SLOT_Y          0x733a5000u
+#define DSP_SLOT_Z          0x733a6000u
 
 /* L1C / RXDFE / IQ-dump registers (Goggles 3 zv902 fw 01.00.1600) */
 #define L1C_DUMP_BASE_PTR   0x71202780u
@@ -102,6 +108,8 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_CAPTURE_IQ      6u
 #define CMD_DSP_JOB         7u
 #define CMD_WRITE_SHM       8u
+#define CMD_TIMERS          9u
+#define CMD_CAPTURE_TIMED   10u
 #define MAX_SHM_XFER        4096u
 
 struct __attribute__((packed)) fpvs_req {
@@ -232,8 +240,17 @@ static void fill_rx_stats(uint32_t out[12], uint32_t second_word) {
     out[11] = REG32(MBOX_HEARTBEAT);
 }
 
+static uint32_t g_cap_meta[4]; /* [0]=dwt_arm, [1]=dwt_first_wr, [2]=dwt_done, [3]=first_wr_bytes */
+
+static void dwt_enable(void) {
+    REG32(COREDEBUG_DEMCR) |= (1u << 24);
+    REG32(DWT_LAR)          = 0xc5acce55u;
+    REG32(DWT_CTRL)        |= 1u;
+}
+
 static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     uint32_t base = get_live_dump_base();
+    dwt_enable();
 
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
@@ -258,18 +275,39 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
     REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
+    g_cap_meta[0] = REG32(DWT_CYCCNT);
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (1u << 8) | ((ant_mask & 0xfu) << 16);
 
-    uint32_t got = 0u, t0 = XTASK_GET_TICK();
+    uint32_t got = 0u, first_seen = 0u, t0 = XTASK_GET_TICK();
+    g_cap_meta[1] = g_cap_meta[0];
+    g_cap_meta[3] = 0u;
     while (XTASK_GET_TICK() - t0 < 400u) {
         uint32_t cur = REG32(base + 0x5cu);
         if (cur >= IQ_RING_BASE && cur < IQ_RING_BASE + IQ_RING_LEN) {
             got = cur - IQ_RING_BASE;
+            if (!first_seen && got > 0u) {
+                /* Lock-free bracket (c1, dwt, c2) so preemption between reg reads
+                 * never skews dwt_first_wr relative to first_wr_bytes. */
+                uint32_t c1 = cur, d1 = REG32(DWT_CYCCNT), c2 = REG32(base + 0x5cu);
+                for (uint32_t tries = 0u; tries < 8u && (c2 - c1) > 64u; tries++) {
+                    c1 = REG32(base + 0x5cu);
+                    d1 = REG32(DWT_CYCCNT);
+                    c2 = REG32(base + 0x5cu);
+                }
+                g_cap_meta[1] = d1;
+                if (c2 >= IQ_RING_BASE && c2 < IQ_RING_BASE + IQ_RING_LEN) {
+                    g_cap_meta[3] = c2 - IQ_RING_BASE;
+                } else {
+                    g_cap_meta[3] = got;
+                }
+                first_seen = 1u;
+            }
             if (got >= want_bytes) break;
         }
-        /* Tight-poll the last 150 KB (~1.2 ms) so 1 ms VTASK_DELAY never overshoots wrap */
-        if (want_bytes > got + 150000u) VTASK_DELAY(1u);
+        /* Tight-poll until first write and during the last 150 KB (~1.2 ms) */
+        if (first_seen && want_bytes > got + 150000u) VTASK_DELAY(1u);
     }
+    g_cap_meta[2] = REG32(DWT_CYCCNT);
 
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
@@ -376,7 +414,7 @@ static void fpvos_ap_task(void *arg) {
         }
         case CMD_WRITE_MBOX: {
             uint32_t addr = req->a0 & ~3u;
-            if (addr < WORK_SHM_MIN || addr >= WORK_SHM_MIN + 0x100u) {
+            if (addr < MBOX_SHM_MIN || addr >= MBOX_SHM_MAX) {
                 send_rsp(opened, CMD_WRITE_MBOX, 0xe0000002u, NULL, 0u);
                 break;
             }
@@ -483,7 +521,9 @@ static void fpvos_ap_task(void *arg) {
         case CMD_WRITE_SHM: {
             uint32_t addr = req->a0 & ~3u;
             uint32_t len  = req->a1 & ~3u;
-            if (len == 0u || len > MAX_SHM_XFER || addr < WORK_SHM_MIN || addr > WORK_SHM_MAX - len) {
+            int in_work = (addr >= WORK_SHM_MIN && addr <= WORK_SHM_MAX - len);
+            int in_mbox = (addr >= MBOX_SHM_MIN && addr <= MBOX_SHM_MAX - len);
+            if (len == 0u || len > MAX_SHM_XFER || (!in_work && !in_mbox)) {
                 send_rsp(opened, CMD_WRITE_SHM, 0xe0000009u, NULL, 0u);
                 break;
             }
@@ -496,6 +536,52 @@ static void fpvos_ap_task(void *arg) {
             for (uint32_t i = 0u; i < len / 4u; i++) dst[i] = src[i];
             __asm__ volatile("dsb sy\n\t" ::: "memory");
             send_rsp(opened, CMD_WRITE_SHM, 0u, NULL, 0u);
+            break;
+        }
+        case CMD_TIMERS: {
+            /* Measure DWT_CYCCNT cleanly across 100 exact FreeRTOS ticks (aligned to tick edge) */
+            dwt_enable();
+            uint32_t ts = XTASK_GET_TICK();
+            while (XTASK_GET_TICK() == ts) {}
+            uint32_t t0 = XTASK_GET_TICK();
+            uint32_t c0 = REG32(DWT_CYCCNT);
+            uint32_t r0 = REG32(0x52000000u);
+            uint32_t r1 = REG32(0x5200c000u);
+            uint32_t r2 = REG32(0x52040000u);
+            VTASK_DELAY(100u);
+            uint32_t t1 = XTASK_GET_TICK();
+            uint32_t c1 = REG32(DWT_CYCCNT);
+            uint32_t out[10];
+            out[0] = t0;
+            out[1] = t1 - t0;
+            out[2] = c0;
+            out[3] = c1 - c0;
+            out[4] = r0;
+            out[5] = REG32(0x52000000u);
+            out[6] = r1;
+            out[7] = REG32(0x5200c000u);
+            out[8] = r2;
+            out[9] = REG32(0x52040000u);
+            send_rsp(opened, CMD_TIMERS, 0u, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_CAPTURE_TIMED: {
+            uint32_t ant_mask = req->a0 ? (req->a0 & 0xfu) : 0x01u;
+            uint32_t want = req->a1 & ~63u;
+            if (want == 0u || want > IQ_CAPTURE_MAX) {
+                send_rsp(opened, CMD_CAPTURE_TIMED, 0xe0000005u, NULL, 0u);
+                break;
+            }
+            uint32_t got = capture_iq_block(ant_mask, want);
+            if (got == 0u) {
+                send_rsp(opened, CMD_CAPTURE_TIMED, 0xe0000006u, NULL, 0u);
+                break;
+            }
+            struct fpvs_rsp hdr = { FPVS_MAGIC, CMD_CAPTURE_TIMED, 0u, got + 16u };
+            if (usb_send_all(opened, (const uint8_t *)&hdr, (uint32_t)sizeof(hdr)) == 0 &&
+                usb_send_all(opened, (const uint8_t *)g_cap_meta, 16u) == 0) {
+                (void)usb_send_all(opened, (const uint8_t *)(uintptr_t)IQ_RING_BASE, got);
+            }
             break;
         }
         default:

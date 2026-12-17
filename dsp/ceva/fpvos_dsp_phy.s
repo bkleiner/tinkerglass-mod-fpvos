@@ -176,12 +176,22 @@ SC.mov #0x24,r6
 SC.out{dw,cpm} g2,(r6)
 nop
 nop
+nop
+nop
 dma_in_a_wait:
 SC.in{dw,cpm} (r6),g1
 nop
 nop
+nop
+nop
 SC.tsts{bit} g1,#0x1D,prs0
 SQ.br{nt} dma_in_a_wait,?prs0
+
+// Skip DDMA IN Y when src_b == src_a (self-energy / autocorrelation): point r1 = r0 = 0x79000
+SC.mov #0x79000,r1
+M0.sub a5,a4,a2
+S.cmp{eq} a2,#0x0,pr0
+SQ.br{t} dma_in_done,?pr0
 
 // DDMA IN Y: external src_b (a5) -> internal 0x7A000
 SC.mov a5,r7
@@ -194,18 +204,23 @@ SC.mov #0x24,r6
 SC.out{dw,cpm} g2,(r6)
 nop
 nop
+nop
+nop
 dma_in_b_wait:
 SC.in{dw,cpm} (r6),g1
 nop
 nop
+nop
+nop
 SC.tsts{bit} g1,#0x1D,prs0
 SQ.br{nt} dma_in_b_wait,?prs0
+SC.mov #0x7A000,r1
 
-// Common loop setup: lci0 = a11 - 1, r0 = X, r1 = Y, r5 = Z, a12 = out_len (default len)
+dma_in_done:
+// Common loop setup: lci0 = a11 - 1, r0 = X, r1 = Y (0x79000 or 0x7A000), r5 = Z, a12 = out_len
 S.mov #0x1,a0
 M0.sub a11,a0,a2
 SC.mov #0x79000,r0
-SC.mov #0x7A000,r1
 SC.mov #0x7B000,r5
 S.mov a7,a12
 SQ.mov a2,lci0
@@ -325,8 +340,12 @@ SC.mov #0x24,r6
 SC.out{dw,cpm} g2,(r6)
 nop
 nop
+nop
+nop
 dma_out_wait:
 SC.in{dw,cpm} (r6),g1
+nop
+nop
 nop
 nop
 SC.tsts{bit} g1,#0x1D,prs0
