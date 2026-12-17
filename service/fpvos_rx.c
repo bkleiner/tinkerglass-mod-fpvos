@@ -38,6 +38,7 @@ struct fpvos_rx {
     /* Baseband DSP tables & resampler */
     double                nco_hz;
     double                fs_out;
+    int                   nco_fallback_tried;
     ar8030_resampler      rs;
     int                   rs_ok;
     uint16_t              u_pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
@@ -64,6 +65,14 @@ struct fpvos_rx {
     uint32_t              last_bb28;
     int64_t               last_tick122;
 
+    /* Per-bank freshness fingerprint (detects frozen RXDFE DMA banks) */
+    uint32_t              bank_addr[8];
+    uint8_t               bank_sig[8][32];
+    int                   bank_cnt;
+
+    /* Scratch copy of one 1.000 ms slot after optional DC removal */
+    ar8030_ci16           slot_iq[FIQ_SAMPLES_PER_SLOT];
+
     /* Burst accumulator (100 us sub-blocks across 1 ms FIQ1 boundaries) */
     int                   in_burst;
     int                   quiet_blks;
@@ -84,6 +93,7 @@ struct fpvos_rx {
     double               *pw_buf;
     ar8030_cf            *S_tmp;
     ar8030_cf            *S_best;
+    ar8030_ci16          *work_iq;
 };
 
 static void try_route_mac_payload(fpvos_rx *rx, const uint8_t *buf, size_t len, int *mac_cnt) {
@@ -243,9 +253,13 @@ static void dispatch_burst(fpvos_rx *rx) {
 
     rx->stats.bursts_detected++;
 
-    /* NCO shift & polyphase resample into baseband complex float */
-    ar8030_nco_shift_ci16(rx->burst_iq, n_in, rx->nco_hz, 15.36e6);
-    size_t n_out = ar8030_resample_ci16_to_cf(&rx->rs, rx->burst_iq, n_in, rx->cf_buf, rx->cf_cap);
+    /* Try primary NCO; if !offset_override in 5 MHz mode and unlocked on a strong-CP burst,
+     * automatically probe stock RXDFE's +180 kHz-shifted baseband (+300,062.5 Hz) once and latch it. */
+    int tried_alt = 0;
+retry_nco:
+    memcpy(rx->work_iq, rx->burst_iq, n_in * sizeof(ar8030_ci16));
+    ar8030_nco_shift_ci16(rx->work_iq, n_in, rx->nco_hz, 15.36e6);
+    size_t n_out = ar8030_resample_ci16_to_cf(&rx->rs, rx->work_iq, n_in, rx->cf_buf, rx->cf_cap);
     if (n_out < 6000u) return;
 
     /* Locate active burst span via 256-sample sliding average power */
@@ -322,21 +336,29 @@ static void dispatch_burst(fpvos_rx *rx) {
 
     float eps = (float)(-atan2(best_ci, best_cr) / (2.0 * FIQ_PI));
 
-    /* Sweep integer CFO k_cfo in {-1, 0, +1} in L1 frame (tone_shift = -1) */
+    /* Sweep integer CFO k_cfo in {0, -1, +1} in L1 frame (tone_shift = -1),
+     * using fast phasor recurrence and early exit on strong k_cfo=0 lock. */
+    static const int k_cfo_order[3] = { 0, -1, 1 };
     float best_pcoh = 0.0f;
     int best_kcfo = 0, best_dsoff = 0;
-    for (int kcfo = -1; kcfo <= 1; kcfo++) {
+    for (int ki = 0; ki < 3; ki++) {
+        int kcfo = k_cfo_order[ki];
         double e_tot = (double)eps + (double)kcfo;
         double step = -2.0 * FIQ_PI * e_tot / 512.0;
+        float sc = (float)cos(step), ss = (float)sin(step);
         for (int s = 0; s < avail; s++) {
             ar8030_cf x[AR8030_FFT_5M];
             int at = s * (int)AR8030_SYM_5M + 16;
+            double phi0 = step * (double)at;
+            float c = (float)cos(phi0), sn = (float)sin(phi0);
             for (int i = 0; i < (int)AR8030_FFT_5M; i++) {
-                double phi = step * (double)(at + i);
-                float c = (float)cos(phi), sn = (float)sin(phi);
                 ar8030_cf v = rx->cf_buf[best_o + at + i];
                 x[i].re = v.re * c - v.im * sn;
                 x[i].im = v.re * sn + v.im * c;
+                float nc = c * sc - sn * ss;
+                float ns = c * ss + sn * sc;
+                c = nc;
+                sn = ns;
             }
             ar8030_fft(x, (int)AR8030_FFT_5M);
             for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
@@ -354,9 +376,19 @@ static void dispatch_burst(fpvos_rx *rx) {
             best_dsoff = dsoff;
             memcpy(rx->S_best, rx->S_tmp, (size_t)avail * AR8030_TONES_5M * sizeof(ar8030_cf));
         }
+        if (best_pcoh >= 0.80f) break;
     }
 
-    if (best_pcoh < 0.70f) return;
+    if (best_pcoh < 0.70f) {
+        if (!tried_alt && !rx->cfg.offset_override && !rx->cfg.mode_2m5 &&
+            !rx->nco_fallback_tried && rx->stats.bursts_locked == 0u && best_cp_coh >= 0.70) {
+            tried_alt = 1;
+            rx->nco_fallback_tried = 1;
+            rx->nco_hz = 300062.5; /* stock RXDFE 0x0404 (+180 kHz DDC) */
+            goto retry_nco;
+        }
+        return;
+    }
 
     rx->stats.bursts_locked++;
 
@@ -472,12 +504,13 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
     }
 
     rx->burst_iq = malloc(FIQ_MAX_BURST_SAMPLES * sizeof(ar8030_ci16));
+    rx->work_iq  = malloc(FIQ_MAX_BURST_SAMPLES * sizeof(ar8030_ci16));
     rx->cf_cap   = (size_t)(((uint64_t)FIQ_MAX_BURST_SAMPLES * (uint64_t)up) / (uint64_t)down) + 128u;
     rx->cf_buf   = calloc(rx->cf_cap, sizeof(ar8030_cf));
     rx->pw_buf   = calloc(rx->cf_cap, sizeof(double));
     rx->S_tmp    = calloc(32u * AR8030_TONES_5M, sizeof(ar8030_cf));
     rx->S_best   = calloc(32u * AR8030_TONES_5M, sizeof(ar8030_cf));
-    if (!rx->burst_iq || !rx->cf_buf || !rx->pw_buf || !rx->S_tmp || !rx->S_best) {
+    if (!rx->burst_iq || !rx->work_iq || !rx->cf_buf || !rx->pw_buf || !rx->S_tmp || !rx->S_best) {
         fpvos_rx_destroy(rx);
         return NULL;
     }
@@ -492,6 +525,7 @@ void fpvos_rx_destroy(fpvos_rx *rx) {
     if (rx->ldpc_ok) ar8030_ldpc_map_free(&rx->ldpc_map);
     if (rx->vstream_ok) ar8030_stream_free(&rx->vstream);
     free(rx->burst_iq);
+    free(rx->work_iq);
     free(rx->cf_buf);
     free(rx->pw_buf);
     free(rx->S_tmp);
@@ -540,10 +574,48 @@ int fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]) {
     rx->last_tick122 = slot_tick122;
     rx->stats.slots_ok++;
 
+    /* Track per-bank sample freshness (32-byte fingerprint at sample 1024) */
+    uint32_t src_bank = rd_le32(slot + 20u);
+    const uint8_t *sig = slot + 64u + 4096u;
+    int bidx = -1;
+    for (int i = 0; i < rx->bank_cnt; i++) {
+        if (rx->bank_addr[i] == src_bank) { bidx = i; break; }
+    }
+    if (bidx < 0 && rx->bank_cnt < 8) {
+        bidx = rx->bank_cnt++;
+        rx->bank_addr[bidx] = src_bank;
+        memcpy(rx->bank_sig[bidx], sig, 32u);
+        rx->stats.slots_fresh++;
+    } else if (bidx >= 0) {
+        if (memcmp(rx->bank_sig[bidx], sig, 32u) != 0) {
+            memcpy(rx->bank_sig[bidx], sig, 32u);
+            rx->stats.slots_fresh++;
+        }
+    }
+
     /* Payload starts at byte 64: 15,360 complex int16 (I, Q) = 10 x 100 us sub-blocks.
      * L1C stamps bb28 upon RXDFE bank completion (end of the 1.000 ms DMA), so sample 0
-     * of this slot starts at slot_tick122 - 122,880 ticks. */
-    const ar8030_ci16 *iq = (const ar8030_ci16 *)(const void *)(slot + 64u);
+     * of this slot starts at slot_tick122 - 122,880 ticks.
+     * Subtract any slot DC offset (measured past the 32-sample RXDFE DCOC transient). */
+    const ar8030_ci16 *raw_iq = (const ar8030_ci16 *)(const void *)(slot + 64u);
+    int64_t sum_i = 0, sum_q = 0;
+    for (size_t k = 128u; k < FIQ_SAMPLES_PER_SLOT; k += 8u) {
+        sum_i += raw_iq[k].i;
+        sum_q += raw_iq[k].q;
+    }
+    const int64_t dc_n = (int64_t)((FIQ_SAMPLES_PER_SLOT - 128u) / 8u);
+    int32_t dc_i = (int32_t)(sum_i / dc_n);
+    int32_t dc_q = (int32_t)(sum_q / dc_n);
+    const ar8030_ci16 *iq = raw_iq;
+    if (dc_i > 2 || dc_i < -2 || dc_q > 2 || dc_q < -2) {
+        for (size_t k = 0u; k < FIQ_SAMPLES_PER_SLOT; k++) {
+            int32_t ii = (int32_t)raw_iq[k].i - dc_i;
+            int32_t qq = (int32_t)raw_iq[k].q - dc_q;
+            rx->slot_iq[k].i = (int16_t)(ii > 32767 ? 32767 : (ii < -32768 ? -32768 : ii));
+            rx->slot_iq[k].q = (int16_t)(qq > 32767 ? 32767 : (qq < -32768 ? -32768 : qq));
+        }
+        iq = rx->slot_iq;
+    }
     const size_t max_burst = rx->cfg.mode_2m5 ? (72u * FIQ_SUBBLK_SAMPLES)
                                               : (42u * FIQ_SUBBLK_SAMPLES);
 
@@ -566,9 +638,11 @@ int fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]) {
         if (!rx->noise_init) {
             rx->noise_pwr = blk_pwr;
             rx->noise_init = 1;
-        } else if (!rx->in_burst) {
-            double alpha = (blk_pwr < rx->noise_pwr) ? 0.25 : 0.02;
-            rx->noise_pwr += alpha * (blk_pwr - rx->noise_pwr);
+        } else if (blk_pwr < rx->noise_pwr) {
+            /* Track downward immediately so starting mid-burst never traps noise_pwr high */
+            rx->noise_pwr = 0.5 * rx->noise_pwr + 0.5 * blk_pwr;
+        } else if (!rx->in_burst && blk_pwr < rx->noise_pwr * 3.0) {
+            rx->noise_pwr += 0.02 * (blk_pwr - rx->noise_pwr);
         }
         rx->stats.noise_pwr = rx->noise_pwr;
 

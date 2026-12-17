@@ -21,6 +21,7 @@
 #define _DEFAULT_SOURCE
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -2315,15 +2316,6 @@ static void rx_live_on_beacon(int half, const uint8_t *payload, size_t len, void
     fflush(stdout);
 }
 
-static int rx_live_on_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx) {
-    rx_live_ctx *c = (rx_live_ctx *)ctx;
-    if (c->save_fp) {
-        (void)fwrite(slot, 1u, S2_FIQ_SLOT_BYTES, c->save_fp);
-    }
-    (void)fpvos_rx_push_slot(c->rx, slot);
-    return g_stop ? 1 : 0;
-}
-
 static int cmd_bind(int argc, char **argv) {
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
     uint32_t local_id_u32 = 0x46505603u; /* 'FPV\x03' default goggles ID */
@@ -2399,10 +2391,19 @@ static int cmd_bind(int argc, char **argv) {
             rctx.rx = fpvos_rx_create(&rcfg);
 
             if (rctx.rx) {
+                /* Capture full lock_frames epoch at 65.5 MB/s (0 drops) into RAM, then decode bursts */
+                size_t raw_cap = (size_t)lock_frames * S2_FIQ_SLOT_BYTES;
+                uint8_t *raw_fiq = malloc(raw_cap);
                 uint32_t got_frames = 0u;
-                (void)s2_bridge_stream_fiq_cb(0xffu, lock_frames, rx_live_on_slot, &rctx,
-                                              &g_stop, &got_frames, (int)(lock_frames * 3u + 3000u));
-                fpvos_rx_flush(rctx.rx);
+                if (raw_fiq &&
+                    s2_bridge_stream_fiq(0xffu, lock_frames, raw_fiq, raw_cap,
+                                         &got_frames, (int)(lock_frames * 3u + 3000u)) == 0) {
+                    for (uint32_t f = 0u; f < got_frames && !g_stop; f++) {
+                        (void)fpvos_rx_push_slot(rctx.rx, raw_fiq + (size_t)f * S2_FIQ_SLOT_BYTES);
+                    }
+                    fpvos_rx_flush(rctx.rx);
+                }
+                free(raw_fiq);
 
                 fpvos_rx_stats rstat;
                 fpvos_rx_get_stats(rctx.rx, &rstat);
@@ -2566,8 +2567,9 @@ static int cmd_decode_fiq(int argc, char **argv) {
     fpvos_rx_stats st;
     fpvos_rx_get_stats(ctx.rx, &st);
     double avg_dt = st.bb_dt_count ? (st.bb_dt_sum_us / (double)st.bb_dt_count) : 0.0;
-    printf("decode-fiq: %s slots=%llu (bad=%llu drops=%llu) bb_dt=%.1f us [%.1f..%.1f] peak=%d\n",
-           fiq_path, (unsigned long long)st.slots_ok, (unsigned long long)st.slots_bad,
+    printf("decode-fiq: %s slots=%llu (fresh=%llu bad=%llu drops=%llu) bb_dt=%.1f us [%.1f..%.1f] peak=%d\n",
+           fiq_path, (unsigned long long)st.slots_ok, (unsigned long long)st.slots_fresh,
+           (unsigned long long)st.slots_bad,
            (unsigned long long)st.slots_dropped, avg_dt, st.bb_dt_min_us, st.bb_dt_max_us, st.peak_iq);
     printf("  bursts=%llu locked=%llu beacons=%llu mac=%llu video_au=%u (key=%u) elapsed=%.1f ms\n",
            (unsigned long long)st.bursts_detected, (unsigned long long)st.bursts_locked,
@@ -2581,6 +2583,61 @@ static int cmd_decode_fiq(int argc, char **argv) {
     fpvos_rx_destroy(ctx.rx);
     if (ctx.vout) fpvos_video_close(ctx.vout);
     return rc;
+}
+
+typedef struct {
+    rx_live_ctx    *rctx;
+    uint8_t        *ring;
+    uint32_t        cap_slots;
+    uint32_t        head;
+    uint32_t        tail;
+    int             done;
+    uint64_t        overruns;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+} rx_async_q;
+
+static void *rx_async_worker(void *arg) {
+    rx_async_q *q = (rx_async_q *)arg;
+    uint8_t *slot = malloc(S2_FIQ_SLOT_BYTES);
+    if (!slot) return NULL;
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        while (q->head == q->tail && !q->done) {
+            pthread_cond_wait(&q->cv, &q->mu);
+        }
+        if (q->head == q->tail && q->done) {
+            pthread_mutex_unlock(&q->mu);
+            break;
+        }
+        uint32_t idx = q->tail % q->cap_slots;
+        memcpy(slot, q->ring + (size_t)idx * S2_FIQ_SLOT_BYTES, S2_FIQ_SLOT_BYTES);
+        q->tail++;
+        pthread_mutex_unlock(&q->mu);
+
+        if (q->rctx->save_fp) {
+            (void)fwrite(slot, 1u, S2_FIQ_SLOT_BYTES, q->rctx->save_fp);
+        }
+        (void)fpvos_rx_push_slot(q->rctx->rx, slot);
+    }
+    fpvos_rx_flush(q->rctx->rx);
+    free(slot);
+    return NULL;
+}
+
+static int rx_live_enqueue_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx) {
+    rx_async_q *q = (rx_async_q *)ctx;
+    pthread_mutex_lock(&q->mu);
+    if (q->head - q->tail < q->cap_slots) {
+        uint32_t idx = q->head % q->cap_slots;
+        memcpy(q->ring + (size_t)idx * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
+        q->head++;
+        pthread_cond_signal(&q->cv);
+    } else {
+        q->overruns++;
+    }
+    pthread_mutex_unlock(&q->mu);
+    return g_stop ? 1 : 0;
 }
 
 static int cmd_rx_live(int argc, char **argv) {
@@ -2693,14 +2750,25 @@ static int cmd_rx_live(int argc, char **argv) {
                        frames_per_epoch, epochs, epochs == 0u ? " continuous" : "");
                 fflush(stdout);
 
+                /* Decouple USB3 URB reaping from OFDM decode via a 512-slot (32 MiB / 512 ms) async FIFO */
+                rx_async_q aq;
+                memset(&aq, 0, sizeof aq);
+                aq.rctx      = &ctx;
+                aq.cap_slots = 512u;
+                aq.ring      = malloc((size_t)aq.cap_slots * S2_FIQ_SLOT_BYTES);
+                pthread_mutex_init(&aq.mu, NULL);
+                pthread_cond_init(&aq.cv, NULL);
+                pthread_t thr;
+                int thr_ok = (aq.ring != NULL && pthread_create(&thr, NULL, rx_async_worker, &aq) == 0);
+
                 uint64_t t0 = mono_us();
                 uint32_t ep = 0u;
-                int stream_ok = 1;
-                while (!g_stop && (epochs == 0u || ep < epochs)) {
+                int stream_ok = thr_ok;
+                while (thr_ok && !g_stop && (epochs == 0u || ep < epochs)) {
                     uint32_t got = 0u;
                     int timeout_ms = (int)(frames_per_epoch * 3u + 3000u);
                     if (s2_bridge_stream_fiq_cb(ant_select, frames_per_epoch,
-                                                rx_live_on_slot, &ctx, &g_stop,
+                                                rx_live_enqueue_slot, &aq, &g_stop,
                                                 &got, timeout_ms) != 0) {
                         if (!g_stop) {
                             fprintf(stderr, "rx-live: epoch %u ended early (got=%u/%u)\n",
@@ -2711,17 +2779,28 @@ static int cmd_rx_live(int argc, char **argv) {
                     }
                     ep++;
                 }
-                fpvos_rx_flush(ctx.rx);
+                double usb_ms = (double)(mono_us() - t0) / 1000.0;
+                if (thr_ok) {
+                    pthread_mutex_lock(&aq.mu);
+                    aq.done = 1;
+                    pthread_cond_signal(&aq.cv);
+                    pthread_mutex_unlock(&aq.mu);
+                    pthread_join(thr, NULL);
+                }
+                pthread_cond_destroy(&aq.cv);
+                pthread_mutex_destroy(&aq.mu);
+                free(aq.ring);
                 double dt_ms = (double)(mono_us() - t0) / 1000.0;
 
                 fpvos_rx_stats st;
                 fpvos_rx_get_stats(ctx.rx, &st);
                 double mb = (double)st.slots_ok * (double)S2_FIQ_SLOT_BYTES / (1024.0 * 1024.0);
-                double mbps = (dt_ms > 0.0) ? ((double)st.slots_ok * (double)S2_FIQ_SLOT_BYTES / (dt_ms * 1000.0)) : 0.0;
+                double mbps = (usb_ms > 0.0) ? ((double)st.slots_ok * (double)S2_FIQ_SLOT_BYTES / (usb_ms * 1000.0)) : 0.0;
                 double avg_dt = st.bb_dt_count ? (st.bb_dt_sum_us / (double)st.bb_dt_count) : 0.0;
-                printf("rx-live: done %llu frames (%.2f MiB in %.1f ms, %.1f MB/s) bad=%llu drops=%llu bb_dt=%.1f us [%.1f..%.1f] peak=%d noise=%.1f\n",
-                       (unsigned long long)st.slots_ok, mb, dt_ms, mbps,
+                printf("rx-live: done %llu frames (fresh=%llu, %.2f MiB, usb=%.1f ms %.1f MB/s, decode=%.1f ms) bad=%llu drops=%llu q_ovf=%llu bb_dt=%.1f us [%.1f..%.1f] peak=%d noise=%.1f\n",
+                       (unsigned long long)st.slots_ok, (unsigned long long)st.slots_fresh, mb, usb_ms, mbps, dt_ms,
                        (unsigned long long)st.slots_bad, (unsigned long long)st.slots_dropped,
+                       (unsigned long long)aq.overruns,
                        avg_dt, st.bb_dt_min_us, st.bb_dt_max_us, st.peak_iq, st.noise_pwr);
                 printf("rx-live: bursts=%llu locked=%llu beacons=%llu mac=%llu video_au=%u (key=%u)\n",
                        (unsigned long long)st.bursts_detected, (unsigned long long)st.bursts_locked,
@@ -2733,8 +2812,9 @@ static int cmd_rx_live(int argc, char **argv) {
                 }
                 s2_l1c_stat lst;
                 if (s2_bridge_l1c_stat(&lst, 2000) == 0) {
-                    printf("rx-live: L1C post-stream ipc=%u c44b=%u iq=%u bad=%u ap_tx=%u/%u\n",
+                    printf("rx-live: L1C post-stream ipc=%u c44b=%u iq=%u bad=%u rxdfe=%u(cfg=%08x d1c=%08x frc=%u) ap_tx=%u/%u\n",
                            lst.ipc_calls, lst.c44b_calls, lst.iq_frames, lst.bad_banks,
+                           lst.rxdfe_calls, lst.rxdfe_cfg0, lst.rxdfe_desc1c, lst.rxdfe_forced,
                            lst.ap_tx_ok, lst.ap_tx_err);
                 }
                 fflush(stdout);

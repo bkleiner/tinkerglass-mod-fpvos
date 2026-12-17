@@ -101,6 +101,7 @@ int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_recor
 #define S2_L1C_IPC_PATCHED 0xfe8cf011u /* bl #0x73069000 at 0x730572e4 */
 #define S2_L1C_RFC_STOCK   0xfc38f7f5u /* bl #0x0000d330 at 0x71017abc (zv902 01.00.1600) */
 #define S2_L1C_RFC_PATCHED 0xfaa0f035u /* bl #0x0004d000 at 0x71017abc */
+#define S2_L1C_RXDFE_PATCH 0xfee7f037u /* bl #0x0004d010 at 0x7101523e (halfword-aligned) */
 #define S2_DOWNLOAD_BUF    0x61128000u
 #define S2_LK_AFTER_AP     0x6110bcc9u
 
@@ -551,6 +552,40 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
             fprintf(stderr, "s2_loader: staged L1C RXDFE bridge at 0x%08x (%zu B, BL @ 0x%08x; RFC 0x%08x=0x%08x skipped)\n",
                     l1c_base, plan->l1c_hook_len, ipc_site, rfc_site, cur_rfc);
         }
+        /* Stage 16-byte RXDFE veneer @ 0x7104d010 -> 0x73069009 & patch halfword-aligned BL @ 0x7101523e. */
+        uint32_t dfe_site = (uint32_t)TG_S2DSP_L1C_RXDFE_HOOK_SITE;
+        uint32_t dfe_ven  = (uint32_t)TG_S2DSP_L1C_RXDFE_VENEER_BASE;
+        uint32_t dfe_a0 = dfe_site & ~3u;
+        uint32_t dw0 = 0u, dw1 = 0u;
+        if (lk_read_word(tty, dfe_a0, &dw0) == 0 && lk_read_word(tty, dfe_a0 + 4u, &dw1) == 0) {
+            uint16_t hw1 = (uint16_t)(dw0 >> 16);
+            uint16_t hw2 = (uint16_t)(dw1 & 0xffffu);
+            if ((hw1 & 0xf800u) == 0xf000u && (hw2 & 0xd000u) == 0xd000u) {
+                static const uint32_t k_dfe_ven[4] = { 0x0c09f249u, 0x3c06f2c7u, 0xbf004760u, 0xbf00bf00u };
+                int vok = 1;
+                for (uint32_t vi = 0u; vi < 4u && vok; vi++) {
+                    uint32_t rb = 0u;
+                    vok = (lk_write_word(tty, dfe_ven + vi * 4u, k_dfe_ven[vi]) == 0 &&
+                           lk_read_word(tty, dfe_ven + vi * 4u, &rb) == 0 && rb == k_dfe_ven[vi]);
+                }
+                uint32_t nw[2] = {
+                    (dw0 & 0x0000ffffu) | ((S2_L1C_RXDFE_PATCH & 0xffffu) << 16),
+                    (dw1 & 0xffff0000u) | (S2_L1C_RXDFE_PATCH >> 16),
+                };
+                uint32_t rb0 = 0u, rb1 = 0u;
+                if (vok &&
+                    fb_send(fd, NULL, (const uint8_t *)nw, sizeof nw) == 0 &&
+                    lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x8", S2_DOWNLOAD_BUF, dfe_a0) == 0 &&
+                    lk_read_word(tty, dfe_a0, &rb0) == 0 && rb0 == nw[0] &&
+                    lk_read_word(tty, dfe_a0 + 4u, &rb1) == 0 && rb1 == nw[1]) {
+                    fprintf(stderr, "s2_loader: patched L1C RXDFE_COMMIT BL @ 0x%08x (stock=0x%04x%04x -> 0x%08x)\n",
+                            dfe_site, hw2, hw1, S2_L1C_RXDFE_PATCH);
+                } else {
+                    s2_fail("L1C RXDFE veneer/BL patch failed at 0x%08x", dfe_site);
+                    goto done;
+                }
+            }
+        }
     }
 
     if (plan->ap_hook && plan->ap_hook_len > 0u) {
@@ -886,7 +921,7 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     if (!out) return -1;
-    uint32_t w[28] = { 0 };
+    uint32_t w[32] = { 0 };
     uint32_t got = 0u;
     if (bridge_xfer_ex(FPVS_CMD_L1C_STAT, 0u, 0u, NULL, 0u, w, sizeof w, &got, NULL, timeout_ms) < 0 ||
         got != sizeof w) {
@@ -910,8 +945,12 @@ int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     out->rfc_last_bb28   = w[18];
     out->rfc_last_dcnt   = w[19];
     for (int i = 0; i < 6; i++) out->rfc_sample[i] = w[20 + i];
-    out->ap_tx_ok        = w[26];
-    out->ap_tx_err       = w[27];
+    out->rxdfe_calls     = w[26];
+    out->rxdfe_cfg0      = w[27];
+    out->rxdfe_desc1c    = w[28];
+    out->rxdfe_forced    = w[29];
+    out->ap_tx_ok        = w[30];
+    out->ap_tx_err       = w[31];
     return 0;
 }
 

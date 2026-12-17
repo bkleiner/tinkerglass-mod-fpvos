@@ -892,12 +892,12 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_L1C_STAT: {
-            /* Return 28 words: 26 words of L1C telemetry (0x733f8110..0x733f8177) + AP stream counters */
+            /* Return 32 words: 30 words of L1C telemetry (0x733f8110..0x733f8187) + AP stream counters */
             const volatile uint32_t *l1c = (const volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
-            uint32_t out[28];
-            for (uint32_t i = 0u; i < 26u; i++) out[i] = l1c[4u + i];
-            out[26] = g_stream_tx_ok;
-            out[27] = g_stream_tx_err;
+            uint32_t out[32];
+            for (uint32_t i = 0u; i < 30u; i++) out[i] = l1c[4u + i];
+            out[30] = g_stream_tx_ok;
+            out[31] = g_stream_tx_err;
             send_rsp(opened, CMD_L1C_STAT, 0u, out, (uint32_t)sizeof(out));
             break;
         }

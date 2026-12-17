@@ -160,6 +160,10 @@ typedef struct {
     uint32_t rfc_last_bb28;
     uint32_t rfc_last_dcnt;
     uint32_t rfc_sample[6];
+    uint32_t rxdfe_calls;
+    uint32_t rxdfe_cfg0;
+    uint32_t rxdfe_desc1c;
+    uint32_t rxdfe_forced;
     uint32_t ap_tx_ok;
     uint32_t ap_tx_err;
 } s2_l1c_stat;

@@ -3,8 +3,9 @@
  * (DJI Goggles 3 zv902, fw 01.00.1600 / build 38460).
  *
  * Linked at 0x73069000 (empty L1C2 tail, MPU R8 RWX) with fixed Thumb-2 entry vectors:
- *   0x73069000: b.w fpvos_l1c_ipc_body  (BL @ 0x730572e4 -> 0x73069000)
- *   0x73069004: b.w fpvos_l1c_rfc_body  (BLLK veneer @ 0x0004d000 -> 0x73069005, BL @ 0x00017abc)
+ *   0x73069000: b.w fpvos_l1c_ipc_body    (BL @ 0x730572e4 -> 0x73069000)
+ *   0x73069004: b.w fpvos_l1c_rfc_body    (BLLK veneer @ 0x0004d000 -> 0x73069005, BL @ 0x00017abc)
+ *   0x73069008: b.w fpvos_l1c_rxdfe_body  (BLLK veneer @ 0x0004d010 -> 0x73069009, BL @ 0x0001523e)
  *
  * Design invariants (adapted from MIT helmi-mod/device/s2 primitives):
  *   - Zero .data/.bss (all state in SHARERAM 0x733f8100..0x733f83ff; save buffer @ 0x7306d000).
@@ -20,9 +21,11 @@
 
 typedef void (*fn_dsp_ipc_send_t)(void *msg);
 typedef void (*fn_rfc_commit_t)(void *req);
+typedef int  (*fn_rxdfe_commit_t)(uint32_t path, void *cfg, void *desc);
 
 #define STOCK_L1C_DSP_IPC_SEND  ((fn_dsp_ipc_send_t)0x00044535u)
 #define STOCK_L1C_RFC_COMMIT    ((fn_rfc_commit_t)0x0000d331u)
+#define STOCK_L1C_RXDFE_COMMIT  ((fn_rxdfe_commit_t)0x730192ffu)
 #define M7_SCB_DCIMVAC          (*(volatile uint32_t *)0xe000ef5cu)
 #define REG32(addr)             (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -78,6 +81,10 @@ struct fpvos_l1c_shm {
     volatile uint32_t rfc_last_bb28;  /* +0x58: 122.88 MHz bb28 at last RFC splice */
     volatile uint32_t rfc_last_dcnt;  /* +0x5c: last observed stock RFC desc_cnt */
     volatile uint32_t rfc_sample[6];  /* +0x60..+0x77: sample stock RFC descriptor words */
+    volatile uint32_t rxdfe_calls;    /* +0x78: total RXDFE_COMMIT calls */
+    volatile uint32_t rxdfe_cfg0;     /* +0x7c: *(u16*)cfg | (c[0x0f]<<16) | (c[0x11]<<24) */
+    volatile uint32_t rxdfe_desc1c;   /* +0x80: RXDFE desc+0x1c (after optional rate=6 force) */
+    volatile uint32_t rxdfe_forced;   /* +0x84: count of rate=6 overrides applied */
 };
 
 struct fpvos_rfc_cmd {
@@ -115,6 +122,10 @@ static void shm_ensure_init(struct fpvos_l1c_shm *st) {
         st->rfc_splices_err = 0u;
         st->rfc_last_bb28   = 0u;
         st->rfc_last_dcnt   = 0u;
+        st->rxdfe_calls     = 0u;
+        st->rxdfe_cfg0      = 0u;
+        st->rxdfe_desc1c    = 0u;
+        st->rxdfe_forced    = 0u;
     }
 }
 
@@ -321,10 +332,31 @@ void fpvos_l1c_rfc_body(void *req) {
     STOCK_L1C_RFC_COMMIT(req);
 }
 
+__attribute__((noinline, used))
+int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
+    struct fpvos_l1c_shm *st = L1C_SHM;
+    shm_ensure_init(st);
+    st->rxdfe_calls++;
+    if (cfg != 0 && desc != 0) {
+        const uint8_t *c = (const uint8_t *)cfg;
+        volatile uint32_t *d = (volatile uint32_t *)desc;
+        uint16_t mode = (uint16_t)c[0] | ((uint16_t)c[1] << 8);
+        st->rxdfe_cfg0 = (uint32_t)mode | ((uint32_t)c[0x0fu] << 16) | ((uint32_t)c[0x11u] << 24);
+        /* Match Band 4 5.8 GHz 4-RX 15.36 MS/s raw IQ mode (desc+0x1c[31:29] = 6) */
+        if (mode == 0x0404u && c[0x74u] == 0u && c[0x0fu] == 0u && c[0x11u] == 0u) {
+            d[0x1cu / 4u] = (d[0x1cu / 4u] & 0x1fffffffu) | (6u << 29);
+            st->rxdfe_forced++;
+        }
+        st->rxdfe_desc1c = d[0x1cu / 4u];
+    }
+    return STOCK_L1C_RXDFE_COMMIT(path, cfg, desc);
+}
+
 __attribute__((section(".text.entry"), naked))
 void fpvos_l1c_vectors(void) {
     __asm__ volatile(
         "b.w fpvos_l1c_ipc_body\n\t"
         "b.w fpvos_l1c_rfc_body\n\t"
+        "b.w fpvos_l1c_rxdfe_body\n\t"
     );
 }

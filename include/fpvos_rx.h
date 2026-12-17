@@ -63,6 +63,7 @@ typedef struct {
 
 typedef struct {
     uint64_t slots_ok;
+    uint64_t slots_fresh;
     uint64_t slots_bad;
     uint64_t slots_dropped;
     uint64_t bursts_detected;

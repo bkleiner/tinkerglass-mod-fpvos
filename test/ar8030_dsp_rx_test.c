@@ -813,16 +813,21 @@ static void test_fpvos_rx_fiq_stream(void) {
     assert(fabs(st.cycle_us - 5633.95) < 0.35);
     assert(st.rms_us < 1.0);
 
-    /* Verify drop accounting and corrupt slot rejection */
+    /* Verify drop accounting, stale-bank detection, and corrupt slot rejection */
     uint32_t bb_drop = ar8030_ticks_to_bb28(bb_base + (int64_t)(n_slots + 3u) * (int64_t)AR8030_BB28_TICKS_PER_SF);
     fpvos_rx_pack_slot(slot, (uint32_t)(n_slots + 3u), bb_drop, 0u, stream);
+    assert(fpvos_rx_push_slot(rx, slot) == 0);
+    /* Re-push identical payload with next seq: must NOT increment slots_fresh */
+    uint32_t bb_stale = ar8030_ticks_to_bb28(bb_base + (int64_t)(n_slots + 4u) * (int64_t)AR8030_BB28_TICKS_PER_SF);
+    fpvos_rx_pack_slot(slot, (uint32_t)(n_slots + 4u), bb_stale, 0u, stream);
     assert(fpvos_rx_push_slot(rx, slot) == 0);
     slot[4] ^= 0xffu; /* corrupt FIQ1 magic */
     assert(fpvos_rx_push_slot(rx, slot) < 0);
     fpvos_rx_get_stats(rx, &st);
     assert(st.slots_dropped == 2u && st.slots_bad == 1u);
+    assert(st.slots_fresh == n_slots + 1u); /* 40 unique + 1 fresh + 1 stale */
 
-    printf("ar8030_dsp_rx_test: FIQ1 40-slot stream -> 6/6 bursts locked (T=%.4f us rms=%.3f us, drop/bad checks OK)\n",
+    printf("ar8030_dsp_rx_test: FIQ1 40-slot stream -> 6/6 bursts locked (T=%.4f us rms=%.3f us, fresh/drop/bad checks OK)\n",
            st.cycle_us, st.rms_us);
 
     free(slot);

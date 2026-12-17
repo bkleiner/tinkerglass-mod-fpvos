@@ -57,6 +57,8 @@
     "l1c_ipc_hook_site": 1929736932,
     "l1c_rfc_hook_site": 1895922364,
     "l1c_rfc_veneer_base": 1896140800,
+    "l1c_rxdfe_hook_site": 1895911998,
+    "l1c_rxdfe_veneer_base": 1896140816,
     "l1c_ctrl_base": 1933541632,
     "l1c_rfc_cmd_base": 1933541888,
     "fiq_ring_base": 1932001280,
