@@ -316,10 +316,35 @@ static uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *ou
     return NULL;
 }
 
+static int32_t asr11(int32_t v) {
+    return (v >= 0) ? (v >> 11) : -(((-v) + 2047) >> 11);
+}
+
+static uint32_t ref_cmpy_conj_s11(uint32_t a, uint32_t b) {
+    int32_t ra = (int16_t)(a & 0xffffu), ia = (int16_t)(a >> 16);
+    int32_t rb = (int16_t)(b & 0xffffu), ib = (int16_t)(b >> 16);
+    int32_t re = asr11(ra * rb + ia * ib);
+    int32_t im = asr11(ia * rb - ra * ib);
+    return ((uint32_t)(uint16_t)(int16_t)im << 16) | (uint32_t)(uint16_t)(int16_t)re;
+}
+
 static int cmd_probe_dsp(int argc, char **argv) {
     int keep = 0;
+    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+    uint32_t bw_code = 4u; /* 4 = 10 MHz (15.36 MS/s), 5 = 20 MHz (30.72 MS/s) */
+    const char *iq_out_path = NULL;
+
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--keep")) keep = 1;
+        else if (!strncmp(argv[i], "--channel=", 10)) {
+            int v = atoi(argv[i] + 10);
+            if (v >= 0 && v < OPEN8030_CHANNEL_COUNT) ch = (uint8_t)v;
+        } else if (!strncmp(argv[i], "--bw=", 5)) {
+            int b = atoi(argv[i] + 5);
+            bw_code = (b >= 20) ? 5u : 4u;
+        } else if (!strncmp(argv[i], "--iq-out=", 9)) {
+            iq_out_path = argv[i] + 9;
+        }
     }
 
     size_t ap_len = 0, dsp_len = 0;
@@ -340,12 +365,13 @@ static int cmd_probe_dsp(int argc, char **argv) {
         .dsp_dst_addr       = 0x0002c000u,
         .dsp_shm_patch_addr = 0x733f0d9cu, /* L1OS Task 0 entry pointer in SHARERAM */
         .dsp_shm_patch_old  = 0x00003e92u, /* stock Task 0 entry */
-        .dsp_shm_patch_new  = 0x0002c000u, /* our PMEM probe (tail-branches back to 0x3e92) */
-        .widen_5g_band      = 0,
+        .dsp_shm_patch_new  = 0x0002c000u, /* persistent VPU+DDMA worker */
+        .widen_5g_band      = 1,           /* widen 5 GHz RFIC table to 5470..5970 MHz */
     };
 
     int rc = 1;
-    fprintf(stderr, "fpvos_view: staging volatile AP bridge (%zu B) + CEVA-XC probe (%zu B @ PMEM 0x2c000)\n",
+    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+    fprintf(stderr, "fpvos_view: staging volatile AP bridge (%zu B) + CEVA-XC worker (%zu B @ PMEM 0x2c000)\n",
             ap_len, dsp_len);
     if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
         s2_bridge_ping ping;
@@ -355,32 +381,130 @@ static int cmd_probe_dsp(int argc, char **argv) {
             printf("SHM 0x733f8000: %08x %08x %08x %08x\n",
                    ping.mailbox[0], ping.mailbox[1], ping.mailbox[2], ping.mailbox[3]);
 
-            uint32_t t0_entry = 0;
-            if (s2_bridge_read_shm(0x733f0d9cu, &t0_entry, sizeof t0_entry, 3000) == 0) {
-                printf("SHM 0x733f0d9c (L1OS Task 0 entry): 0x%08x\n", t0_entry);
-            }
-
             uint32_t vpu[16] = { 0 };
+            int boot_ok = 0;
             if (s2_bridge_read_shm(0x733f8040u, vpu, sizeof vpu, 3000) == 0) {
                 int vpu_ok = 1;
                 for (int i = 0; i < 16; i++) {
                     if (vpu[i] != 0x55aa1234u) vpu_ok = 0;
                 }
-                printf("SHM 0x733f8040 (VPU 512b): %08x %08x ... %08x %08x (%s)\n",
-                       vpu[0], vpu[1], vpu[14], vpu[15], vpu_ok ? "16/16 MATCH" : "MISMATCH");
+                printf("Boot VPU 512b (0x733f8040): %08x ... %08x (%s)\n",
+                       vpu[0], vpu[15], vpu_ok ? "16/16 MATCH" : "MISMATCH");
+                boot_ok = (ping.mailbox[0] == 0x31565046u &&
+                           ping.mailbox[2] == 0x0002c000u &&
+                           ping.mailbox[3] == 0x00003e92u && vpu_ok);
+            }
 
-                int mbox_ok = (ping.mailbox[0] == 0x31565046u &&
-                               ping.mailbox[1] == 0x00010000u &&
-                               ping.mailbox[2] == 0x0002c000u &&
-                               ping.mailbox[3] == 0x00003e92u);
-                if (mbox_ok && vpu_ok) {
-                    printf("fpvos_view: CEVA-XC DSP + VPU + AP bridge probe PASSED\n");
-                    rc = 0;
-                } else {
-                    fprintf(stderr, "fpvos_view: mailbox_ok=%d vpu_ok=%d\n", mbox_ok, vpu_ok);
+            /* Check 2: On-demand hardware VA.vmpyxp{8op,conj} via SHARERAM mailbox */
+            int cmpy_ok = 0;
+            static const uint32_t k_vec_x[16] = {
+                0x01000300u, 0x0300fe00u, 0x00000400u, 0x04000000u,
+                0xfdd00150u, 0x012007f0u, 0xff20fcb0u, 0x066000a0u,
+                0x02400180u, 0xfe800320u, 0x0510ff10u, 0xfc400210u,
+                0x03800440u, 0xff60fd80u, 0x019002a0u, 0x0420fe40u,
+            };
+            static const uint32_t k_vec_y[16] = {
+                0x05000200u, 0xfc000100u, 0x00000400u, 0x00000400u,
+                0x0120fcf0u, 0xff500040u, 0xfc1002d0u, 0x0090fe60u,
+                0x01100330u, 0x0220fe90u, 0xfdf00140u, 0x03600080u,
+                0xfe100270u, 0x01f0fd30u, 0x00c00410u, 0xfec001b0u,
+            };
+            s2_dsp_job_result jres;
+            memset(&jres, 0, sizeof jres);
+            uint32_t vec_z[16] = { 0 };
+            if (s2_bridge_write_shm(S2_DSP_SLOT_X, k_vec_x, sizeof k_vec_x, 3000) == 0 &&
+                s2_bridge_write_shm(S2_DSP_SLOT_Y, k_vec_y, sizeof k_vec_y, 3000) == 0 &&
+                s2_bridge_dsp_job(S2_DSP_JOB_CMPY, sizeof k_vec_x, &jres, 3000) == 0 &&
+                s2_bridge_read_shm(S2_DSP_SLOT_Z, vec_z, sizeof vec_z, 3000) == 0) {
+                int mismatches = 0;
+                for (int i = 0; i < 16; i++) {
+                    uint32_t exp = ref_cmpy_conj_s11(k_vec_x[i], k_vec_y[i]);
+                    if (vec_z[i] != exp) mismatches++;
                 }
+                cmpy_ok = (mismatches == 0);
+                printf("DSP VA.vmpyxp{8op,conj}: seq=%u dt=%u ms hb=%u %08x %08x ... %08x (%d/16 MATCH)\n",
+                       jres.ack_seq, jres.elapsed_ticks, jres.dsp_heartbeat,
+                       vec_z[0], vec_z[1], vec_z[15], 16 - mismatches);
             } else {
-                fprintf(stderr, "fpvos_view: s2_bridge_read_shm(0x73341040) failed\n");
+                fprintf(stderr, "fpvos_view: DSP VA.vmpyxp job failed (ack_seq=%u status=0x%x hb=%u)\n",
+                        jres.ack_seq, jres.ack_status, jres.dsp_heartbeat);
+            }
+
+            /* Check 3: Tune 5 GHz RFIC to fpvOS channel + capture live RXDFE IQ + DSP energy scan */
+            int rf_ok = 0;
+            s2_rx_stats st;
+            memset(&st, 0, sizeof st);
+            if (s2_bridge_tune_5g(freq_mhz, bw_code, &st, 4000) == 0) {
+                printf("RFIC tune CH %u (%u MHz, bw=%u): cur_nf=0x%04x (%u MHz) settle=%u ms br=0x%08x hb=%u\n",
+                       ch, freq_mhz, bw_code, st.cur_nf & 0xffffu, (st.cur_nf & 0xffffu) + 3186u,
+                       st.meta, st.search_br, st.dsp_heartbeat);
+                printf("RXDFE power=[%u, %u, %u, %u] ticks=[%u, %u, %u, %u]\n",
+                       st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3],
+                       st.rx_ticks[0], st.rx_ticks[1], st.rx_ticks[2], st.rx_ticks[3]);
+
+                const size_t cap_len = 122880u; /* 1 ms @ 15.36 MS/s x 2 ant or 2 ms x 1 ant */
+                uint8_t *iq = malloc(cap_len);
+                size_t got = 0;
+                if (iq && s2_bridge_capture_iq(0x01u, iq, cap_len, &got, 4000) == 0 && got >= 4096u) {
+                    const uint32_t *w = (const uint32_t *)iq;
+                    size_t nsamp = got / 4u;
+                    int64_t sum_i = 0, sum_q = 0, sum_p = 0;
+                    int32_t peak = 0;
+                    for (size_t i = 0; i < nsamp; i++) {
+                        int32_t re = (int16_t)(w[i] & 0xffffu);
+                        int32_t im = (int16_t)(w[i] >> 16);
+                        sum_i += re;
+                        sum_q += im;
+                        sum_p += (int64_t)re * re + (int64_t)im * im;
+                        int32_t a = re < 0 ? -re : re;
+                        int32_t b = im < 0 ? -im : im;
+                        if (a > peak) peak = a;
+                        if (b > peak) peak = b;
+                    }
+                    printf("IQ_DUMP capture: %zu B (%zu complex samples) dc=(%lld,%lld) peak=%d mean_pwr=%lld\n",
+                           got, nsamp, (long long)(sum_i / (int64_t)nsamp),
+                           (long long)(sum_q / (int64_t)nsamp), peak, (long long)(sum_p / (int64_t)nsamp));
+
+                    if (iq_out_path) {
+                        FILE *f = fopen(iq_out_path, "wb");
+                        if (f) {
+                            fwrite(iq, 1, got, f);
+                            fclose(f);
+                            printf("IQ_DUMP saved to %s (%zu B)\n", iq_out_path, got);
+                        }
+                    }
+
+                    /* Run CEVA-XC DSP VA.vmpyxp energy scan directly on the first 1024 captured RF samples */
+                    uint32_t dsp_ener[1024];
+                    memset(&jres, 0, sizeof jres);
+                    if (s2_bridge_dsp_job(S2_DSP_JOB_IQ_ENER, 4096u, &jres, 3000) == 0 &&
+                        s2_bridge_read_shm(S2_DSP_SLOT_Z, dsp_ener, sizeof dsp_ener, 3000) == 0) {
+                        int emismatches = 0;
+                        int64_t dsp_sum = 0;
+                        for (int i = 0; i < 1024; i++) {
+                            uint32_t exp = ref_cmpy_conj_s11(w[i], w[i]);
+                            if (dsp_ener[i] != exp) emismatches++;
+                            dsp_sum += (int16_t)(dsp_ener[i] & 0xffffu);
+                        }
+                        printf("DSP live-IQ energy (1024 samples): dt=%u ms sum=%lld (%d/1024 bit-exact)\n",
+                               jres.elapsed_ticks, (long long)dsp_sum, 1024 - emismatches);
+                        rf_ok = (emismatches == 0 && peak > 0);
+                    }
+                } else {
+                    fprintf(stderr, "fpvos_view: IQ_DUMP capture failed (got=%zu)\n", got);
+                }
+                free(iq);
+            } else {
+                fprintf(stderr, "fpvos_view: RFIC tune to %u MHz failed (cur_nf=0x%04x)\n",
+                        freq_mhz, st.cur_nf & 0xffffu);
+            }
+
+            if (boot_ok && cmpy_ok && rf_ok) {
+                printf("fpvos_view: FULL DSP + VA.vmpyxp + 5 GHz RFIC + IQ_DUMP probe PASSED\n");
+                rc = 0;
+            } else {
+                fprintf(stderr, "fpvos_view: summary boot_ok=%d cmpy_ok=%d rf_ok=%d\n",
+                        boot_ok, cmpy_ok, rf_ok);
             }
         } else {
             fprintf(stderr, "fpvos_view: AP bridge ping timed out on usb0bulk10\n");
@@ -413,21 +537,76 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
     }
 
     uint32_t freq_khz = open8030_channel_freq_khz(cfg.channel);
-    log_line(log_fp,
-             "fpvos: starting (ch=%u freq=%u kHz bw=%s profile=%s iq_capture=%d)",
-             cfg.channel, freq_khz, cfg.bandwidth, cfg.link_profile, cfg.debug_iq_capture);
-    log_line(log_fp,
-             "fpvos: S2 volatile loader & VC8000D/VIDEO0 ready; waiting on CEVA-XC DSP image (record_chain=0x%08x)",
-             (unsigned)TG_S2DSP_RECORD_CHAIN_BASE);
+    uint32_t freq_mhz = freq_khz / 1000u;
+    uint32_t bw_code = (!strcmp(cfg.bandwidth, "20 MHz")) ? 5u : 4u;
 
-    char val[64], det[96];
-    snprintf(val, sizeof val, "DSP bring-up (CH %u)", cfg.channel);
-    snprintf(det, sizeof det, "%u MHz %s - run `fpvos_view replay` to test VC8000D",
-             freq_khz / 1000u, cfg.bandwidth);
-    status_publish(run_dir, "amber", val, det, "Bring-up");
+    log_line(log_fp,
+             "fpvos: starting (ch=%u freq=%u MHz bw=%s profile=%s iq_capture=%d)",
+             cfg.channel, freq_mhz, cfg.bandwidth, cfg.link_profile, cfg.debug_iq_capture);
+    status_publish(run_dir, "amber", "Starting Sparrow2", "Loading volatile AP+DSP images", "Starting");
 
+    size_t ap_len = 0, dsp_len = 0;
+    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !dsp_bin) {
+        log_line(log_fp, "fpvos: missing AP/DSP assets");
+        status_publish(run_dir, "red", "Missing assets", "fpvos_ap_hook.bin or fpvos_dsp_probe.bin missing", "Error");
+        free(ap_hook);
+        free(dsp_bin);
+        if (log_fp) fclose(log_fp);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_old  = 0x00003e92u,
+        .dsp_shm_patch_new  = 0x0002c000u,
+        .widen_5g_band      = 1,
+    };
+
+    int rc = 1;
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        s2_rx_stats st;
+        memset(&st, 0, sizeof st);
+        if (s2_bridge_tune_5g(freq_mhz, bw_code, &st, 5000) == 0) {
+            log_line(log_fp, "fpvos: tuned CH %u (%u MHz, bw=%u) power=[%u,%u,%u,%u] hb=%u",
+                     cfg.channel, freq_mhz, bw_code,
+                     st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3], st.dsp_heartbeat);
+            rc = 0;
+            while (!g_stop) {
+                if (s2_bridge_rx_stats(&st, 2000) == 0) {
+                    char val[64], det[96];
+                    snprintf(val, sizeof val, "Listening CH %u (%u MHz)", cfg.channel, freq_mhz);
+                    snprintf(det, sizeof det, "PWR %u/%u/%u/%u | DSP hb %u",
+                             st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3],
+                             st.dsp_heartbeat);
+                    status_publish(run_dir, "green", val, det, "RX Ready");
+                }
+                usleep(500000);
+            }
+        } else {
+            log_line(log_fp, "fpvos: RFIC tune failed for %u MHz", freq_mhz);
+            status_publish(run_dir, "red", "Tune failed", "Could not lock Sparrow2 RFIC", "Error");
+        }
+    } else {
+        log_line(log_fp, "fpvos: volatile Sparrow2 load failed");
+        status_publish(run_dir, "red", "Load failed", "Sparrow2 volatile staging aborted", "Error");
+    }
+
+    free(ap_hook);
+    free(dsp_bin);
+    log_line(log_fp, "fpvos: restoring stock O4 radio");
+    status_publish(run_dir, "amber", "Restoring O4", "Resetting Sparrow2 to stock firmware", "Stopping");
+    (void)s2_radio_stock(1);
+    status_publish(run_dir, "amber", "Off", "Open Mods > fpvOS to start", "Off");
     if (log_fp) fclose(log_fp);
-    return 0;
+    return rc;
 }
 
 int main(int argc, char **argv) {

@@ -50,9 +50,38 @@ typedef struct {
     uint32_t mailbox[4]; /* SHARERAM 0x733f8000..0x733f800c */
 } s2_bridge_ping;
 
+typedef struct {
+    uint32_t cur_nf;        /* L1C_RF_CUR_NF (low 16 bits = freq_mhz - 3186) */
+    uint32_t meta;          /* settle_ms (from tune) or ap_tick (from rx_stats) */
+    uint32_t rx_power[4];   /* RXDFE_POWER(0..3): mean I^2+Q^2 over last 1 ms */
+    uint32_t rx_ticks[4];   /* RXDFE_TICKS(0..3): active 1 ms window counters */
+    uint32_t search_br;     /* L1C_SEARCH_BR (0xe11ae11b when held) */
+    uint32_t dsp_heartbeat; /* CEVA-XC persistent worker poll counter */
+} s2_rx_stats;
+
+typedef struct {
+    uint32_t ack_seq;
+    uint32_t ack_status;
+    uint32_t elapsed_ticks;
+    uint32_t dsp_heartbeat;
+} s2_dsp_job_result;
+
+#define S2_DSP_SLOT_X       0x733f8100u
+#define S2_DSP_SLOT_Y       0x733f9100u
+#define S2_DSP_SLOT_Z       0x733fa100u
+
+#define S2_DSP_JOB_CMPY     1u   /* Z = X * conj(Y) >> 11 (SHARERAM slots X/Y -> Z) */
+#define S2_DSP_JOB_IQ_ENER  2u   /* Z = IQ * conj(IQ) >> 11 (IQ_RING 0x732f0000 -> Z) */
+#define S2_DSP_JOB_EXIT     0xffu
+
 /* Query our volatile AP bridge on 2ca3:1020 interface 10 (usb0bulk10). */
 int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms);
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
+int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout_ms);
+int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
+int s2_bridge_rx_stats(s2_rx_stats *out, int timeout_ms);
+int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms);
+int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */
