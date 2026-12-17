@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "ar8030_dsp_rx.h"
+#include "ar8030_tx.h"
 #include "s2_loader.h"
 
 #include <assert.h>
@@ -36,35 +37,9 @@ static size_t upsample_5m6_to_15m36(const ar8030_cf *in, size_t in_len,
                                     ar8030_ci16 *out, size_t out_cap, float gain) {
     ar8030_resampler up;
     assert(ar8030_resampler_init(&up, 96, 35, 16) == 0);
-
-    size_t max_out = (size_t)(((uint64_t)in_len * 96u) / 35u);
-    if (max_out > out_cap) max_out = out_cap;
-
-    for (size_t m = 0; m < max_out; m++) {
-        int64_t t = (int64_t)m * 35 + up.half_taps;
-        int64_t base_k = t / 96;
-        int phase = (int)(t - base_k * 96);
-        const int16_t *h = up.phase_q15 + (size_t)phase * (size_t)up.taps_per_phase;
-        double acc_i = 0.0, acc_q = 0.0;
-        for (int k = 0; k < up.taps_per_phase; k++) {
-            int64_t idx = base_k - k;
-            if (idx >= 0 && (size_t)idx < in_len) {
-                double tap = (double)h[k] / 32768.0;
-                acc_i += (double)in[idx].re * tap;
-                acc_q += (double)in[idx].im * tap;
-            }
-        }
-        long qi = lround(acc_i * (double)gain);
-        long qq = lround(acc_q * (double)gain);
-        if (qi > 32767) qi = 32767;
-        if (qi < -32768) qi = -32768;
-        if (qq > 32767) qq = 32767;
-        if (qq < -32768) qq = -32768;
-        out[m].i = (int16_t)qi;
-        out[m].q = (int16_t)qq;
-    }
+    size_t got = ar8030_resample_cf_to_ci16(&up, in, in_len, out, out_cap, gain);
     ar8030_resampler_free(&up);
-    return max_out;
+    return got;
 }
 
 static void test_4ant_15m36_rx_chain(void) {
@@ -465,6 +440,197 @@ static void test_demod_wide_qpsk_and_16qam(void) {
     }
 }
 
+static void test_rhythm_tracker_and_burst_onset(void) {
+    /* 1. Multi-burst OLS lock across 32-bit 122.88 MHz tick wrap + +25 ppm drift + missed bursts + outliers */
+    ar8030_rhythm_tracker rt;
+    ar8030_rhythm_init(&rt, 0.0, 0.0, 0.0);
+
+    const double true_cycle_us = AR8030_TDD_CYCLE_5M_US * (1.0 + 25e-6);
+    const double true_cycle_ticks = true_cycle_us * AR8030_S2_TICKS_PER_US;
+    const int64_t t0 = (int64_t)0xffff0000u; /* forces 32-bit wrap after first burst */
+
+    static const int k_seq[] = { 0, 1, 2, 4, 5, 6, 9, 10, 15, 16, 17, 18, 20, 21 };
+    for (size_t i = 0; i < sizeof(k_seq) / sizeof(k_seq[0]); i++) {
+        double jitter_ticks = (double)rand_uniform() * (0.7 * AR8030_S2_TICKS_PER_US);
+        int64_t obs = t0 + (int64_t)llround((double)k_seq[i] * true_cycle_ticks + jitter_ticks);
+        int ok = ar8030_rhythm_observe_u32(&rt, (uint32_t)obs);
+        assert(ok == 1);
+
+        /* Inject a single-burst glitch outlier mid-sequence (must be rejected cleanly). */
+        if (i == 6) {
+            uint32_t bad = (uint32_t)(obs + (int64_t)(420.0 * AR8030_S2_TICKS_PER_US));
+            assert(ar8030_rhythm_observe_u32(&rt, bad) == 0);
+        }
+    }
+
+    assert(rt.locked == 1);
+    assert(rt.rms_us < 1.0);
+    double est_cycle_us = rt.cycle_ticks / AR8030_S2_TICKS_PER_US;
+    assert(fabs(est_cycle_us - true_cycle_us) < 0.15);
+
+    /* Predict future UL TX slot at k = 25 and verify hardware turnaround offsets. */
+    int64_t now64 = t0 + (int64_t)llround(24.2 * true_cycle_ticks);
+    ar8030_ul_slot slot;
+    assert(ar8030_rhythm_next_ul_u32(&rt, (uint32_t)now64, 12288u, &slot) == 0);
+    int64_t true_dl_24 = t0 + (int64_t)llround(24.0 * true_cycle_ticks);
+    int64_t true_ul_24 = true_dl_24 + (int64_t)llround(AR8030_UL_OFFSET_5M_US * AR8030_S2_TICKS_PER_US);
+    int64_t true_dl = (slot.cycle_k == 24) ? true_dl_24 : (t0 + (int64_t)llround((double)slot.cycle_k * true_cycle_ticks));
+    int64_t true_ul = true_dl + (int64_t)llround(AR8030_UL_OFFSET_5M_US * AR8030_S2_TICKS_PER_US);
+    (void)true_ul_24;
+    double ul_err_us = fabs((double)(slot.ul_tick64 - true_ul)) / AR8030_S2_TICKS_PER_US;
+    assert(ul_err_us < 1.0);
+    assert(slot.ul_tick64 - slot.pre_slot_tick64 == (int64_t)AR8030_S2_PRE_SLOT_ADVANCE);
+    assert(slot.ul_tick64 - slot.txdfe_tick64 == (int64_t)AR8030_S2_TXDFE_ADVANCE);
+    assert(slot.tx_off_tick64 - slot.ul_tick64 <= (int64_t)llround(AR8030_S2_MAX_TX_BURST_US * AR8030_S2_TICKS_PER_US));
+    assert(slot.pre_slot_tick64 >= now64 + 12288);
+
+    printf("ar8030_dsp_rx_test: rhythm lock T=%.4f us (true=%.4f) rms=%.3f us ul_err=%.3f us\n",
+           est_cycle_us, true_cycle_us, rt.rms_us, ul_err_us);
+
+    /* 2. Burst onset detection from simulated DSP OP 3 (S2_DSP_JOB_IQ_DOT) 64 B blocks */
+    int64_t energies[64];
+    const size_t spb = 128; /* 128 samples @ 15.36 MS/s = 8.333 us / block */
+    const int64_t cap_arm = 10000000;
+    for (size_t b = 0; b < 64; b++) {
+        uint32_t dot_z[16];
+        int16_t per_lane = (b < 18) ? 3 : 180;
+        for (int l = 0; l < 16; l++) {
+            dot_z[l] = (uint32_t)(uint16_t)(per_lane + (l & 1));
+        }
+        energies[b] = ar8030_iq_dot_block_energy(dot_z);
+    }
+    int64_t onset_tick = 0;
+    double onset_samp = 0.0;
+    assert(ar8030_detect_burst_onset_ticks(cap_arm, energies, 64, spb, 15.36e6, &onset_tick, &onset_samp) == 0);
+    double true_samp = 17.65 * (double)spb;
+    double onset_err_us = fabs((onset_samp - true_samp) / 15.36);
+    assert(onset_err_us < 5.0);
+    assert(llabs((onset_tick - cap_arm) - (int64_t)llround(onset_samp * 8.0)) <= 1);
+
+    /* 3. Three consecutive phase jumps must re-anchor automatically. */
+    int64_t shifted = rt.last_tick64 + (int64_t)llround(2.35 * true_cycle_ticks);
+    assert(ar8030_rhythm_observe_u64(&rt, shifted) == 0);
+    assert(ar8030_rhythm_observe_u64(&rt, shifted + (int64_t)llround(true_cycle_ticks)) == 0);
+    assert(ar8030_rhythm_observe_u64(&rt, shifted + (int64_t)llround(2.0 * true_cycle_ticks)) == 1);
+    assert(rt.ring_count == 1 && rt.locked == 0);
+}
+
+static void test_uplink_synth_and_dev_roundtrip(void) {
+    /* Encode a realistic Open8030 DEV pairing report + port-0 payload */
+    open8030_dev_report rep = {
+        .state = 1,
+        .slot = OPEN8030_SLOT_UNASSIGNED,
+        .pairing = 1,
+        .rx_channel = 15,
+        .slot_value = 0,
+        .status_bits = 0x40,
+        .local_id = { 0xde, 0xad, 0xbe, 0xef },
+    };
+    static const uint8_t k_pay[6] = { 0xfe, 0xa5, 0x01, 0x02, 0x03, 0x04 };
+    ar8030_cf tx_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
+    int wire_len = ar8030_ul_build_dev_frame(7, &rep, 0, k_pay, sizeof k_pay, tx_syms);
+    assert(wire_len > 24);
+
+    int16_t bins[AR8030_UL_TONES];
+    ar8030_ul_default_tones(bins);
+
+    /* Verify both 5 MHz (96/35, -480,062.5 Hz) and 2.5 MHz bind (192/35, -240,000 Hz) modes */
+    for (int m = 0; m < 2; m++) {
+        ar8030_ul_mode mode = (m == 0) ? AR8030_UL_MODE_5M : AR8030_UL_MODE_2M5;
+        size_t cap15 = (mode == AR8030_UL_MODE_2M5) ? 44000u : 22000u;
+        ar8030_ci16 *tx15 = calloc(cap15, sizeof(ar8030_ci16));
+        ar8030_ci16 *tx15_dsp = calloc(cap15, sizeof(ar8030_ci16));
+        ar8030_ci16 *nco_conj = calloc(cap15, sizeof(ar8030_ci16));
+        assert(tx15 && tx15_dsp && nco_conj);
+
+        int16_t pk = 0;
+        size_t n15 = ar8030_ul_synth_to_15m36(bins, tx_syms, mode, 12000.0f, 1, tx15, cap15, &pk);
+        size_t n15_raw = ar8030_ul_synth_to_15m36(bins, tx_syms, mode, 12000.0f, 0, tx15_dsp, cap15, NULL);
+        assert(n15 > 20000u && n15 == n15_raw);
+        assert(pk > 8000 && pk <= 18000);
+
+        /* Verify pre-conjugated Q15 NCO table matches DSP OP 2 (X * conj(Y) >> 15) within <= 2 LSB */
+        double tx_nco_hz = (mode == AR8030_UL_MODE_2M5) ? AR8030_TX_NCO_2M5_HZ : AR8030_TX_NCO_5M_HZ;
+        ar8030_ul_gen_nco_q15(nco_conj, n15, tx_nco_hz, 15.36e6);
+        int max_nco_diff = 0;
+        for (size_t i = 0; i < n15; i++) {
+            int64_t xr = tx15_dsp[i].i, xi = tx15_dsp[i].q;
+            int64_t yr = nco_conj[i].i, yi = nco_conj[i].q;
+            int64_t re = xr * yr + xi * yi;
+            int64_t im = xi * yr - xr * yi;
+            int32_t dr = (int32_t)((re >= 0) ? (re >> 15) : -(((-re) + 32767) >> 15));
+            int32_t di = (int32_t)((im >= 0) ? (im >> 15) : -(((-im) + 32767) >> 15));
+            int er = abs(dr - (int)tx15[i].i);
+            int ei = abs(di - (int)tx15[i].q);
+            if (er > max_nco_diff) max_nco_diff = er;
+            if (ei > max_nco_diff) max_nco_diff = ei;
+            tx15_dsp[i].i = (int16_t)dr;
+            tx15_dsp[i].q = (int16_t)di;
+        }
+        assert(max_nco_diff <= 2);
+
+        /* Apply arbitrary RF carrier phase + AWGN, then run RX NCO -> downsample -> FFT -> LDPC -> MAC */
+        const double rx_phi = (m == 0) ? 1.15 : -2.30;
+        const double cphi = cos(rx_phi), sphi = sin(rx_phi);
+        for (size_t i = 0; i < n15; i++) {
+            double xr = tx15_dsp[i].i, xi = tx15_dsp[i].q;
+            long yr = lround(xr * cphi - xi * sphi + rand_uniform() * 45.0);
+            long yi = lround(xr * sphi + xi * cphi + rand_uniform() * 45.0);
+            if (yr > 32767) yr = 32767;
+            if (yr < -32768) yr = -32768;
+            if (yi > 32767) yi = 32767;
+            if (yi < -32768) yi = -32768;
+            tx15_dsp[i].i = (int16_t)yr;
+            tx15_dsp[i].q = (int16_t)yi;
+        }
+
+        ar8030_nco_shift_ci16(tx15_dsp, n15, -tx_nco_hz, 15.36e6);
+
+        ar8030_resampler down;
+        int d_down = (mode == AR8030_UL_MODE_2M5) ? 192 : 96;
+        assert(ar8030_resampler_init(&down, 35, d_down, 16) == 0);
+        size_t want_td = AR8030_UL_DATA_SYMBOLS * AR8030_SYM_5M;
+        ar8030_cf *rx_td = calloc(want_td + 64u, sizeof(ar8030_cf));
+        assert(rx_td != NULL);
+        size_t got_td = ar8030_resample_ci16_to_cf(&down, tx15_dsp, n15, rx_td, want_td + 64u);
+        ar8030_resampler_free(&down);
+        assert(got_td >= want_td - 2u);
+
+        ar8030_cf rx_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
+        for (int s = 0; s < (int)AR8030_UL_DATA_SYMBOLS; s++) {
+            ar8030_cf x[AR8030_FFT_5M];
+            size_t base = (size_t)s * AR8030_SYM_5M + AR8030_CP_5M;
+            for (size_t i = 0; i < AR8030_FFT_5M; i++) {
+                x[i] = (base + i < got_td) ? rx_td[base + i] : (ar8030_cf){ 0.0f, 0.0f };
+            }
+            ar8030_fft(x, (int)AR8030_FFT_5M);
+            for (int j = 0; j < (int)AR8030_UL_TONES; j++) {
+                int bin = ((int)bins[j] + (int)AR8030_FFT_5M) & (int)(AR8030_FFT_5M - 1u);
+                rx_syms[s * (int)AR8030_UL_TONES + j] = x[bin];
+            }
+        }
+
+        uint8_t dec_mac[AR8030_LDPC_K / 8];
+        open8030_mac_packet pkt;
+        int flips = -1;
+        assert(ar8030_ul_demod_dev_frame(rx_syms, dec_mac, &pkt, &flips) == 0);
+        assert(pkt.seq == 7);
+        assert(pkt.outband_len == 16);
+        assert((pkt.outband[4] & 0x40u) != 0u); /* pairing bit set */
+        assert(memcmp(pkt.outband + 8, rep.local_id, 4) == 0);
+        assert(pkt.payload_count == 1 && pkt.payloads[0].length == sizeof k_pay);
+        assert(memcmp(pkt.payloads[0].data, k_pay, sizeof k_pay) == 0);
+
+        printf("ar8030_dsp_rx_test: UL %s synth+DSP-NCO+LDPC+MAC round-trip OK (n15=%zu pk=%d nco_diff=%d flips=%d)\n",
+               (mode == AR8030_UL_MODE_2M5) ? "2.5MHz" : "5MHz", n15, pk, max_nco_diff, flips);
+
+        free(rx_td);
+        free(nco_conj);
+        free(tx15_dsp);
+        free(tx15);
+    }
+}
+
 int main(void) {
     test_4ant_15m36_rx_chain();
     test_uplink_ifft_synthesis();
@@ -472,6 +638,8 @@ int main(void) {
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();
     test_demod_wide_qpsk_and_16qam();
+    test_rhythm_tracker_and_burst_onset();
+    test_uplink_synth_and_dev_roundtrip();
     printf("ar8030_dsp_rx_test: all tests passed\n");
     return 0;
 }

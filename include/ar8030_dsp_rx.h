@@ -63,6 +63,14 @@ size_t ar8030_resample_ci16_to_cf(const ar8030_resampler *r,
                                   const ar8030_ci16 *in, size_t in_len,
                                   ar8030_cf *out, size_t out_cap);
 
+/* Resample complex float baseband (e.g. 5.6 or 2.8 MS/s uplink OFDM) into saturated
+ * complex int16 I/Q at target rate (e.g. Sparrow2 15.36 MS/s DAC via 96/35 or 192/35).
+ * Multiplies output by `gain` before int16 saturation. Returns number of output samples written. */
+size_t ar8030_resample_cf_to_ci16(const ar8030_resampler *r,
+                                  const ar8030_cf *in, size_t in_len,
+                                  ar8030_ci16 *out, size_t out_cap,
+                                  float gain);
+
 /* Mix complex int16 I/Q in-place by exp(+j * 2*pi * freq_hz * n / fs_hz).
  * Used to remove Sparrow2's RFIC LO half-step (+480,062.5 Hz for 5 MHz, +240,000 Hz for 2.5 MHz). */
 void ar8030_nco_shift_ci16(ar8030_ci16 *iq, size_t len, double freq_hz, double fs_hz);

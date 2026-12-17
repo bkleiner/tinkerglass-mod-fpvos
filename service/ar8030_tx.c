@@ -1,0 +1,460 @@
+/*
+ * ar8030_tx.c — Sparrow2 122.88 MHz TDD rhythm tracker & direct uplink TX synthesizer.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "ar8030_tx.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PI_D 3.14159265358979323846
+
+static int64_t unwrap_tick32(uint32_t tick32, uint32_t ref_tick32, int64_t ref_tick64) {
+    int32_t delta = (int32_t)(tick32 - ref_tick32);
+    return ref_tick64 + (int64_t)delta;
+}
+
+static void rhythm_reanchor(ar8030_rhythm_tracker *rt, int64_t tick64) {
+    rt->initialized     = 1;
+    rt->last_tick32     = (uint32_t)tick64;
+    rt->last_tick64     = tick64;
+    rt->t_anchor        = tick64;
+    rt->last_k          = 0;
+    rt->intercept       = 0.0;
+    rt->cycle_ticks     = rt->nominal_cycle_ticks;
+    rt->rms_us          = 0.0;
+    rt->last_err_us     = 0.0;
+    rt->locked          = 0;
+    rt->outliers_consec = 0;
+    rt->ring_count      = 1;
+    rt->ring_head       = 1 % AR8030_RHYTHM_WINDOW;
+    rt->ring[0].k_idx    = 0;
+    rt->ring[0].tick_rel = 0.0;
+    rt->accepted++;
+}
+
+static void rhythm_regress(ar8030_rhythm_tracker *rt) {
+    int n = rt->ring_count;
+    if (n < 2) {
+        rt->intercept   = 0.0;
+        rt->cycle_ticks = rt->nominal_cycle_ticks;
+        rt->rms_us      = 0.0;
+        rt->locked      = 0;
+        return;
+    }
+
+    double sum_k = 0.0, sum_t = 0.0;
+    for (int i = 0; i < n; i++) {
+        sum_k += (double)rt->ring[i].k_idx;
+        sum_t += rt->ring[i].tick_rel;
+    }
+    double mean_k = sum_k / (double)n;
+    double mean_t = sum_t / (double)n;
+
+    double sxx = 0.0, sxy = 0.0;
+    for (int i = 0; i < n; i++) {
+        double dk = (double)rt->ring[i].k_idx - mean_k;
+        double dt = rt->ring[i].tick_rel - mean_t;
+        sxx += dk * dk;
+        sxy += dk * dt;
+    }
+    if (sxx <= 1e-9) return;
+
+    double slope = sxy / sxx;
+    double min_t = rt->nominal_cycle_ticks * 0.998;
+    double max_t = rt->nominal_cycle_ticks * 1.002;
+    if (slope < min_t) slope = min_t;
+    if (slope > max_t) slope = max_t;
+
+    double intercept = mean_t - slope * mean_k;
+    double err2 = 0.0;
+    for (int i = 0; i < n; i++) {
+        double pred = intercept + slope * (double)rt->ring[i].k_idx;
+        double e = rt->ring[i].tick_rel - pred;
+        err2 += e * e;
+    }
+
+    rt->cycle_ticks = slope;
+    rt->intercept   = intercept;
+    rt->rms_us      = sqrt(err2 / (double)n) / AR8030_S2_TICKS_PER_US;
+    rt->locked      = (n >= 4 && rt->rms_us < 2.0) ? 1 : 0;
+}
+
+void ar8030_rhythm_init(ar8030_rhythm_tracker *rt,
+                        double nominal_cycle_us,
+                        double ul_offset_us,
+                        double ul_burst_us) {
+    if (!rt) return;
+    memset(rt, 0, sizeof *rt);
+    if (nominal_cycle_us <= 0.0) nominal_cycle_us = AR8030_TDD_CYCLE_5M_US;
+    if (ul_offset_us <= 0.0)     ul_offset_us     = AR8030_UL_OFFSET_5M_US;
+    if (ul_burst_us <= 0.0)      ul_burst_us      = AR8030_UL_BURST_5M_US;
+    if (ul_burst_us > AR8030_S2_MAX_TX_BURST_US && nominal_cycle_us <= 7000.0) {
+        ul_burst_us = AR8030_S2_MAX_TX_BURST_US;
+    }
+    rt->nominal_cycle_ticks = nominal_cycle_us * AR8030_S2_TICKS_PER_US;
+    rt->ul_offset_ticks     = ul_offset_us * AR8030_S2_TICKS_PER_US;
+    rt->burst_dur_ticks     = ul_burst_us * AR8030_S2_TICKS_PER_US;
+    rt->cycle_ticks         = rt->nominal_cycle_ticks;
+}
+
+int ar8030_rhythm_observe_u64(ar8030_rhythm_tracker *rt, int64_t tick64) {
+    if (!rt || rt->nominal_cycle_ticks <= 0.0) return -1;
+
+    if (!rt->initialized) {
+        rhythm_reanchor(rt, tick64);
+        return 1;
+    }
+
+    double rel = (double)(tick64 - rt->t_anchor);
+    double pred_k_f = (rel - rt->intercept) / rt->cycle_ticks;
+    int64_t k = (int64_t)llround(pred_k_f);
+    if (k <= rt->last_k) {
+        rt->rejected++;
+        return 0;
+    }
+
+    double pred_rel = rt->intercept + rt->cycle_ticks * (double)k;
+    double err_ticks = rel - pred_rel;
+    double err_us = err_ticks / AR8030_S2_TICKS_PER_US;
+    rt->last_err_us = err_us;
+
+    /* Allow wider residual during acquisition and gentle crystal-drift scaling over missed cycles. */
+    int64_t dk = k - rt->last_k;
+    double base_gate_us = rt->locked ? 40.0 : 250.0;
+    double drift_gate_us = (double)dk * 0.6; /* ~100 ppm over 5.63 ms = 0.56 us/cycle */
+    double gate_us = base_gate_us + drift_gate_us;
+    if (gate_us > 1200.0) gate_us = 1200.0;
+
+    if (fabs(err_us) > gate_us) {
+        rt->rejected++;
+        rt->outliers_consec++;
+        if (rt->outliers_consec >= 3) {
+            rhythm_reanchor(rt, tick64);
+            return 1;
+        }
+        return 0;
+    }
+
+    rt->outliers_consec = 0;
+    rt->last_tick32     = (uint32_t)tick64;
+    rt->last_tick64     = tick64;
+    rt->last_k          = k;
+    rt->ring[rt->ring_head].k_idx    = k;
+    rt->ring[rt->ring_head].tick_rel = rel;
+    rt->ring_head = (rt->ring_head + 1) % AR8030_RHYTHM_WINDOW;
+    if (rt->ring_count < AR8030_RHYTHM_WINDOW) rt->ring_count++;
+    rt->accepted++;
+
+    rhythm_regress(rt);
+    return 1;
+}
+
+int ar8030_rhythm_observe_u32(ar8030_rhythm_tracker *rt, uint32_t tick32) {
+    if (!rt) return -1;
+    int64_t tick64 = rt->initialized
+                         ? unwrap_tick32(tick32, rt->last_tick32, rt->last_tick64)
+                         : (int64_t)(uint64_t)tick32;
+    return ar8030_rhythm_observe_u64(rt, tick64);
+}
+
+int ar8030_rhythm_next_ul(const ar8030_rhythm_tracker *rt,
+                          int64_t now_tick64,
+                          uint32_t min_lead_ticks,
+                          ar8030_ul_slot *out) {
+    if (!rt || !out || !rt->locked || rt->cycle_ticks <= 0.0) return -1;
+
+    int64_t need_pre = now_tick64 + (int64_t)min_lead_ticks;
+    double need_dl = (double)(need_pre + (int64_t)AR8030_S2_PRE_SLOT_ADVANCE) - rt->ul_offset_ticks;
+    double kf = (need_dl - (double)rt->t_anchor - rt->intercept) / rt->cycle_ticks;
+    int64_t k = (int64_t)ceil(kf);
+
+    for (int guard = 0; guard < 8; guard++, k++) {
+        int64_t dl = rt->t_anchor + (int64_t)llround(rt->intercept + rt->cycle_ticks * (double)k);
+        int64_t ul = dl + (int64_t)llround(rt->ul_offset_ticks);
+        int64_t pre = ul - (int64_t)AR8030_S2_PRE_SLOT_ADVANCE;
+        if (pre < need_pre) continue;
+
+        int64_t txdfe = ul - (int64_t)AR8030_S2_TXDFE_ADVANCE;
+        int64_t txoff = ul + (int64_t)llround(rt->burst_dur_ticks);
+
+        out->cycle_k         = k;
+        out->dl_tick64       = dl;
+        out->pre_slot_tick64 = pre;
+        out->txdfe_tick64    = txdfe;
+        out->ul_tick64       = ul;
+        out->tx_off_tick64   = txoff;
+        out->dl_tick32       = (uint32_t)dl;
+        out->pre_slot_tick32 = (uint32_t)pre;
+        out->txdfe_tick32    = (uint32_t)txdfe;
+        out->ul_tick32       = (uint32_t)ul;
+        out->tx_off_tick32   = (uint32_t)txoff;
+        return 0;
+    }
+    return -2;
+}
+
+int ar8030_rhythm_next_ul_u32(const ar8030_rhythm_tracker *rt,
+                              uint32_t now_tick32,
+                              uint32_t min_lead_ticks,
+                              ar8030_ul_slot *out) {
+    if (!rt || !rt->initialized) return -1;
+    int64_t now64 = unwrap_tick32(now_tick32, rt->last_tick32, rt->last_tick64);
+    return ar8030_rhythm_next_ul(rt, now64, min_lead_ticks, out);
+}
+
+int64_t ar8030_iq_dot_block_energy(const uint32_t dot_z[16]) {
+    if (!dot_z) return 0;
+    int64_t sum = 0;
+    for (int i = 0; i < 16; i++) {
+        sum += (int16_t)(dot_z[i] & 0xffffu);
+    }
+    return sum;
+}
+
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+int ar8030_detect_burst_onset_ticks(int64_t cap_arm_tick64,
+                                    const int64_t *block_energies,
+                                    size_t n_blocks,
+                                    size_t samples_per_block,
+                                    double sample_rate_hz,
+                                    int64_t *out_onset_tick64,
+                                    double *out_onset_sample) {
+    if (!block_energies || n_blocks < 8u || samples_per_block == 0u || sample_rate_hz <= 0.0) {
+        return -1;
+    }
+
+    int64_t *sorted = malloc(n_blocks * sizeof(int64_t));
+    if (!sorted) return -2;
+    memcpy(sorted, block_energies, n_blocks * sizeof(int64_t));
+    qsort(sorted, n_blocks, sizeof(int64_t), cmp_i64);
+
+    double noise = (double)sorted[n_blocks / 5u];
+    double peak  = (double)sorted[n_blocks - 1u];
+    free(sorted);
+
+    if (noise < 1.0) noise = 1.0;
+    if (peak < noise * 6.0) return -3;
+
+    double thr = noise + 0.15 * (peak - noise);
+    size_t edge = 0;
+    int found = 0;
+    for (size_t i = 1; i + 4u <= n_blocks; i++) {
+        if ((double)block_energies[i - 1u] < thr && (double)block_energies[i] >= thr) {
+            int sustained = 1;
+            for (size_t k = 1; k < 4u; k++) {
+                if ((double)block_energies[i + k] < thr) { sustained = 0; break; }
+            }
+            if (sustained) {
+                edge = i;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) return -4;
+
+    double e0 = (double)block_energies[edge - 1u];
+    double e1 = (double)block_energies[edge];
+    double frac = (e1 > e0) ? ((thr - e0) / (e1 - e0)) : 0.0;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+
+    /* Block center of block i is (i + 0.5) * samples_per_block; rising edge sits between edge-1 and edge. */
+    double onset_blk = (double)(edge - 1u) + frac + 0.5;
+    double onset_samp = onset_blk * (double)samples_per_block;
+    double ticks_per_samp = AR8030_S2_TICK_HZ / sample_rate_hz;
+
+    if (out_onset_sample) *out_onset_sample = onset_samp;
+    if (out_onset_tick64) *out_onset_tick64 = cap_arm_tick64 + (int64_t)llround(onset_samp * ticks_per_samp);
+    return 0;
+}
+
+int64_t ar8030_burst_tick_from_sym0(int64_t cap_arm_tick64, double sym0_offset, ar8030_ul_mode mode) {
+    double fs = (mode == AR8030_UL_MODE_2M5) ? 2800000.0 : 5600000.0;
+    return cap_arm_tick64 + (int64_t)llround(sym0_offset * (AR8030_S2_TICK_HZ / fs));
+}
+
+void ar8030_ul_default_tones(int16_t tone_bins[AR8030_UL_TONES]) {
+    if (!tone_bins) return;
+    for (int j = 0; j < (int)AR8030_UL_TONES; j++) {
+        tone_bins[j] = (int16_t)((j < 108) ? (j - 108) : (j - 107));
+    }
+}
+
+void ar8030_ul_gen_nco_q15(ar8030_ci16 *nco_conj_out, size_t len, double freq_hz, double fs_hz) {
+    if (!nco_conj_out || len == 0u || fs_hz <= 0.0) return;
+    const double step = -2.0 * PI_D * freq_hz / fs_hz; /* pre-conjugated for VA.vmpyxp{8op,conj} */
+    for (size_t n = 0; n < len; n++) {
+        double phi = step * (double)n;
+        long ci = lround(32767.0 * cos(phi));
+        long cq = lround(32767.0 * sin(phi));
+        if (ci > 32767) ci = 32767;
+        if (ci < -32768) ci = -32768;
+        if (cq > 32767) cq = 32767;
+        if (cq < -32768) cq = -32768;
+        nco_conj_out[n].i = (int16_t)ci;
+        nco_conj_out[n].q = (int16_t)cq;
+    }
+}
+
+size_t ar8030_ul_synth_to_15m36(const int16_t tone_bins[AR8030_UL_TONES],
+                                const ar8030_cf symbols[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES],
+                                ar8030_ul_mode mode,
+                                float target_peak,
+                                int apply_nco,
+                                ar8030_ci16 *out,
+                                size_t out_cap,
+                                int16_t *out_peak) {
+    if (!tone_bins || !symbols || !out || out_cap == 0u) return 0;
+    if (target_peak <= 0.0f) target_peak = 12000.0f;
+    if (target_peak > 30000.0f) target_peak = 30000.0f;
+
+    const size_t td_len = AR8030_UL_DATA_SYMBOLS * AR8030_SYM_5M;
+    ar8030_cf *td = calloc(td_len, sizeof(ar8030_cf));
+    if (!td) return 0;
+
+    ar8030_synth_uplink_symbols(tone_bins, symbols, td);
+
+    float max_abs = 1e-12f;
+    for (size_t i = 0; i < td_len; i++) {
+        float ar = fabsf(td[i].re);
+        float ai = fabsf(td[i].im);
+        if (ar > max_abs) max_abs = ar;
+        if (ai > max_abs) max_abs = ai;
+    }
+    float gain = target_peak / max_abs;
+
+    int up = (mode == AR8030_UL_MODE_2M5) ? 192 : 96;
+    int down = 35;
+    ar8030_resampler rs;
+    if (ar8030_resampler_init(&rs, up, down, 16) != 0) {
+        free(td);
+        return 0;
+    }
+    size_t got = ar8030_resample_cf_to_ci16(&rs, td, td_len, out, out_cap, gain);
+    ar8030_resampler_free(&rs);
+    free(td);
+
+    if (apply_nco && got > 0u) {
+        double nco_hz = (mode == AR8030_UL_MODE_2M5) ? AR8030_TX_NCO_2M5_HZ : AR8030_TX_NCO_5M_HZ;
+        ar8030_nco_shift_ci16(out, got, nco_hz, 15.36e6);
+    }
+
+    if (out_peak) {
+        int32_t pk = 0;
+        for (size_t i = 0; i < got; i++) {
+            int32_t ai = out[i].i < 0 ? -(int32_t)out[i].i : (int32_t)out[i].i;
+            int32_t aq = out[i].q < 0 ? -(int32_t)out[i].q : (int32_t)out[i].q;
+            if (ai > pk) pk = ai;
+            if (aq > pk) pk = aq;
+        }
+        *out_peak = (pk > 32767) ? 32767 : (int16_t)pk;
+    }
+    return got;
+}
+
+static float ul_pilot_sign(int idx) {
+    /* Deterministic clean-room BPSK pilot sign sequence (x^7 + x^6 + 1 LFSR). */
+    uint8_t s = 0x5au;
+    for (int i = 0; i < idx; i++) {
+        uint8_t b = (uint8_t)(((s >> 6) ^ (s >> 5)) & 1u);
+        s = (uint8_t)(((s << 1) | b) & 0x7fu);
+    }
+    return (s & 1u) ? 1.0f : -1.0f;
+}
+
+int ar8030_ul_build_dev_frame(uint8_t seq,
+                              const open8030_dev_report *report,
+                              uint8_t payload_port,
+                              const uint8_t *payload,
+                              size_t payload_len,
+                              ar8030_cf symbols_out[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES]) {
+    if (!report || !symbols_out) return -1;
+
+    uint8_t mac_buf[AR8030_LDPC_K / 8];
+    memset(mac_buf, 0, sizeof mac_buf);
+    int wire_len = open8030_encode_dev_packet(seq, report, payload_port, payload, payload_len,
+                                              mac_buf, sizeof mac_buf);
+    if (wire_len <= 0) return -2;
+
+    uint8_t info[AR8030_LDPC_K];
+    uint8_t cw[AR8030_LDPC_N];
+    for (int i = 0; i < AR8030_LDPC_K; i++) {
+        info[i] = (uint8_t)((mac_buf[i >> 3] >> (7 - (i & 7))) & 1u);
+    }
+    ar8030_ldpc_encode_word(info, cw);
+
+    /* Symbol 0: 216 known BPSK reference pilot tones. */
+    for (int j = 0; j < (int)AR8030_UL_TONES; j++) {
+        symbols_out[j].re = ul_pilot_sign(j);
+        symbols_out[j].im = 0.0f;
+    }
+
+    /* Symbols 1..13 (13 * 216 = 2808 tones): 2304 LDPC bits + 504 known tail pilot tones. */
+    const int data_total = (int)(AR8030_UL_DATA_SYMBOLS - 1u) * (int)AR8030_UL_TONES;
+    for (int k = 0; k < data_total; k++) {
+        ar8030_cf *dst = &symbols_out[(int)AR8030_UL_TONES + k];
+        if (k < AR8030_LDPC_N) {
+            /* Match WiMAX LDPC LLR convention: bit 0 -> +1.0, bit 1 -> -1.0 */
+            dst->re = cw[k] ? -1.0f : 1.0f;
+            dst->im = 0.0f;
+        } else {
+            dst->re = ul_pilot_sign((int)AR8030_UL_TONES + k);
+            dst->im = 0.0f;
+        }
+    }
+    return wire_len;
+}
+
+int ar8030_ul_demod_dev_frame(const ar8030_cf symbols_in[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES],
+                              uint8_t raw_mac_out[AR8030_LDPC_K / 8],
+                              open8030_mac_packet *pkt_out,
+                              int *ldpc_flips_out) {
+    if (!symbols_in || !raw_mac_out || !pkt_out) return -1;
+
+    /* Estimate common channel phase & gain from symbol 0 BPSK reference pilots. */
+    double hr = 0.0, hi = 0.0;
+    for (int j = 0; j < (int)AR8030_UL_TONES; j++) {
+        double p = (double)ul_pilot_sign(j);
+        hr += (double)symbols_in[j].re * p;
+        hi += (double)symbols_in[j].im * p;
+    }
+    double hmag2 = hr * hr + hi * hi;
+    if (hmag2 < 1e-12) return -2;
+
+    double inv_h = (double)AR8030_UL_TONES / hmag2;
+    double wr = hr * inv_h;
+    double wi = -hi * inv_h;
+
+    int16_t llr[AR8030_LDPC_N];
+    for (int k = 0; k < AR8030_LDPC_N; k++) {
+        ar8030_cf v = symbols_in[(int)AR8030_UL_TONES + k];
+        double eq_re = (double)v.re * wr - (double)v.im * wi;
+        long q = lround(eq_re * 32.0);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        llr[k] = (int16_t)q;
+    }
+
+    uint8_t dec[AR8030_LDPC_N];
+    int flips = 0;
+    int rem = ar8030_ldpc_decode_word(llr, NULL, 0, dec, &flips);
+    if (ldpc_flips_out) *ldpc_flips_out = flips;
+    if (rem != 0) return -3;
+
+    memset(raw_mac_out, 0, AR8030_LDPC_K / 8);
+    for (int i = 0; i < AR8030_LDPC_K; i++) {
+        if (dec[i]) raw_mac_out[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
+    }
+
+    if (open8030_mac_parse(raw_mac_out, AR8030_LDPC_K / 8, pkt_out) != 0) return -4;
+    return 0;
+}

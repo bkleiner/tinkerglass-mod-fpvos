@@ -127,6 +127,48 @@ size_t ar8030_resample_ci16_to_cf(const ar8030_resampler *r,
     return max_out;
 }
 
+size_t ar8030_resample_cf_to_ci16(const ar8030_resampler *r,
+                                  const ar8030_cf *in, size_t in_len,
+                                  ar8030_ci16 *out, size_t out_cap,
+                                  float gain) {
+    if (!r || !r->phase_q15 || !in || !out || !in_len || !out_cap) return 0;
+
+    size_t max_out = (size_t)(((uint64_t)in_len * (uint64_t)r->up) / (uint64_t)r->down);
+    if (max_out > out_cap) max_out = out_cap;
+
+    const int up = r->up;
+    const int down = r->down;
+    const int nt = r->taps_per_phase;
+    const int half = r->half_taps;
+    const double scale = (double)gain / 32768.0;
+
+    for (size_t m = 0; m < max_out; m++) {
+        int64_t t = (int64_t)m * (int64_t)down + half;
+        int64_t base_k = t / up;
+        int phase = (int)(t - base_k * up);
+        const int16_t *h = r->phase_q15 + (size_t)phase * (size_t)nt;
+
+        double acc_i = 0.0, acc_q = 0.0;
+        for (int k = 0; k < nt; k++) {
+            int64_t idx = base_k - k;
+            if (idx >= 0 && (size_t)idx < in_len) {
+                double tap = (double)h[k];
+                acc_i += (double)in[idx].re * tap;
+                acc_q += (double)in[idx].im * tap;
+            }
+        }
+        long qi = lround(acc_i * scale);
+        long qq = lround(acc_q * scale);
+        if (qi > 32767) qi = 32767;
+        if (qi < -32768) qi = -32768;
+        if (qq > 32767) qq = 32767;
+        if (qq < -32768) qq = -32768;
+        out[m].i = (int16_t)qi;
+        out[m].q = (int16_t)qq;
+    }
+    return max_out;
+}
+
 void ar8030_nco_shift_ci16(ar8030_ci16 *iq, size_t len, double freq_hz, double fs_hz) {
     if (!iq || len == 0 || fs_hz <= 0.0 || freq_hz == 0.0) return;
     const double step = 2.0 * PI_D * freq_hz / fs_hz;
