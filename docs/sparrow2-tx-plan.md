@@ -48,7 +48,9 @@ Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inv
 | **MIPI RFFE Masters (4×)** | `0x5200a800 / b000 / b800 / c000` | External 5 GHz FEM TX/RX switch via `reg 0x01` (mode) & `reg 0x1C` (`PM_TRIG=7`) |
 | **RFC Timed Sequencer** | `0x52000800..8400`, `0x5200d000..1c800` | Schedules `reg` / `spi` / `rffe` TX-enable and RX-restore bursts at exact `122.88 MHz` tick offsets |
 | **RFC GPIO** | `0x5200c810 + (pin>>3)*4` | Antenna switch routing (`pins 16, 17, 19, 20, 22, 23`) |
-| **RF Calibration NVRAM** | `rf_nvram.bin` (`0x73002800`) | Per-unit 5.8 GHz Band 4 TX gain table (`+0x354`, `8 × 46 × u32`) and temperature compensation (`+0x12fc`) |
+| **RF Calibration NVRAM** | `rf_nvram.bin` (`0x73002800`) | LK strips the `0x50`-byte `"SDRH"` header on load; Band 4 (5.8 GHz) `46 × u32` TX gain table sits at `+0x354 + 4*0xb8`, descending from max power (`idx 0 = 0x16`) to minimum bench power (`idx 41..44 = 0x82..0x80`), plus temp comp (`+0x12fc`) and `amt.bin` (`0x73005000`, Band 4 TX LUT `+0x0608`) |
+| **Baseband System Timer** | `0x52000028` (`122.88 MHz`) | Verified live post-tune from AP: `[31:20]` = `1.000 ms` subframe (`0..1023`), `[19:0]` = `0..122,879` ticks (`100` subframes + `39` ticks measured across `100.000 ms`) |
+| **TXDFE Engines (2×)** | `0x52081000` / `0x52084000` | Verified live pre-enabled (`en=1`, `c78=0x80080080`) with `8 × 144 B` CFG rings in L1C DTCM at `0x7120be00` / `0x7120c280` and status rings at `0x7120d000` / `0x7120d180` |
 
 ## 4. Two-Stage Bring-Up & Safety Gates
 

@@ -129,6 +129,7 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
                      uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
                      s2_tx_arm_res *out, int timeout_ms);
+int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */

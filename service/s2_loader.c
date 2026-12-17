@@ -547,6 +547,7 @@ done:
 #define FPVS_CMD_TX_INFO       11u
 #define FPVS_CMD_TX_STAGE      12u
 #define FPVS_CMD_TX_ARM        13u
+#define FPVS_CMD_RF_PROBE      14u
 
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
@@ -813,6 +814,13 @@ int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
     return (st == 0u && got == sizeof w) ? 0 : -1;
 }
 
+int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
+    if (!out) return -1;
+    uint32_t got = 0u;
+    return (bridge_xfer_ex(FPVS_CMD_RF_PROBE, 0u, 0u, NULL, 0u, out, 128u, &got, NULL, timeout_ms) == 0 &&
+            got == 128u) ? 0 : -1;
+}
+
 #else /* Non-Android host stub */
 
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
@@ -888,6 +896,11 @@ int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
                      s2_tx_arm_res *out, int timeout_ms) {
     (void)flags; (void)gain_idx; (void)ant_mask; (void)n_samples;
     (void)target_dwt; (void)watchdog_ms; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
+    (void)out; (void)timeout_ms;
     return -1;
 }
 

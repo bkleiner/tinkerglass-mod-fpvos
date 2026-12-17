@@ -683,9 +683,37 @@ static int cmd_probe_dsp(int argc, char **argv) {
 
             uint32_t tm[10] = { 0 };
             if (s2_bridge_timers(tm, 3000) == 0) {
-                printf("AP timers (dt=%u ms): DWT_CYCCNT=%u (+%u -> %.2f MHz) 52000000=%08x->%08x 5200c000=%08x->%08x 52040000=%08x->%08x\n",
+                printf("AP timers pre-tune (dt=%u ms): DWT=%u (+%u -> %.2f MHz) bb28=%08x->%08x bb38=%08x->%08x shr638=%08x->%08x\n",
                        tm[1], tm[2], tm[3], tm[1] ? (double)tm[3] / ((double)tm[1] * 1000.0) : 0.0,
                        tm[4], tm[5], tm[6], tm[7], tm[8], tm[9]);
+            }
+
+            /* Read-only RF NVRAM (0x73002800) & AMT (0x73005000) Band-4 TX gain table inspection */
+            uint32_t nv_hdr[24] = { 0 };
+            if (s2_bridge_read_shm((uint32_t)TG_S2DSP_RF_NVRAM_BASE, nv_hdr, sizeof nv_hdr, 2000) == 0) {
+                printf("rf_nvram hdr (+0x00..+0x5c): +00=%08x +04=%08x +20=%08x +4c=%08x +50=%08x +54=%08x\n",
+                       nv_hdr[0], nv_hdr[1], nv_hdr[8], nv_hdr[19], nv_hdr[20], nv_hdr[21]);
+            }
+            uint32_t b4_raw[46] = { 0 }, b4_off50[46] = { 0 };
+            if (s2_bridge_read_shm((uint32_t)TG_S2DSP_RF_NVRAM_BASE + 0x354u + 4u * 46u * 4u,
+                                   b4_raw, sizeof b4_raw, 2000) == 0) {
+                printf("rf_nvram B4 TX (+0x354): [0..3]=%02x,%02x,%02x,%02x .. [22..23]=%02x,%02x .. [42..45]=%02x,%02x,%02x,%02x\n",
+                       b4_raw[0], b4_raw[1], b4_raw[2], b4_raw[3],
+                       b4_raw[22], b4_raw[23],
+                       b4_raw[42], b4_raw[43], b4_raw[44], b4_raw[45]);
+            }
+            if (s2_bridge_read_shm((uint32_t)TG_S2DSP_RF_NVRAM_BASE + 0x50u + 0x354u + 4u * 46u * 4u,
+                                   b4_off50, sizeof b4_off50, 2000) == 0) {
+                printf("rf_nvram B4 TX (+0x3a4): [0..3]=%02x,%02x,%02x,%02x .. [22..23]=%02x,%02x .. [42..45]=%02x,%02x,%02x,%02x\n",
+                       b4_off50[0], b4_off50[1], b4_off50[2], b4_off50[3],
+                       b4_off50[22], b4_off50[23],
+                       b4_off50[42], b4_off50[43], b4_off50[44], b4_off50[45]);
+            }
+            uint32_t amt_hdr[8] = { 0 }, amt_b4[8] = { 0 };
+            if (s2_bridge_read_shm((uint32_t)TG_S2DSP_RF_NVRAM_BASE + 0x2800u, amt_hdr, sizeof amt_hdr, 2000) == 0 &&
+                s2_bridge_read_shm((uint32_t)TG_S2DSP_RF_NVRAM_BASE + 0x2800u + 0x0608u, amt_b4, sizeof amt_b4, 2000) == 0) {
+                printf("amt.bin hdr: +00=%08x +04=%08x +08=%08x | B4 TX LUT (+0x608): %08x %08x %08x %08x\n",
+                       amt_hdr[0], amt_hdr[1], amt_hdr[2], amt_b4[0], amt_b4[1], amt_b4[2], amt_b4[3]);
             }
 
             /* Check 3: Tune 5 GHz RFIC to fpvOS channel + capture live RXDFE IQ + DSP energy/dot scan */
@@ -797,6 +825,53 @@ static int cmd_probe_dsp(int argc, char **argv) {
                     fprintf(stderr, "fpvos_view: IQ_DUMP capture failed (got=%zu)\n", got);
                 }
                 free(iq);
+
+                /* Post-tune live 122.88 MHz baseband timer & read-only TXDFE/RXDFE ring probe */
+                uint32_t tm2[10] = { 0 };
+                if (s2_bridge_timers(tm2, 3000) == 0) {
+                    uint32_t sf0 = tm2[4] >> 20, tk0 = tm2[4] & 0xfffffu;
+                    uint32_t sf1 = tm2[5] >> 20, tk1 = tm2[5] & 0xfffffu;
+                    uint32_t s2_0 = tm2[6] >> 20, t2_0 = tm2[6] & 0xfffffu;
+                    uint32_t s2_1 = tm2[7] >> 20, t2_1 = tm2[7] & 0xfffffu;
+                    printf("BB timers post-tune (dt=%u ms): bb28=%u:%u->%u:%u (dsf=%u) bb38=%u:%u->%u:%u (dsf=%u) shr638=%08x->%08x\n",
+                           tm2[1], sf0, tk0, sf1, tk1, (sf1 - sf0) & 0xfffu,
+                           s2_0, t2_0, s2_1, t2_1, (s2_1 - s2_0) & 0xfffu, tm2[8], tm2[9]);
+                }
+                uint32_t rfp[32] = { 0 };
+                if (s2_bridge_rf_probe(rfp, 3000) == 0) {
+                    printf("BB snap: 28=%08x 2c=%08x 38=%08x 3c=%08x | shr638=%08x %08x %08x %08x\n",
+                           rfp[0], rfp[1], rfp[2], rfp[3], rfp[4], rfp[5], rfp[6], rfp[7]);
+                    printf("TXDFE glb: id=%08x en=%08x st=%08x\n", rfp[8], rfp[9], rfp[10]);
+                    printf("TXDFE ch0: id=%08x en=%08x cfg=%08x/%08x st=%08x/%08x db=%08x c78=%08x\n",
+                           rfp[11], rfp[12], rfp[13], rfp[14], rfp[15], rfp[16], rfp[17], rfp[18]);
+                    printf("TXDFE ch1: en=%08x cfg=%08x/%08x st=%08x/%08x c78=%08x\n",
+                           rfp[19], rfp[20], rfp[21], rfp[22], rfp[23], rfp[24]);
+                    printf("RXDFE ch0: en=%08x cfg=%08x/%08x rpt=%08x/%08x ptr=%08x/%08x\n",
+                           rfp[25], rfp[26], rfp[27], rfp[28], rfp[29], rfp[30], rfp[31]);
+                    /* If TXDFE ch0 CFG ring addr is in readable SHARERAM or L1C DTCM, dump first 144 B entry */
+                    uint32_t tx_ring = rfp[13];
+                    if ((tx_ring >= 0x73000000u && tx_ring <= 0x733ffe00u) ||
+                        (tx_ring >= 0x71200000u && tx_ring <= 0x7128fe00u)) {
+                        uint32_t desc[36] = { 0 };
+                        if (s2_bridge_read_shm(tx_ring, desc, sizeof desc, 2000) == 0) {
+                            printf("TXDFE ch0 ring[0] @ 0x%08x:\n", tx_ring);
+                            for (int r = 0; r < 36; r += 6) {
+                                printf("  +%02x: %08x %08x %08x %08x %08x %08x\n",
+                                       r * 4, desc[r], desc[r+1], desc[r+2], desc[r+3], desc[r+4], desc[r+5]);
+                            }
+                        }
+                    }
+                    uint32_t rx_ring = rfp[26];
+                    if ((rx_ring >= 0x73000000u && rx_ring <= 0x733ffe00u) ||
+                        (rx_ring >= 0x71200000u && rx_ring <= 0x7128fe00u)) {
+                        uint32_t rdesc[16] = { 0 };
+                        if (s2_bridge_read_shm(rx_ring, rdesc, sizeof rdesc, 2000) == 0) {
+                            printf("RXDFE ch0 ring[0] @ 0x%08x: +00=%08x %08x %08x %08x +10=%08x %08x %08x %08x\n",
+                                   rx_ring, rdesc[0], rdesc[1], rdesc[2], rdesc[3],
+                                   rdesc[4], rdesc[5], rdesc[6], rdesc[7]);
+                        }
+                    }
+                }
             } else {
                 fprintf(stderr, "fpvos_view: RFIC tune to %u MHz failed (cur_nf=0x%04x)\n",
                         freq_mhz, st.cur_nf & 0xffffu);

@@ -45,9 +45,11 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define DWT_CYCCNT          0xe0001004u
 #define DWT_LAR             0xe0001fb0u
 
-/* SHARERAM ranges */
-#define SHM_MIN             0x73200000u
+/* SHARERAM & read-only L1C DTCM ranges */
+#define SHM_MIN             0x73000000u
 #define SHM_MAX             0x73400000u
+#define L1C_DTCM_RO_MIN     0x71200000u
+#define L1C_DTCM_RO_MAX     0x71290000u
 #define WORK_SHM_MIN        0x733a4000u
 #define WORK_SHM_MAX        0x733a8000u
 #define MBOX_SHM_MIN        0x733f8000u
@@ -99,7 +101,11 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 
 /* Volatile TX waveform staging buffer & safety bounds (0x733a8000..0x733c6000, <= 2.000 ms) */
 #define RF_NVRAM_BASE       0x73002800u
-#define RF_NVRAM_B4_TX_OFF  (0x50u + 0x354u + 4u * 46u * 4u) /* Band 4 (5.8 GHz) TX gain table */
+/* LK strips the 0x50-byte SDRH header when loading rf_nvram.bin to 0x73002800.
+ * Band 4 (5.8 GHz) TX gain table is 46 u32 entries at +0x354 + 4*0xb8, ordered
+ * high-to-low power (idx 0 = 0x16 max power -> idx 41..44 = 0x82..0x80 min power). */
+#define RF_NVRAM_B4_TX_OFF  (0x354u + 4u * 46u * 4u)
+#define RF_NVRAM_B4_MIN_IDX 44u    /* 0x80 = maximum attenuation / minimum bench TX power */
 #define TX_BUF_BASE         0x733a8000u
 #define TX_MAX_SAMPLES      30720u /* 2.000 ms @ 15.36 MS/s hard safety cap */
 #define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u) /* 122,880 B */
@@ -123,6 +129,7 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define CMD_TX_INFO         11u
 #define CMD_TX_STAGE        12u
 #define CMD_TX_ARM          13u
+#define CMD_RF_PROBE        14u
 #define MAX_SHM_XFER        4096u
 
 struct __attribute__((packed)) fpvs_req {
@@ -431,7 +438,9 @@ static void fpvos_ap_task(void *arg) {
         case CMD_READ_SHM: {
             uint32_t addr = req->a0 & ~3u;
             uint32_t len  = req->a1 & ~3u;
-            if (len == 0u || len > MAX_SHM_XFER || addr < SHM_MIN || addr > SHM_MAX - len) {
+            int in_shm = (addr >= SHM_MIN && addr <= SHM_MAX - len);
+            int in_l1c = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
+            if (len == 0u || len > MAX_SHM_XFER || (!in_shm && !in_l1c)) {
                 send_rsp(opened, CMD_READ_SHM, 0xe0000001u, NULL, 0u);
                 break;
             }
@@ -568,15 +577,15 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_TIMERS: {
-            /* Measure DWT_CYCCNT cleanly across 100 exact FreeRTOS ticks (aligned to tick edge) */
+            /* Measure DWT_CYCCNT and live 122.88 MHz baseband timers across 100 exact FreeRTOS ticks */
             dwt_enable();
             uint32_t ts = XTASK_GET_TICK();
             while (XTASK_GET_TICK() == ts) {}
             uint32_t t0 = XTASK_GET_TICK();
             uint32_t c0 = REG32(DWT_CYCCNT);
-            uint32_t r0 = REG32(0x52000000u);
-            uint32_t r1 = REG32(0x5200c000u);
-            uint32_t r2 = REG32(0x52040000u);
+            uint32_t r0 = REG32(0x52000028u);
+            uint32_t r1 = REG32(0x52000038u);
+            uint32_t r2 = REG32(0x61000638u);
             VTASK_DELAY(100u);
             uint32_t t1 = XTASK_GET_TICK();
             uint32_t c1 = REG32(DWT_CYCCNT);
@@ -586,11 +595,11 @@ static void fpvos_ap_task(void *arg) {
             out[2] = c0;
             out[3] = c1 - c0;
             out[4] = r0;
-            out[5] = REG32(0x52000000u);
+            out[5] = REG32(0x52000028u);
             out[6] = r1;
-            out[7] = REG32(0x5200c000u);
+            out[7] = REG32(0x52000038u);
             out[8] = r2;
-            out[9] = REG32(0x52040000u);
+            out[9] = REG32(0x61000638u);
             send_rsp(opened, CMD_TIMERS, 0u, out, (uint32_t)sizeof(out));
             break;
         }
@@ -623,10 +632,10 @@ static void fpvos_ap_task(void *arg) {
             out[3]  = g_tx_last_hb_tick;
             out[4]  = REG32(RF_NVRAM_BASE + 0x00u);
             out[5]  = REG32(RF_NVRAM_BASE + 0x20u);
-            out[6]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 0u);
-            out[7]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 4u);
-            out[8]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 8u);
-            out[9]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + 12u);
+            out[6]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 0u) * 4u);
+            out[7]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 1u) * 4u);
+            out[8]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 2u) * 4u);
+            out[9]  = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + (RF_NVRAM_B4_MIN_IDX - 3u) * 4u);
             out[10] = g_tx_staged_samples;
             out[11] = (g_tx_watchdog_trips << 16) | (g_tx_bursts_done & 0xffffu);
             send_rsp(opened, CMD_TX_INFO, 0u, out, (uint32_t)sizeof(out));
@@ -704,7 +713,8 @@ static void fpvos_ap_task(void *arg) {
             /* Exact burst duration in 624 MHz cycles: nsamp * (624 / 15.36) = nsamp * 325 / 8. */
             uint32_t dur_dwt = (uint32_t)(((uint64_t)nsamp * 325u) / 8u);
             uint32_t dwt_end = dwt_fire + dur_dwt;
-            uint32_t gain_word = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF + gain_idx * 4u);
+            uint32_t gain_word = REG32(RF_NVRAM_BASE + RF_NVRAM_B4_TX_OFF +
+                                       (RF_NVRAM_B4_MIN_IDX - gain_idx) * 4u);
             g_tx_bursts_done++;
             tx_safety_disarm(0);
 
@@ -716,6 +726,44 @@ static void fpvos_ap_task(void *arg) {
             out[4] = gain_word;
             out[5] = g_tx_bursts_done;
             send_rsp(opened, CMD_TX_ARM, late == 2u ? 0xe0000013u : 0u, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_RF_PROBE: {
+            /* Read-only snapshot of live 122.88 MHz timers, TXDFE (0x52081000/4000), and RXDFE rings. */
+            uint32_t out[32];
+            out[0]  = REG32(0x52000028u);
+            out[1]  = REG32(0x5200002cu);
+            out[2]  = REG32(0x52000038u);
+            out[3]  = REG32(0x5200003cu);
+            out[4]  = REG32(0x61000638u);
+            out[5]  = REG32(0x6100063cu);
+            out[6]  = REG32(0x61000640u);
+            out[7]  = REG32(0x61000644u);
+            out[8]  = REG32(0x52080000u);
+            out[9]  = REG32(0x52080010u);
+            out[10] = REG32(0x5208001cu);
+            out[11] = REG32(0x52081000u);
+            out[12] = REG32(0x52081050u);
+            out[13] = REG32(0x52081054u);
+            out[14] = REG32(0x52081058u);
+            out[15] = REG32(0x5208105cu);
+            out[16] = REG32(0x52081060u);
+            out[17] = REG32(0x52081064u);
+            out[18] = REG32(0x52081078u);
+            out[19] = REG32(0x52084050u);
+            out[20] = REG32(0x52084054u);
+            out[21] = REG32(0x52084058u);
+            out[22] = REG32(0x5208405cu);
+            out[23] = REG32(0x52084060u);
+            out[24] = REG32(0x52084078u);
+            out[25] = REG32(0x520410a0u);
+            out[26] = REG32(0x520410a4u);
+            out[27] = REG32(0x520410a8u);
+            out[28] = REG32(0x520410acu);
+            out[29] = REG32(0x520410b0u);
+            out[30] = REG32(0x520410b8u);
+            out[31] = REG32(0x520410bcu);
+            send_rsp(opened, CMD_RF_PROBE, 0u, out, (uint32_t)sizeof(out));
             break;
         }
         default:
