@@ -32,14 +32,27 @@ typedef struct {
 } s2_dsp_record_hdr;
 
 typedef struct {
-    const uint8_t *ap_hook;      /* optional AP M7 volatile hook (NULL to skip) */
+    const uint8_t *ap_hook;           /* optional AP M7 volatile hook (NULL to skip) */
     size_t         ap_hook_len;
-    const uint8_t *dsp_payload;  /* optional CEVA-XC DSP PMEM/DMEM payload (NULL to skip) */
+    const uint8_t *dsp_payload;       /* optional CEVA-XC DSP PMEM/DMEM payload (NULL to skip) */
     size_t         dsp_payload_len;
-    uint32_t       dsp_rec_type; /* S2_DSP_REC_PMEM or S2_DSP_REC_DMEM */
-    uint32_t       dsp_dst_addr; /* destination address in DSP PMEM/DMEM */
-    int            widen_5g_band;/* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
+    uint32_t       dsp_rec_type;      /* S2_DSP_REC_PMEM or S2_DSP_REC_DMEM */
+    uint32_t       dsp_dst_addr;      /* destination address in DSP PMEM/DMEM */
+    uint32_t       dsp_shm_patch_addr;/* optional 4-byte patch inside a stock type=2 SHARERAM record */
+    uint32_t       dsp_shm_patch_old; /* expected stock word (verified before patching) */
+    uint32_t       dsp_shm_patch_new; /* replacement word */
+    int            widen_5g_band;     /* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
 } s2_load_plan;
+
+typedef struct {
+    uint32_t ap_tick;
+    uint32_t bridge_version;
+    uint32_t mailbox[4]; /* SHARERAM 0x733f8000..0x733f800c */
+} s2_bridge_ping;
+
+/* Query our volatile AP bridge on 2ca3:1020 interface 10 (usb0bulk10). */
+int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms);
+int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */

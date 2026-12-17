@@ -28,6 +28,9 @@
     "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
     "adds an fpvOS page and settings to the tinkerglass console and a live status row on Home"
   ],
+  "assets": [
+    "assets/fpvos_dsp_probe.bin"
+  ],
   "build": {
     "preload": {
       "src": [
@@ -58,6 +61,13 @@
           "dl",
           "m"
         ]
+      }
+    },
+    "images": {
+      "fpvos_ap_hook.bin": {
+        "src": "dsp/m7/ap_bridge.c",
+        "ld": "dsp/m7/ap_bridge.ld",
+        "max": 8192
       }
     }
   },

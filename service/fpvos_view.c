@@ -6,6 +6,7 @@
  *   replay FILE Bench-test VC8000D H.265 decode + VIDEO0 scanout with an Annex-B .h265 or
  *               fpvOS 0x80-framed record file (--width=W --height=H --fps=N --raw-hevc)
  *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)
+ *   probe-dsp   Volatile AP+DSP bring-up proof: run CEVA-XC scalar+VPU probe & restore stock O4
  *   status      Print effective config and resolved channel frequency
  *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
  *
@@ -273,6 +274,133 @@ static int cmd_self_test(void) {
     return 0;
 }
 
+static uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len) {
+    char paths[2][384];
+    int npaths = 0;
+
+    char exe[320];
+    ssize_t elen = readlink("/proc/self/exe", exe, sizeof exe - 1u);
+    if (elen > 0) {
+        exe[elen] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0; /* .../bin */
+            char *parent = strrchr(exe, '/');
+            if (parent) {
+                *parent = 0; /* mod root */
+                snprintf(paths[npaths++], sizeof paths[0], "%s/assets/%s", exe, rel_name);
+            }
+        }
+    }
+    snprintf(paths[npaths++], sizeof paths[0], TG_PATH_CURRENT "/mods/fpvos/assets/%s", rel_name);
+
+    for (int i = 0; i < npaths; i++) {
+        FILE *f = fopen(paths[i], "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0 || (size_t)sz > max_len) { fclose(f); continue; }
+        uint8_t *buf = malloc((size_t)sz);
+        if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+            free(buf);
+            fclose(f);
+            continue;
+        }
+        fclose(f);
+        *out_len = (size_t)sz;
+        fprintf(stderr, "fpvos_view: loaded %s (%zu B)\n", paths[i], *out_len);
+        return buf;
+    }
+    fprintf(stderr, "fpvos_view: missing asset %s\n", rel_name);
+    return NULL;
+}
+
+static int cmd_probe_dsp(int argc, char **argv) {
+    int keep = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--keep")) keep = 1;
+    }
+
+    size_t ap_len = 0, dsp_len = 0;
+    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !dsp_bin) {
+        free(ap_hook);
+        free(dsp_bin);
+        return 1;
+    }
+
+    s2_load_plan plan = {
+        .ap_hook            = ap_hook,
+        .ap_hook_len        = ap_len,
+        .dsp_payload        = dsp_bin,
+        .dsp_payload_len    = dsp_len,
+        .dsp_rec_type       = S2_DSP_REC_PMEM,
+        .dsp_dst_addr       = 0x0002c000u,
+        .dsp_shm_patch_addr = 0x733f0d9cu, /* L1OS Task 0 entry pointer in SHARERAM */
+        .dsp_shm_patch_old  = 0x00003e92u, /* stock Task 0 entry */
+        .dsp_shm_patch_new  = 0x0002c000u, /* our PMEM probe (tail-branches back to 0x3e92) */
+        .widen_5g_band      = 0,
+    };
+
+    int rc = 1;
+    fprintf(stderr, "fpvos_view: staging volatile AP bridge (%zu B) + CEVA-XC probe (%zu B @ PMEM 0x2c000)\n",
+            ap_len, dsp_len);
+    if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
+        s2_bridge_ping ping;
+        memset(&ping, 0, sizeof ping);
+        if (s2_bridge_query_ping(&ping, 8000) == 0) {
+            printf("AP bridge: tick=%u version=0x%08x\n", ping.ap_tick, ping.bridge_version);
+            printf("SHM 0x733f8000: %08x %08x %08x %08x\n",
+                   ping.mailbox[0], ping.mailbox[1], ping.mailbox[2], ping.mailbox[3]);
+
+            uint32_t t0_entry = 0;
+            if (s2_bridge_read_shm(0x733f0d9cu, &t0_entry, sizeof t0_entry, 3000) == 0) {
+                printf("SHM 0x733f0d9c (L1OS Task 0 entry): 0x%08x\n", t0_entry);
+            }
+
+            uint32_t vpu[16] = { 0 };
+            if (s2_bridge_read_shm(0x733f8040u, vpu, sizeof vpu, 3000) == 0) {
+                int vpu_ok = 1;
+                for (int i = 0; i < 16; i++) {
+                    if (vpu[i] != 0x55aa1234u) vpu_ok = 0;
+                }
+                printf("SHM 0x733f8040 (VPU 512b): %08x %08x ... %08x %08x (%s)\n",
+                       vpu[0], vpu[1], vpu[14], vpu[15], vpu_ok ? "16/16 MATCH" : "MISMATCH");
+
+                int mbox_ok = (ping.mailbox[0] == 0x31565046u &&
+                               ping.mailbox[1] == 0x00010000u &&
+                               ping.mailbox[2] == 0x0002c000u &&
+                               ping.mailbox[3] == 0x00003e92u);
+                if (mbox_ok && vpu_ok) {
+                    printf("fpvos_view: CEVA-XC DSP + VPU + AP bridge probe PASSED\n");
+                    rc = 0;
+                } else {
+                    fprintf(stderr, "fpvos_view: mailbox_ok=%d vpu_ok=%d\n", mbox_ok, vpu_ok);
+                }
+            } else {
+                fprintf(stderr, "fpvos_view: s2_bridge_read_shm(0x73341040) failed\n");
+            }
+        } else {
+            fprintf(stderr, "fpvos_view: AP bridge ping timed out on usb0bulk10\n");
+        }
+    }
+
+    free(ap_hook);
+    free(dsp_bin);
+
+    if (!keep) {
+        fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+        if (s2_radio_stock(1) != 0) {
+            fprintf(stderr, "fpvos_view: WARNING stock O4 restore failed\n");
+            return 1;
+        }
+        fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
+    }
+    return rc;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -313,6 +441,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "self-test")) return cmd_self_test();
     if (!strcmp(cmd, "serve")) return cmd_serve(run_dir, cfg_path);
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
+    if (!strcmp(cmd, "probe-dsp")) return cmd_probe_dsp(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
         fpvos_config cfg;
@@ -323,6 +452,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|stock|status|self-test]\n");
+    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp [--keep]|stock|status|self-test]\n");
     return 2;
 }
