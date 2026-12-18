@@ -46,6 +46,7 @@
         "src": [
           "service/fpvos_view.c",
           "service/open8030_mac.c",
+          "service/open8030_dev.c",
           "service/ar8030_ldpc.c",
           "service/ar8030_stream.c",
           "service/ar8030_osd.c",
