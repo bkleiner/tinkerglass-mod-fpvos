@@ -2464,13 +2464,8 @@ static int cmd_bind(int argc, char **argv) {
         .ap_hook_len        = ap_len,
         .l1c_hook           = l1c_hook,
         .l1c_hook_len       = l1c_len,
-        .dsp_payload        = dsp_bin,
-        .dsp_payload_len    = dsp_len,
-        .dsp_rec_type       = S2_DSP_REC_PMEM,
-        .dsp_dst_addr       = 0x0002c000u,
-        .dsp_shm_patch_addr = 0x733f0d9cu,
-        .dsp_shm_patch_old  = 0x00003e92u,
-        .dsp_shm_patch_new  = 0x0002c000u,
+        .dsp_payload        = NULL, /* keep stock DSP 0xC44B->0xD00D alive for continuous FIQ1 */
+        .dsp_payload_len    = 0u,
         .widen_5g_band      = 1,
     };
 
@@ -2479,7 +2474,7 @@ static int cmd_bind(int argc, char **argv) {
     if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
         s2_rx_stats st;
         memset(&st, 0, sizeof st);
-        if (s2_bridge_tune_5g(freq_mhz, 4u, &st, 5000) == 0) {
+        if (s2_bridge_tune_5g(freq_mhz, 0x104u, &st, 5000) == 0) {
             printf("bind: CH %u (%u MHz) mode=%s local_id=%08x locking TDD rhythm (%u ms FIQ1 stream)...\n",
                    ch, freq_mhz, mode_2m5 ? "2.5MHz" : "5MHz", local_id_u32, lock_frames);
             fflush(stdout);
@@ -2765,6 +2760,8 @@ static int cmd_rx_live(int argc, char **argv) {
     const char *save_path = NULL;
     int use_video = 0;
     int quiet = 0;
+    int no_dsp = 1;   /* default: keep stock DSP 0xC44B->0xD00D alive for continuous FIQ1 */
+    int no_hold = 1;  /* default: use native L1C SCAN_LOCK instead of search_hold() */
     fpvos_rx_config rcfg;
     memset(&rcfg, 0, sizeof rcfg);
 
@@ -2805,6 +2802,14 @@ static int cmd_rx_live(int argc, char **argv) {
             use_video = 1;
         } else if (!strcmp(argv[i], "--quiet")) {
             quiet = 1;
+        } else if (!strcmp(argv[i], "--no-dsp")) {
+            no_dsp = 1;
+        } else if (!strcmp(argv[i], "--dsp")) {
+            no_dsp = 0;
+        } else if (!strcmp(argv[i], "--no-hold")) {
+            no_hold = 1;
+        } else if (!strcmp(argv[i], "--hold")) {
+            no_hold = 0;
         }
     }
 
@@ -2822,11 +2827,11 @@ static int cmd_rx_live(int argc, char **argv) {
         .ap_hook_len        = ap_len,
         .l1c_hook           = l1c_hook,
         .l1c_hook_len       = l1c_len,
-        .dsp_payload        = dsp_bin,
-        .dsp_payload_len    = dsp_len,
+        .dsp_payload        = no_dsp ? NULL : dsp_bin,
+        .dsp_payload_len    = no_dsp ? 0u : dsp_len,
         .dsp_rec_type       = S2_DSP_REC_PMEM,
         .dsp_dst_addr       = 0x0002c000u,
-        .dsp_shm_patch_addr = 0x733f0d9cu,
+        .dsp_shm_patch_addr = no_dsp ? 0u : 0x733f0d9cu,
         .dsp_shm_patch_old  = 0x00003e92u,
         .dsp_shm_patch_new  = 0x0002c000u,
         .widen_5g_band      = 1,
@@ -2837,7 +2842,7 @@ static int cmd_rx_live(int argc, char **argv) {
     if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
         s2_rx_stats rst;
         memset(&rst, 0, sizeof rst);
-        if (s2_bridge_tune_5g(freq_mhz, 4u, &rst, 5000) == 0) {
+        if (s2_bridge_tune_5g(freq_mhz, no_hold ? 0x104u : 4u, &rst, 5000) == 0) {
             rx_live_ctx ctx;
             memset(&ctx, 0, sizeof ctx);
             ctx.quiet = quiet;
@@ -3203,13 +3208,8 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
         .ap_hook_len        = ap_len,
         .l1c_hook           = l1c_hook,
         .l1c_hook_len       = l1c_len,
-        .dsp_payload        = dsp_bin,
-        .dsp_payload_len    = dsp_len,
-        .dsp_rec_type       = S2_DSP_REC_PMEM,
-        .dsp_dst_addr       = 0x0002c000u,
-        .dsp_shm_patch_addr = 0x733f0d9cu,
-        .dsp_shm_patch_old  = 0x00003e92u,
-        .dsp_shm_patch_new  = 0x0002c000u,
+        .dsp_payload        = NULL, /* keep stock DSP 0xC44B->0xD00D alive for continuous FIQ1 */
+        .dsp_payload_len    = 0u,
         .widen_5g_band      = 1,
     };
 
@@ -3217,7 +3217,7 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
     if (s2_radio_load_volatile(&plan, &g_stop) == 0) {
         s2_rx_stats st;
         memset(&st, 0, sizeof st);
-        if (s2_bridge_tune_5g(freq_mhz, bw_code, &st, 5000) == 0) {
+        if (s2_bridge_tune_5g(freq_mhz, 0x100u | bw_code, &st, 5000) == 0) {
             log_line(log_fp, "fpvos: tuned CH %u (%u MHz, bw=%u) power=[%u,%u,%u,%u] hb=%u",
                      cfg.channel, freq_mhz, bw_code,
                      st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3], st.dsp_heartbeat);

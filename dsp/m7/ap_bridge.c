@@ -232,6 +232,8 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
     uint32_t do_hold = (bw_arg & 0x100u) ? 0u : 1u; /* bit 8 = no-hold fast scan mode */
 
     search_release();
+    REG32(L1C_CTRL_BASE + 8u) = 0u; /* release L1C scan-lock while retuning */
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
     if (REG32(L1C_RX_COUNT) == L1C_RX_COUNT_STOCK) {
         REG32(L1C_RX_COUNT) = L1C_RX_COUNT_ALL;
         __asm__ volatile("dsb sy\n\t" ::: "memory");
@@ -258,6 +260,9 @@ static uint32_t tune_5g(uint32_t nf, uint32_t bw_arg, uint32_t *out_ms) {
         VTASK_DELAY(1u);
     }
     if (cur == nf) {
+        /* Engage native L1C Band-4 scan-lock at target nf (zero retunes, zero RXDFE stalls!) */
+        REG32(L1C_CTRL_BASE + 8u) = nf;
+        __asm__ volatile("dsb sy\n\t" ::: "memory");
         VTASK_DELAY(35u); /* wait for RFIC PLL/AGC unmute */
         if (do_hold) {
             /* Wait until RXDFE_TICKS(0) advances 3 consecutive ms (inside an active RX window) */

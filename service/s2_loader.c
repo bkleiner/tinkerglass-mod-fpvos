@@ -102,6 +102,8 @@ int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_recor
 #define S2_L1C_RFC_STOCK   0xfc38f7f5u /* bl #0x0000d330 at 0x71017abc (zv902 01.00.1600) */
 #define S2_L1C_RFC_PATCHED 0xfaa0f035u /* bl #0x0004d000 at 0x71017abc */
 #define S2_L1C_RXDFE_PATCH 0xfee7f037u /* bl #0x0004d010 at 0x7101523e (halfword-aligned) */
+#define S2_L1C_SCAN_STOCK  0x45497b61u /* ldrb r1,[r4,#0xd]; cmp r1,r9 at 0x7302a878 */
+#define S2_L1C_SCAN_PATCH  0xfbc8f03eu /* bl #0x7306900c (fpvos_l1c_scan_lock_entry) */
 #define S2_DOWNLOAD_BUF    0x61128000u
 #define S2_LK_AFTER_AP     0x6110bcc9u
 
@@ -584,6 +586,23 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
                     s2_fail("L1C RXDFE veneer/BL patch failed at 0x%08x", dfe_site);
                     goto done;
                 }
+            }
+
+            /* 4th L1C vector: Band-4 scan-lock @ 0x7302a878 -> 0x7306900c */
+            uint32_t sl_site = TG_S2DSP_L1C_SCAN_LOCK_SITE;
+            uint32_t sl_orig = 0u, sl_rb = 0u;
+            if (lk_read_word(tty, sl_site, &sl_orig) == 0 && sl_orig == S2_L1C_SCAN_STOCK) {
+                if (lk_write_word(tty, sl_site, S2_L1C_SCAN_PATCH) == 0 &&
+                    lk_read_word(tty, sl_site, &sl_rb) == 0 && sl_rb == S2_L1C_SCAN_PATCH) {
+                    fprintf(stderr, "s2_loader: patched L1C SCAN_LOCK BL @ 0x%08x (stock=0x%08x -> 0x%08x)\n",
+                            sl_site, sl_orig, sl_rb);
+                } else {
+                    s2_fail("L1C SCAN_LOCK patch failed at 0x%08x", sl_site);
+                    goto done;
+                }
+            } else {
+                fprintf(stderr, "s2_loader: note: L1C SCAN_LOCK @ 0x%08x=0x%08x (want 0x%08x), skipped\n",
+                        sl_site, sl_orig, S2_L1C_SCAN_STOCK);
             }
         }
     }

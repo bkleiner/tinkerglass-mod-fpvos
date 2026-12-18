@@ -32,7 +32,11 @@ typedef int  (*fn_rxdfe_commit_t)(uint32_t path, void *cfg, void *desc);
 #define BB_TIMER_0              0x52000028u
 #define RXDFE_POWER(i)          (0x52041038u + 0x1000u * (i))
 
+#define L1C_IPC_MSG_C44A        0x0000c44au
 #define L1C_IPC_MSG_C44B        0x0000c44bu
+#define L1C_IPC_MSG_C44C        0x0000c44cu
+#define L1C_DTCM_CUR_NF         0x20048f7cu
+#define L1C_DTCM_RFIC0_CH_CACHE 0x200360bcu
 #define RXDFE_POOL_MIN          0x73200000u
 #define RXDFE_POOL_MAX          0x73270000u
 
@@ -59,8 +63,8 @@ struct fpvos_l1c_shm {
     /* AP -> L1C control words (+0x00..+0x0f) */
     volatile uint32_t stream_en;      /* +0x00: FIQ_MAGIC enables 1 kHz ring copy */
     volatile uint32_t ant_select;     /* +0x04: 0..3 = fixed ant, 0xff = auto strongest */
-    volatile uint32_t reserved_ctrl0; /* +0x08 */
-    volatile uint32_t reserved_ctrl1; /* +0x0c */
+    volatile uint32_t target_nf;      /* +0x08: Band-4 target nf (freq_mhz - 3186) to lock */
+    volatile uint32_t scan_lock_cnt;  /* +0x0c: count of Band-4 scan-lock holds applied */
 
     /* L1C -> AP/Host telemetry (+0x10..+0x7f) */
     volatile uint32_t magic;          /* +0x10: 'FL1C' */
@@ -126,6 +130,7 @@ static void shm_ensure_init(struct fpvos_l1c_shm *st) {
         st->rxdfe_cfg0      = 0u;
         st->rxdfe_desc1c    = 0u;
         st->rxdfe_forced    = 0u;
+        st->scan_lock_cnt   = 0u;
     }
 }
 
@@ -246,6 +251,10 @@ void fpvos_l1c_ipc_body(void *msg) {
                 st->bad_banks++;
             }
         }
+    } else if (st->stream_en == FIQ_MAGIC &&
+               (msg_id == L1C_IPC_MSG_C44A || msg_id == L1C_IPC_MSG_C44C)) {
+        /* Suppress heavy O4 RACH/PDSCH VPU jobs while streaming continuous FIQ1 */
+        return;
     }
 
     STOCK_L1C_DSP_IPC_SEND(msg);
@@ -352,11 +361,69 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
     return STOCK_L1C_RXDFE_COMMIT(path, cfg, desc);
 }
 
+__attribute__((noinline, used))
+uint32_t fpvos_l1c_scan_lock_c(const uint8_t *r4, uint32_t busy, uint32_t sb, uint32_t sl) {
+    struct fpvos_l1c_shm *st = L1C_SHM;
+    shm_ensure_init(st);
+
+    uint32_t want_nf = st->target_nf & 0xffffu;
+    if (want_nf == 0u || st->c44b_calls < 50u || busy == 1u) {
+        return ((sl & 0xffu) << 16) | (sb & 0xffu);
+    }
+
+    uint32_t cur_band   = (uint32_t)r4[0x0du];
+    uint32_t cur_sub    = (uint32_t)r4[0x0eu];
+    uint32_t rxdfe_mode = st->rxdfe_cfg0 & 0xffffu;
+    uint32_t cur_nf     = REG32(L1C_DTCM_CUR_NF) & 0xffffu;
+
+    if (rxdfe_mode == 0x0404u) {
+        if (cur_nf == want_nf) {
+            /* Locked on Band 4 (0x0404, 15.36 MS/s) at target_nf: hold forever with zero retunes! */
+            st->scan_lock_cnt++;
+            return ((cur_sub & 0xffu) << 16) | (cur_band & 0xffu);
+        }
+        /* Trigger one in-band retune keeping 0x0404 so scan table lands on target_nf */
+        uint32_t new_sb = (cur_band == 1u) ? 2u : 1u;
+        return new_sb & 0xffu;
+    }
+
+    /* Currently on 0x0504 (30.72 MS/s): jump straight into Band 4 (0x0404) */
+    ((volatile uint8_t *)r4)[0x0cu] = 0u;
+    ((volatile uint8_t *)r4)[0x0eu] = 0u;
+    *(volatile uint16_t *)(uintptr_t)L1C_DTCM_RFIC0_CH_CACHE = 0xffffu;
+    return 0x80000000u | ((cur_sub & 0xffu) << 16) | (cur_band & 0xffu);
+}
+
+__attribute__((naked, used))
+void fpvos_l1c_scan_lock_entry(void) {
+    __asm__ volatile(
+        "push {r0, r2, r3, lr}\n\t"
+        "mov  r0, r4\n\t"
+        "ldr  r1, [sp, #0x74]\n\t"
+        "ldrb r1, [r1]\n\t"
+        "mov  r2, r9\n\t"
+        "mov  r3, r10\n\t"
+        "bl   fpvos_l1c_scan_lock_c\n\t"
+        "and  r9, r0, #0xff\n\t"
+        "ubfx r10, r0, #16, #8\n\t"
+        "lsrs r1, r0, #31\n\t"
+        "pop  {r0, r2, r3, lr}\n\t"
+        "cbnz r1, 1f\n\t"
+        "ldrb r1, [r4, #0xd]\n\t"
+        "cmp  r1, r9\n\t"
+        "bx   lr\n\t"
+        "1:\n\t"
+        "add  lr, lr, #0x18\n\t"
+        "bx   lr\n\t"
+    );
+}
+
 __attribute__((section(".text.entry"), naked))
 void fpvos_l1c_vectors(void) {
     __asm__ volatile(
         "b.w fpvos_l1c_ipc_body\n\t"
         "b.w fpvos_l1c_rfc_body\n\t"
         "b.w fpvos_l1c_rxdfe_body\n\t"
+        "b.w fpvos_l1c_scan_lock_entry\n\t"
     );
 }
