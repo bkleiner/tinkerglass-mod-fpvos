@@ -3,6 +3,7 @@
   "fpvos": {
     "log_file": "fpvos.log",
     "state_file": "fpvos.state",
+    "pair_file": "fpvos.pair",
     "log_max_bytes": 262144,
     "open8030_mac_magic": 88,
     "open8030_cmd_magic": 74,

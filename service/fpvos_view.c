@@ -37,6 +37,7 @@
 #include "ar8030_stream.h"
 #include "ar8030_tx.h"
 #include "fpvos_rx.h"
+#include "open8030_dev.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
 #include "tg_contract.h"
@@ -2274,14 +2275,73 @@ static int cmd_lock(int argc, char **argv) {
 }
 
 typedef struct {
-    fpvos_rx        *rx;
-    fpvos_video_out *vout;
-    FILE            *save_fp;
-    int              quiet;
-    uint32_t         video_aus;
-    uint32_t         video_keys;
-    uint32_t         beacons_printed;
+    fpvos_rx         *rx;
+    fpvos_video_out  *vout;
+    open8030_dev_fsm *fsm;
+    FILE             *save_fp;
+    FILE             *log_fp;
+    const char       *run_dir;
+    const char       *pair_path;
+    uint8_t           channel;
+    uint32_t          freq_mhz;
+    int               quiet;
+    uint32_t          video_aus;
+    uint32_t          video_keys;
+    uint32_t          beacons_printed;
+    uint32_t          save_cap_slots;
+    uint32_t          saved_slots;
+    uint64_t          last_status_us;
+    int               pair_saved;
 } rx_live_ctx;
+
+static void rx_live_maybe_save_pair(rx_live_ctx *c) {
+    if (!c->fsm || !c->pair_path || !*c->pair_path || !c->fsm->have_peer) return;
+    if (!c->pair_saved) {
+        if (open8030_dev_save_pair(c->fsm, c->pair_path) == 0) {
+            c->pair_saved = 1;
+            log_line(c->log_fp, "fpvos: saved pairing %02x:%02x:%02x:%02x ch=%u -> %s",
+                     c->fsm->peer_id[0], c->fsm->peer_id[1],
+                     c->fsm->peer_id[2], c->fsm->peer_id[3],
+                     c->fsm->channel, c->pair_path);
+        }
+    }
+}
+
+static void rx_live_publish_status(rx_live_ctx *c, uint64_t now_us, int force) {
+    if (!c->run_dir || !*c->run_dir || !c->rx) return;
+    if (!force && (now_us - c->last_status_us) < 250000u) return;
+    c->last_status_us = now_us;
+
+    fpvos_rx_stats st;
+    fpvos_rx_get_stats(c->rx, &st);
+    const char *st_name = c->fsm ? open8030_dev_state_name(c->fsm->state) : "RX";
+    const char *tone = "amber";
+    const char *shortv = st_name;
+    if (c->video_aus > 0u) {
+        tone = "green";
+        shortv = "Video";
+    } else if (c->fsm && c->fsm->state == OPEN8030_DEV_CONNECTED) {
+        tone = "green";
+        shortv = "Linked";
+    } else if (st.rhythm_locked) {
+        tone = "green";
+        shortv = "Locked";
+    }
+
+    char val[64], det[128];
+    snprintf(val, sizeof val, "%s CH %u (%u MHz)", st_name, c->channel, c->freq_mhz);
+    if (st.rhythm_locked) {
+        snprintf(det, sizeof det, "T=%.1fus rms=%.2fus | b=%llu mac=%llu au=%u",
+                 st.cycle_us, st.rms_us,
+                 (unsigned long long)st.bursts_locked,
+                 (unsigned long long)st.mac_pkts, c->video_aus);
+    } else {
+        snprintf(det, sizeof det, "slots=%llu fresh=%llu drops=%llu peak=%d",
+                 (unsigned long long)st.slots_ok, (unsigned long long)st.slots_fresh,
+                 (unsigned long long)st.slots_dropped, st.peak_iq);
+    }
+    status_publish(c->run_dir, tone, val, det, shortv);
+}
 
 static void rx_live_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
     rx_live_ctx *c = (rx_live_ctx *)ctx;
@@ -2292,8 +2352,31 @@ static void rx_live_on_au(const uint8_t *annexb, size_t len, int is_keyframe, vo
     }
 }
 
+static void rx_live_on_damage(void *ctx) {
+    rx_live_ctx *c = (rx_live_ctx *)ctx;
+    if (c->fsm) {
+        open8030_dev_on_video_damage(c->fsm, mono_us());
+    }
+}
+
+static void rx_live_on_mac(const open8030_mac_packet *pkt, void *ctx) {
+    rx_live_ctx *c = (rx_live_ctx *)ctx;
+    if (!c->fsm) return;
+    open8030_dev_state prev = c->fsm->state;
+    open8030_dev_on_mac(c->fsm, pkt, mono_us());
+    if (c->fsm->state != prev) {
+        log_line(c->log_fp, "fpvos: DEV FSM %s -> %s (slot=%u mac=%llu)",
+                 open8030_dev_state_name(prev), open8030_dev_state_name(c->fsm->state),
+                 c->fsm->assigned_slot, (unsigned long long)c->fsm->rx_mac_pkts);
+    }
+    rx_live_maybe_save_pair(c);
+}
+
 static void rx_live_on_burst(const fpvos_rx_burst_info *info, void *ctx) {
     rx_live_ctx *c = (rx_live_ctx *)ctx;
+    uint64_t now = mono_us();
+    if (c->fsm) open8030_dev_tick(c->fsm, now);
+    rx_live_publish_status(c, now, 0);
     if (c->quiet) return;
     printf("  burst seq=%u bb28=%u:%06u pcoh=%.4f cp=%.3f eps=%+.4f kcfo=%+d syms=%d%s",
            info->seq, info->bb28 >> 20, info->bb28 & 0xfffffu,
@@ -2309,6 +2392,15 @@ static void rx_live_on_burst(const fpvos_rx_burst_info *info, void *ctx) {
 
 static void rx_live_on_beacon(int half, const uint8_t *payload, size_t len, void *ctx) {
     rx_live_ctx *c = (rx_live_ctx *)ctx;
+    if (c->fsm) {
+        open8030_dev_state prev = c->fsm->state;
+        open8030_dev_on_beacon_tail(c->fsm, payload, len, mono_us());
+        if (c->fsm->state != prev) {
+            log_line(c->log_fp, "fpvos: DEV FSM %s -> %s via L1 beacon (allowed=%u)",
+                     open8030_dev_state_name(prev), open8030_dev_state_name(c->fsm->state),
+                     c->fsm->last_ext.allowed_count);
+        }
+    }
     if (c->quiet || c->beacons_printed >= 4u) return;
     c->beacons_printed++;
     printf("  L1 beacon half=%d len=%zu:\n", half, len);
@@ -2323,6 +2415,7 @@ static int cmd_bind(int argc, char **argv) {
     int n_cycles = 8;
     int mode_2m5 = 0;
     const char *assets_dir = NULL;
+    const char *pair_path = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strncmp(argv[i], "--channel=", 10)) {
             int v = atoi(argv[i] + 10);
@@ -2340,10 +2433,22 @@ static int cmd_bind(int argc, char **argv) {
             if (v >= 32 && v <= (int)S2_FIQ_MAX_FRAMES) lock_frames = (uint32_t)v;
         } else if (!strncmp(argv[i], "--assets=", 9)) {
             assets_dir = argv[i] + 9;
+        } else if (!strncmp(argv[i], "--pair=", 7)) {
+            pair_path = argv[i] + 7;
         }
     }
     if (n_cycles < 1) n_cycles = 1;
     if (n_cycles > 32) n_cycles = 32;
+
+    uint8_t local_id[4] = {
+        (uint8_t)(local_id_u32 >> 24), (uint8_t)(local_id_u32 >> 16),
+        (uint8_t)(local_id_u32 >> 8),  (uint8_t)(local_id_u32 & 0xffu)
+    };
+    open8030_dev_fsm fsm;
+    open8030_dev_init(&fsm, local_id, ch, 1);
+    if (pair_path && *pair_path) (void)open8030_dev_load_pair(&fsm, pair_path);
+    fsm.channel = ch;
+    fsm.want_pairing = 1;
 
     size_t ap_len = 0, l1c_len = 0, dsp_len = 0;
     uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
@@ -2381,12 +2486,17 @@ static int cmd_bind(int argc, char **argv) {
 
             rx_live_ctx rctx;
             memset(&rctx, 0, sizeof rctx);
+            rctx.fsm       = &fsm;
+            rctx.pair_path = pair_path;
+            rctx.channel   = ch;
+            rctx.freq_mhz  = freq_mhz;
             fpvos_rx_config rcfg;
             memset(&rcfg, 0, sizeof rcfg);
             rcfg.mode_2m5   = mode_2m5;
             rcfg.assets_dir = assets_dir;
             rcfg.on_burst   = rx_live_on_burst;
             rcfg.on_beacon  = rx_live_on_beacon;
+            rcfg.on_mac     = rx_live_on_mac;
             rcfg.cb_ctx     = &rctx;
             rctx.rx = fpvos_rx_create(&rcfg);
 
@@ -2415,26 +2525,17 @@ static int cmd_bind(int argc, char **argv) {
                 fflush(stdout);
 
                 if (rt && rt->locked) {
-                    /* Build & stage Open8030 DEV pairing uplink burst (<= 2.0 ms safety cap). */
-                    open8030_dev_report drep;
-                    memset(&drep, 0, sizeof drep);
-                    drep.state = 1u;
-                    drep.slot = OPEN8030_SLOT_UNASSIGNED;
-                    drep.pairing = 1u;
-                    drep.rx_channel = ch;
-                    drep.local_id[0] = (uint8_t)(local_id_u32 >> 24);
-                    drep.local_id[1] = (uint8_t)(local_id_u32 >> 16);
-                    drep.local_id[2] = (uint8_t)(local_id_u32 >> 8);
-                    drep.local_id[3] = (uint8_t)(local_id_u32 & 0xffu);
-
+                    /* Build & stage Open8030 DEV pairing uplink burst via DEV FSM (<= 2.0 ms safety cap). */
+                    uint8_t ul_mac[256];
                     int16_t ul_tones[AR8030_UL_TONES];
                     ar8030_ul_default_tones(ul_tones);
                     ar8030_cf ul_syms[AR8030_UL_DATA_SYMBOLS * AR8030_UL_TONES];
                     ar8030_ci16 *ul_15m = calloc(S2_TX_MAX_SAMPLES, sizeof(ar8030_ci16));
+                    int ul_mac_len = open8030_dev_build_next_ul(&fsm, ul_mac, sizeof ul_mac, ul_syms);
                     size_t n15 = 0u;
-                    if (ul_15m &&
-                        ar8030_ul_build_dev_frame(1u, &drep, 0u, NULL, 0u, ul_syms) > 0 &&
-                        (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, AR8030_UL_MODE_5M, 12000.0f,
+                    ar8030_ul_mode ul_mode = mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
+                    if (ul_15m && ul_mac_len > 0 &&
+                        (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, ul_mode, 12000.0f,
                                                         1, ul_15m, S2_TX_MAX_SAMPLES, NULL)) > 0u &&
                         s2_bridge_tx_stage(ul_15m, n15, 4000) == 0) {
                         /* Verify clean-room Band-4 min-gain RFC TX program safety bounds */
@@ -2442,7 +2543,8 @@ static int cmd_bind(int argc, char **argv) {
                         int prog_ok = (ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u,
                                                                    (uint32_t)llround((double)n15 * 8.0),
                                                                    &txprog) == 0);
-                        printf("bind: staged %zu-sample (%.3f ms) DEV pairing UL burst (safe_rfc_prog=%s); running %d bb28-timed L1C RFC DRYRUN slots...\n",
+                        printf("bind: fsm=%s mac=%dB staged %zu-sample (%.3f ms) DEV UL burst (safe_rfc_prog=%s); running %d bb28-timed L1C RFC DRYRUN slots...\n",
+                               open8030_dev_state_name(fsm.state), ul_mac_len,
                                n15, (double)n15 / 15360.0, prog_ok ? "OK(gain=0x80)" : "ERR", n_cycles);
                         fflush(stdout);
 
@@ -2511,6 +2613,7 @@ static int cmd_decode_fiq(int argc, char **argv) {
     memset(&rcfg, 0, sizeof rcfg);
     int use_video = 0;
     int quiet = 0;
+    uint32_t local_id_u32 = 0x46505603u;
 
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--mode=2.5m") || !strcmp(argv[i], "--mode=bind")) {
@@ -2522,6 +2625,8 @@ static int cmd_decode_fiq(int argc, char **argv) {
             rcfg.offset_override = 1;
         } else if (!strncmp(argv[i], "--assets=", 9)) {
             rcfg.assets_dir = argv[i] + 9;
+        } else if (!strncmp(argv[i], "--local-id=", 11)) {
+            local_id_u32 = (uint32_t)strtoul(argv[i] + 11, NULL, 16);
         } else if (!strcmp(argv[i], "--video")) {
             use_video = 1;
         } else if (!strcmp(argv[i], "--quiet")) {
@@ -2535,8 +2640,16 @@ static int cmd_decode_fiq(int argc, char **argv) {
         return 1;
     }
 
+    uint8_t local_id[4] = {
+        (uint8_t)(local_id_u32 >> 24), (uint8_t)(local_id_u32 >> 16),
+        (uint8_t)(local_id_u32 >> 8),  (uint8_t)(local_id_u32 & 0xffu)
+    };
+    open8030_dev_fsm fsm;
+    open8030_dev_init(&fsm, local_id, (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL, rcfg.mode_2m5);
+
     rx_live_ctx ctx;
     memset(&ctx, 0, sizeof ctx);
+    ctx.fsm   = &fsm;
     ctx.quiet = quiet;
     if (use_video) {
         ctx.vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
@@ -2544,8 +2657,10 @@ static int cmd_decode_fiq(int argc, char **argv) {
     }
 
     rcfg.on_au     = rx_live_on_au;
+    rcfg.on_damage = rx_live_on_damage;
     rcfg.on_burst  = rx_live_on_burst;
     rcfg.on_beacon = rx_live_on_beacon;
+    rcfg.on_mac    = rx_live_on_mac;
     rcfg.cb_ctx    = &ctx;
     ctx.rx = fpvos_rx_create(&rcfg);
     if (!ctx.rx) {
@@ -2571,10 +2686,10 @@ static int cmd_decode_fiq(int argc, char **argv) {
            fiq_path, (unsigned long long)st.slots_ok, (unsigned long long)st.slots_fresh,
            (unsigned long long)st.slots_bad,
            (unsigned long long)st.slots_dropped, avg_dt, st.bb_dt_min_us, st.bb_dt_max_us, st.peak_iq);
-    printf("  bursts=%llu locked=%llu beacons=%llu mac=%llu video_au=%u (key=%u) elapsed=%.1f ms\n",
+    printf("  bursts=%llu locked=%llu beacons=%llu mac=%llu video_au=%u (key=%u) fsm=%s elapsed=%.1f ms\n",
            (unsigned long long)st.bursts_detected, (unsigned long long)st.bursts_locked,
            (unsigned long long)st.beacons_ok, (unsigned long long)st.mac_pkts,
-           ctx.video_aus, ctx.video_keys, elapsed_ms);
+           ctx.video_aus, ctx.video_keys, open8030_dev_state_name(fsm.state), elapsed_ms);
     if (st.rhythm_locked) {
         printf("  rhythm: LOCKED T_cycle=%.4f us RMS=%.3f us\n", st.cycle_us, st.rms_us);
     }
@@ -2615,8 +2730,10 @@ static void *rx_async_worker(void *arg) {
         q->tail++;
         pthread_mutex_unlock(&q->mu);
 
-        if (q->rctx->save_fp) {
+        if (q->rctx->save_fp &&
+            (q->rctx->save_cap_slots == 0u || q->rctx->saved_slots < q->rctx->save_cap_slots)) {
             (void)fwrite(slot, 1u, S2_FIQ_SLOT_BYTES, q->rctx->save_fp);
+            q->rctx->saved_slots++;
         }
         (void)fpvos_rx_push_slot(q->rctx->rx, slot);
     }
@@ -3005,6 +3122,31 @@ probe_done:
     return rc;
 }
 
+static const char *detect_runtime_layouts_dir(const char *run_dir, char *buf, size_t cap) {
+    const char *cands[4];
+    size_t nc = 0u;
+    const char *env_assets = getenv("TG_ASSETS_DIR");
+    const char *env_mod    = getenv("TG_MOD_DIR");
+    if (env_assets && *env_assets) cands[nc++] = env_assets;
+    if (env_mod && *env_mod)       cands[nc++] = env_mod;
+    if (run_dir && *run_dir)       cands[nc++] = run_dir;
+    cands[nc++] = ".";
+    for (size_t i = 0u; i < nc; i++) {
+        char probe[384];
+        if (snprintf(probe, sizeof probe, "%s/wifi.layout", cands[i]) < (int)sizeof probe &&
+            access(probe, R_OK) == 0) {
+            snprintf(buf, cap, "%s", cands[i]);
+            return buf;
+        }
+        if (snprintf(probe, sizeof probe, "%s/assets/wifi.layout", cands[i]) < (int)sizeof probe &&
+            access(probe, R_OK) == 0) {
+            snprintf(buf, cap, "%s/assets", cands[i]);
+            return buf;
+        }
+    }
+    return NULL;
+}
+
 static int cmd_serve(const char *run_dir, const char *cfg_path) {
     fpvos_config cfg;
     config_load(cfg_path, &cfg);
@@ -3016,22 +3158,41 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
         log_fp = fopen(log_path, "a");
     }
 
+    char pair_path[320] = { 0 };
+    if (run_dir && *run_dir) {
+        (void)snprintf(pair_path, sizeof pair_path, "%s/" TG_FPVOS_PAIR_FILE, run_dir);
+    }
+
+    uint8_t default_local_id[4] = { 'F', 'P', 'V', 0x03u };
+    open8030_dev_fsm fsm;
+    open8030_dev_init(&fsm, default_local_id, cfg.channel, 0);
+    if (pair_path[0] && open8030_dev_load_pair(&fsm, pair_path) == 0) {
+        log_line(log_fp, "fpvos: loaded pairing peer=%02x:%02x:%02x:%02x ch=%u",
+                 fsm.peer_id[0], fsm.peer_id[1], fsm.peer_id[2], fsm.peer_id[3], fsm.channel);
+    }
+    fsm.channel = cfg.channel;
+
     uint32_t freq_khz = open8030_channel_freq_khz(cfg.channel);
     uint32_t freq_mhz = freq_khz / 1000u;
     uint32_t bw_code = (!strcmp(cfg.bandwidth, "20 MHz")) ? 5u : 4u;
+    int mode_2m5 = (!strcmp(cfg.bandwidth, "2.5 MHz") || !strcmp(cfg.link_profile, "Bind"));
+    if (mode_2m5) fsm.want_pairing = 1;
 
     log_line(log_fp,
-             "fpvos: starting (ch=%u freq=%u MHz bw=%s profile=%s iq_capture=%d)",
-             cfg.channel, freq_mhz, cfg.bandwidth, cfg.link_profile, cfg.debug_iq_capture);
-    status_publish(run_dir, "amber", "Starting Sparrow2", "Loading volatile AP+DSP images", "Starting");
+             "fpvos: starting (ch=%u freq=%u MHz bw=%s mode=%s profile=%s iq_capture=%d fsm=%s)",
+             cfg.channel, freq_mhz, cfg.bandwidth, mode_2m5 ? "2.5MHz" : "5MHz",
+             cfg.link_profile, cfg.debug_iq_capture, open8030_dev_state_name(fsm.state));
+    status_publish(run_dir, "amber", "Starting Sparrow2", "Loading volatile 3-core AP+L1C+DSP", "Starting");
 
-    size_t ap_len = 0, dsp_len = 0;
-    uint8_t *ap_hook = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
-    uint8_t *dsp_bin = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
-    if (!ap_hook || !dsp_bin) {
-        log_line(log_fp, "fpvos: missing AP/DSP assets");
-        status_publish(run_dir, "red", "Missing assets", "fpvos_ap_hook.bin or fpvos_dsp_probe.bin missing", "Error");
+    size_t ap_len = 0, l1c_len = 0, dsp_len = 0;
+    uint8_t *ap_hook  = load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len);
+    uint8_t *l1c_hook = load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len);
+    uint8_t *dsp_bin  = load_asset_file("fpvos_dsp_probe.bin", 65536u, &dsp_len);
+    if (!ap_hook || !l1c_hook || !dsp_bin) {
+        log_line(log_fp, "fpvos: missing AP/L1C/DSP assets");
+        status_publish(run_dir, "red", "Missing assets", "fpvos_{ap,l1c,dsp}*.bin missing", "Error");
         free(ap_hook);
+        free(l1c_hook);
         free(dsp_bin);
         if (log_fp) fclose(log_fp);
         return 1;
@@ -3040,6 +3201,8 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
     s2_load_plan plan = {
         .ap_hook            = ap_hook,
         .ap_hook_len        = ap_len,
+        .l1c_hook           = l1c_hook,
+        .l1c_hook_len       = l1c_len,
         .dsp_payload        = dsp_bin,
         .dsp_payload_len    = dsp_len,
         .dsp_rec_type       = S2_DSP_REC_PMEM,
@@ -3058,18 +3221,102 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
             log_line(log_fp, "fpvos: tuned CH %u (%u MHz, bw=%u) power=[%u,%u,%u,%u] hb=%u",
                      cfg.channel, freq_mhz, bw_code,
                      st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3], st.dsp_heartbeat);
-            rc = 0;
-            while (!g_stop) {
-                if (s2_bridge_rx_stats(&st, 2000) == 0) {
-                    char val[64], det[96];
-                    snprintf(val, sizeof val, "Listening CH %u (%u MHz)", cfg.channel, freq_mhz);
-                    snprintf(det, sizeof det, "PWR %u/%u/%u/%u | DSP hb %u",
-                             st.rx_power[0], st.rx_power[1], st.rx_power[2], st.rx_power[3],
-                             st.dsp_heartbeat);
-                    status_publish(run_dir, "green", val, det, "RX Ready");
-                }
-                usleep(500000);
+
+            char layout_dir_buf[320];
+            const char *layout_dir = detect_runtime_layouts_dir(run_dir, layout_dir_buf, sizeof layout_dir_buf);
+            if (layout_dir) {
+                log_line(log_fp, "fpvos: runtime layouts found at %s", layout_dir);
             }
+
+            rx_live_ctx rctx;
+            memset(&rctx, 0, sizeof rctx);
+            rctx.fsm       = &fsm;
+            rctx.log_fp    = log_fp;
+            rctx.run_dir   = run_dir;
+            rctx.pair_path = pair_path[0] ? pair_path : NULL;
+            rctx.channel   = cfg.channel;
+            rctx.freq_mhz  = freq_mhz;
+            rctx.quiet     = 1;
+
+            if (cfg.debug_iq_capture && run_dir && *run_dir) {
+                char cap_path[320];
+                if (snprintf(cap_path, sizeof cap_path, "%s/capture.fiq", run_dir) < (int)sizeof cap_path) {
+                    rctx.save_fp = fopen(cap_path, "wb");
+                    rctx.save_cap_slots = 1000u; /* cap debug capture at 1.0 s (~64 MiB) */
+                    if (rctx.save_fp) log_line(log_fp, "fpvos: recording 1s debug FIQ1 to %s", cap_path);
+                }
+            }
+
+            rctx.vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
+            if (!rctx.vout) {
+                log_line(log_fp, "fpvos: VC8000D video_out unavailable, running PHY/telemetry only");
+            }
+
+            fpvos_rx_config rcfg;
+            memset(&rcfg, 0, sizeof rcfg);
+            rcfg.mode_2m5   = mode_2m5;
+            rcfg.assets_dir = layout_dir;
+            rcfg.on_au      = rx_live_on_au;
+            rcfg.on_damage  = rx_live_on_damage;
+            rcfg.on_burst   = rx_live_on_burst;
+            rcfg.on_beacon  = rx_live_on_beacon;
+            rcfg.on_mac     = rx_live_on_mac;
+            rcfg.cb_ctx     = &rctx;
+
+            rctx.rx = fpvos_rx_create(&rcfg);
+            if (rctx.rx) {
+                rx_async_q aq;
+                memset(&aq, 0, sizeof aq);
+                aq.rctx      = &rctx;
+                aq.cap_slots = 512u;
+                aq.ring      = malloc((size_t)aq.cap_slots * S2_FIQ_SLOT_BYTES);
+                pthread_mutex_init(&aq.mu, NULL);
+                pthread_cond_init(&aq.cv, NULL);
+                pthread_t thr;
+                int thr_ok = (aq.ring != NULL && pthread_create(&thr, NULL, rx_async_worker, &aq) == 0);
+
+                if (thr_ok) {
+                    rc = 0;
+                    rx_live_publish_status(&rctx, mono_us(), 1);
+                    while (!g_stop) {
+                        uint32_t got = 0u;
+                        int s_rc = s2_bridge_stream_fiq_cb(0xffu, 1000u,
+                                                           rx_live_enqueue_slot, &aq, &g_stop,
+                                                           &got, 6000);
+                        open8030_dev_tick(&fsm, mono_us());
+                        rx_live_publish_status(&rctx, mono_us(), 1);
+                        if (s_rc != 0 && !g_stop) {
+                            log_line(log_fp, "fpvos: FIQ1 stream epoch interrupted (got=%u), retrying...", got);
+                            usleep(200000);
+                        }
+                    }
+
+                    pthread_mutex_lock(&aq.mu);
+                    aq.done = 1;
+                    pthread_cond_signal(&aq.cv);
+                    pthread_mutex_unlock(&aq.mu);
+                    pthread_join(thr, NULL);
+                }
+
+                pthread_cond_destroy(&aq.cv);
+                pthread_mutex_destroy(&aq.mu);
+                free(aq.ring);
+
+                fpvos_rx_stats rstat;
+                fpvos_rx_get_stats(rctx.rx, &rstat);
+                log_line(log_fp,
+                         "fpvos: session summary slots=%llu(fresh=%llu drop=%llu ovf=%llu) bursts=%llu/%llu mac=%llu au=%u fsm=%s",
+                         (unsigned long long)rstat.slots_ok, (unsigned long long)rstat.slots_fresh,
+                         (unsigned long long)rstat.slots_dropped, (unsigned long long)aq.overruns,
+                         (unsigned long long)rstat.bursts_locked, (unsigned long long)rstat.bursts_detected,
+                         (unsigned long long)rstat.mac_pkts, rctx.video_aus,
+                         open8030_dev_state_name(fsm.state));
+                rx_live_maybe_save_pair(&rctx);
+                fpvos_rx_destroy(rctx.rx);
+            }
+
+            if (rctx.vout) fpvos_video_close(rctx.vout);
+            if (rctx.save_fp) fclose(rctx.save_fp);
         } else {
             log_line(log_fp, "fpvos: RFIC tune failed for %u MHz", freq_mhz);
             status_publish(run_dir, "red", "Tune failed", "Could not lock Sparrow2 RFIC", "Error");
@@ -3080,6 +3327,7 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
     }
 
     free(ap_hook);
+    free(l1c_hook);
     free(dsp_bin);
     log_line(log_fp, "fpvos: restoring stock O4 radio");
     status_publish(run_dir, "amber", "Restoring O4", "Resetting Sparrow2 to stock firmware", "Stopping");

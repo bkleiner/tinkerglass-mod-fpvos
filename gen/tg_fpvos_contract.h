@@ -4,6 +4,7 @@
 
 #define TG_FPVOS_LOG_FILE "fpvos.log"
 #define TG_FPVOS_STATE_FILE "fpvos.state"
+#define TG_FPVOS_PAIR_FILE "fpvos.pair"
 #define TG_FPVOS_LOG_MAX_BYTES 262144
 #define TG_FPVOS_OPEN8030_MAC_MAGIC 88
 #define TG_FPVOS_OPEN8030_CMD_MAGIC 74

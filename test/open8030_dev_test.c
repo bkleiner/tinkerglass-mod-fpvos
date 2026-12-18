@@ -132,6 +132,26 @@ int main(void) {
     assert(fsm2.have_peer == 1 && memcmp(fsm2.peer_id, vtx_id, 4) == 0);
     assert(fsm2.channel == 15u && fsm2.state == OPEN8030_DEV_ACQUIRING);
 
-    printf("open8030_dev_test: AP<->DEV pairing, slot acquire, START_VID, KEYFRAME, timeout, persistence OK\n");
+    /* 8. Verify full DEV UL OFDM -> 15.36 MS/s waveform synthesis (5 MHz + 2.5 MHz)
+     *    and hardware safety bounds (<= 2.0 ms burst, min Band-4 gain RFC prog) */
+    int16_t ul_tones[AR8030_UL_TONES];
+    ar8030_ul_default_tones(ul_tones);
+    static ar8030_ci16 ul_15m[30720];
+    assert(open8030_dev_build_next_ul(&fsm2, mac, sizeof mac, syms) >= 24);
+
+    size_t n5m = ar8030_ul_synth_to_15m36(ul_tones, syms, AR8030_UL_MODE_5M, 12000.0f,
+                                         1, ul_15m, 30720u, NULL);
+    assert(n5m > 20000u && n5m <= 30720u); /* ~1.43 ms @ 15.36 MS/s, strictly <= 2.0 ms */
+    ar8030_s2_rfc_tx_prog txprog;
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, (uint32_t)(n5m * 8u), &txprog) == 0);
+    assert(txprog.spi_count == 21u);
+    assert(txprog.desc_count == 9u);
+    /* Verify out-of-range gain (>SAFE_MAX) and duration (>2.0 ms) are rejected by safety clamp */
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, AR8030_S2_TX_GAIN_SAFE_MAX + 1u, 0x20u,
+                                       (uint32_t)(n5m * 8u), &txprog) != 0);
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u,
+                                       AR8030_S2_MAX_TX_BURST_TICKS + 1u, &txprog) != 0);
+
+    printf("open8030_dev_test: AP<->DEV pairing, slot acquire, START_VID, KEYFRAME, timeout, persistence, UL synth (%zu smp) OK\n", n5m);
     return 0;
 }

@@ -30,16 +30,22 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
        DOT_ACC, `64/64` ADD16, **`1024/1024` 4 KiB two-source NCO_Q15**,
        `1024/1024` live RF IQ_ENER, `16/16` live RF IQ_DOT) and cycle-accurately
        simulated with 0 hazards via `test/ceva_sim_test.py`.
-   - **Simulated Stage B prototype kernels (`test/ceva_sim_test.py`, 0 timing hazards):**
-     - `dsp/ceva/fpvos_fft512_proto.s` (2,080 B): complete 9-stage 512-pt radix-2
-       DIT complex FFT (scalar stages 0..3 + 512-bit SIMD stages 4..8 via
+   - **Simulated real-time Stage B kernels (`test/ceva_sim_test.py`, `--layout pack`, 0 timing hazards):**
+     - `dsp/ceva/fpvos_fft512_proto.s` (928 B): complete 9-stage 512-pt radix-2
+       DIT complex FFT (4-way unrolled bit-reversal + dedicated Stage 0 +
+       interleaved scalar stages 1..3 + 512-bit SIMD stages 4..8 via
        `VA.vmpyxp{8op,conj}` `vps0=0` + `VB.vadd16`/`vsub16`), verified on a
-       432-tone AR8030 QPSK OFDM symbol (`0/864` bit errors, `42.54 dB` SNR).
-     - `dsp/ceva/fpvos_fir35_96_proto.s` (992 B): 512-bit SIMD 16-tap Q15
+       432-tone AR8030 QPSK OFDM symbol in **`54,993` packets (`~68.7 µs` @ 800 MHz
+       vs `97.14 µs` symbol time — 1.41× faster than real-time)**, `0/864` bit
+       errors, `42.63 dB` SNR.
+     - `dsp/ceva/fpvos_fir35_96_proto.s` (448 B): 512-bit SIMD 16-tap Q15
        `35/96` polyphase FIR decimator (`15.36 -> 5.6 MS/s`, `vps0=3` `>>14`
-       with 4-byte-aligned `LS0.vlddw`), verified at `62.99 dB` SNR.
+       with 4-byte-aligned `LS0.vlddw`, 2-stage `VB.vadd16` `16->8->4` vector
+       fold + unrolled 4-word scalar sum), verified on 350 output samples in
+       **`22,937` packets (`~28.7 µs` @ 800 MHz vs `62.5 µs` RT — 2.18× faster
+       than real-time)**, `62.99 dB` SNR (`max_err = 7.16 LSB`).
 2. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 9,696 B
+   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 11,216 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
    - Maps SHARERAM `0x73000000..0x733fffff` RW Non-Cacheable via MPU Region 12,
      calls stock `omc_init`, and serves the `FPVS` v2.1 protocol over unused USB
@@ -59,25 +65,29 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
        Band 4 minimum-power TX gain clamp (`0x80..0x82`), AP watchdog (`<= 500 ms`),
        and `DRYRUN` timed trigger (8/8 live on-time, `RMS = 0.044 µs`; live RF gate
        locked until TXDFE/RFC slot bring-up)
-     - `CMD_L1C_STAT` & `CMD_STREAM_FIQ`: drains the 4-slot `FIQ1` continuous IQ ring
-       via 8-word AXI burst copy + 4-descriptor 32 KiB async USB3 DMA
+     - `CMD_L1C_STAT`, `CMD_STREAM_FIQ`, & `CMD_RFC_SPLICE`: drains the 4-slot `FIQ1`
+       continuous IQ ring via 8-word AXI burst copy + 4-descriptor 32 KiB async USB3 DMA
        (`IOCTL_USB_BULK_IN_Z = 0x1061000d`, bounce pool `0x732c0000..0x732dffff`,
-       descriptors `0x73072400`).
-3. **Cortex-M7 L1C 1 kHz RXDFE bridge (`dsp/m7/l1c_bridge.c`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_l1c_hook.bin`, 728 B
+       descriptors `0x73072400`) and queues subframe-targeted RFC descriptor splices.
+3. **Cortex-M7 L1C 3-vector 1 kHz bridge (`dsp/m7/l1c_bridge.c`):**
+   - Built via tinkerglass's `build.images` target (`fpvos_l1c_hook.bin`, 2,330 B
      linked at `0x73069000` inside L1C MPU Region 8 RWX, zero `.data`/`.bss`,
-     control/telemetry at `0x733f8100`).
-   - Hooked volatilely via a single verified Thumb-2 `BL` at `0x730572e4`
-     (`0xfa9df00b -> 0xfe8cf011`), always chaining untouched to
-     `STOCK_L1C_DSP_IPC_SEND` (`0x00044535`) so the stock `0xC44B -> 0xD00D`
-     credit loop runs at full 1 kHz.
+     control/telemetry at `0x733f8100`, RFC splice mailbox at `0x733f8200`).
+   - Three volatile Thumb-2 entry vectors (`0x73069000` IPC `0xC44B`, `0x73069004`
+     RFC timed-sequencer via BLLK ITCM veneer `0x7104d000`, `0x73069008` RXDFE
+     config commit via BLLK ITCM veneer `0x7104d010`), each verifying exact stock
+     bytes before patching and chaining untouched to stock L1C routines.
    - When armed (`FIQ1`), invalidates Cortex-M7 D-cache (`SCB->DCIMVAC`) and copies
      `61,440 B` (`15,360` complex `int16` = `1.000 ms @ 15.36 MS/s`) into the
      4-slot × 64 KiB seqlock ring (`0x73280000..0x732bffff`, strictly below stock
      `0x732f7300`) stamped with live `122.88 MHz` `0x52000028` ticks.
-   - **Verified live on Goggles 3 silicon:** `32/32` consecutive `1.000 ms` frames
-     (`2.00 MiB` in `34.1 ms` = **`61.6 MB/s`** sustained async USB3 DMA, **`0` drops**,
-     `bb_dt = 1000.0 µs [998.9..1001.1]`, `ap_tx = 32/0`).
+   - **Verified live on Goggles 3 silicon:**
+     - `2,000/2,000` consecutive `1.000 ms` `FIQ1` frames (`125.00 MiB` in `2,002.5 ms`
+       = **`65.5 MB/s`** sustained async USB3 DMA, **`0` drops**, `bad=0`, `ap_tx = 2000/0`).
+     - Live CH 15 VTX `300 ms` capture locked **8/8 bursts** (`pcoh = 0.920..0.984`,
+       `T_cycle = 5,633.708 µs`, `RMS = 0.241 µs` on native `bb28`).
+     - 1 kHz RFC timed-sequencer splice verified live on exact target subframe
+       (`want_sf=83 -> got_sf=83`, `want_sf=92 -> got_sf=92`, zero RX continuity loss).
 
 ## Rules
 
