@@ -238,12 +238,12 @@ def make_sim_class(cevax_sim):
     return CevaVecSim
 
 
-def assemble_check(sdk_dir, src_path, expected_bin=None):
+def assemble_check(sdk_dir, src_path, expected_bin=None, layout="line"):
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         out_bin = tf.name
     try:
         res = subprocess.run(
-            [sys.executable, os.path.join(sdk_dir, "cevasm.py"), src_path, "--layout", "line", "--base", "0x2c000", "-o", out_bin],
+            [sys.executable, os.path.join(sdk_dir, "cevasm.py"), src_path, "--layout", layout, "--base", "0x2c000", "-o", out_bin],
             capture_output=True, text=True, check=True,
         )
         data = open(out_bin, "rb").read()
@@ -258,7 +258,7 @@ def assemble_check(sdk_dir, src_path, expected_bin=None):
 
 def test_fft512_proto(SimClass, repo_dir, sdk_dir):
     src = os.path.join(repo_dir, "dsp/ceva/fpvos_fft512_proto.s")
-    nb = assemble_check(sdk_dir, src)
+    nb = assemble_check(sdk_dir, src, layout="pack")
     lines = open(src).read().splitlines()
 
     mem = {}
@@ -320,7 +320,7 @@ def test_fft512_proto(SimClass, repo_dir, sdk_dir):
 
     # 3. Run cycle-accurate simulation with strict hazard checking
     sim = SimClass(mem, check=True)
-    sim.run(lines, layout="line")
+    sim.run(lines, layout="pack")
 
     # 4. Compare output 0x74800..0x74fff against exact float DFT / 512
     sig_p = 0.0
@@ -340,15 +340,16 @@ def test_fft512_proto(SimClass, repo_dir, sdk_dir):
 
     snr_db = 10.0 * math.log10(sig_p / max(err_p, 1e-12))
     est_us = sim.packets / 800.0
-    print(f"ceva_sim_test: fpvos_fft512_proto.s OK ({nb} B, {sim.packets} pkts ~{est_us:.1f} us @ 800 MHz, "
+    print(f"ceva_sim_test: fpvos_fft512_proto.s OK ({nb} B, {sim.packets} pkts ~{est_us:.1f} us vs 97.1 us sym @ 800 MHz, "
           f"SNR={snr_db:.2f} dB, QPSK errs={bit_errs}/864)")
     assert bit_errs == 0, f"FFT QPSK errors: {bit_errs}"
     assert snr_db > 40.0, f"FFT SNR too low: {snr_db:.2f} dB"
+    assert est_us < 97.14, f"FFT not real-time: {est_us:.1f} us >= 97.14 us"
 
 
 def test_fir35_96_proto(SimClass, repo_dir, sdk_dir):
     src = os.path.join(repo_dir, "dsp/ceva/fpvos_fir35_96_proto.s")
-    nb = assemble_check(sdk_dir, src)
+    nb = assemble_check(sdk_dir, src, layout="pack")
     lines = open(src).read().splitlines()
 
     up, down, nt = 35, 96, 16
@@ -396,7 +397,7 @@ def test_fir35_96_proto(SimClass, repo_dir, sdk_dir):
         mem[0x74000 + 4 * (offset_samps + n)] = pack_c16(xr, xi)
 
     sim = SimClass(mem, check=True)
-    sim.run(lines, layout="line")
+    sim.run(lines, layout="pack")
 
     # Compare all 350 outputs against exact Q15 C11 reference ar8030_resample_ci16_to_cf
     max_err = 0.0
@@ -429,6 +430,7 @@ def test_fir35_96_proto(SimClass, repo_dir, sdk_dir):
           f"~{est_us:.1f} us vs {burst_us:.1f} us RT, max_err={max_err:.2f} LSB, SNR={snr_db:.2f} dB)")
     assert max_err < 10.0, f"FIR max error too high: {max_err}"
     assert snr_db > 60.0, f"FIR SNR too low: {snr_db:.2f} dB"
+    assert est_us < burst_us, f"FIR not real-time: {est_us:.1f} us >= {burst_us:.1f} us"
 
 
 def test_dsp_phy_ops(SimClass, repo_dir, sdk_dir):
