@@ -91,7 +91,8 @@ typedef struct {
 
 #define S2_TX_FLAG_DRYRUN   0x0001u /* verify DWT trigger timing without PA/FEM TX */
 #define S2_TX_SAFE_GAIN_MAX 3u      /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
-#define S2_TX_MAX_SAMPLES   30720u  /* 2.000 ms @ 15.36 MS/s hard safety cap */
+#define S2_TX_BUF_BASE      0x732e0000u /* quiet SHARERAM inside TXDFE 0x73100000..0x732ffff8 DMA range */
+#define S2_TX_MAX_SAMPLES   23040u      /* 1.500 ms @ 15.36 MS/s hard safety cap (92,160 B) */
 
 typedef struct {
     uint32_t tx_buf_base;
@@ -186,6 +187,12 @@ int s2_bridge_rfc_splice(uint32_t target_sf,
                          const uint16_t *spi_words, size_t spi_cnt,
                          const uint32_t *desc_words, size_t desc_cnt,
                          s2_rfc_splice_res *out, int timeout_ms);
+/* Same as s2_bridge_rfc_splice, plus optional synchronized 144 B (36-word) TXDFE0 CFG submission. */
+int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
+                               const uint16_t *spi_words, size_t spi_cnt,
+                               const uint32_t *desc_words, size_t desc_cnt,
+                               const uint32_t txdfe_desc[36], /* NULL = RFC-only */
+                               s2_rfc_splice_res *out, int timeout_ms);
 /* Stream `n_frames` (1..S2_FIQ_MAX_FRAMES) consecutive 1.000 ms FIQ1 slots over async USB3,
  * invoking `cb(slot, ctx)` for each complete 65,536-byte slot as it arrives.
  * Returning nonzero from `cb` or setting `*stop != 0` aborts early. Returns 0 if all

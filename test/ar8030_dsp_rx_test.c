@@ -681,12 +681,34 @@ static void test_bb28_and_rfc_tx_builders(void) {
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x16u, 0x20u, 205824u, &prog) < 0); /* bad gain */
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, AR8030_S2_MAX_TX_BURST_TICKS + 1u, &prog) < 0); /* >2ms */
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, 205824u, &prog) == 0);
-    assert(prog.spi_count == 21u && prog.desc_count == 9u);
+    /* 205824 ticks = 3 * 65535 + 9219 -> 3 split 0xffff wait words + 12 fixed words = 15 desc words */
+    assert(prog.spi_count == 21u && prog.desc_count == 15u);
     assert((prog.desc_words[2] & 0xf8000000u) == 0x90000000u); /* TX-on SPI0 cmd */
-    assert(prog.desc_words[3] == 205824u);                     /* 1.675 ms bounded wait */
-    assert((prog.desc_words[4] & 0xf8000000u) == 0x90000000u); /* unconditional RX-restore SPI0 cmd */
+    assert(prog.desc_words[3] == 0x38840001u);                 /* TXDFE0 start strobe */
+    assert(prog.desc_words[4] == 0x30050a8cu);                 /* TXDFE0 gate ON */
+    assert(prog.desc_words[5] == 0x0000ffffu && prog.desc_words[6] == 0x0000ffffu &&
+           prog.desc_words[7] == 0x0000ffffu);                 /* 16-bit split hardware waits */
+    assert(prog.desc_words[8] == (0x38840000u | 9219u));       /* remainder wait + TXDFE0 stop */
+    assert(prog.desc_words[9] == 0x300401eau);                 /* TXDFE0 gate OFF */
+    assert((prog.desc_words[10] & 0xf8000000u) == 0x90000000u);/* unconditional RX-restore SPI0 cmd */
 
-    printf("ar8030_dsp_rx_test: bb28 rollover lock (rms=%.3f us, ul=%u:%u) + RFC TX safety clamps OK\n",
+    /* Verify 144 B TXDFE0 SHARERAM DMA descriptor builder & bounds checks */
+    uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
+    assert(ar8030_s2_build_txdfe_desc(0x733a8000u, 1024u, 0x5au, tx_desc) < 0); /* out of 18-bit DMA range */
+    assert(ar8030_s2_build_txdfe_desc(0x730fff00u, 1024u, 0x5au, tx_desc) < 0); /* below 0x73100000 */
+    assert(ar8030_s2_build_txdfe_desc(0x732e0004u, 1024u, 0x5au, tx_desc) < 0); /* unaligned qword */
+    assert(ar8030_s2_build_txdfe_desc(0x732e0000u, 22529u, 0x5au, tx_desc) < 0);/* > 22*1024 samples */
+    assert(ar8030_s2_build_txdfe_desc(0x732e0000u, 0u, 0x5au, tx_desc) < 0);    /* zero samples */
+    assert(ar8030_s2_build_txdfe_desc(0x732e0000u, 20889u, 0x5au, tx_desc) == 0);
+    assert(tx_desc[0] == ((1u << 31) | (1u << 30)));
+    assert(((tx_desc[1] >> 14) & 0x3ffu) == 21u);              /* ceil(20889/1024) = 21 syms */
+    assert(tx_desc[2] == 0u && tx_desc[4] == 0u);              /* seg1/seg2 disabled */
+    assert((tx_desc[7] & ((1u << 24) | (1u << 23))) == ((1u << 24) | (1u << 23)));
+    assert(tx_desc[12] == 0x20000000u);                        /* Q29 resampler ratio 1.0 */
+    assert(tx_desc[33] == ((0x732e0000u - 0x73100000u) >> 3));
+    assert(tx_desc[35] == ((0x5au << 24) | (21u * 1024u)));
+
+    printf("ar8030_dsp_rx_test: bb28 rollover lock (rms=%.3f us, ul=%u:%u) + RFC/TXDFE safety clamps OK\n",
            rt.rms_us, slot.ul_bb28 >> 20, slot.ul_bb28 & 0xfffffu);
 }
 

@@ -43,7 +43,12 @@ typedef int  (*fn_rxdfe_commit_t)(uint32_t path, void *cfg, void *desc);
 /* Shared SHARERAM control/telemetry (0x733f8100) + one-shot RFC cmd mailbox (0x733f8200) */
 #define L1C_CTRL_BASE           0x733f8100u
 #define L1C_RFC_CMD_BASE        0x733f8200u
+#define L1C_TXDFE_DESC_SHM      0x733f8400u /* 144 B (36-word) TXDFE0 CFG descriptor staged by AP */
 #define L1C_RFC_SAVE_BASE       0x7306d000u /* L1C private save buffer for in-place RFC splice */
+#define TXDFE0_WIDX_DTCM        0x2000bd80u /* L1C DTCM TXDFE0 ring write index */
+#define TXDFE0_CFG_RING_DTCM    0x2000be00u /* L1C DTCM 8 x 144 B TXDFE0 CFG ring */
+#define TXDFE0_DOORBELL_MMIO    0x52081064u /* TXDFE0 doorbell (requires isb; dsb) */
+#define AFE_TX0_MMIO            0x48059400u /* On-die AFE TX0 DAC (stage1: 10,00,14; stage2: 04,08,80,84) */
 #define L1C_STAT_MAGIC          0x43314c46u /* 'FL1C' */
 #define FIQ_MAGIC               0x31514946u /* 'FIQ1' */
 #define RFC_ARM_MAGIC           0x31434652u /* 'RFC1' */
@@ -98,7 +103,8 @@ struct fpvos_rfc_cmd {
     volatile uint32_t desc_cnt;                    /* +0x0c: 5..32 RFC descriptor words */
     volatile uint32_t status;                      /* +0x10: 1 = ok, 0xe000xxxx = error */
     volatile uint32_t exec_bb28;                   /* +0x14: live bb28 when RFC_COMMIT executed */
-    volatile uint32_t reserved[2];                 /* +0x18..+0x1f */
+    volatile uint32_t txdfe_en;                    /* +0x18: 1 = also submit 144B TXDFE0 desc @ 0x733f8400 */
+    volatile uint32_t txdfe_widx;                  /* +0x1c: ring slot index submitted */
     volatile uint32_t spi_words[RFC_MAX_SPI_WORDS];  /* +0x20..+0x11f */
     volatile uint32_t desc_words[RFC_MAX_DESC_WORDS];/* +0x120..+0x19f */
 };
@@ -316,6 +322,51 @@ void fpvos_l1c_rfc_body(void *req) {
                         for (uint32_t i = 0u; i < dc; i++) rw[(0x410u / 4u) + i] = cmd->desc_words[i];
                         dsb_sy();
 
+                        if (cmd->txdfe_en == 1u) {
+                            /* Enable on-die AFE TX0 DAC digital clock/handshake (RFIC TX remains OFF!) */
+                            REG32(AFE_TX0_MMIO + 0x10u) = 1u;
+                            REG32(AFE_TX0_MMIO + 0x00u) = 1u;
+                            REG32(AFE_TX0_MMIO + 0x14u) = 1u;
+                            dsb_sy();
+                            REG32(AFE_TX0_MMIO + 0x04u) = 1u;
+                            REG32(AFE_TX0_MMIO + 0x08u) = 1u;
+                            REG32(AFE_TX0_MMIO + 0x80u) = 1u;
+                            REG32(AFE_TX0_MMIO + 0x84u) = 1u;
+                            dsb_sy();
+
+                            /* Stage 2-descriptor TXDFE0 pair (even slots = payload, odd slots = end-of-burst flush)
+                             * BEFORE RFC strobe, then ring doorbell = 2 (matches hardware burst completion protocol). */
+                            const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)L1C_TXDFE_DESC_SHM;
+                            uint32_t tail[36];
+                            for (uint32_t i = 0u; i < 36u; i++) tail[i] = src[i];
+                            tail[1]  = (6u << 28) | (12u << 24) | (1u << 14);
+                            tail[6]  = (1u << 12);
+                            tail[7] |= (1u << 24) | (1u << 23);
+                            tail[9] &= ~((1u << 31) | (1u << 15) | (1u << 5)); /* burst_en=0, dma=0 */
+                            tail[16] |= (1u << 15) | (1u << 14) | (1u << 13) | (1u << 12) |
+                                        (1u << 11) | (1u << 9) | (1u << 27) | (1u << 28);
+                            tail[28] = (1u << 24) | (1u << 25) | (1u << 29);
+                            tail[35] = (((src[35] >> 24) + 1u) << 24) | (0x2au << 18) | (src[35] & 0x3ffffu);
+
+                            for (uint32_t s = 0u; s < 8u; s += 2u) {
+                                volatile uint32_t *d0 = (volatile uint32_t *)(uintptr_t)(TXDFE0_CFG_RING_DTCM + s * 0x90u);
+                                volatile uint32_t *d1 = (volatile uint32_t *)(uintptr_t)(TXDFE0_CFG_RING_DTCM + (s + 1u) * 0x90u);
+                                for (uint32_t i = 0u; i < 36u; i++) {
+                                    d0[i] = src[i];
+                                    d1[i] = tail[i];
+                                }
+                            }
+                            uint32_t widx = REG32(TXDFE0_WIDX_DTCM);
+                            uint32_t next_w = widx + 2u;
+                            if (next_w > 0x7ffffu) next_w &= 7u;
+                            REG32(TXDFE0_WIDX_DTCM) = next_w;
+                            __asm__ volatile("isb sy\n\tdsb sy\n\t" ::: "memory");
+                            REG32(TXDFE0_DOORBELL_MMIO) = 2u;
+                            dsb_sy();
+                            cmd->txdfe_widx = widx & 7u;
+                            cmd->txdfe_en = 3u; /* hold AFE_TX0 for 2 idle slots (2.0 ms), then auto power-down */
+                        }
+
                         uint32_t exec_bb = REG32(BB_TIMER_0);
                         STOCK_L1C_RFC_COMMIT(req);
 
@@ -333,6 +384,22 @@ void fpvos_l1c_rfc_body(void *req) {
                         dsb_sy();
                         return;
                     }
+                }
+            } else if (cmd->txdfe_en >= 2u) {
+                /* Reverse-order AFE_TX0 power-down after the <= 1.5 ms burst has completed */
+                if (cmd->txdfe_en == 2u) {
+                    REG32(AFE_TX0_MMIO + 0x84u) = 0u;
+                    REG32(AFE_TX0_MMIO + 0x80u) = 0u;
+                    REG32(AFE_TX0_MMIO + 0x08u) = 0u;
+                    REG32(AFE_TX0_MMIO + 0x04u) = 0u;
+                    dsb_sy();
+                    REG32(AFE_TX0_MMIO + 0x14u) = 0u;
+                    REG32(AFE_TX0_MMIO + 0x00u) = 0u;
+                    REG32(AFE_TX0_MMIO + 0x10u) = 0u;
+                    dsb_sy();
+                    cmd->txdfe_en = 0u;
+                } else {
+                    cmd->txdfe_en--;
                 }
             }
         }

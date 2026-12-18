@@ -343,14 +343,27 @@ int ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
     if (n_rx < 2u || n_rx > 65u) return -5;
 
     /* Hardware-bounded RFC slot microcode:
-     *   1. TX-on SPI burst at pre-slot start
-     *   2. Hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz)
-     *   3. Unconditional RX-restore SPI burst (always re-enables both 5G RX chains & disables TX) */
+     *   1. TX-on SPI burst at pre-slot start (safe min-gain Band 4)
+     *   2. Synchronized TXDFE start strobe + TX gate ON (+2,700 ticks = 22.0 us)
+     *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE stop strobe
+     *   4. TX gate OFF (+490 ticks = 4.0 us)
+     *   5. Unconditional RX-restore SPI burst (always re-enables both 5G RX chains & disables TX) */
+    uint32_t tx_mask_sh = ((uint32_t)(chain_mask & 0x3u)) << 18;
     uint16_t d = 0u;
     out->desc_words[d++] = 0x383c0028u;
     out->desc_words[d++] = 0x00000027u;
     out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_on, 0u);
-    out->desc_words[d++] = burst_ticks;
+    out->desc_words[d++] = 0x38800001u | tx_mask_sh;
+    out->desc_words[d++] = 0x30010000u | tx_mask_sh | 0x0a8cu;
+    uint32_t rem = burst_ticks;
+    while (rem > 0xffffu) {
+        if (d + 8u >= AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+        out->desc_words[d++] = 0x0000ffffu;
+        rem -= 0xffffu;
+    }
+    if (rem == 0u) rem = 1u;
+    out->desc_words[d++] = 0x38800000u | tx_mask_sh | rem;
+    out->desc_words[d++] = 0x300001eau | tx_mask_sh;
     out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, (uint16_t)n_on);
     out->desc_words[d++] = 0x0000000au;
     out->desc_words[d++] = 0x10000000u;
@@ -363,6 +376,56 @@ int ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
     out->spi_port    = spi_port;
     out->chain_mask  = chain_mask & 0x3u;
     out->gain_code   = gain_code;
+    return 0;
+}
+
+int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
+                               uint8_t seq_tag, uint32_t desc_out[AR8030_S2_TXDFE_DESC_WORDS]) {
+    if (!desc_out || n_samples == 0u || n_samples > 22528u) return -1;
+    if ((shareram_addr & 7u) != 0u) return -2;
+    uint32_t n_syms = (n_samples + 1023u) / 1024u;
+    if (n_syms == 0u) n_syms = 1u;
+    if (n_syms > 22u) return -1;
+    uint32_t padded_s = n_syms * 1024u;
+    uint32_t byte_len = padded_s * 4u;
+    if (shareram_addr < AR8030_S2_TXDFE_DMA_BASE ||
+        shareram_addr + byte_len > AR8030_S2_TXDFE_DMA_MAX_END) {
+        return -3;
+    }
+
+    memset(desc_out, 0, AR8030_S2_TXDFE_DESC_WORDS * sizeof(uint32_t));
+    uint32_t dma_qword = (shareram_addr - AR8030_S2_TXDFE_DMA_BASE) >> 3;
+
+    /* Clean-room 15.36 MS/s (8x interp to 122.88 MHz: rate1=8, rate2=6, mask=0x7f) TXDFE0 DMA descriptor */
+    desc_out[0]  = (1u << 31) | (1u << 30); /* seg0 active/present, CP=0 */
+    desc_out[1]  = (6u << 28) | (12u << 24) | ((n_syms & 0x3ffu) << 14); /* 1024-pt chunks */
+    desc_out[2]  = 0u; /* seg1 disabled */
+    desc_out[4]  = 0u; /* seg2 disabled */
+    desc_out[6]  = (1u << 12); /* seg0 valid flag */
+    desc_out[7]  = (1u << 24) | (1u << 23) | (8u << 16); /* start+end of burst, 8x interp (15.36 MS/s) */
+    desc_out[9]  = (1u << 31) | (1u << 15) | (6u << 6) | 0x15u; /* burst_en=1, SHARERAM DMA=1, path=0, rate2=6, mode=0x15 */
+    desc_out[10] = 0x05a3u | (0x05a3u << 16);
+    desc_out[11] = 0x056au | (0x16u << 12) | (7u << 24); /* end-of-burst tail=0x16, (rate2 + 1) & 0x1f */
+    desc_out[12] = 0x20000000u;           /* Q29 fractional resampler ratio 1.0 */
+    /* Bypass DPD/CFR/IQMC/DCOC stages, 0x7f (8x interp) stages mask, 0xc0 digital scale */
+    desc_out[16] = 0x00c0u | (0x7fu << 16) |
+                   (1u << 9) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
+                   (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31);
+    desc_out[17] = 0x0008u | (1u << 31);
+    desc_out[19] = (1u << 28);
+    desc_out[21] = 0x01ffu | (10u << 10) | (0x000fu << 15);
+    desc_out[22] = (0x01ffu << 10) | (1u << 31);
+    desc_out[24] = (0x03ffu << 10) | (10u << 22);
+    desc_out[25] = (0x01ffu << 20);
+    desc_out[26] = 0x0800u | (3u << 28);
+    desc_out[28] = (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29); /* report + burst ctrl */
+    desc_out[29] = 0x0030u;
+    desc_out[30] = 0x000cu;
+    desc_out[31] = 0x0018u;
+    desc_out[32] = 0x0010u;
+    desc_out[33] = dma_qword & 0x3ffffu;
+    desc_out[34] = dma_qword & 0x3ffffu;
+    desc_out[35] = ((uint32_t)seq_tag << 24) | (padded_s & 0x3ffffu);
     return 0;
 }
 

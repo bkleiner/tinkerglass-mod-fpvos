@@ -68,8 +68,9 @@ Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inv
    - Verified `8/8` bursts locked on live CH 15 VTX (`T_cycle = 5,633.957 µs`, `RMS = 0.045 µs` on `DWT_CYCCNT` / `0.057 µs` on native `122.88 MHz` `bb28`) and upgraded `fpvos_view bind` to lock in `~160 ms` via the `65.5 MB/s` zero-drop `FIQ1` stream (`fpvos_rx.c`).
 2. **Slot-synchronous L1C RFC timed-sequencer proof (DONE — Verified Live on Goggles 3):**
    - Verified `fpvos_view tx-probe` live 1 kHz `STOCK_L1C_RFC_COMMIT` hook (`0x71017abc` -> `0x7104d000` -> `0x73069004`), immediate & exact `bb28` subframe-targeted SPI0 splices (`want_sf == got_sf`), and `ar8030_s2_build_rfc_tx_prog` safety-clamped Band-4 min-gain (`0x80`) TX-on / RX-restore builder.
-3. **Single-shot TXDFE waveform playback & standalone pairing (`fpvos_view bind`):**
-   - Next: wire L1C TXDFE `144 B` CFG descriptor submission (`0x7120be00` / `0x52081064`) for the staged `15.36 MS/s` SHARERAM uplink waveform (`0x733a8000`, `20,889` samples = `1.360 ms`), verify digital TXDFE status-ring completion (`0x7120d000`), then enable gated `--live-tx` minimum-power (`gain=0x80`, `~1 mW`, `<= 2.0 ms`) pairing replies against a live VTX in 2.5 MHz bind mode.
+3. **Single-shot TXDFE waveform playback & gated `--live-tx` bind (DONE — Hardware Verified on Goggles 3):**
+   - Verified single-slot synchronized L1C `TXDFE0` 2-descriptor (`payload` + end-of-burst flush, `0x52081064 = 2`) SHARERAM DMA playback (`0x732e0000..0x732f67ff`, strictly inside `TXDFE0`'s 18-bit qword window `0x73100000..0x732ffff8`, Q29 resampler ratio `0x20000000`) -> `AFE_TX0` DAC -> `TXDFE0_STS[0]` completion -> clean return to `5501` idle -> automatic reverse-order `AFE_TX0` power-down -> continuous 1 kHz RX -> stock O4 restore.
+   - Wired gated `fpvos_view bind --live-tx [--tx-gain=0x80] [--tx-iq=FILE]` using synchronized `TXDFE0` + Band-4 min-gain (`0x80..0x87`, `~1–4 mW`) RFC TX-on / unconditional RX-restore microcode + post-TX `FIQ1` beacon admission check. Remaining over-the-air pairing item: exact Artosyn AR8030 chip-level uplink PHY framing (preamble/scrambler/interleaver inside the 3,024-bit UL burst; testable immediately via `--tx-iq=<file.iq>` or once clean-room mapped).
 
 ### Stage B — Full On-DSP Baseband Loop (Zero Host IQ Copy)
 

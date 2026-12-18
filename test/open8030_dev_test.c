@@ -145,7 +145,10 @@ int main(void) {
     ar8030_s2_rfc_tx_prog txprog;
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, (uint32_t)(n5m * 8u), &txprog) == 0);
     assert(txprog.spi_count == 21u);
-    assert(txprog.desc_count == 9u);
+    assert(txprog.desc_count >= 14u && txprog.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
+    assert(txprog.desc_words[3] == 0x38840001u); /* synchronized TXDFE0 start */
+    uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
+    assert(ar8030_s2_build_txdfe_desc(0x732e0000u, (uint32_t)n5m, 0x42u, tx_desc) == 0);
     /* Verify out-of-range gain (>SAFE_MAX) and duration (>2.0 ms) are rejected by safety clamp */
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, AR8030_S2_TX_GAIN_SAFE_MAX + 1u, 0x20u,
                                        (uint32_t)(n5m * 8u), &txprog) != 0);

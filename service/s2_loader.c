@@ -973,23 +973,28 @@ int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     return 0;
 }
 
-int s2_bridge_rfc_splice(uint32_t target_sf,
-                         const uint16_t *spi_words, size_t spi_cnt,
-                         const uint32_t *desc_words, size_t desc_cnt,
-                         s2_rfc_splice_res *out, int timeout_ms) {
+int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
+                               const uint16_t *spi_words, size_t spi_cnt,
+                               const uint32_t *desc_words, size_t desc_cnt,
+                               const uint32_t txdfe_desc[36],
+                               s2_rfc_splice_res *out, int timeout_ms) {
     if (!spi_words || !desc_words || spi_cnt < 2u || spi_cnt > 64u ||
         desc_cnt < 5u || desc_cnt > 32u) {
         return -1;
     }
-    uint32_t pay[96];
-    for (size_t i = 0; i < spi_cnt; i++) pay[i] = (uint32_t)spi_words[i];
-    for (size_t i = 0; i < desc_cnt; i++) pay[spi_cnt + i] = desc_words[i];
+    uint32_t pay[132];
+    size_t n = 0u;
+    for (size_t i = 0; i < spi_cnt; i++) pay[n++] = (uint32_t)spi_words[i];
+    for (size_t i = 0; i < desc_cnt; i++) pay[n++] = desc_words[i];
+    if (txdfe_desc) {
+        for (size_t i = 0; i < 36u; i++) pay[n++] = txdfe_desc[i];
+    }
 
     uint32_t w[6] = { 0 };
     uint32_t got = 0u, st = 0u;
-    uint32_t a0 = (uint32_t)spi_cnt | ((uint32_t)desc_cnt << 16);
+    uint32_t a0 = (uint32_t)spi_cnt | ((uint32_t)desc_cnt << 16) | (txdfe_desc ? (1u << 30) : 0u);
     if (bridge_xfer_ex(FPVS_CMD_RFC_SPLICE, a0, target_sf,
-                       pay, (uint32_t)((spi_cnt + desc_cnt) * 4u),
+                       pay, (uint32_t)(n * 4u),
                        w, sizeof w, &got, &st, timeout_ms) < 0) {
         return -1;
     }
@@ -1002,6 +1007,13 @@ int s2_bridge_rfc_splice(uint32_t target_sf,
         out->rfc_splices_err = w[5];
     }
     return (st == 0u && got == sizeof w && w[0] == 1u) ? 0 : -1;
+}
+
+int s2_bridge_rfc_splice(uint32_t target_sf,
+                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *desc_words, size_t desc_cnt,
+                         s2_rfc_splice_res *out, int timeout_ms) {
+    return s2_bridge_rfc_txdfe_splice(target_sf, spi_words, spi_cnt, desc_words, desc_cnt, NULL, out, timeout_ms);
 }
 
 int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
@@ -1243,6 +1255,16 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
     (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
+                               const uint16_t *spi_words, size_t spi_cnt,
+                               const uint32_t *desc_words, size_t desc_cnt,
+                               const uint32_t txdfe_desc[36],
+                               s2_rfc_splice_res *out, int timeout_ms) {
+    (void)target_sf; (void)spi_words; (void)spi_cnt;
+    (void)desc_words; (void)desc_cnt; (void)txdfe_desc; (void)out; (void)timeout_ms;
     return -1;
 }
 

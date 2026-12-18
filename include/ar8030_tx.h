@@ -173,6 +173,17 @@ int    ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
                                    uint8_t gain_code, uint8_t tx_lpf_code,
                                    uint32_t burst_ticks, ar8030_s2_rfc_tx_prog *out);
 
+/* Sparrow2 TXDFE0 SHARERAM DMA window (18-bit qword offset relative to 0x73100000). */
+#define AR8030_S2_TXDFE_DMA_BASE      0x73100000u
+#define AR8030_S2_TXDFE_DMA_MAX_END   0x732ffff8u
+#define AR8030_S2_TXDFE_DESC_WORDS    36u
+
+/* Build a clean-room 144-byte (36-word) TXDFE0 hardware CFG descriptor for 15.36 MS/s
+ * SHARERAM IQ DMA playback (all DPD/CFR/NCO bypassed, unity gain). Rejects any buffer
+ * outside 0x73100000..0x732ffff8 or > 23,040 samples (1.500 ms). Returns 0 on success. */
+int    ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
+                                  uint8_t seq_tag, uint32_t desc_out[AR8030_S2_TXDFE_DESC_WORDS]);
+
 /* Reduce a 64-byte CEVA-XC DSP OP 3 (S2_DSP_JOB_IQ_DOT) output (16 packed complex int16 lanes)
  * into a scalar block energy sum. */
 int64_t ar8030_iq_dot_block_energy(const uint32_t dot_z[16]);

@@ -115,9 +115,10 @@ typedef void     (*pkt_free_fn)(void *pkt);
  * high-to-low power (idx 0 = 0x16 max power -> idx 41..44 = 0x82..0x80 min power). */
 #define RF_NVRAM_B4_TX_OFF  (0x354u + 4u * 46u * 4u)
 #define RF_NVRAM_B4_MIN_IDX 44u    /* 0x80 = maximum attenuation / minimum bench TX power */
-#define TX_BUF_BASE         0x733a8000u
-#define TX_MAX_SAMPLES      30720u /* 2.000 ms @ 15.36 MS/s hard safety cap */
-#define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u) /* 122,880 B */
+#define TX_BUF_BASE         0x732e0000u /* inside TXDFE 0x73100000..0x732ffff8 18-bit DMA range */
+#define TX_MAX_SAMPLES      23040u      /* 1.500 ms @ 15.36 MS/s hard safety cap */
+#define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u) /* 92,160 B */
+#define L1C_TXDFE_DESC_SHM  0x733f8400u /* 144 B (36-word) TXDFE0 CFG descriptor */
 #define TX_SAFE_GAIN_MAX    3u     /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
 #define TX_WATCHDOG_MAX_MS  500u
 #define TX_FLAG_DRYRUN      0x0001u
@@ -907,12 +908,14 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_RFC_SPLICE: {
-            /* a0 = spi_cnt | (desc_cnt << 16), a1 = target_sf (0 = immediate idle slot, bit31|sf = timed).
-             * Follows with (spi_cnt + desc_cnt) * 4 bytes payload on bulk-OUT. */
+            /* a0 = spi_cnt | (desc_cnt << 16) | (has_txdfe << 30), a1 = target_sf.
+             * Follows with (spi_cnt + desc_cnt + (has_txdfe ? 36 : 0)) * 4 bytes on bulk-OUT. */
             uint32_t sc = req->a0 & 0xffffu;
-            uint32_t dc = (req->a0 >> 16) & 0xffffu;
+            uint32_t dc = (req->a0 >> 16) & 0x3fffu;
+            uint32_t has_txdfe = (req->a0 >> 30) & 1u;
             uint32_t tgt_sf = req->a1;
-            uint32_t pay_len = (sc + dc) * 4u;
+            uint32_t pay_words = sc + dc + (has_txdfe ? 36u : 0u);
+            uint32_t pay_len = pay_words * 4u;
             if (sc < 2u || sc > 64u || dc < 5u || dc > 32u || pay_len > sizeof(g_tx)) {
                 send_rsp(opened, CMD_RFC_SPLICE, 0xe0000015u, NULL, 0u);
                 break;
@@ -930,8 +933,14 @@ static void fpvos_ap_task(void *arg) {
             rcmd[3] = dc;
             rcmd[4] = 0u;
             rcmd[5] = 0u;
+            rcmd[6] = has_txdfe;
+            rcmd[7] = 0u;
             for (uint32_t i = 0u; i < sc; i++) rcmd[8u + i] = pw[i] & 0xffffu;
             for (uint32_t i = 0u; i < dc; i++) rcmd[72u + i] = pw[sc + i];
+            if (has_txdfe) {
+                volatile uint32_t *td = (volatile uint32_t *)(uintptr_t)L1C_TXDFE_DESC_SHM;
+                for (uint32_t i = 0u; i < 36u; i++) td[i] = pw[sc + dc + i];
+            }
             __asm__ volatile("dsb sy" ::: "memory");
             rcmd[0] = RFC_ARM_MAGIC;
             __asm__ volatile("dsb sy" ::: "memory");

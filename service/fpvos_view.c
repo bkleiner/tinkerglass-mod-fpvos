@@ -2414,8 +2414,11 @@ static int cmd_bind(int argc, char **argv) {
     uint32_t lock_frames = 160u;         /* 160 ms continuous FIQ1 lock (~28 5MHz / ~14 2.5MHz bursts) */
     int n_cycles = 8;
     int mode_2m5 = 0;
+    int live_tx = 0;
+    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN; /* 0x80 = ~1 mW safe bench minimum */
     const char *assets_dir = NULL;
     const char *pair_path = NULL;
+    const char *tx_iq_path = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strncmp(argv[i], "--channel=", 10)) {
             int v = atoi(argv[i] + 10);
@@ -2424,6 +2427,18 @@ static int cmd_bind(int argc, char **argv) {
             mode_2m5 = 1;
         } else if (!strcmp(argv[i], "--mode=5m")) {
             mode_2m5 = 0;
+        } else if (!strcmp(argv[i], "--live-tx")) {
+            live_tx = 1;
+        } else if (!strncmp(argv[i], "--tx-gain=", 10)) {
+            unsigned long g = strtoul(argv[i] + 10, NULL, 0);
+            if (!ar8030_s2_tx_gain_is_safe((uint8_t)g)) {
+                fprintf(stderr, "bind: unsafe --tx-gain=0x%lx rejected (allowed 0x%02x..0x%02x)\n",
+                        g, AR8030_S2_TX_GAIN_SAFE_MIN, AR8030_S2_TX_GAIN_SAFE_MAX);
+                return 2;
+            }
+            tx_gain = (uint8_t)g;
+        } else if (!strncmp(argv[i], "--tx-iq=", 8)) {
+            tx_iq_path = argv[i] + 8;
         } else if (!strncmp(argv[i], "--local-id=", 11)) {
             local_id_u32 = (uint32_t)strtoul(argv[i] + 11, NULL, 16);
         } else if (!strncmp(argv[i], "--cycles=", 9)) {
@@ -2520,7 +2535,7 @@ static int cmd_bind(int argc, char **argv) {
                 fflush(stdout);
 
                 if (rt && rt->locked) {
-                    /* Build & stage Open8030 DEV pairing uplink burst via DEV FSM (<= 2.0 ms safety cap). */
+                    /* Build & stage Open8030 DEV pairing uplink burst (<= 1.467 ms / 22,528 samples @ 15.36 MS/s). */
                     uint8_t ul_mac[256];
                     int16_t ul_tones[AR8030_UL_TONES];
                     ar8030_ul_default_tones(ul_tones);
@@ -2528,22 +2543,40 @@ static int cmd_bind(int argc, char **argv) {
                     ar8030_ci16 *ul_15m = calloc(S2_TX_MAX_SAMPLES, sizeof(ar8030_ci16));
                     int ul_mac_len = open8030_dev_build_next_ul(&fsm, ul_mac, sizeof ul_mac, ul_syms);
                     size_t n15 = 0u;
-                    ar8030_ul_mode ul_mode = mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
-                    if (ul_15m && ul_mac_len > 0 &&
-                        (n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, ul_mode, 12000.0f,
-                                                        1, ul_15m, S2_TX_MAX_SAMPLES, NULL)) > 0u &&
-                        s2_bridge_tx_stage(ul_15m, n15, 4000) == 0) {
-                        /* Verify clean-room Band-4 min-gain RFC TX program safety bounds */
+                    if (ul_15m && tx_iq_path && *tx_iq_path) {
+                        FILE *tf = fopen(tx_iq_path, "rb");
+                        if (tf) {
+                            n15 = fread(ul_15m, sizeof(ar8030_ci16), 22528u, tf);
+                            fclose(tf);
+                            printf("bind: loaded %zu raw 15.36 MS/s IQ samples from %s\n", n15, tx_iq_path);
+                        } else {
+                            fprintf(stderr, "bind: failed to open --tx-iq=%s\n", tx_iq_path);
+                        }
+                    } else if (ul_15m && ul_mac_len > 0) {
+                        ar8030_ul_mode ul_mode = mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
+                        n15 = ar8030_ul_synth_to_15m36(ul_tones, ul_syms, ul_mode, 12000.0f,
+                                                       1, ul_15m, 22528u, NULL);
+                    }
+                    size_t padded_s = (n15 + 1023u) & ~1023u;
+                    if (padded_s > 22528u) padded_s = 22528u;
+                    if (ul_15m && n15 > 0u && padded_s >= 1024u &&
+                        s2_bridge_tx_stage(ul_15m, padded_s, 4000) == 0) {
+                        /* Build clean-room Band-4 min-gain RFC TX program + 144 B TXDFE0 DMA descriptor */
+                        uint32_t burst_ticks = (uint32_t)llround((double)padded_s * 8.0);
                         ar8030_s2_rfc_tx_prog txprog;
-                        int prog_ok = (ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u,
-                                                                   (uint32_t)llround((double)n15 * 8.0),
-                                                                   &txprog) == 0);
-                        printf("bind: fsm=%s mac=%dB staged %zu-sample (%.3f ms) DEV UL burst (safe_rfc_prog=%s); running %d bb28-timed L1C RFC DRYRUN slots...\n",
+                        uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
+                        int prog_ok = (ar8030_s2_build_rfc_tx_prog(0u, 1u, tx_gain, 0x20u,
+                                                                   burst_ticks, &txprog) == 0);
+                        int desc_ok = (ar8030_s2_build_txdfe_desc(S2_TX_BUF_BASE, (uint32_t)padded_s,
+                                                                  0x5au, tx_desc) == 0);
+                        printf("bind: fsm=%s mac=%dB staged %zu->%zu smp (%.3f ms) UL burst (rfc=%s desc=%s); running %d bb28-timed %s slots...\n",
                                open8030_dev_state_name(fsm.state), ul_mac_len,
-                               n15, (double)n15 / 15360.0, prog_ok ? "OK(gain=0x80)" : "ERR", n_cycles);
+                               n15, padded_s, (double)padded_s / 15360.0,
+                               prog_ok ? "OK" : "ERR", desc_ok ? "OK" : "ERR", n_cycles,
+                               live_tx ? "LIVE-TX (Band4 min-gain)" : "DRYRUN (RF OFF)");
                         fflush(stdout);
 
-                        /* Benign 2-word SPI0 Bank-0 select no-op to prove exact bb28 subframe hit without RF TX */
+                        /* Benign 2-word SPI0 Bank-0 select no-op for safe DRYRUN mode */
                         static const uint16_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
                         static const uint32_t k_noop_desc[7] = {
                             0x383c0028u, 0x00000027u, 0x90000000u,
@@ -2560,12 +2593,24 @@ static int cmd_bind(int argc, char **argv) {
 
                             s2_rfc_splice_res sres;
                             memset(&sres, 0, sizeof sres);
-                            if (s2_bridge_rfc_splice(0x80000000u | want_sf, k_noop_spi, 2u,
-                                                     k_noop_desc, 7u, &sres, 2000) == 0) {
+                            int tx_rc = -1;
+                            if (live_tx && prog_ok && desc_ok) {
+                                (void)ar8030_s2_build_txdfe_desc(S2_TX_BUF_BASE, (uint32_t)padded_s,
+                                                                 (uint8_t)(0x40u + (c & 0x1fu) * 2u), tx_desc);
+                                tx_rc = s2_bridge_rfc_txdfe_splice(0x80000000u | want_sf,
+                                                                   txprog.spi_words, txprog.spi_count,
+                                                                   txprog.desc_words, txprog.desc_count,
+                                                                   tx_desc, &sres, 2000);
+                            } else if (!live_tx) {
+                                tx_rc = s2_bridge_rfc_splice(0x80000000u | want_sf, k_noop_spi, 2u,
+                                                             k_noop_desc, 7u, &sres, 2000);
+                            }
+                            if (tx_rc == 0) {
                                 uint32_t got_sf = (sres.exec_bb28 >> 20) & 0x3ffu;
                                 int32_t sf_err = (int32_t)((got_sf - want_sf) & 0x3ffu);
                                 if (sf_err > 512) sf_err -= 1024;
-                                printf("  RFC DRYRUN #%02d: k=%lld want_sf=%u got_sf=%u (err=%+d ms, bb28=%u:%06u) ul_bb28=%u:%06u ok=%u\n",
+                                printf("  RFC %s #%02d: k=%lld want_sf=%u got_sf=%u (err=%+d ms, bb28=%u:%06u) ul_bb28=%u:%06u ok=%u\n",
+                                       live_tx ? "LIVE-TX" : "DRYRUN",
                                        c, (long long)slot.cycle_k, want_sf, got_sf, sf_err,
                                        got_sf, sres.exec_bb28 & 0xfffffu,
                                        slot.ul_bb28 >> 20, slot.ul_bb28 & 0xfffffu, sres.rfc_splices_ok);
@@ -2573,9 +2618,28 @@ static int cmd_bind(int argc, char **argv) {
                                 if (sf_err == 0 || sf_err == 1) ok_cnt++;
                             }
                         }
+                        if (live_tx && ok_cnt > 0 && !g_stop) {
+                            /* Closed-loop RX listen (80 ms FIQ1) to check VTX beacon allowed_peers admission */
+                            usleep(5000);
+                            uint32_t rx_frames = 80u, rx_got = 0u;
+                            uint8_t *rx_buf = malloc((size_t)rx_frames * S2_FIQ_SLOT_BYTES);
+                            if (rx_buf &&
+                                s2_bridge_stream_fiq(0xffu, rx_frames, rx_buf,
+                                                     (size_t)rx_frames * S2_FIQ_SLOT_BYTES,
+                                                     &rx_got, 3000) == 0) {
+                                for (uint32_t f = 0u; f < rx_got && !g_stop; f++) {
+                                    (void)fpvos_rx_push_slot(rctx.rx, rx_buf + (size_t)f * S2_FIQ_SLOT_BYTES);
+                                }
+                                fpvos_rx_flush(rctx.rx);
+                            }
+                            free(rx_buf);
+                            printf("bind: post-TX RX listen complete (%u/%u FIQ1 frames): fsm=%s have_peer=%d\n",
+                                   rx_got, rx_frames, open8030_dev_state_name(fsm.state), fsm.have_peer);
+                            fflush(stdout);
+                        }
                         if (ok_cnt > 0) {
-                            printf("bind: L1C RFC bb28-timed DRYRUN complete (%d/%d exact subframe hits)\n",
-                                   ok_cnt, n_cycles);
+                            printf("bind: L1C RFC bb28-timed %s complete (%d/%d exact subframe hits)\n",
+                                   live_tx ? "LIVE-TX" : "DRYRUN", ok_cnt, n_cycles);
                             rc = 0;
                         }
                     }
@@ -3062,6 +3126,11 @@ static int cmd_tx_probe(int argc, char **argv) {
                 if (s2_bridge_read_shm(tx_sts0, w, 144u, 1500) != 0) goto probe_done;
                 dump_hex_words("TXDFE0_STS[0..2]", tx_sts0, w, 36u);
             }
+            /* Read TXDFE ring write-index and AFE_TX0 */
+            if (s2_bridge_read_shm(0x7120bd80u, w, 32u, 1500) == 0)
+                dump_hex_words("TXDFE_WIDX_PRE", 0x7120bd80u, w, 8u);
+            if (s2_bridge_read_shm(0x48059400u, w, 64u, 1500) == 0)
+                dump_hex_words("AFE_TX0", 0x48059400u, w, 16u);
 
             /* 2. RFC global + GPIO + live L1C 1 kHz RFC hook + benign SPI0 Bank-0 no-op splice test */
             if (s2_bridge_read_shm(0x5200c000u, w, 64u, 1500) != 0) goto probe_done;
@@ -3100,7 +3169,63 @@ static int cmd_tx_probe(int argc, char **argv) {
                     uint32_t got_sf = (tres.exec_bb28 >> 20) & 0x3ffu;
                     printf("L1C RFC timed-sf splice PASSED: want_sf=%u got_sf=%u (%u:%06u) ok=%u\n",
                            want_sf, got_sf, got_sf, tres.exec_bb28 & 0xfffffu, tres.rfc_splices_ok);
-                    /* Confirm 1 kHz RXDFE keeps ticking cleanly right after both RFC splices */
+
+                    /* 3. Digital-only TXDFE0 DMA playback test (1024 samples @ 0x732e0000, tag=0x5a, RFIC TX OFF!) */
+                    static const uint32_t k_txdfe_digital_desc[10] = {
+                        0x383c0028u, /* stock RX header */
+                        0x00000027u,
+                        0x90000000u, /* benign 2-word SPI0 Bank-0 no-op (0x0780, 0x7c00) */
+                        0x38840001u, /* TXDFE0 enable strobe (path 0 mask = 1 << 18) */
+                        0x30050a8cu, /* TXDFE0 START TRIGGER (+2700 ticks = 22.0 us) */
+                        0x3884ffffu, /* wait 65535 ticks (533 us >> 66.7 us + pipe) + stop */
+                        0x300401eau, /* TXDFE0 finish (+490 ticks = 4.0 us) */
+                        0x10000000u, /* RFC END */
+                        0x00000001u,
+                        0x00000001u
+                    };
+                    ar8030_ci16 test_iq[1024];
+                    for (int k = 0; k < 1024; k++) {
+                        double phi = 2.0 * 3.14159265358979323846 * (double)k / 32.0;
+                        test_iq[k].i = (int16_t)(4000.0 * cos(phi));
+                        test_iq[k].q = (int16_t)(4000.0 * sin(phi));
+                    }
+                    uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
+                    if (s2_bridge_tx_stage(test_iq, 1024u, 2000) == 0 &&
+                        ar8030_s2_build_txdfe_desc(S2_TX_BUF_BASE, 1024u, 0x5au, tx_desc) == 0) {
+                        uint32_t d_sf = ((tres.exec_bb28 >> 20) + 5u) & 0x3ffu;
+                        s2_rfc_splice_res dres;
+                        memset(&dres, 0, sizeof dres);
+                        /* Single-slot synchronized TXDFE0 2-descriptor DMA + RFC strobe (RFIC TX OFF!) */
+                        if (s2_bridge_rfc_txdfe_splice(0x80000000u | d_sf, k_noop_spi, 2u,
+                                                       k_txdfe_digital_desc, 10u, tx_desc, &dres, 2000) == 0) {
+                            usleep(6000); /* > 2 ms so L1C auto-powers AFE_TX0 back off */
+                            uint32_t post_w[36], afe_w[16], sts0[12];
+                            memset(post_w, 0, sizeof post_w);
+                            memset(afe_w, 0, sizeof afe_w);
+                            memset(sts0, 0, sizeof sts0);
+                            uint32_t widx_post = 0u;
+                            (void)s2_bridge_read_shm(0x7120bd80u, &widx_post, 4u, 1000);
+                            (void)s2_bridge_read_shm(0x52081000u, post_w, 144u, 1000);
+                            (void)s2_bridge_read_shm(0x48059400u, afe_w, 64u, 1000);
+                            if (tx_sts0 >= 0x71200000u && tx_sts0 < 0x712f0000u)
+                                (void)s2_bridge_read_shm(tx_sts0, sts0, 48u, 1000);
+                            int txdfe_ok = ((post_w[0x70/4] & 0xffu) == 0x5au &&
+                                            post_w[0x6c/4] == 1u &&
+                                            (post_w[0x3c/4] & 0xffu) == 0x01u &&
+                                            post_w[0x44/4] == 0u &&
+                                            afe_w[0] == 0u && afe_w[4] == 0u);
+                            printf("TXDFE0 single-slot digital DMA (RF OFF) %s: sf=%u->%u widx=%u sts_wptr=%u tag=0x%02x fsm=0x%08x afe_off=%u sts0=[%08x %08x %08x %08x]\n",
+                                   txdfe_ok ? "PASSED" : "INCOMPLETE",
+                                   d_sf, dres.exec_bb28 >> 20, widx_post,
+                                   post_w[0x6c/4], post_w[0x70/4] & 0xffu, post_w[0x3c/4],
+                                   (afe_w[0] == 0u && afe_w[4] == 0u) ? 1u : 0u,
+                                   sts0[0], sts0[1], sts0[2], sts0[3]);
+                        } else {
+                            printf("TXDFE0 digital DMA kick FAILED (status=0x%08x)\n", dres.status);
+                        }
+                    }
+
+                    /* Confirm 1 kHz RXDFE keeps ticking cleanly right after both RFC + TXDFE kicks */
                     usleep(10000);
                     s2_l1c_stat l2;
                     if (s2_bridge_l1c_stat(&l2, 2000) == 0 && l2.c44b_calls > l1.c44b_calls) {
