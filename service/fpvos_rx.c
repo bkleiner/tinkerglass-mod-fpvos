@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "fpvos_rx.h"
+#include "open8030_dev.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FIQ_SAMPLES_PER_SLOT  (S2_FIQ_PAYLOAD_BYTES / 4u) /* 15,360 samples = 1.000 ms */
 #define FIQ_SUBBLK_SAMPLES    1536u                       /* 100 us @ 15.36 MS/s */
@@ -18,6 +20,14 @@
 
 #define AR8030_PORT_VIDEO     0x03u
 #define AR8030_PORT_OSD       0x04u
+
+#define FPVOS_WIDE_RATE_COUNT 3u     /* wifi3.layout, wifi5.layout, wifi6.layout */
+#define FPVOS_BAD_TONE_LIMIT  40     /* max doubtful/mismatched tones per 5 MHz block */
+#define FPVOS_RECENT_CAP      64u    /* recent block ring for duplicate/resend skip */
+#define FPVOS_LDPC_LEARN_BLKS 24u    /* blocks per half before LDPC syndrome target is trusted */
+#define FPVOS_LDPC_HOPELESS   230    /* failing checks above which a codeword is pure noise */
+
+static const int k_wide_mcs[FPVOS_WIDE_RATE_COUNT] = { 3, 5, 6 };
 
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -30,6 +40,17 @@ static inline void wr_le32(uint8_t *p, uint32_t v) {
     p[2] = (uint8_t)((v >> 16) & 0xffu);
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
+
+static int shift_tone_idx(uint16_t idx, int shift) {
+    int t = ar8030_tone_5m((int)idx) + shift;
+    if (t == 0 || t < -216 || t > 216) return -1;
+    return (t < 0) ? (t + 216) : (t + 215);
+}
+
+typedef struct {
+    int8_t  *votes;   /* [2 * words * AR8030_LDPC_CHECKS], clamped [-48..+48] */
+    uint32_t seen[2]; /* blocks observed per half */
+} fpvos_ldpc_state;
 
 struct fpvos_rx {
     fpvos_rx_config       cfg;
@@ -48,10 +69,18 @@ struct fpvos_rx {
     /* Optional external layouts (loaded if assets_dir provided) */
     ar8030_base_layout    l1;
     int                   l1_ok;
-    ar8030_wide_layout    w2;
-    int                   w2_ok;
-    ar8030_ldpc_map       ldpc_map;
-    int                   ldpc_ok;
+    float                 l1_ref_median;
+    ar8030_wide_layout    wide[FPVOS_WIDE_RATE_COUNT];
+    int                   wide_ok[FPVOS_WIDE_RATE_COUNT];
+    ar8030_ldpc_map       ldpc_map[FPVOS_WIDE_RATE_COUNT];
+    int                   ldpc_ok[FPVOS_WIDE_RATE_COUNT];
+    fpvos_ldpc_state      ldpc_st[FPVOS_WIDE_RATE_COUNT];
+
+    /* Recent delivered payloads (duplicate telemetry / resent video filter) */
+    uint8_t              *recent_data; /* [FPVOS_RECENT_CAP * AR8030_WIDE_MAX_PAYLOAD] */
+    size_t                recent_len[FPVOS_RECENT_CAP];
+    size_t                recent_head;
+    size_t                recent_count;
 
     /* Protocol & stream state */
     ar8030_rhythm_tracker rhythm;
@@ -64,6 +93,7 @@ struct fpvos_rx {
     uint32_t              last_seq;
     uint32_t              last_bb28;
     int64_t               last_tick122;
+    int64_t               last_host_ns;  /* CLOCK_MONOTONIC when the last valid slot arrived */
 
     /* Per-bank freshness fingerprint (detects frozen RXDFE DMA banks) */
     uint32_t              bank_addr[8];
@@ -96,34 +126,343 @@ struct fpvos_rx {
     ar8030_ci16          *work_iq;
 };
 
-static void try_route_mac_payload(fpvos_rx *rx, const uint8_t *buf, size_t len, int *mac_cnt) {
-    if (!buf || len < 10u || buf[0] != OPEN8030_MAC_MAGIC) return;
-    open8030_mac_packet pkt;
-    if (open8030_mac_parse(buf, len, &pkt) != 0) return;
+static void recent_remember(fpvos_rx *rx, const uint8_t *data, size_t len) {
+    if (!rx->recent_data || len == 0u || len > AR8030_WIDE_MAX_PAYLOAD) return;
+    size_t slot = rx->recent_head;
+    memcpy(rx->recent_data + slot * AR8030_WIDE_MAX_PAYLOAD, data, len);
+    rx->recent_len[slot] = len;
+    rx->recent_head = (slot + 1u) % FPVOS_RECENT_CAP;
+    if (rx->recent_count < FPVOS_RECENT_CAP) rx->recent_count++;
+}
 
-    rx->stats.mac_pkts++;
-    if (mac_cnt) (*mac_cnt)++;
-    if (rx->cfg.on_mac) rx->cfg.on_mac(&pkt, rx->cfg.cb_ctx);
+static int recent_seen_exact(fpvos_rx *rx, const uint8_t *data, size_t len) {
+    if (!rx->recent_data) return 0;
+    for (size_t i = 0u; i < rx->recent_count; i++) {
+        if (rx->recent_len[i] == len &&
+            memcmp(rx->recent_data + i * AR8030_WIDE_MAX_PAYLOAD, data, len) == 0) {
+            return 1;
+        }
+    }
+    recent_remember(rx, data, len);
+    return 0;
+}
 
-    for (uint8_t i = 0; i < pkt.payload_count; i++) {
-        const open8030_payload *pl = &pkt.payloads[i];
-        if (!pl->data || pl->length == 0u) continue;
-        if (pl->port == AR8030_PORT_VIDEO && rx->vstream_ok) {
-            rx->stats.video_bytes += pl->length;
-            uint64_t before = rx->vstream.frames_out;
-            ar8030_stream_push(&rx->vstream, pl->data, pl->length);
-            if (rx->vstream.frames_out > before) {
-                rx->stats.video_frames += (rx->vstream.frames_out - before);
+/* Fuzzy duplicate check for video blocks: a resent block may differ in a few uncorrected
+ * bits, whereas two distinct H.265 blocks differ nearly everywhere (threshold: <= 1/16 bytes). */
+static int recent_seen_resent(fpvos_rx *rx, const uint8_t *data, size_t len) {
+    if (!rx->recent_data) return 0;
+    for (size_t i = 0u; i < rx->recent_count; i++) {
+        size_t rlen = rx->recent_len[i];
+        size_t larger = (rlen > len) ? rlen : len;
+        size_t both   = (rlen < len) ? rlen : len;
+        size_t most   = larger / 16u;
+        size_t differ = larger - both;
+        const uint8_t *r = rx->recent_data + i * AR8030_WIDE_MAX_PAYLOAD;
+        for (size_t k = 0u; k < both && differ <= most; k++) {
+            if (r[k] != data[k]) differ++;
+        }
+        if (differ <= most) return 1;
+    }
+    recent_remember(rx, data, len);
+    return 0;
+}
+
+static void push_video_bytes(fpvos_rx *rx, const uint8_t *data, size_t len) {
+    if (!rx->vstream_ok || !data || len == 0u) return;
+    rx->stats.video_bytes += len;
+    uint64_t before = rx->vstream.frames_out;
+    ar8030_stream_push(&rx->vstream, data, len);
+    if (rx->vstream.frames_out > before) {
+        rx->stats.video_frames += (rx->vstream.frames_out - before);
+    }
+}
+
+static void push_osd_bytes(fpvos_rx *rx, const uint8_t *data, size_t len) {
+    if (!data || len == 0u) return;
+    (void)ar8030_osd_push(&rx->osd, data, len);
+    rx->stats.osd_screens = rx->osd.screen.count;
+}
+
+static void route_block_payload(fpvos_rx *rx, const uint8_t *buf, size_t len, int *mac_cnt) {
+    if (!buf || len == 0u) return;
+
+    /* 1. Valid 0x58 Open8030 MAC packets stay on the MAC path. */
+    if (len >= 10u && buf[0] == OPEN8030_MAC_MAGIC) {
+        open8030_mac_packet pkt;
+        if (open8030_mac_parse(buf, len, &pkt) == 0) {
+            rx->stats.mac_pkts++;
+            if (mac_cnt) (*mac_cnt)++;
+            if (rx->cfg.on_mac) rx->cfg.on_mac(&pkt, rx->cfg.cb_ctx);
+
+            for (uint8_t i = 0; i < pkt.payload_count; i++) {
+                const open8030_payload *pl = &pkt.payloads[i];
+                if (!pl->data || pl->length == 0u) continue;
+                if (pl->port == AR8030_PORT_VIDEO) {
+                    push_video_bytes(rx, pl->data, pl->length);
+                } else if (pl->port == AR8030_PORT_OSD) {
+                    push_osd_bytes(rx, pl->data, pl->length);
+                }
             }
-        } else if (pl->port == AR8030_PORT_OSD) {
-            if (ar8030_osd_push(&rx->osd, pl->data, pl->length) > 0) {
-                rx->stats.osd_screens = rx->osd.screen.count;
+            return;
+        }
+    }
+
+    /* 2. FE A5 blocks go to the OSD/air telemetry parser (deduplicated exactly). */
+    if (len >= 2u && buf[0] == 0xfeu && buf[1] == 0xa5u) {
+        if (!recent_seen_exact(rx, buf, len)) {
+            push_osd_bytes(rx, buf, len);
+        }
+        return;
+    }
+
+    /* 3. Other valid block payloads feed the H.265 video stream parser directly
+     *    (skipping fuzzy duplicates from ARQ resends). */
+    if (!recent_seen_resent(rx, buf, len)) {
+        push_video_bytes(rx, buf, len);
+    }
+}
+
+/* Learn scrambled LDPC check targets by majority vote over the first 24 blocks per half,
+ * then decode codewords that have 1..230 unsatisfied checks.
+ * Returns number of codewords left broken (0 = all verified), or -1 while still learning. */
+static int ldpc_correct_block(const ar8030_ldpc_map *map, fpvos_ldpc_state *st,
+                              int blk, size_t bbits_len,
+                              const int8_t *soft, uint8_t *bb) {
+    if (!map || !map->map || map->words <= 0 || !st || !st->votes || (blk != 0 && blk != 1)) {
+        return -1;
+    }
+    int learned = (st->seen[blk]++ >= FPVOS_LDPC_LEARN_BLKS);
+    int broken = 0;
+
+    for (int w = 0; w < map->words; w++) {
+        const uint16_t *wmap = map->map + (size_t)w * AR8030_LDPC_N;
+        uint8_t was[AR8030_LDPC_N];
+        for (int k = 0; k < AR8030_LDPC_N; k++) {
+            uint16_t bi = wmap[k];
+            was[k] = (bi < bbits_len) ? (uint8_t)((bb[bi >> 3] >> (7 - (bi & 7))) & 1u) : 0u;
+        }
+
+        uint8_t sum[AR8030_LDPC_CHECKS];
+        (void)ar8030_ldpc_syndrome(was, NULL, sum);
+
+        int8_t *votes = st->votes + ((size_t)blk * (size_t)map->words + (size_t)w) * AR8030_LDPC_CHECKS;
+        uint8_t target[AR8030_LDPC_CHECKS];
+        int off = 0;
+        for (int i = 0; i < AR8030_LDPC_CHECKS; i++) {
+            target[i] = (votes[i] > 0) ? 1u : 0u;
+            if (sum[i] != target[i]) off++;
+            int nv = (int)votes[i] + (sum[i] ? 1 : -1);
+            if (nv > 48) nv = 48;
+            if (nv < -48) nv = -48;
+            votes[i] = (int8_t)nv;
+        }
+        if (!learned || off == 0) continue;
+        if (off > FPVOS_LDPC_HOPELESS) {
+            broken++;
+            continue;
+        }
+
+        int16_t llr[AR8030_LDPC_N];
+        uint8_t dec[AR8030_LDPC_N];
+        for (int k = 0; k < AR8030_LDPC_N; k++) {
+            uint16_t bi = wmap[k];
+            /* soft > 0 means bit 1; ar8030_ldpc_decode_word expects > 0 = bit 0 */
+            llr[k] = (bi < bbits_len) ? (int16_t)(-soft[bi]) : 0;
+        }
+        if (ar8030_ldpc_decode_word(llr, target, 0, dec, NULL) == 0) {
+            for (int k = 0; k < AR8030_LDPC_N; k++) {
+                uint16_t bi = wmap[k];
+                if (bi >= bbits_len) continue;
+                if (dec[k]) bb[bi >> 3] |= (uint8_t)(0x80u >> (bi & 7));
+                else        bb[bi >> 3] &= (uint8_t)~(0x80u >> (bi & 7));
             }
+        } else {
+            broken++;
+        }
+    }
+    return learned ? broken : -1;
+}
+
+static float compute_ref_median(const ar8030_cf ref[AR8030_TONES_5M]) {
+    float mag[AR8030_TONES_5M];
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+        mag[i] = sqrtf(ref[i].re * ref[i].re + ref[i].im * ref[i].im);
+    }
+    for (int i = 1; i < (int)AR8030_TONES_5M; i++) {
+        float v = mag[i];
+        int k = i - 1;
+        while (k >= 0 && mag[k] > v) { mag[k + 1] = mag[k]; k--; }
+        mag[k + 1] = v;
+    }
+    return 0.5f * (mag[AR8030_TONES_5M / 2u - 1u] + mag[AR8030_TONES_5M / 2u]);
+}
+
+/* Per-symbol fourth-power common phase + linear tilt tracker for MCS 0 base-rate symbols. */
+static void track_l1_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
+                        const uint16_t use_tones[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES],
+                        ar8030_cf z_out[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES],
+                        ar8030_cf all_out[AR8030_DL_DATA_SYMBOLS * AR8030_TONES_5M]) {
+    double prev = 0.0;
+    for (int s = 0; s < (int)AR8030_DL_DATA_SYMBOLS; s++) {
+        const ar8030_cf *y = y_in + (size_t)(s + 3) * AR8030_TONES_5M;
+        const uint16_t *use = use_tones + (size_t)s * AR8030_BASE_DATA_TONES;
+        ar8030_cf *z = z_out + (size_t)s * AR8030_BASE_DATA_TONES;
+        ar8030_cf *all = all_out + (size_t)s * AR8030_TONES_5M;
+
+        double f_re = 0.0, f_im = 0.0;
+        for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+            ar8030_cf v = y[use[j]];
+            double v2r = (double)v.re * v.re - (double)v.im * v.im;
+            double v2i = 2.0 * (double)v.re * v.im;
+            f_re += v2r * v2r - v2i * v2i;
+            f_im += 2.0 * v2r * v2i;
+        }
+        double turn = atan2(-f_im, -f_re) * 0.25;
+        turn += nearbyint((prev - turn) / (FIQ_PI * 0.5)) * (FIQ_PI * 0.5);
+        float cb = (float)cos(-turn), sb = (float)sin(-turn);
+        for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+            ar8030_cf v = y[use[j]];
+            z[j].re = v.re * cb - v.im * sb;
+            z[j].im = v.re * sb + v.im * cb;
+        }
+
+        double slope = 0.0;
+        for (int it = 0; it < 2; it++) {
+            float a[AR8030_BASE_DATA_TONES];
+            double mean_a = 0.0, mean_x = 0.0;
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                float rr = (z[j].re >= 0.0f) ? 1.0f : -1.0f;
+                float ri = (z[j].im >= 0.0f) ? 1.0f : -1.0f;
+                float dr = z[j].re * rr + z[j].im * ri;
+                float di = z[j].im * rr - z[j].re * ri;
+                a[j] = atan2f(di, dr);
+                mean_a += (double)a[j];
+                mean_x += (double)ar8030_tone_5m((int)use[j]);
+            }
+            mean_a /= (double)AR8030_BASE_DATA_TONES;
+            mean_x /= (double)AR8030_BASE_DATA_TONES;
+            double num = 0.0, den = 0.0;
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                double x = (double)ar8030_tone_5m((int)use[j]) - mean_x;
+                num += ((double)a[j] - mean_a) * x;
+                den += x * x;
+            }
+            double tilt = (den > 1e-12) ? (num / den) : 0.0;
+            double shift = mean_a - tilt * mean_x;
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                double ang = -(shift + tilt * (double)ar8030_tone_5m((int)use[j]));
+                float c = (float)cos(ang), sn = (float)sin(ang);
+                float nr = z[j].re * c - z[j].im * sn;
+                float ni = z[j].re * sn + z[j].im * c;
+                z[j].re = nr;
+                z[j].im = ni;
+            }
+            turn += shift;
+            slope += tilt;
+        }
+
+        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+            double ang = -(turn + slope * (double)ar8030_tone_5m(i));
+            float c = (float)cos(ang), sn = (float)sin(ang);
+            all[i].re = y[i].re * c - y[i].im * sn;
+            all[i].im = y[i].re * sn + y[i].im * c;
+        }
+        prev = turn;
+    }
+}
+
+/* Base-rate blocks that carry no video checks: a 0x58 MAC packet (header + CRC) or the AP's
+ * idle beacon tail. */
+enum { L1_RAW_NONE = 0, L1_RAW_MAC, L1_RAW_BEACON };
+
+static int classify_raw_l1(const uint8_t *pay, size_t plen) {
+    if (plen >= 10u && pay[0] == OPEN8030_MAC_MAGIC) {
+        open8030_mac_packet pkt;
+        if (open8030_mac_parse(pay, plen, &pkt) == 0) return L1_RAW_MAC;
+    }
+    if (open8030_is_beacon_tail(pay, plen)) return L1_RAW_BEACON;
+    return L1_RAW_NONE;
+}
+
+/* Decode MCS 0 base-rate blocks from tracked 24-symbol L1 constellation. */
+static void decode_l1_tracked(fpvos_rx *rx,
+                              const ar8030_cf z[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES],
+                              const ar8030_cf all[AR8030_DL_DATA_SYMBOLS * AR8030_TONES_5M],
+                              int differ, int sign_known,
+                              int *beacon_ok_out, int *mac_cnt_out) {
+    const int total_tones = (int)AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES;
+    const int half_tones  = total_tones / 2;
+    const int turned      = (differ > total_tones / 2) ? 1 : 0;
+
+    for (int h = 0; h < 2; h++) {
+        /* Normalize each symbol's RMS so the 0.2 amplitude doubt gate is scale-independent. */
+        int bad = 0;
+        for (int s = 0; s < 12; s++) {
+            const ar8030_cf *zs = z + (size_t)(h * 12 + s) * AR8030_BASE_DATA_TONES;
+            const uint8_t *ps = rx->l1.pattern + (size_t)(h * 12 + s) * AR8030_BASE_DATA_TONES;
+            double pwr = 1e-20;
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                pwr += (double)zs[j].re * zs[j].re + (double)zs[j].im * zs[j].im;
+            }
+            float inv = 1.0f / sqrtf((float)(pwr / (double)AR8030_BASE_DATA_TONES));
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                float re = zs[j].re * inv;
+                float im = zs[j].im * inv;
+                int mm = ((re > 0.0f) ^ (im > 0.0f) ^ (ps[j] != 0u)) != turned;
+                if (mm || fabsf(re) < 0.2f || fabsf(im) < 0.2f) bad++;
+            }
+        }
+        (void)half_tones;
+        if (bad > FPVOS_BAD_TONE_LIMIT) continue;
+
+        uint8_t bits[AR8030_BASE_BLOCK_BITS / 8];
+        int n_flips = sign_known ? 1 : 2;
+        uint8_t best_pay[AR8030_BASE_PAYLOAD];
+        size_t best_plen = 0u;
+        int best_verified = 0;
+        int raw_beacon = 0;
+
+        for (int flip = 0; flip < n_flips; flip++) {
+            memset(bits, 0, sizeof bits);
+            for (int i = 0; i < (int)AR8030_BASE_BLOCK_BITS; i++) {
+                ar8030_cf v = all[h * (int)AR8030_BASE_BLOCK_BITS + i];
+                int b = turned ? !(v.im > 0.0f) : (v.re > 0.0f);
+                if (flip) b = !b;
+                if (b) bits[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
+            }
+            uint8_t pay[AR8030_BASE_PAYLOAD];
+            size_t plen = ar8030_base_layout_apply(&rx->l1, h, bits, 1, pay);
+            if (plen > 0u) {
+                memcpy(best_pay, pay, AR8030_BASE_PAYLOAD);
+                best_plen = plen;
+                best_verified = 1;
+                raw_beacon = 0;
+                break;
+            }
+            /* Fallback: 0x58 MAC packets and idle beacons carry no video checks. */
+            if (!best_verified) {
+                plen = ar8030_base_layout_apply(&rx->l1, h, bits, 0, pay);
+                int kind = classify_raw_l1(pay, plen);
+                if (kind != L1_RAW_NONE) {
+                    raw_beacon = (kind == L1_RAW_BEACON);
+                    memcpy(best_pay, pay, AR8030_BASE_PAYLOAD);
+                    best_plen = plen;
+                    best_verified = 1;
+                }
+            }
+        }
+
+        if (best_plen > 0u) {
+            rx->stats.beacons_ok++;
+            if (beacon_ok_out) *beacon_ok_out = 1;
+            if (rx->cfg.on_beacon) rx->cfg.on_beacon(h, best_pay, best_plen, rx->cfg.cb_ctx);
+            if (!raw_beacon) route_block_payload(rx, best_pay, best_plen, mac_cnt_out);
         }
     }
 }
 
-static void decode_l1_beacons(fpvos_rx *rx,
+/* Fallback MCS 0 decoder for partial bursts (< 27 symbols, e.g., 2.5 MHz bind mode). */
+static void decode_l1_partial(fpvos_rx *rx,
                               const ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M],
                               const int have_ds[AR8030_DL_DATA_SYMBOLS],
                               int *beacon_ok_out, int *mac_cnt_out) {
@@ -152,9 +491,30 @@ static void decode_l1_beacons(fpvos_rx *rx,
         for (int s = 0; s < 12; s++) if (!have_ds[h * 12 + s]) complete = 0;
         if (!complete) continue;
 
+        int bad = 0;
+        for (int s = 0; s < 12; s++) {
+            double pwr = 1e-20;
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                uint16_t t = rx->l1.tones[(h * 12 + s) * AR8030_BASE_DATA_TONES + j];
+                ar8030_cf v = eq_ds[h * 12 + s][t];
+                pwr += (double)v.re * v.re + (double)v.im * v.im;
+            }
+            float inv = 1.0f / sqrtf((float)(pwr / (double)AR8030_BASE_DATA_TONES));
+            for (int j = 0; j < AR8030_BASE_DATA_TONES; j++) {
+                uint16_t t = rx->l1.tones[(h * 12 + s) * AR8030_BASE_DATA_TONES + j];
+                ar8030_cf v = eq_ds[h * 12 + s][t];
+                float zr = (v.re * cr - v.im * ci) * inv;
+                float zi = (v.re * ci + v.im * cr) * inv;
+                int mm = ((zr > 0.0f) ^ (zi > 0.0f) ^
+                          (rx->l1.pattern[(h * 12 + s) * AR8030_BASE_DATA_TONES + j] != 0));
+                if (mm || fabsf(zr) < 0.2f || fabsf(zi) < 0.2f) bad++;
+            }
+        }
+        if (bad > FPVOS_BAD_TONE_LIMIT) continue;
+
         uint8_t best_pay[AR8030_BASE_PAYLOAD];
         size_t best_plen = 0u;
-        int best_nz = 9999;
+        int raw_beacon = 0;
         for (int flip = 0; flip < 2; flip++) {
             uint8_t bits[AR8030_BASE_BLOCK_BITS / 8];
             memset(bits, 0, sizeof bits);
@@ -168,74 +528,60 @@ static void decode_l1_beacons(fpvos_rx *rx,
                 }
             }
             uint8_t pay[AR8030_BASE_PAYLOAD];
-            size_t plen = ar8030_base_layout_apply(&rx->l1, h, bits, 0, pay);
-            int nz = 0;
-            for (size_t k = 0; k < AR8030_BASE_PAYLOAD; k++) if (pay[k] != 0u) nz++;
-            if (plen > 0u && nz > 0 && nz < best_nz) {
-                best_nz = nz;
+            size_t plen = ar8030_base_layout_apply(&rx->l1, h, bits, 1, pay);
+            if (plen > 0u) {
                 best_plen = plen;
                 memcpy(best_pay, pay, AR8030_BASE_PAYLOAD);
+                break;
+            }
+            plen = ar8030_base_layout_apply(&rx->l1, h, bits, 0, pay);
+            int kind = classify_raw_l1(pay, plen);
+            if (kind != L1_RAW_NONE) {
+                raw_beacon = (kind == L1_RAW_BEACON);
+                best_plen = plen;
+                memcpy(best_pay, pay, AR8030_BASE_PAYLOAD);
+                break;
             }
         }
         if (best_plen > 0u) {
             rx->stats.beacons_ok++;
             if (beacon_ok_out) *beacon_ok_out = 1;
             if (rx->cfg.on_beacon) rx->cfg.on_beacon(h, best_pay, best_plen, rx->cfg.cb_ctx);
-            try_route_mac_payload(rx, best_pay, best_plen, mac_cnt_out);
+            if (!raw_beacon) route_block_payload(rx, best_pay, best_plen, mac_cnt_out);
         }
     }
 }
 
-static void decode_wide_data(fpvos_rx *rx,
-                             const ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M],
-                             const int have_ds[AR8030_DL_DATA_SYMBOLS],
-                             int *mac_cnt_out) {
-    if (!rx->w2_ok) return;
-    for (int ds = 0; ds < (int)AR8030_DL_DATA_SYMBOLS; ds++) {
-        if (!have_ds[ds]) return;
-    }
-
-    ar8030_cf y_full[AR8030_DL_SYMBOLS * AR8030_TONES_5M];
-    memset(y_full, 0, sizeof y_full);
-    for (int ds = 0; ds < (int)AR8030_DL_DATA_SYMBOLS; ds++) {
-        memcpy(&y_full[(ds + 3) * (int)AR8030_TONES_5M], eq_ds[ds],
-               AR8030_TONES_5M * sizeof(ar8030_cf));
-    }
-    float sure[AR8030_TONES_5M];
-    for (int i = 0; i < (int)AR8030_TONES_5M; i++) sure[i] = 1.0f;
-
-    size_t bbits_len = (size_t)12 * AR8030_WIDE_DATA_TONES * (size_t)rx->w2.bits_per_tone;
+/* Demodulate and route both blocks of a selected wide-rate (MCS 3/5/6) burst. */
+static void decode_wide_burst(fpvos_rx *rx, size_t rate_idx,
+                              const ar8030_cf y_full[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
+                              const float sure[AR8030_TONES_5M],
+                              int *mac_cnt_out) {
+    const ar8030_wide_layout *w = &rx->wide[rate_idx];
+    size_t bbits_len = (size_t)12 * AR8030_WIDE_DATA_TONES * (size_t)w->bits_per_tone;
     size_t bbytes = (bbits_len + 7u) / 8u;
     uint8_t *bb[2] = { calloc(bbytes, 1u), calloc(bbytes, 1u) };
     int8_t  *ss[2] = { calloc(bbits_len, 1u), calloc(bbits_len, 1u) };
     int bad[2] = { 0, 0 };
+
     if (bb[0] && bb[1] && ss[0] && ss[1]) {
-        ar8030_demod_wide_5m(y_full, sure, rx->w2.tones, rx->w2.pilots, rx->w2.signs,
-                             rx->w2.bits_per_tone, bb, ss, bad);
+        ar8030_demod_wide_5m(y_full, sure, w->tones, w->pilots, w->signs,
+                             w->bits_per_tone, bb, ss, bad);
         for (int blk = 0; blk < 2; blk++) {
-            if (rx->ldpc_ok) {
-                for (int w = 0; w < rx->ldpc_map.words; w++) {
-                    const uint16_t *wmap = rx->ldpc_map.map + (size_t)w * AR8030_LDPC_N;
-                    int16_t llr[AR8030_LDPC_N];
-                    uint8_t dec[AR8030_LDPC_N];
-                    for (int k = 0; k < AR8030_LDPC_N; k++) {
-                        uint16_t bi = wmap[k];
-                        /* soft_out > 0 means bit 1; ar8030_ldpc_decode_word expects > 0 = bit 0 */
-                        llr[k] = (bi < bbits_len) ? (int16_t)(-ss[blk][bi]) : 0;
-                    }
-                    if (ar8030_ldpc_decode_word(llr, NULL, 0, dec, NULL) == 0) {
-                        for (int k = 0; k < AR8030_LDPC_N; k++) {
-                            uint16_t bi = wmap[k];
-                            if (bi >= bbits_len) continue;
-                            if (dec[k]) bb[blk][bi >> 3] |= (uint8_t)(0x80u >> (bi & 7));
-                            else        bb[blk][bi >> 3] &= (uint8_t)~(0x80u >> (bi & 7));
-                        }
-                    }
-                }
+            int broken = -1;
+            if (rx->ldpc_ok[rate_idx]) {
+                broken = ldpc_correct_block(&rx->ldpc_map[rate_idx], &rx->ldpc_st[rate_idx],
+                                            blk, bbits_len, ss[blk], bb[blk]);
+            }
+            int coded_ok = (rx->ldpc_ok[rate_idx] && broken == 0);
+            if (!coded_ok && bad[blk] > FPVOS_BAD_TONE_LIMIT) {
+                continue; /* too many doubtful tones and not verified by LDPC */
             }
             uint8_t pay[AR8030_WIDE_MAX_PAYLOAD];
-            size_t plen = ar8030_wide_layout_apply(&rx->w2, blk, bb[blk], pay);
-            if (plen > 0u) try_route_mac_payload(rx, pay, plen, mac_cnt_out);
+            size_t plen = ar8030_wide_layout_apply(w, blk, bb[blk], pay);
+            if (plen > 0u) {
+                route_block_payload(rx, pay, plen, mac_cnt_out);
+            }
         }
     }
     free(bb[0]); free(bb[1]);
@@ -392,39 +738,171 @@ retry_nco:
 
     rx->stats.bursts_locked++;
 
-    /* Update 122.88 MHz TDD rhythm tracker */
+    /* Update 122.88 MHz TDD rhythm tracker using burst energy onset
+     * (data symbol 0 minus preamble + 3 header symbols = 2642 samples). */
     double ds0_off = (double)best_o - (double)best_dsoff * (double)AR8030_SYM_5M;
+    double onset_off = ds0_off - (double)AR8030_DL_DS0_FROM_ONSET_5M;
     ar8030_ul_mode ul_mode = rx->cfg.mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
-    int64_t onset_tick = ar8030_burst_tick_from_sym0(rx->burst_tick122, ds0_off, ul_mode);
+    int64_t onset_tick = ar8030_burst_tick_from_sym0(rx->burst_tick122, onset_off, ul_mode);
     (void)ar8030_rhythm_observe_u64(&rx->rhythm, onset_tick);
     rx->stats.rhythm_locked = rx->rhythm.locked;
     rx->stats.cycle_us      = rx->rhythm.cycle_ticks / AR8030_S2_TICKS_PER_US;
     rx->stats.rms_us        = rx->rhythm.rms_us;
 
-    /* Equalize all available data symbols via the 24 universal pilots */
-    ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M];
-    int have_ds[AR8030_DL_DATA_SYMBOLS] = { 0 };
-    int n_ds = 0;
-    for (int s = 0; s < avail; s++) {
-        int ds = s + best_dsoff;
-        if (ds < 0 || ds >= (int)AR8030_DL_DATA_SYMBOLS) continue;
-        const ar8030_cf *in_a[AR8030_MAX_ANT] = {
-            rx->S_best + (size_t)s * AR8030_TONES_5M,
-            NULL, NULL, NULL,
-        };
-        ar8030_pilot_equalize_symbol_5m(in_a, 1,
-                                        rx->u_pilots + ds * AR8030_WIDE_PILOTS,
-                                        rx->u_signs + ds * AR8030_WIDE_PILOTS,
-                                        -1, eq_ds[ds]);
-        have_ds[ds] = 1;
-        n_ds++;
+    int have_wide = 0;
+    for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
+        if (rx->wide_ok[r]) have_wide = 1;
     }
+
+    int sym0_off = (int)llround(ds0_off) - (int)(AR8030_DL_HDR_SYMBOLS * AR8030_SYM_5M);
+    int have_full27 = (sym0_off >= 0 &&
+                       (size_t)sym0_off + (size_t)AR8030_DL_SYMBOLS * AR8030_SYM_5M <= n_out);
 
     int beacon_ok = 0;
     int mac_cnt = 0;
-    decode_wide_data(rx, eq_ds, have_ds, &mac_cnt);
-    if (mac_cnt == 0) {
-        decode_l1_beacons(rx, eq_ds, have_ds, &beacon_ok, &mac_cnt);
+    int n_ds = 0;
+    int burst_mcs = -1;
+
+    if (have_full27 && (rx->l1_ok || have_wide)) {
+        n_ds = (int)AR8030_DL_DATA_SYMBOLS;
+        const ar8030_cf *ant_in[AR8030_MAX_ANT] = { rx->cf_buf, NULL, NULL, NULL };
+        double e_l1 = (double)eps + (double)best_kcfo;
+        double e_w2 = e_l1 - 1.0;
+
+        ar8030_cf *S_l1   = NULL;
+        ar8030_cf *Y_l1   = NULL;
+        ar8030_cf *Z_l1   = NULL;
+        ar8030_cf *all_l1 = NULL;
+        int differ = 0, astray = 0, l1_sign_known = 0;
+        int try_wide = !rx->l1_ok;
+
+        if (rx->l1_ok) {
+            S_l1   = malloc((size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M * sizeof(ar8030_cf));
+            Y_l1   = malloc((size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M * sizeof(ar8030_cf));
+            Z_l1   = malloc((size_t)AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES * sizeof(ar8030_cf));
+            all_l1 = malloc((size_t)AR8030_DL_DATA_SYMBOLS * AR8030_TONES_5M * sizeof(ar8030_cf));
+            if (S_l1 && Y_l1 && Z_l1 && all_l1) {
+                ar8030_cf *s_arr[AR8030_MAX_ANT] = { S_l1, NULL, NULL, NULL };
+                const ar8030_cf *sc_arr[AR8030_MAX_ANT] = { S_l1, NULL, NULL, NULL };
+                float noise_l1[AR8030_MAX_ANT] = { 1e-12f, 0, 0, 0 };
+                float sure_l1[AR8030_TONES_5M];
+                if (ar8030_extract_symbols_5m(ant_in, 1, n_out, sym0_off, (float)e_l1, s_arr, noise_l1) == 0) {
+                    ar8030_mrc_equalize_5m(sc_arr, noise_l1, 1, Y_l1, sure_l1);
+                    if (rx->l1_ref_median > 0.0f) {
+                        double match = 0.0;
+                        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+                            ar8030_cf ref = rx->l1.reference[i];
+                            if (sqrtf(ref.re * ref.re + ref.im * ref.im) > rx->l1_ref_median) {
+                                match += (double)(ref.re * Y_l1[i].re + ref.im * Y_l1[i].im);
+                            }
+                        }
+                        if (match < 0.0) {
+                            for (size_t i = 0u; i < (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M; i++) {
+                                Y_l1[i].re = -Y_l1[i].re;
+                                Y_l1[i].im = -Y_l1[i].im;
+                            }
+                        }
+                        l1_sign_known = 1;
+                    }
+                    track_l1_5m(Y_l1, rx->l1.tones, Z_l1, all_l1);
+                    const int n_tot = (int)AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES;
+                    for (int i = 0; i < n_tot; i++) {
+                        differ += ((Z_l1[i].re > 0.0f) ^ (Z_l1[i].im > 0.0f) ^ (rx->l1.pattern[i] != 0u));
+                    }
+                    astray = (differ < n_tot - differ) ? differ : (n_tot - differ);
+                    if (have_wide && astray > n_tot / 4) try_wide = 1;
+                }
+            }
+        }
+
+        if (try_wide && have_wide) {
+            ar8030_cf *S_w2 = malloc((size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M * sizeof(ar8030_cf));
+            ar8030_cf *Y_w2 = malloc((size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M * sizeof(ar8030_cf));
+            if (S_w2 && Y_w2) {
+                ar8030_cf *s_arr[AR8030_MAX_ANT] = { S_w2, NULL, NULL, NULL };
+                const ar8030_cf *sc_arr[AR8030_MAX_ANT] = { S_w2, NULL, NULL, NULL };
+                float noise_w2[AR8030_MAX_ANT] = { 1e-12f, 0, 0, 0 };
+                float sure_w2[AR8030_TONES_5M];
+                if (ar8030_extract_symbols_5m(ant_in, 1, n_out, sym0_off, (float)e_w2, s_arr, noise_w2) == 0) {
+                    ar8030_mrc_equalize_5m(sc_arr, noise_w2, 1, Y_w2, sure_w2);
+                    int w2_sign_known = 0;
+                    if (rx->l1_ok && rx->l1_ref_median > 0.0f) {
+                        double match_w = 0.0;
+                        for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+                            ar8030_cf ref = rx->l1.reference[i];
+                            int ti = shift_tone_idx((uint16_t)i, +1);
+                            if (ti >= 0 && sqrtf(ref.re * ref.re + ref.im * ref.im) > rx->l1_ref_median) {
+                                match_w += (double)(ref.re * Y_w2[ti].re + ref.im * Y_w2[ti].im);
+                            }
+                        }
+                        if (match_w < 0.0) {
+                            for (size_t i = 0u; i < (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M; i++) {
+                                Y_w2[i].re = -Y_w2[i].re;
+                                Y_w2[i].im = -Y_w2[i].im;
+                            }
+                        }
+                        w2_sign_known = 1;
+                    }
+
+                    const ar8030_wide_layout *cand[FPVOS_WIDE_RATE_COUNT];
+                    size_t cand_idx[FPVOS_WIDE_RATE_COUNT];
+                    size_t n_cand = 0u;
+                    for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
+                        if (rx->wide_ok[r]) {
+                            cand[n_cand] = &rx->wide[r];
+                            cand_idx[n_cand] = r;
+                            n_cand++;
+                        }
+                    }
+                    int win_sign = 1;
+                    int sel = ar8030_select_wide_layout(cand, n_cand, Y_w2 + AR8030_TONES_5M,
+                                                        w2_sign_known, &win_sign);
+                    if (sel >= 0) {
+                        if (win_sign < 0) {
+                            for (size_t i = 0u; i < (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M; i++) {
+                                Y_w2[i].re = -Y_w2[i].re;
+                                Y_w2[i].im = -Y_w2[i].im;
+                            }
+                        }
+                        size_t r = cand_idx[sel];
+                        burst_mcs = rx->wide[r].mcs;
+                        decode_wide_burst(rx, r, Y_w2, sure_w2, &mac_cnt);
+                    }
+                }
+            }
+            free(S_w2);
+            free(Y_w2);
+        } else if (rx->l1_ok && Z_l1 && all_l1) {
+            burst_mcs = 0;
+            decode_l1_tracked(rx, Z_l1, all_l1, differ, l1_sign_known, &beacon_ok, &mac_cnt);
+        }
+
+        free(S_l1);
+        free(Y_l1);
+        free(Z_l1);
+        free(all_l1);
+    } else {
+        /* Partial burst (< 27 symbols): equalize available data symbols via universal pilots. */
+        ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M];
+        int have_ds[AR8030_DL_DATA_SYMBOLS] = { 0 };
+        for (int s = 0; s < avail; s++) {
+            int ds = s + best_dsoff;
+            if (ds < 0 || ds >= (int)AR8030_DL_DATA_SYMBOLS) continue;
+            const ar8030_cf *in_a[AR8030_MAX_ANT] = {
+                rx->S_best + (size_t)s * AR8030_TONES_5M,
+                NULL, NULL, NULL,
+            };
+            ar8030_pilot_equalize_symbol_5m(in_a, 1,
+                                            rx->u_pilots + ds * AR8030_WIDE_PILOTS,
+                                            rx->u_signs + ds * AR8030_WIDE_PILOTS,
+                                            -1, eq_ds[ds]);
+            have_ds[ds] = 1;
+            n_ds++;
+        }
+        if (rx->l1_ok) {
+            burst_mcs = 0;
+            decode_l1_partial(rx, eq_ds, have_ds, &beacon_ok, &mac_cnt);
+        }
     }
 
     if (rx->cfg.on_burst) {
@@ -444,6 +922,7 @@ retry_nco:
         info.rms_us        = rx->stats.rms_us;
         info.beacon_ok     = beacon_ok;
         info.mac_pkts      = mac_cnt;
+        info.mcs           = burst_mcs;
         rx->cfg.on_burst(&info, rx->cfg.cb_ctx);
     }
 }
@@ -492,25 +971,57 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
     }
     ar8030_osd_init(&rx->osd);
 
-    /* Optional external layouts (AR8030L1 + optional AR8030W2/LDPC) */
+    /* Optional external layouts: base rate (wifi.layout) + faster rates
+     * (wifi3.layout, wifi5.layout, wifi6.layout) + LDPC maps (wifi3.ldpc, wifi6.ldpc). */
     if (cfg->assets_dir && *cfg->assets_dir) {
         char path[512];
+        char loaded[256];
+        size_t lpos = 0u;
+        loaded[0] = '\0';
+
         snprintf(path, sizeof path, "%s/wifi.layout", cfg->assets_dir);
-        if (ar8030_base_layout_load(&rx->l1, path) == 0) rx->l1_ok = 1;
-        snprintf(path, sizeof path, "%s/wide.layout", cfg->assets_dir);
-        if (ar8030_wide_layout_load(&rx->w2, path) == 0) rx->w2_ok = 1;
-        snprintf(path, sizeof path, "%s/wide.ldpc", cfg->assets_dir);
-        if (ar8030_ldpc_map_load(&rx->ldpc_map, path) == 0) rx->ldpc_ok = 1;
+        if (ar8030_base_layout_load(&rx->l1, path) == 0) {
+            rx->l1_ok = 1;
+            rx->l1_ref_median = compute_ref_median(rx->l1.reference);
+            lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos, "wifi.layout");
+        }
+        for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
+            int mcs = k_wide_mcs[r];
+            snprintf(path, sizeof path, "%s/wifi%d.layout", cfg->assets_dir, mcs);
+            if (ar8030_wide_layout_load(&rx->wide[r], path) == 0) {
+                rx->wide_ok[r] = 1;
+                lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
+                                         "%swifi%d.layout", lpos ? ", " : "", mcs);
+            }
+            if (mcs == 3 || mcs == 6) {
+                snprintf(path, sizeof path, "%s/wifi%d.ldpc", cfg->assets_dir, mcs);
+                if (ar8030_ldpc_map_load(&rx->ldpc_map[r], path) == 0) {
+                    size_t n_votes = 2u * (size_t)rx->ldpc_map[r].words * AR8030_LDPC_CHECKS;
+                    rx->ldpc_st[r].votes = calloc(n_votes, sizeof(int8_t));
+                    if (rx->ldpc_st[r].votes) {
+                        rx->ldpc_ok[r] = 1;
+                        lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
+                                                 "%swifi%d.ldpc", lpos ? ", " : "", mcs);
+                    } else {
+                        ar8030_ldpc_map_free(&rx->ldpc_map[r]);
+                    }
+                }
+            }
+        }
+        fprintf(stderr, "fpvos_rx: loaded tables from %s: %s\n",
+                cfg->assets_dir, lpos ? loaded : "(none)");
     }
 
-    rx->burst_iq = malloc(FIQ_MAX_BURST_SAMPLES * sizeof(ar8030_ci16));
-    rx->work_iq  = malloc(FIQ_MAX_BURST_SAMPLES * sizeof(ar8030_ci16));
-    rx->cf_cap   = (size_t)(((uint64_t)FIQ_MAX_BURST_SAMPLES * (uint64_t)up) / (uint64_t)down) + 128u;
-    rx->cf_buf   = calloc(rx->cf_cap, sizeof(ar8030_cf));
-    rx->pw_buf   = calloc(rx->cf_cap, sizeof(double));
-    rx->S_tmp    = calloc(32u * AR8030_TONES_5M, sizeof(ar8030_cf));
-    rx->S_best   = calloc(32u * AR8030_TONES_5M, sizeof(ar8030_cf));
-    if (!rx->burst_iq || !rx->work_iq || !rx->cf_buf || !rx->pw_buf || !rx->S_tmp || !rx->S_best) {
+    rx->recent_data = calloc(FPVOS_RECENT_CAP, AR8030_WIDE_MAX_PAYLOAD);
+    rx->burst_iq    = malloc(FIQ_MAX_BURST_SAMPLES * sizeof(ar8030_ci16));
+    rx->work_iq     = malloc(FIQ_MAX_BURST_SAMPLES * sizeof(ar8030_ci16));
+    rx->cf_cap      = (size_t)(((uint64_t)FIQ_MAX_BURST_SAMPLES * (uint64_t)up) / (uint64_t)down) + 128u;
+    rx->cf_buf      = calloc(rx->cf_cap, sizeof(ar8030_cf));
+    rx->pw_buf      = calloc(rx->cf_cap, sizeof(double));
+    rx->S_tmp       = calloc(32u * AR8030_TONES_5M, sizeof(ar8030_cf));
+    rx->S_best      = calloc(32u * AR8030_TONES_5M, sizeof(ar8030_cf));
+    if (!rx->recent_data || !rx->burst_iq || !rx->work_iq || !rx->cf_buf ||
+        !rx->pw_buf || !rx->S_tmp || !rx->S_best) {
         fpvos_rx_destroy(rx);
         return NULL;
     }
@@ -521,9 +1032,13 @@ void fpvos_rx_destroy(fpvos_rx *rx) {
     if (!rx) return;
     if (rx->rs_ok) ar8030_resampler_free(&rx->rs);
     if (rx->l1_ok) ar8030_base_layout_free(&rx->l1);
-    if (rx->w2_ok) ar8030_wide_layout_free(&rx->w2);
-    if (rx->ldpc_ok) ar8030_ldpc_map_free(&rx->ldpc_map);
+    for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
+        if (rx->wide_ok[r]) ar8030_wide_layout_free(&rx->wide[r]);
+        if (rx->ldpc_ok[r]) ar8030_ldpc_map_free(&rx->ldpc_map[r]);
+        free(rx->ldpc_st[r].votes);
+    }
     if (rx->vstream_ok) ar8030_stream_free(&rx->vstream);
+    free(rx->recent_data);
     free(rx->burst_iq);
     free(rx->work_iq);
     free(rx->cf_buf);
@@ -533,7 +1048,28 @@ void fpvos_rx_destroy(fpvos_rx *rx) {
     free(rx);
 }
 
+int64_t fpvos_rx_host_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+
+/* Host time since the last valid slot, in 122.88 MHz ticks. */
+static int64_t ticks_since_slot(const fpvos_rx *rx, int64_t now_ns) {
+    return (int64_t)((double)(now_ns - rx->last_host_ns) * 0.12288);
+}
+
+int fpvos_rx_unwrap_now(const fpvos_rx *rx, uint32_t lin, int64_t *tick64) {
+    if (!rx || !tick64 || !rx->have_seq) return -1;
+    *tick64 = ar8030_unwrap_lin(lin, rx->last_tick122, ticks_since_slot(rx, fpvos_rx_host_ns()));
+    return 0;
+}
+
 int fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]) {
+    return fpvos_rx_push_slot_at(rx, slot, fpvos_rx_host_ns());
+}
+
+int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], int64_t now_ns) {
     if (!rx || !slot) return -1;
 
     uint32_t seq_head = rd_le32(slot + 0u);
@@ -565,6 +1101,10 @@ int fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]) {
             rx->stats.bb_dt_sum_us += dt_us;
             rx->stats.bb_dt_count++;
         } else {
+            /* The baseband timer wraps every 1.024 s and the stream can pause for longer (between
+             * stream blocks): count the missed wraps on the host clock. */
+            slot_tick122 = ar8030_unwrap_lin(ar8030_bb28_to_ticks(bb28), rx->last_tick122,
+                                             ticks_since_slot(rx, now_ns));
             if (dseq > 1) rx->stats.slots_dropped += (uint64_t)(dseq - 1);
             reset_burst_accum(rx);
         }
@@ -572,6 +1112,7 @@ int fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]) {
     rx->last_seq     = seq;
     rx->last_bb28    = bb28;
     rx->last_tick122 = slot_tick122;
+    rx->last_host_ns = now_ns;
     rx->stats.slots_ok++;
 
     /* Track per-bank sample freshness (32-byte fingerprint at sample 1024) */

@@ -236,6 +236,15 @@ int32_t ar8030_bb28_diff_ticks(uint32_t newer_bb28, uint32_t older_bb28) {
     return (int32_t)d;
 }
 
+int64_t ar8030_unwrap_lin(uint32_t lin, int64_t ref_tick64, int64_t elapsed_ticks) {
+    const int64_t period = (int64_t)AR8030_BB28_PERIOD_TICKS;
+    int64_t est = ref_tick64 + elapsed_ticks;
+    int64_t d = ((int64_t)lin - est) % period;
+    if (d < 0) d += period;
+    if (d >= period / 2) d -= period;
+    return est + d;
+}
+
 static int64_t unwrap_bb28(uint32_t bb28, int64_t ref_tick64) {
     uint32_t ref_bb28 = ar8030_ticks_to_bb28(ref_tick64);
     int32_t delta = ar8030_bb28_diff_ticks(bb28, ref_bb28);
@@ -272,6 +281,62 @@ static uint32_t rfc_spi_cmd(uint8_t spi_port, uint16_t word_count, uint16_t fifo
            ((uint32_t)fifo_off & 0xffffu);
 }
 
+uint32_t ar8030_s2_rfc_gpio_cmd(uint8_t pin, uint8_t val, uint16_t wait) {
+    return 0x20000000u |
+           (((uint32_t)(pin >> 3) & 0xfu) << 23) |
+           (((uint32_t)(pin & 7u)) << 17) |
+           (((uint32_t)(val & 1u)) << 16) |
+           (uint32_t)wait;
+}
+
+uint32_t ar8030_s2_rfc_rffe_cmd(uint8_t rffe_port, uint8_t pair_count, uint16_t fifo_off) {
+    uint32_t pc = (pair_count > 0u) ? (uint32_t)(pair_count - 1u) : 0u;
+    return 0xe0000000u |
+           (((uint32_t)rffe_port & 0x3u) << 24) |
+           (1u << 23) |
+           ((pc & 0xfu) << 19) |
+           ((uint32_t)fifo_off & 0xffffu);
+}
+
+static size_t build_tx_on_spi_ex(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
+                                 const uint8_t tx_strobe_reg[2],
+                                 uint16_t *out_words, size_t max_words) {
+    uint8_t cm = chain_mask & 0x3u;
+    if (!out_words || cm == 0u || !ar8030_s2_tx_gain_is_safe(gain_code)) return 0u;
+    size_t n = 0u;
+    if (max_words < 24u) return 0u;
+
+    out_words[n++] = 0x0780u;                  /* RFIC SPI bus framing header */
+    out_words[n++] = rfic_word(0x78u, 0x3cu);  /* Broadcast all TX banks (4..7) */
+    out_words[n++] = rfic_word(0x7cu, 0x04u);  /* Bank 4: TX LPF */
+    out_words[n++] = rfic_word(0x77u, tx_lpf_code);
+    out_words[n++] = rfic_word(0x78u, 0x00u);  /* Restore unicast */
+    out_words[n++] = rfic_word(0x7cu, 0x00u);  /* Bank 0: 5G TX gain, PA route & enable */
+    if (cm & 1u) {
+        uint8_t st0 = (tx_strobe_reg && tx_strobe_reg[0] != 0u) ? tx_strobe_reg[0] : 0x21u;
+        out_words[n++] = rfic_word(0x25u, gain_code); /* Bank 0: 5G TX ch0 gain (clamped 0x80..0x87) */
+        out_words[n++] = rfic_word(0x24u, 0x0bu);     /* External 5G TX ch0 PA output route */
+        out_words[n++] = rfic_word(0x20u, 0x01u);     /* 5G TX ch0 on */
+        out_words[n++] = rfic_word(0x11u, 0x4bu);     /* 5G ch0 front-end TX/LO bias */
+        out_words[n++] = rfic_word(0x10u, 0x06u);     /* 5G ch0 TX front-end active */
+        out_words[n++] = rfic_word(st0, 0x60u);       /* Latch TX gain */
+        out_words[n++] = rfic_word(st0, 0x7du);
+        out_words[n++] = rfic_word(st0, 0x7cu);
+    }
+    if (cm & 2u) {
+        uint8_t st1 = (tx_strobe_reg && tx_strobe_reg[1] != 0u) ? tx_strobe_reg[1] : 0x29u;
+        out_words[n++] = rfic_word(0x2du, gain_code); /* Bank 0: 5G TX ch1 gain (clamped 0x80..0x87) */
+        out_words[n++] = rfic_word(0x2cu, 0x0bu);     /* External 5G TX ch1 PA output route */
+        out_words[n++] = rfic_word(0x28u, 0x01u);     /* 5G TX ch1 on */
+        out_words[n++] = rfic_word(0x39u, 0x4bu);     /* 5G ch1 front-end TX/LO bias */
+        out_words[n++] = rfic_word(0x38u, 0x06u);     /* 5G ch1 TX front-end active */
+        out_words[n++] = rfic_word(st1, 0x60u);       /* Latch TX gain */
+        out_words[n++] = rfic_word(st1, 0x7du);
+        out_words[n++] = rfic_word(st1, 0x7cu);
+    }
+    return n;
+}
+
 int ar8030_s2_tx_gain_is_safe(uint8_t gain_code) {
     return (gain_code >= AR8030_S2_TX_GAIN_SAFE_MIN &&
             gain_code <= AR8030_S2_TX_GAIN_SAFE_MAX) ? 1 : 0;
@@ -279,29 +344,11 @@ int ar8030_s2_tx_gain_is_safe(uint8_t gain_code) {
 
 size_t ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
                                  uint16_t *out_words, size_t max_words) {
-    uint8_t cm = chain_mask & 0x3u;
-    if (!out_words || cm == 0u || !ar8030_s2_tx_gain_is_safe(gain_code)) return 0u;
-    size_t n = 0u;
-    if (max_words < 16u) return 0u;
-
-    out_words[n++] = 0x0780u;                  /* RFIC SPI bus framing header */
-    out_words[n++] = rfic_word(0x78u, 0x3cu);  /* Broadcast all TX banks (4..7) */
-    out_words[n++] = rfic_word(0x7cu, 0x04u);  /* Bank 4: TX LPF */
-    out_words[n++] = rfic_word(0x77u, tx_lpf_code);
-    out_words[n++] = rfic_word(0x78u, 0x00u);  /* Restore unicast */
-    if (cm & 1u) {
-        out_words[n++] = rfic_word(0x7cu, 0x05u); /* Bank 5: 5G TX ch0 gain */
-        out_words[n++] = rfic_word(0x25u, gain_code);
-    }
-    if (cm & 2u) {
-        out_words[n++] = rfic_word(0x7cu, 0x06u); /* Bank 6: 5G TX ch1 gain */
-        out_words[n++] = rfic_word(0x2du, gain_code);
-    }
-    out_words[n++] = rfic_word(0x7cu, 0x00u);  /* Bank 0: RX disable + 5G TX enable */
-    out_words[n++] = rfic_word(0x10u, 0x00u);  /* 5G RX ch0 off */
-    out_words[n++] = rfic_word(0x38u, 0x00u);  /* 5G RX ch1 off */
-    if (cm & 1u) out_words[n++] = rfic_word(0x20u, 0x01u); /* 5G TX ch0 on */
-    if (cm & 2u) out_words[n++] = rfic_word(0x28u, 0x01u); /* 5G TX ch1 on */
+    if (max_words < 14u) return 0u;
+    uint16_t tmp[24];
+    size_t n = build_tx_on_spi_ex(chain_mask, gain_code, tx_lpf_code, NULL, tmp, 24u);
+    if (n == 0u || n > max_words) return 0u;
+    memcpy(out_words, tmp, n * sizeof(uint16_t));
     return n;
 }
 
@@ -326,66 +373,186 @@ size_t ar8030_s2_build_rx_restore_spi(uint8_t chain_mask, uint16_t *out_words, s
     return n;
 }
 
-int ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
-                                uint8_t gain_code, uint8_t tx_lpf_code,
-                                uint32_t burst_ticks, ar8030_s2_rfc_tx_prog *out) {
-    if (!out || spi_port > 1u || (chain_mask & 0x3u) == 0u) return -1;
+int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
+                                   uint8_t gain_code, uint8_t tx_lpf_code,
+                                   uint32_t burst_ticks,
+                                   const ar8030_s2_rfc_tx_fe_opts *fe,
+                                   ar8030_s2_rfc_tx_prog *out) {
+    uint8_t cm = chain_mask & 0x3u;
+    if (!out || spi_port > 1u || cm == 0u) return -1;
     if (!ar8030_s2_tx_gain_is_safe(gain_code)) return -2;
     if (burst_ticks == 0u || burst_ticks > AR8030_S2_MAX_TX_BURST_TICKS) return -3;
+    if (fe && fe->rffe_en && (fe->rffe_port > 3u || fe->rffe_usid > 15u)) return -7;
 
     memset(out, 0, sizeof *out);
-    size_t n_on = ar8030_s2_build_tx_on_spi(chain_mask, gain_code, tx_lpf_code,
-                                            out->spi_words, AR8030_S2_RFC_MAX_SPI_WORDS);
-    if (n_on < 2u || n_on > 65u) return -4;
+    uint16_t spi_on[24], spi_rx[24];
+    size_t n_on = build_tx_on_spi_ex(cm, gain_code, tx_lpf_code,
+                                     fe ? fe->tx_strobe_reg : NULL, spi_on, 24u);
+    if (n_on < 2u || n_on > 64u) return -4;
 
-    size_t n_rx = ar8030_s2_build_rx_restore_spi(0x3u, out->spi_words + n_on,
-                                                 AR8030_S2_RFC_MAX_SPI_WORDS - n_on);
-    if (n_rx < 2u || n_rx > 65u) return -5;
+    size_t n_rx = ar8030_s2_build_rx_restore_spi(0x3u, spi_rx, 16u);
+    if (n_rx < 4u || n_on + n_rx > AR8030_S2_RFC_MAX_SPI_WORDS) return -5;
 
-    /* Hardware-bounded RFC slot microcode:
-     *   1. TX-on SPI burst at pre-slot start (safe min-gain Band 4)
-     *   2. Synchronized TXDFE start strobe + TX gate ON (+2,700 ticks = 22.0 us)
-     *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE stop strobe
-     *   4. TX gate OFF (+490 ticks = 4.0 us)
-     *   5. Unconditional RX-restore SPI burst (always re-enables both 5G RX chains & disables TX) */
-    uint32_t tx_mask_sh = ((uint32_t)(chain_mask & 0x3u)) << 18;
+    size_t fifo_n = 0u;
+    uint16_t off_spi_on = (uint16_t)fifo_n;
+    for (size_t i = 0u; i < n_on; i++) out->spi_words[fifo_n++] = (uint32_t)spi_on[i];
+    uint16_t off_spi_rx = (uint16_t)fifo_n;
+    for (size_t i = 0u; i < n_rx; i++) out->spi_words[fifo_n++] = (uint32_t)spi_rx[i];
+
+    uint16_t off_rffe_on = 0u, off_rffe_rx = 0u;
+    int has_rffe = (fe && fe->rffe_en) ? 1 : 0;
+    if (has_rffe) {
+        if (fifo_n + 8u > AR8030_S2_RFC_MAX_SPI_WORDS) return -8;
+        uint32_t usid_sh = ((uint32_t)fe->rffe_usid & 0xfu) << 20;
+        off_rffe_on = (uint16_t)fifo_n;
+        out->spi_words[fifo_n++] = 0x01000001u | usid_sh; /* RFFE reg 0x01: FEM mode */
+        out->spi_words[fifo_n++] = (uint32_t)fe->rffe_tx_mode;
+        out->spi_words[fifo_n++] = 0x0100001cu | usid_sh; /* RFFE reg 0x1c: PM_TRIG = 7 */
+        out->spi_words[fifo_n++] = 0x07u;
+        off_rffe_rx = (uint16_t)fifo_n;
+        out->spi_words[fifo_n++] = 0x01000001u | usid_sh; /* RFFE reg 0x01: FEM RX restore */
+        out->spi_words[fifo_n++] = (uint32_t)fe->rffe_rx_mode;
+        out->spi_words[fifo_n++] = 0x0100001cu | usid_sh; /* RFFE reg 0x1c: PM_TRIG = 7 */
+        out->spi_words[fifo_n++] = 0x07u;
+    }
+
+    /* Hardware-bounded RFC slot microcode (Goggles 3 Band-4 5.8 GHz -> TXDFE 2/3, lanes 2..3):
+     *   0. Two leading WAIT words (desc_words[2..3]) = delay from program start to pre-slot
+     *   1. TX-on RFIC SPI burst + optional MIPI RFFE FEM TX switch + optional AFE lane strobe (0x3e/0x3f)
+     *   2. Synchronized TXDFE2/3 start strobe + TX gate ON (+2,700 ticks = 22.0 us)
+     *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE2/3 stop strobe
+     *   4. TX gate OFF (+490 ticks = 4.0 us) + optional AFE GPIO TX-off + optional RFFE RX restore
+     *   5. Unconditional RFIC RX-restore SPI burst (re-enables both 5G RX chains & disables TX) */
+    uint32_t tx_mask_sh = ((uint32_t)cm) << (18u + AR8030_S2_TXDFE_5G_LANE);
+    uint8_t gpio_base = (uint8_t)(0x3cu + AR8030_S2_TXDFE_5G_LANE);
     uint16_t d = 0u;
     out->desc_words[d++] = 0x383c0028u;
     out->desc_words[d++] = 0x00000027u;
-    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_on, 0u);
+    /* desc_words[AR8030_S2_RFC_WAIT_IDX..+1]: leading pre-slot wait (minimum by default) */
+    out->desc_words[d++] = 0x00000001u;
+    out->desc_words[d++] = 0x00000001u;
+    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_on, off_spi_on);
+    if (has_rffe) out->desc_words[d++] = ar8030_s2_rfc_rffe_cmd(fe->rffe_port, 2u, off_rffe_on);
+    int has_fem1 = (fe && fe->fem_bank1_en) ? 1 : 0;
+    if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_tx << 16);
+    int gpio = (fe && fe->afe_gpio_en && !fe->no_gpio) ? 1 : 0;
+    if (gpio && (cm & 1u)) out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd(gpio_base, 1u, 1u);
+    if (gpio && (cm & 2u)) out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd((uint8_t)(gpio_base + 1u), 1u, 1u);
     out->desc_words[d++] = 0x38800001u | tx_mask_sh;
     out->desc_words[d++] = 0x30010000u | tx_mask_sh | 0x0a8cu;
     uint32_t rem = burst_ticks;
     while (rem > 0xffffu) {
-        if (d + 8u >= AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
-        out->desc_words[d++] = 0x0000ffffu;
+        if (d + 12u >= AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+        out->desc_words[d++] = 0x0000ffffu; /* pure wait (stock FUN_7301bdde) */
         rem -= 0xffffu;
     }
     if (rem == 0u) rem = 1u;
-    out->desc_words[d++] = 0x38800000u | tx_mask_sh | rem;
+    if (d + 10u + (has_rffe ? 1u : 0u) + (has_fem1 ? 1u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+    out->desc_words[d++] = 0x38800000u | tx_mask_sh | rem; /* remainder on the TX gate (stock FUN_7301bdde) */
     out->desc_words[d++] = 0x300001eau | tx_mask_sh;
-    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, (uint16_t)n_on);
+    if (gpio) {
+        out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd(gpio_base, 0u, 1u);
+        out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd((uint8_t)(gpio_base + 1u), 0u, 1u);
+    }
+    if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_rx << 16);
+    if (has_rffe) out->desc_words[d++] = ar8030_s2_rfc_rffe_cmd(fe->rffe_port, 2u, off_rffe_rx);
+    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx);
     out->desc_words[d++] = 0x0000000au;
     out->desc_words[d++] = 0x10000000u;
     out->desc_words[d++] = 0x00000001u;
     out->desc_words[d++] = 0x00000001u;
 
-    out->spi_count   = (uint16_t)(n_on + n_rx);
+    out->spi_count   = (uint16_t)fifo_n;
     out->desc_count  = d;
     out->burst_ticks = burst_ticks;
     out->spi_port    = spi_port;
-    out->chain_mask  = chain_mask & 0x3u;
+    out->chain_mask  = cm;
     out->gain_code   = gain_code;
     return 0;
 }
 
+int ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
+                                uint8_t gain_code, uint8_t tx_lpf_code,
+                                uint32_t burst_ticks, ar8030_s2_rfc_tx_prog *out) {
+    return ar8030_s2_build_rfc_tx_prog_ex(spi_port, chain_mask, gain_code, tx_lpf_code,
+                                          burst_ticks, NULL, out);
+}
+
+int ar8030_s2_rfc_split_wait(uint32_t wait_ticks, uint32_t out_words[AR8030_S2_RFC_WAIT_WORDS]) {
+    if (!out_words || wait_ticks < AR8030_S2_RFC_WAIT_MIN || wait_ticks > AR8030_S2_RFC_WAIT_MAX) return -1;
+    uint32_t w0 = wait_ticks - 1u;
+    if (w0 > 0xffffu) w0 = 0xffffu;
+    out_words[0] = w0;
+    out_words[1] = wait_ticks - w0; /* 1..0xffff */
+    return 0;
+}
+
+int ar8030_s2_rfc_set_wait(ar8030_s2_rfc_tx_prog *prog, uint32_t wait_ticks) {
+    uint32_t w[AR8030_S2_RFC_WAIT_WORDS];
+    if (!prog || prog->desc_count < AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS) return -1;
+    if (ar8030_s2_rfc_split_wait(wait_ticks, w) != 0) return -1;
+    prog->desc_words[AR8030_S2_RFC_WAIT_IDX]      = w[0];
+    prog->desc_words[AR8030_S2_RFC_WAIT_IDX + 1u] = w[1];
+    return 0;
+}
+
+static int64_t mod_period(int64_t t) {
+    int64_t p = (int64_t)AR8030_BB28_PERIOD_TICKS;
+    t %= p;
+    return t < 0 ? t + p : t;
+}
+
+/* Linear tick at which the RFC program must start its leading wait (= pre-slot - wait). */
+static int64_t rfc_wait_origin_ticks(uint32_t ul_bb28, int32_t latency_ticks) {
+    return (int64_t)ar8030_bb28_to_ticks(ul_bb28) - (int64_t)AR8030_S2_PRE_SLOT_ADVANCE - (int64_t)latency_ticks;
+}
+
+int ar8030_s2_rfc_timing_for_ul(uint32_t ul_bb28, int32_t latency_ticks, ar8030_s2_rfc_timing *out) {
+    if (!out || (ul_bb28 & 0xfffffu) >= AR8030_BB28_TICKS_PER_SF) return -1;
+    /* wait = origin - sf * 122880 must land in [WAIT_MIN, WAIT_MIN + 122879] */
+    int64_t origin = rfc_wait_origin_ticks(ul_bb28, latency_ticks);
+    int64_t sf_lin = mod_period(origin - (int64_t)AR8030_S2_RFC_WAIT_MIN);
+    uint32_t sf = (uint32_t)(sf_lin / (int64_t)AR8030_BB28_TICKS_PER_SF);
+    int64_t wait = mod_period(origin - (int64_t)sf * (int64_t)AR8030_BB28_TICKS_PER_SF);
+    if (wait < (int64_t)AR8030_S2_RFC_WAIT_MIN || wait > (int64_t)AR8030_S2_RFC_WAIT_MAX) return -1;
+
+    int64_t sf_start = (int64_t)sf * (int64_t)AR8030_BB28_TICKS_PER_SF;
+    out->splice_sf       = sf;
+    out->target_sf       = 0x80000000u | sf;
+    out->wait_ticks      = (uint32_t)wait;
+    out->prog_start_bb28 = ar8030_ticks_to_bb28(mod_period(sf_start + latency_ticks));
+    out->pre_slot_bb28   = ar8030_ticks_to_bb28(mod_period(sf_start + latency_ticks + wait));
+    out->ul_bb28         = ul_bb28;
+    return 0;
+}
+
+int ar8030_s2_rfc_wait_in_sf(uint32_t ul_bb28, uint32_t fire_sf, int32_t latency_ticks,
+                             uint32_t *wait_ticks) {
+    if (!wait_ticks || fire_sf >= AR8030_BB28_SF_MOD || (ul_bb28 & 0xfffffu) >= AR8030_BB28_TICKS_PER_SF) {
+        return -1;
+    }
+    int64_t origin = rfc_wait_origin_ticks(ul_bb28, latency_ticks);
+    int64_t wait = mod_period(origin - (int64_t)fire_sf * (int64_t)AR8030_BB28_TICKS_PER_SF);
+    if (wait > (int64_t)AR8030_BB28_PERIOD_TICKS / 2) wait -= (int64_t)AR8030_BB28_PERIOD_TICKS; /* already past */
+    if (wait < (int64_t)AR8030_S2_RFC_WAIT_MIN || wait > (int64_t)AR8030_S2_RFC_WAIT_MAX) return -1;
+    *wait_ticks = (uint32_t)wait;
+    return 0;
+}
+
+uint32_t ar8030_s2_txdfe_burst_ticks(uint32_t n_samples) {
+    if (n_samples == 0u || n_samples > AR8030_S2_TXDFE_MAX_SAMPLES) return 0u;
+    uint32_t n_syms = (n_samples + 1023u) / 1024u;
+    /* Padded d0 symbols + 1-symbol d1 end-of-burst flush descriptor + 1-symbol filter/ramp drain tail */
+    return ((n_syms + 1u) * 1024u) * AR8030_S2_TICKS_PER_15M36 + AR8030_S2_TXDFE_TAIL_TICKS;
+}
+
 int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
                                uint8_t seq_tag, uint32_t desc_out[AR8030_S2_TXDFE_DESC_WORDS]) {
-    if (!desc_out || n_samples == 0u || n_samples > 22528u) return -1;
+    if (!desc_out || n_samples == 0u || n_samples > AR8030_S2_TXDFE_MAX_SAMPLES) return -1;
     if ((shareram_addr & 7u) != 0u) return -2;
     uint32_t n_syms = (n_samples + 1023u) / 1024u;
     if (n_syms == 0u) n_syms = 1u;
-    if (n_syms > 22u) return -1;
+    if (n_syms > AR8030_S2_TXDFE_MAX_SYMS) return -1;
     uint32_t padded_s = n_syms * 1024u;
     uint32_t byte_len = padded_s * 4u;
     if (shareram_addr < AR8030_S2_TXDFE_DMA_BASE ||
@@ -396,19 +563,23 @@ int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
     memset(desc_out, 0, AR8030_S2_TXDFE_DESC_WORDS * sizeof(uint32_t));
     uint32_t dma_qword = (shareram_addr - AR8030_S2_TXDFE_DMA_BASE) >> 3;
 
-    /* Clean-room 15.36 MS/s (8x interp to 122.88 MHz: rate1=8, rate2=6, mask=0x7f) TXDFE0 DMA descriptor */
+    /* Clean-room 15.36 MS/s (16x HB interp to 245.76 MHz DAC: code=6=1024-sample syms,
+     * shift=4=popcount(~0x0f), hb_byp_mask=0x0f, dig_gain=0x80=0 dB unity for 12-bit signed IQ)
+     * TXDFE0 SHARERAM DMA descriptor:
+     *   - d0[7] burst_start=1, burst_end=1 + tail=0x16 (d1 has burst_en=0 as post-burst 1-sym flush)
+     *   - d0[28] report_en=0 (bit 28 = 0) so the 8-slot DTCM status ring never overflows */
     desc_out[0]  = (1u << 31) | (1u << 30); /* seg0 active/present, CP=0 */
-    desc_out[1]  = (6u << 28) | (12u << 24) | ((n_syms & 0x3ffu) << 14); /* 1024-pt chunks */
+    desc_out[1]  = (6u << 28) | (4u << 24) | ((n_syms & 0x3ffu) << 14); /* code 6 = 1024-sample symbols, 4 HB stages */
     desc_out[2]  = 0u; /* seg1 disabled */
     desc_out[4]  = 0u; /* seg2 disabled */
     desc_out[6]  = (1u << 12); /* seg0 valid flag */
-    desc_out[7]  = (1u << 24) | (1u << 23) | (8u << 16); /* start+end of burst, 8x interp (15.36 MS/s) */
-    desc_out[9]  = (1u << 31) | (1u << 15) | (6u << 6) | 0x15u; /* burst_en=1, SHARERAM DMA=1, path=0, rate2=6, mode=0x15 */
+    desc_out[7]  = (1u << 24) | (1u << 23) | (8u << 16); /* start+end of burst, interp delay=8 */
+    desc_out[9]  = (1u << 31) | (1u << 15) | (6u << 6) | 0x15u; /* burst_en=1, SHARERAM DMA=1, subch=0 (TXDFE0/2), rate2=6, mode=0x15 */
     desc_out[10] = 0x05a3u | (0x05a3u << 16);
     desc_out[11] = 0x056au | (0x16u << 12) | (7u << 24); /* end-of-burst tail=0x16, (rate2 + 1) & 0x1f */
     desc_out[12] = 0x20000000u;           /* Q29 fractional resampler ratio 1.0 */
-    /* Bypass DPD/CFR/IQMC/DCOC stages, 0x7f (8x interp) stages mask, 0xc0 digital scale */
-    desc_out[16] = 0x00c0u | (0x7fu << 16) |
+    /* Bypass DPD/CFR/IQMC/DCOC stages, 0x0f (4x 2x-HB = 16x interp), 0x80 unity digital scale */
+    desc_out[16] = 0x0080u | (0x0fu << 16) |
                    (1u << 9) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
                    (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31);
     desc_out[17] = 0x0008u | (1u << 31);
@@ -417,8 +588,8 @@ int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
     desc_out[22] = (0x01ffu << 10) | (1u << 31);
     desc_out[24] = (0x03ffu << 10) | (10u << 22);
     desc_out[25] = (0x01ffu << 20);
-    desc_out[26] = 0x0800u | (3u << 28);
-    desc_out[28] = (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29); /* report + burst ctrl */
+    desc_out[26] = 0x0800u | (3u << 28); /* matches g3_l1c FUN_00018f88 (+0xd0=0x800, +0xd2=0, +0xd4=3) */
+    desc_out[28] = (1u << 24) | (1u << 25) | (1u << 29) | 0x00800800u; /* report_en=0 (FUN_000181a4) */
     desc_out[29] = 0x0030u;
     desc_out[30] = 0x000cu;
     desc_out[31] = 0x0018u;

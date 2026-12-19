@@ -164,9 +164,22 @@ typedef struct {
 
 int  ar8030_wide_layout_load(ar8030_wide_layout *l, const char *path);
 void ar8030_wide_layout_free(ar8030_wide_layout *l);
+/* Decode a wide-rate block into payload bytes. Preserves full block length for FE A5
+ * telemetry packets; trims trailing zeros (when >= 4) for shorter video packets; returns 0
+ * only for all-zero filler or invalid inputs. */
 size_t ar8030_wide_layout_apply(const ar8030_wide_layout *l, int block,
                                 const uint8_t *block_bits,
                                 uint8_t payload[AR8030_WIDE_MAX_PAYLOAD]);
+
+/* Select the matching wide layout (MCS 3/5/6) from equalized BPSK header symbols 1..2
+ * (`hdr_syms` = Y[1..2], 2 * 432 tones). When `sign_known` is 0, tests both +1 and -1 global
+ * sign and writes the winning sign (+1 or -1) to `out_sign` if non-NULL.
+ * Returns index in [0..count-1], or -1 if no layout matches (<= 1 wrong header mark). */
+int ar8030_select_wide_layout(const ar8030_wide_layout *const *layouts,
+                              size_t count,
+                              const ar8030_cf hdr_syms[2 * AR8030_TONES_5M],
+                              int sign_known,
+                              int *out_sign);
 
 /* AR8030L1 layout (5 MHz / 2.5 MHz MCS 0/2 base rate, 260-byte payload blocks) */
 typedef struct {

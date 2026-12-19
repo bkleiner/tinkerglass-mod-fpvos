@@ -54,7 +54,11 @@
           "service/ar8030_tx.c",
           "service/fpvos_rx.c",
           "service/s2_loader.c",
-          "service/video_out.c"
+          "service/video_out.c",
+          "service/fpvdroid_reply.c",
+          "service/fpvos_cmd_probe.c",
+          "service/fpvos_cmd_txcal.c",
+          "service/fpvos_join.c"
         ],
         "include": [
           "include",
@@ -70,7 +74,7 @@
       "fpvos_ap_hook.bin": {
         "src": "dsp/m7/ap_bridge.c",
         "ld": "dsp/m7/ap_bridge.ld",
-        "max": 12288
+        "max": 16384
       },
       "fpvos_l1c_hook.bin": {
         "src": "dsp/m7/l1c_bridge.c",

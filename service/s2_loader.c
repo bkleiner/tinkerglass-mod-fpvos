@@ -82,6 +82,25 @@ int s2_dsp_chain_find_end(const uint8_t *chain, size_t chain_len, int *out_recor
     return -4;
 }
 
+/* 16 scheduler telemetry words (+4 AP extras from CMD_SCHED_CTL), see fpvos_tx_sched.h. */
+static void sched_tlm_parse(const uint32_t *w, size_t nwords, s2_sched_tlm *out) {
+    memset(out, 0, sizeof *out);
+    if (nwords < 16u) return;
+    out->cur_gen = w[0];   out->next_tx = w[1];   out->next_frac = w[2]; out->consume_seq = w[3];
+    out->fires = w[4];     out->misses = w[5];    out->late = w[6];
+    out->last_bb28 = w[7]; out->last_wait = w[8]; out->last_slot = w[9];
+    out->hb_seen = w[10];  out->hb_age = w[11];   out->wd_trips = w[12]; out->done = w[13];
+    out->enabled = (w[14] == 0x31535854u);
+    out->slot_state[0] = w[15] & 0xfu;
+    out->slot_state[1] = (w[15] >> 4) & 0xfu;
+    out->slot_seq_lo[0] = (w[15] >> 8) & 0x3fffu;
+    out->slot_seq_lo[1] = (w[15] >> 22) & 0x3ffu;
+    if (nwords >= 20u) {
+        out->duplex_writes = w[16]; out->duplex_rejects = w[17];
+        out->txdfe_hold = w[18];    out->heartbeat = w[19];
+    }
+}
+
 #ifdef __ANDROID__
 
 #define AGENT_PROP "dji.sdrs_agent_service"
@@ -516,8 +535,8 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
             s2_fail("L1C hook target 0x%08x not empty (got 0x%08x)", l1c_base, cur_tail);
             goto done;
         }
-        /* Zero shared L1C control/stat + RFC cmd blocks (0x733f8100..0x733f83ff). */
-        uint8_t zeros[768];
+        /* Zero shared L1C control/stat, RFC cmd, TXDFE desc and TX scheduler blocks (0x733f8100..0x733f86ff). */
+        uint8_t zeros[1536];
         memset(zeros, 0, sizeof zeros);
         size_t llen = (plan->l1c_hook_len + 0xffu) & ~(size_t)0xffu;
         if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
@@ -663,6 +682,16 @@ done:
 #define FPVS_CMD_L1C_STAT      15u
 #define FPVS_CMD_STREAM_FIQ    16u
 #define FPVS_CMD_RFC_SPLICE    17u
+#define FPVS_CMD_TX_STAGE_AT   18u
+#define FPVS_CMD_SCHED_CTL     19u
+#define FPVS_CMD_STREAM_DUPLEX 20u
+#define FPVS_SCHED_OP_CONFIG   1u
+#define FPVS_SCHED_OP_START    2u
+#define FPVS_SCHED_OP_ANCHOR   3u
+#define FPVS_SCHED_OP_STOP     4u
+#define FPVS_SCHED_OP_STATUS   5u
+#define FPVS_SCHED_OP_READY    6u
+#define FPVS_DUPLEX_MAGIC      0x57505646u
 
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
@@ -974,7 +1003,7 @@ int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
 }
 
 int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
-                               const uint16_t *spi_words, size_t spi_cnt,
+                               const uint32_t *spi_words, size_t spi_cnt,
                                const uint32_t *desc_words, size_t desc_cnt,
                                const uint32_t txdfe_desc[36],
                                s2_rfc_splice_res *out, int timeout_ms) {
@@ -984,7 +1013,7 @@ int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
     }
     uint32_t pay[132];
     size_t n = 0u;
-    for (size_t i = 0; i < spi_cnt; i++) pay[n++] = (uint32_t)spi_words[i];
+    for (size_t i = 0; i < spi_cnt; i++) pay[n++] = spi_words[i];
     for (size_t i = 0; i < desc_cnt; i++) pay[n++] = desc_words[i];
     if (txdfe_desc) {
         for (size_t i = 0; i < 36u; i++) pay[n++] = txdfe_desc[i];
@@ -1010,19 +1039,42 @@ int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
 }
 
 int s2_bridge_rfc_splice(uint32_t target_sf,
-                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *spi_words, size_t spi_cnt,
                          const uint32_t *desc_words, size_t desc_cnt,
                          s2_rfc_splice_res *out, int timeout_ms) {
     return s2_bridge_rfc_txdfe_splice(target_sf, spi_words, spi_cnt, desc_words, desc_cnt, NULL, out, timeout_ms);
 }
 
+static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
+                       s2_fiq_slot_cb cb, void *ctx,
+                       s2_duplex_pull_cb pull, void *pull_ctx,
+                       const volatile int *stop,
+                       uint32_t *out_frames, int timeout_ms);
+
 int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
                             s2_fiq_slot_cb cb, void *ctx,
                             const volatile int *stop,
                             uint32_t *out_frames, int timeout_ms) {
-    if (!cb || n_frames == 0u || n_frames > S2_FIQ_MAX_FRAMES) {
-        return -1;
-    }
+    if (!cb || n_frames == 0u || n_frames > S2_FIQ_MAX_FRAMES) return -1;
+    return stream_impl(FPVS_CMD_STREAM_FIQ, ant_select, n_frames, cb, ctx, NULL, NULL,
+                       stop, out_frames, timeout_ms);
+}
+
+int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
+                            s2_fiq_slot_cb cb, void *ctx,
+                            s2_duplex_pull_cb pull, void *pull_ctx,
+                            const volatile int *stop,
+                            uint32_t *out_frames, int timeout_ms) {
+    if (!cb || !pull || n_frames == 0u || n_frames > S2_DUPLEX_MAX_FRAMES) return -1;
+    return stream_impl(FPVS_CMD_STREAM_DUPLEX, ant_select, n_frames, cb, ctx, pull, pull_ctx,
+                       stop, out_frames, timeout_ms);
+}
+
+static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
+                       s2_fiq_slot_cb cb, void *ctx,
+                       s2_duplex_pull_cb pull, void *pull_ctx,
+                       const volatile int *stop,
+                       uint32_t *out_frames, int timeout_ms) {
     uint8_t *slot_buf = malloc(S2_FIQ_SLOT_BYTES);
     if (!slot_buf) return -1;
 
@@ -1033,7 +1085,7 @@ int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
         return -1;
     }
 
-    struct fpvs_req req = { FPVS_MAGIC, FPVS_CMD_STREAM_FIQ, ant_select, n_frames };
+    struct fpvs_req req = { FPVS_MAGIC, cmd, ant_select, n_frames };
     struct fpvs_rsp rsp;
     memset(&rsp, 0, sizeof rsp);
     int ok = (usb_bulk(fd, ep_out, &req, (unsigned)sizeof req, 1500) == (int)sizeof req);
@@ -1044,8 +1096,8 @@ int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
             if (rn != 0) break;
         }
         ok = (rn == (int)sizeof rsp && rsp.magic == FPVS_MAGIC &&
-              rsp.cmd == FPVS_CMD_STREAM_FIQ && rsp.status == 0u &&
-              rsp.len == n_frames * S2_FIQ_SLOT_BYTES);
+              rsp.cmd == cmd && rsp.status == 0u &&
+              rsp.len == (uint32_t)((uint64_t)n_frames * S2_FIQ_SLOT_BYTES));
     }
 
     size_t want_bytes = (size_t)n_frames * S2_FIQ_SLOT_BYTES;
@@ -1073,13 +1125,110 @@ int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
             inflight++;
         }
 
+        /* Duplex: up to DUPLEX_OUTQ host packets (header URB + optional payload URB each) queued
+         * on bulk-OUT. The AP drains every waiting packet (up to 8) once per 1 ms FIQ frame, so a
+         * single packet in flight caps refills at ~1 packet/ms: a 102,400 B reply (7 packets)
+         * would take longer than the 5.6 ms TDD cycle. */
+#define DUPLEX_OUTQ 8
+        struct usbdevfs_urb ourb[2 * DUPLEX_OUTQ];
+        uint8_t *obuf = pull ? malloc((size_t)DUPLEX_OUTQ * (16u + S2_DUPLEX_MAX_CHUNK)) : NULL;
+        int opend[DUPLEX_OUTQ];
+        int out_inflight = 0;
+        int filler_q = -1; /* OUT queue entry holding the trailing HB filler, if one is in flight */
+        memset(ourb, 0, sizeof ourb);
+        memset(opend, 0, sizeof opend);
+        if (pull && !obuf) ok = 0;
+
         uint64_t deadline = mono_us() + (uint64_t)timeout_ms * 1000u;
+        uint64_t last_in_us = mono_us();
         int aborted = 0;
+        int draining = 0, end_sent = 0;
+        uint64_t drain_until = 0;
         while (ok && !aborted && got_bytes < want_bytes && inflight > 0) {
-            if (stop && *stop) { aborted = 1; break; }
+            if (pull && !draining && mono_us() - last_in_us > 1500000u) { ok = 0; break; }
+            if (stop && *stop) {
+                /* Clean early stop: let queued host packets reach the AP in-stream, then send
+                 * DUPLEX_OP_END so the AP leaves its stream loop, then flush what it already queued. */
+                if (!pull) { aborted = 1; break; }
+                if (!draining) { draining = 1; drain_until = mono_us() + 200000u; }
+                if (end_sent && out_inflight == 0) { aborted = 1; break; }
+                if (mono_us() > drain_until) { aborted = 1; break; }
+                if (!end_sent && out_inflight == 0) {
+                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_END, 0u, 0u };
+                    memcpy(obuf, hdr, sizeof hdr);
+                    struct usbdevfs_urb *h = &ourb[0];
+                    memset(h, 0, sizeof *h);
+                    h->type = USBDEVFS_URB_TYPE_BULK;
+                    h->endpoint = (unsigned char)ep_out;
+                    h->buffer = obuf;
+                    h->buffer_length = 16;
+                    h->usercontext = h;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { aborted = 1; break; }
+                    opend[0]++;
+                    out_inflight++;
+                    end_sent = 1;
+                }
+            }
+            /* Stop sending 4 frames before the end so the AP consumes every packet in-stream. */
+            while (ok && pull && !draining && want_bytes - got_bytes > 4u * (size_t)S2_FIQ_SLOT_BYTES) {
+                int q = -1;
+                for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
+                if (q < 0) break;
+                s2_duplex_pkt pk;
+                memset(&pk, 0, sizeof pk);
+                if (pull(pull_ctx, &pk) != 1) break;
+                if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
+                uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
+                uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
+                memcpy(b, hdr, sizeof hdr);
+                if (pk.len) memcpy(b + 16u, pk.data, pk.len);
+                struct usbdevfs_urb *h = &ourb[2 * q];
+                memset(h, 0, sizeof *h);
+                h->type = USBDEVFS_URB_TYPE_BULK;
+                h->endpoint = (unsigned char)ep_out;
+                h->buffer = b;
+                h->buffer_length = 16;
+                h->usercontext = h;
+                if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
+                opend[q]++;
+                out_inflight++;
+                if (pk.len) {
+                    struct usbdevfs_urb *d = &ourb[2 * q + 1];
+                    *d = *h;
+                    d->buffer = b + 16u;
+                    d->buffer_length = (int)pk.len;
+                    d->usercontext = d;
+                    d->status = 0;
+                    d->actual_length = 0;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, d) < 0) { ok = 0; break; }
+                    opend[q]++;
+                    out_inflight++;
+                }
+            }
+            /* Keep one HB queued behind the real packets: the AP stops its OUT poll at an HB, so it
+             * never issues a DEV_READ on an empty bulk-OUT (which stalls the stream for 10 ms). */
+            if (ok && pull && !draining && filler_q < 0 &&
+                want_bytes - got_bytes > 4u * (size_t)S2_FIQ_SLOT_BYTES) {
+                for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { filler_q = i; break; }
+                if (filler_q >= 0) {
+                    uint8_t *b = obuf + (size_t)filler_q * (16u + S2_DUPLEX_MAX_CHUNK);
+                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_HB, 0u, 0u };
+                    memcpy(b, hdr, sizeof hdr);
+                    struct usbdevfs_urb *h = &ourb[2 * filler_q];
+                    memset(h, 0, sizeof *h);
+                    h->type = USBDEVFS_URB_TYPE_BULK;
+                    h->endpoint = (unsigned char)ep_out;
+                    h->buffer = b;
+                    h->buffer_length = 16;
+                    h->usercontext = h;
+                    if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
+                    opend[filler_q]++;
+                    out_inflight++;
+                }
+            }
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
             int rem_ms = (int)((deadline > mono_us()) ? ((deadline - mono_us()) / 1000u + 1u) : 0u);
-            if (rem_ms > 50) rem_ms = 50;
+            if (rem_ms > (pull ? 2 : 50)) rem_ms = pull ? 2 : 50;
             if (rem_ms <= 0) { ok = 0; break; }
             int pr = poll(&pfd, 1, rem_ms);
             if (pr < 0) {
@@ -1095,8 +1244,16 @@ int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
                     ok = 0;
                     break;
                 }
+                if (u >= &ourb[0] && u < &ourb[2 * DUPLEX_OUTQ]) {
+                    out_inflight--;
+                    opend[(u - &ourb[0]) / 2]--;
+                    if ((int)((u - &ourb[0]) / 2) == filler_q) filler_q = -1;
+                    if (u->status != 0) { ok = 0; break; }
+                    continue;
+                }
                 inflight--;
                 if (u->status != 0) { ok = 0; break; }
+                last_in_us = mono_us();
                 const uint8_t *src = (const uint8_t *)u->buffer;
                 size_t rem = (size_t)u->actual_length;
                 if (rem > want_bytes - got_bytes) rem = want_bytes - got_bytes;
@@ -1126,22 +1283,130 @@ int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
                 }
             }
         }
-        /* Always discard & reap every remaining in-flight URB before freeing staging buffers! */
-        if (inflight > 0) {
-            for (int i = 0; i < N_URBS; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
-            while (inflight > 0) {
-                struct usbdevfs_urb *u = NULL;
-                if (ioctl(fd, USBDEVFS_REAPURB, &u) == 0) inflight--;
-                else if (errno != EINTR) break;
+        /* Let a host packet that is still going out finish (the AP may be mid-payload). */
+        for (int w = 0; ok && out_inflight > 0 && w < 200; w++) {
+            struct usbdevfs_urb *u = NULL;
+            if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &u) == 0) {
+                if (u >= &ourb[0] && u < &ourb[2 * DUPLEX_OUTQ]) out_inflight--;
+                else inflight--;
+            } else {
+                usleep(1000);
             }
         }
+        /* Always discard & reap every remaining in-flight URB before freeing staging buffers! */
+        if (inflight > 0 || out_inflight > 0) {
+            for (int i = 0; i < N_URBS; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
+            if (out_inflight > 0)
+                for (int i = 0; i < 2 * DUPLEX_OUTQ; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &ourb[i]);
+            while (inflight > 0 || out_inflight > 0) {
+                struct usbdevfs_urb *u = NULL;
+                if (ioctl(fd, USBDEVFS_REAPURB, &u) == 0) {
+                    if (u >= &ourb[0] && u < &ourb[2 * DUPLEX_OUTQ]) out_inflight--;
+                    else inflight--;
+                } else if (errno != EINTR) {
+                    break;
+                }
+            }
+        }
+        free(obuf);
         for (int i = 0; i < N_URBS; i++) free(ubufs[i]);
+        if ((aborted || !ok) && pull) {
+            /* The AP keeps its already-queued async IN chunks (and ends the stream once its pool
+             * fills): flush them so the next bridge command does not read FIQ1 data as its reply. */
+            uint8_t *junk = malloc(URB_CHUNK);
+            int quiet = 0;
+            uint64_t flush_end = mono_us() + 1500000u;
+            while (junk && quiet < 3 && mono_us() < flush_end) {
+                int r = usb_bulk(fd, ep_in, junk, URB_CHUNK, 30u);
+                quiet = (r <= 0) ? quiet + 1 : 0;
+            }
+            free(junk);
+        }
         if (aborted) ok = 0;
     }
     close(fd);
     free(slot_buf);
     if (out_frames) *out_frames = got_frames;
     return (ok && got_frames == n_frames) ? 0 : -1;
+}
+
+static int sched_ctl(uint32_t op, const uint32_t *pay, size_t nwords, s2_sched_tlm *out, int timeout_ms) {
+    uint32_t w[20] = { 0 };
+    uint32_t got = 0u, st = 0u;
+    if (bridge_xfer_ex(FPVS_CMD_SCHED_CTL, op, (uint32_t)(nwords * 4u), pay, nwords * 4u,
+                       w, sizeof w, &got, &st, timeout_ms) < 0) {
+        return -1;
+    }
+    if (out) sched_tlm_parse(w, got / 4u, out);
+    if (st != 0u) fprintf(stderr, "s2_loader: sched op %u rejected (0x%08x)\n", op, st);
+    return st == 0u ? 0 : -1;
+}
+
+int s2_bridge_sched_config(const s2_sched_cfg *c, s2_sched_tlm *out, int timeout_ms) {
+    if (!c || !c->spi_words || !c->desc_words || c->spi_cnt < 2u || c->spi_cnt > 64u ||
+        c->desc_cnt < 5u || c->desc_cnt > 32u) {
+        return -1;
+    }
+    int live = (c->flags & S2_SCHED_F_LIVE) != 0u;
+    if (live && (!c->txdfe[0] || !c->txdfe[1])) return -1;
+    uint32_t pay[10 + 64 + 32 + 72];
+    size_t n = 0u;
+    pay[n++] = c->flags;
+    pay[n++] = c->period_q8;
+    pay[n++] = c->lat_total;
+    pay[n++] = c->burst_ticks;
+    pay[n++] = (uint32_t)c->spi_cnt;
+    pay[n++] = (uint32_t)c->desc_cnt;
+    pay[n++] = c->slot_addr[0];
+    pay[n++] = c->slot_addr[1];
+    pay[n++] = c->slot_nsamp[0];
+    pay[n++] = c->slot_nsamp[1];
+    for (size_t i = 0; i < c->spi_cnt; i++) pay[n++] = c->spi_words[i];
+    for (size_t i = 0; i < c->desc_cnt; i++) pay[n++] = c->desc_words[i];
+    if (live) {
+        for (int k = 0; k < 2; k++)
+            for (int i = 0; i < 36; i++) pay[n++] = c->txdfe[k][i];
+    }
+    return sched_ctl(FPVS_SCHED_OP_CONFIG, pay, n, out, timeout_ms);
+}
+
+int s2_bridge_sched_start(uint32_t anchor_tx, uint32_t anchor_frac, uint32_t first_seq,
+                          s2_sched_tlm *out, int timeout_ms) {
+    uint32_t pay[3] = { anchor_tx, anchor_frac, first_seq };
+    return sched_ctl(FPVS_SCHED_OP_START, pay, 3u, out, timeout_ms);
+}
+
+int s2_bridge_sched_anchor(uint32_t anchor_tx, uint32_t anchor_frac, s2_sched_tlm *out, int timeout_ms) {
+    uint32_t pay[2] = { anchor_tx, anchor_frac };
+    return sched_ctl(FPVS_SCHED_OP_ANCHOR, pay, 2u, out, timeout_ms);
+}
+
+int s2_bridge_sched_stop(s2_sched_tlm *out, int timeout_ms) {
+    return sched_ctl(FPVS_SCHED_OP_STOP, NULL, 0u, out, timeout_ms);
+}
+
+int s2_bridge_sched_status(s2_sched_tlm *out, int timeout_ms) {
+    return sched_ctl(FPVS_SCHED_OP_STATUS, NULL, 0u, out, timeout_ms);
+}
+
+int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int timeout_ms) {
+    uint32_t pay[2] = { slot, seq };
+    return sched_ctl(FPVS_SCHED_OP_READY, pay, 2u, out, timeout_ms);
+}
+
+int s2_bridge_tx_stage_at(uint32_t addr, const void *data, size_t len, int timeout_ms) {
+    if (!data || len == 0u || (len & 3u) != 0u || (addr & 3u) != 0u) return -1;
+    const uint8_t *src = (const uint8_t *)data;
+    for (size_t off = 0u; off < len; ) {
+        size_t chunk = (len - off > S2_DUPLEX_MAX_CHUNK) ? S2_DUPLEX_MAX_CHUNK : (len - off);
+        uint32_t got = 0u, st = 0u;
+        if (bridge_xfer_ex(FPVS_CMD_TX_STAGE_AT, addr + (uint32_t)off, (uint32_t)chunk,
+                           src + off, chunk, NULL, 0u, &got, &st, timeout_ms) < 0 || st != 0u) {
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
 }
 
 typedef struct {
@@ -1259,7 +1524,7 @@ int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
 }
 
 int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
-                               const uint16_t *spi_words, size_t spi_cnt,
+                               const uint32_t *spi_words, size_t spi_cnt,
                                const uint32_t *desc_words, size_t desc_cnt,
                                const uint32_t txdfe_desc[36],
                                s2_rfc_splice_res *out, int timeout_ms) {
@@ -1269,7 +1534,7 @@ int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
 }
 
 int s2_bridge_rfc_splice(uint32_t target_sf,
-                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *spi_words, size_t spi_cnt,
                          const uint32_t *desc_words, size_t desc_cnt,
                          s2_rfc_splice_res *out, int timeout_ms) {
     (void)target_sf; (void)spi_words; (void)spi_cnt;
@@ -1294,4 +1559,57 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
     return -1;
 }
 
+int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
+                            s2_fiq_slot_cb cb, void *ctx,
+                            s2_duplex_pull_cb pull, void *pull_ctx,
+                            const volatile int *stop,
+                            uint32_t *out_frames, int timeout_ms) {
+    (void)ant_select; (void)n_frames; (void)cb; (void)ctx; (void)pull; (void)pull_ctx;
+    (void)stop; (void)out_frames; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_sched_config(const s2_sched_cfg *cfg, s2_sched_tlm *out, int timeout_ms) {
+    (void)cfg; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_sched_start(uint32_t anchor_tx, uint32_t anchor_frac, uint32_t first_seq,
+                          s2_sched_tlm *out, int timeout_ms) {
+    (void)anchor_tx; (void)anchor_frac; (void)first_seq; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_sched_anchor(uint32_t anchor_tx, uint32_t anchor_frac, s2_sched_tlm *out, int timeout_ms) {
+    (void)anchor_tx; (void)anchor_frac; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_sched_stop(s2_sched_tlm *out, int timeout_ms) {
+    (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_sched_status(s2_sched_tlm *out, int timeout_ms) {
+    (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int timeout_ms) {
+    (void)slot; (void)seq; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_stage_at(uint32_t addr, const void *data, size_t len, int timeout_ms) {
+    (void)addr; (void)data; (void)len; (void)timeout_ms;
+    return -1;
+}
+
 #endif /* __ANDROID__ */
+
+void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm *out) {
+    if (!out) return;
+    uint32_t w[16] = { 0 };
+    if (slot) memcpy(w, slot + S2_FIQ_TLM_OFF, sizeof w);
+    sched_tlm_parse(w, slot ? 16u : 0u, out);
+}

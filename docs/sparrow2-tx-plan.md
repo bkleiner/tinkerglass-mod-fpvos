@@ -72,6 +72,57 @@ Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inv
    - Verified single-slot synchronized L1C `TXDFE0` 2-descriptor (`payload` + end-of-burst flush, `0x52081064 = 2`) SHARERAM DMA playback (`0x732e0000..0x732f67ff`, strictly inside `TXDFE0`'s 18-bit qword window `0x73100000..0x732ffff8`, Q29 resampler ratio `0x20000000`) -> `AFE_TX0` DAC -> `TXDFE0_STS[0]` completion -> clean return to `5501` idle -> automatic reverse-order `AFE_TX0` power-down -> continuous 1 kHz RX -> stock O4 restore.
    - Wired gated `fpvos_view bind --live-tx [--tx-gain=0x80] [--tx-iq=FILE]` using synchronized `TXDFE0` + Band-4 min-gain (`0x80..0x87`, `~1–4 mW`) RFC TX-on / unconditional RX-restore microcode + post-TX `FIQ1` beacon admission check. Remaining over-the-air pairing item: exact Artosyn AR8030 chip-level uplink PHY framing (preamble/scrambler/interleaver inside the 3,024-bit UL burst; testable immediately via `--tx-iq=<file.iq>` or once clean-room mapped).
 
+### Stage A2 — Replayed fpvDROID replies, one per TDD cycle (2026-12-18)
+
+The air unit sends video only after a ground station joins it (fpvDROID lists listen-only as skipped). The
+clean-room uplink framing in `ar8030_ul_build_dev_frame` is not what the air unit accepts: the real
+reply is 800 message bits plus a *learned* GF(2) code (3,024 bits). Like fpvDROID, we therefore replay
+recorded goggles replies: `bind.bin` (105) pairs any air unit to the recorded identity, `join.bin`
+(960, then loop 830..959) brings up the link. The bodies are runtime assets only (never committed).
+
+- **Reply synthesis (`service/fpvdroid_reply.c`):** each 15,374-byte body is an 802.11n HT data field
+  (20 MHz, MCS 7, short GI, BCC). We regenerate the data-field waveform (SERVICE + 24-byte header + body
+  + FCS, scrambler `1111000…`, K=7 BCC punctured to 5/6, HT20 interleaver, 64-QAM, pilots, 64-pt IFFT,
+  GI 8), keep the reply band (centre = Wi-Fi centre + channel offset + 77 kHz, ±1.5 MHz Kaiser), and
+  resample 96/125 to 15.36 MS/s onto the S2 LO (downlink at −480,062.5 Hz, uplink +77 kHz above it).
+  **Bit-exact check:** a body made by fpvDROID's own `reply_make.h` from its recorded reply reproduces
+  that reply in-band at −12.41 dB (fpvDROID's own least-squares fit: −12.39 dB).
+- **Reply geometry:** energy onset at body sample 300 (15 µs), ~83 µs sync preamble, then 16 OFDM
+  symbols (512/32 @ 5.6 MS/s, tones ±108); the burst ends ~1,640 µs after onset. TX window:
+  25,600 samples (1.667 ms) starting 5 µs before onset, i.e. on air at DL burst start + 3,293 µs.
+- **Cost:** ~40 ms per reply on the A55 (vs a 5.63 ms cycle), so `join` precomputes `<file>.s2iq`
+  (4 threads: `join.bin` 23 s, 98 MB; `bind.bin` 1.8 s) and mmaps it. `/data` is only 488 MB.
+- **TX buffers (measured with `shm-probe`, CH 15 Band-4 15.36 MS/s, FIQ1 streaming + idle):** quiet
+  inside the TXDFE window are `0x732e0000..0x732fffff` (pattern survived) and `0x731d8000..0x731fffff`
+  (never written); stock writes `0x73200000..0x73277fff`; `0x732f7300` is *not* written in this mode.
+  Slot 0 = `0x732e0000`, slot 1 = `0x731d8000` (`contract.json` `tx_slot0_base` / `tx_slot1_base`).
+  Never write below `0x731d8000` (L1C calibration data at `0x7319xxxx`).
+- **Tick-exact start:** spliced RFC programs carry two leading WAIT words at `desc_words[2..3]`
+  (`AR8030_S2_RFC_WAIT_IDX`); `ar8030_s2_rfc_timing_for_ul()` picks the splice subframe and wait.
+  RFC start latency (`rfc_start_latency_ticks`) is still uncalibrated (`fpvos_view tx-cal`).
+- **Per-cycle scheduler:** L1C fires slot `seq & 1` once per cycle from a Q8 period/anchor
+  (`include/fpvos_tx_sched.h`, `0x733f8500`), only if READY with the expected sequence; 200 ms host
+  heartbeat watchdog. The host refills over `CMD_STREAM_DUPLEX` (FIQ1 up, slot writes down, up to 8
+  queued OUT packets, heartbeat filler so the AP never blocks on an empty OUT read, `DUPLEX_OP_END`
+  for a clean early stop).
+- **Bench status (DRYRUN, `join --free-run`, no air unit):** ~177 cycles/s scheduled; misses 0.05–0.3 %,
+  L1C "late" skips ~1.2–1.7 % (no idle RFC slot within the ≤ 1.07 ms wait reach); readies == fires;
+  clean stop; stock restored.
+- **Live-TX fixes from stock L1C/AP analysis (ready for bench re-test):**
+  - `dsp/m7/l1c_bridge.c`: fixed TXDFE0 `widx & 7` / `(widx + 1) & 7` ring slot indexing (odd `widx`
+    previously queued `tail` before `src`) with DTCM-to-DTCM tail copy (zero stack buffer, 36 SHARERAM
+    reads); moved `txdfe_submit()` after `STOCK_L1C_RFC_COMMIT()` so TXDFE/AFE work never eats stock's
+    `< 300`-tick (`2.44 µs`) trigger-time deadline assert; replaced in-place DTCM `rw` splice/restore
+    with D-cache-cleaned ping-pong shadow requests (`0x7306d000`/`0x7306d800`) so stock's asynchronous
+    AXI DMA ch2 never races a restore.
+  - `service/ar8030_tx.c` & `include/fpvos_tx_sched.h`: added RFC GPIO TX-enable/unconditional TX-disable
+    (`pins 0x3c`/`0x3d`), 32-bit RFC FIFO pass-through with clean-room MIPI RFFE FEM switching
+    (`--rffe=PORT:USID:TX:RX`) and optional RFIC bank-0 TX strobe (`--tx-strobe=R0[,R1]`) in `tx-cal`
+    and `join`, with `fpvos_sched_spi_safe()` validating both SPI and RFFE FIFO entries.
+  - `dsp/m7/ap_bridge.c`: added non-blocking `IOCTL_DEV_READ_TIMEOUT` (`0x10090000`, `timeout_us=0`)
+    bulk-OUT polling in `dx_read()` (falling back cleanly to `DEV_READ` if unsupported) and read-only
+    L1C ITCM (`0x71000000..0x71050000`) inspection via `CMD_READ_SHM`.
+
 ### Stage B — Full On-DSP Baseband Loop (Zero Host IQ Copy)
 
 1. Move the `35/96` polyphase FIR resampler + `512`-pt radix-2 FFT onto the CEVA-XC DSP (`0x0002c000`), reading directly from RXDFE SHARERAM via CPM DDMA (`2.3–3.3 GB/s`) and streaming only demodulated soft LLRs / decoded `0x58` MAC payloads (`~1–4 KiB/burst`) across `usb0bulk10` to `fpvos_view`.

@@ -1,0 +1,188 @@
+/*
+ * fpvos_tx_sched_test.c — host checks for the L1C one-reply-per-cycle TX scheduler math
+ * (include/fpvos_tx_sched.h) and the AP CMD_SCHED_CTL safety gates against the real
+ * ar8030_tx.c program / TXDFE descriptor builders.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ar8030_tx.h"
+#include "fpvos_tx_sched.h"
+
+static int g_fail;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        if (!(c)) {                                                      \
+            fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); \
+            g_fail++;                                                    \
+        }                                                                \
+    } while (0)
+
+_Static_assert(sizeof(struct fpvos_sched) == FPVOS_SCHED_SIZE, "sched block size");
+_Static_assert(FPVOS_SCHED_BASE + FPVOS_SCHED_SIZE <= 0x733f8700u, "sched block inside zeroed range");
+
+static void test_bb28(void) {
+    CHECK(fpvos_sched_lin(0u) == 0u);
+    CHECK(fpvos_sched_lin((1023u << 20) | 122879u) == FPVOS_SCHED_WRAP - 1u);
+    for (uint32_t lin = 0u; lin < FPVOS_SCHED_WRAP; lin += 7919u * 13u)
+        CHECK(fpvos_sched_lin(fpvos_sched_bb28(lin)) == lin);
+    CHECK(fpvos_sched_sub(5u, 10u) == FPVOS_SCHED_WRAP - 5u);
+    CHECK(fpvos_sched_sub(10u, 5u + FPVOS_SCHED_WRAP) == 5u);
+}
+
+static void test_split(void) {
+    for (uint32_t w = FPVOS_SCHED_WAIT_MIN; w <= FPVOS_SCHED_WAIT_MAX; w++) {
+        uint32_t a, b;
+        fpvos_sched_split(w, &a, &b);
+        if (a < 1u || a > 0xffffu || b < 1u || b > 0xffffu || a + b != w) {
+            CHECK(0 && "split range");
+            break;
+        }
+        uint32_t ref[AR8030_S2_RFC_WAIT_WORDS];
+        if (ar8030_s2_rfc_split_wait(w, ref) != 0 || ref[0] + ref[1] != w) {
+            CHECK(0 && "agrees with ar8030_s2_rfc_split_wait range");
+            break;
+        }
+    }
+    CHECK(fpvos_sched_decide(1u) == FPVOS_SCHED_MISSED);
+    CHECK(fpvos_sched_decide(2u) == FPVOS_SCHED_FIRE);
+    CHECK(fpvos_sched_decide(FPVOS_SCHED_WAIT_MAX) == FPVOS_SCHED_FIRE);
+    CHECK(fpvos_sched_decide(FPVOS_SCHED_WAIT_MAX + 1u) == FPVOS_SCHED_NOT_YET);
+    CHECK(fpvos_sched_decide(FPVOS_SCHED_WRAP - 100u) == FPVOS_SCHED_MISSED);
+}
+
+/* Mimic l1c_bridge.c sched_slot() over many subframes: exactly one fire per cycle, each tick-exact
+ * on air (sf base + lat_total + wait == target), across the 1024-sf bb28 wrap. */
+static void test_schedule(double period_ticks, uint32_t lat_total, uint32_t start_sf) {
+    uint32_t period_q8 = (uint32_t)llround(period_ticks * 256.0);
+    uint32_t tx = (start_sf * FPVOS_SCHED_TICKS_SF + 400000u) % FPVOS_SCHED_WRAP, frac = 0u;
+    double ideal = (double)tx;
+    uint32_t fires = 0u, late = 0u;
+    double max_err = 0.0;
+    const uint32_t n_sf = 3u * 1024u + 17u;
+    for (uint32_t i = 0; i < n_sf; i++) {
+        uint32_t sf = (start_sf + i) & 1023u;
+        uint32_t w = fpvos_sched_wait(tx, sf, lat_total);
+        int d = fpvos_sched_decide(w);
+        for (int g = 0; g < 4 && d == FPVOS_SCHED_MISSED; g++) {
+            late++;
+            fpvos_sched_advance(&tx, &frac, period_q8);
+            ideal += period_ticks;
+            w = fpvos_sched_wait(tx, sf, lat_total);
+            d = fpvos_sched_decide(w);
+        }
+        if (d != FPVOS_SCHED_FIRE) continue;
+        uint32_t on_air = (sf * FPVOS_SCHED_TICKS_SF + lat_total + w) % FPVOS_SCHED_WRAP;
+        CHECK(on_air == tx);
+        double e = (double)tx - fmod(ideal, (double)FPVOS_SCHED_WRAP);
+        if (e > 0.5 * FPVOS_SCHED_WRAP) e -= FPVOS_SCHED_WRAP;
+        if (e < -0.5 * FPVOS_SCHED_WRAP) e += FPVOS_SCHED_WRAP;
+        double err = fabs(e);
+        if (err > max_err) max_err = err;
+        uint32_t hold = fpvos_sched_hold(lat_total, w, 204800u);
+        CHECK(hold >= 3u && hold <= 7u);
+        /* power-down is not before the burst end */
+        CHECK((hold - 1u) * FPVOS_SCHED_TICKS_SF >= lat_total + w + 204800u ||
+              hold == 7u);
+        fires++;
+        fpvos_sched_advance(&tx, &frac, period_q8);
+        ideal += period_ticks;
+    }
+    double expect = (double)n_sf * FPVOS_SCHED_TICKS_SF / period_ticks;
+    CHECK(fabs((double)fires - expect) <= 1.5);
+    CHECK(late == 0u);
+    CHECK(max_err < 1.5); /* integer tick (frac kept separately) + Q8 period rounding drift */
+    printf("  schedule T=%.1f lat=%u: %u fires (expect %.1f) late=%u max_err=%.3f ticks\n",
+           period_ticks, lat_total, fires, expect, late, max_err);
+}
+
+/* An anchor far in the past is caught up within a few RFC calls (4 cycles per call). */
+static void test_catch_up(void) {
+    uint32_t period_q8 = (uint32_t)llround(692293.6 * 256.0);
+    uint32_t tx = 0u, frac = 0u, late = 0u;
+    uint32_t sf = 40u; /* 4.9 M ticks ~ 7 cycles after the anchor */
+    for (uint32_t call = 0; call < 4u; call++, sf++) {
+        uint32_t w = fpvos_sched_wait(tx, sf, AR8030_S2_PRE_SLOT_ADVANCE);
+        for (int g = 0; g < 4 && fpvos_sched_decide(w) == FPVOS_SCHED_MISSED; g++) {
+            late++;
+            fpvos_sched_advance(&tx, &frac, period_q8);
+            w = fpvos_sched_wait(tx, sf, AR8030_S2_PRE_SLOT_ADVANCE);
+        }
+    }
+    CHECK(late == 8u); /* cycles 0..7 lie before sf 40's commit: skipped, never fired */
+    CHECK(tx > sf * FPVOS_SCHED_TICKS_SF);
+}
+
+static void test_gates(void) {
+    ar8030_s2_rfc_tx_prog p;
+    uint16_t raw_on[32];
+    uint32_t spi[64];
+    for (uint8_t cm = 1u; cm <= 3u; cm++) {
+        CHECK(ar8030_s2_build_rfc_tx_prog(0u, cm, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u, 204800u, &p) == 0);
+        CHECK(p.spi_count <= 64u && p.desc_count >= 4u && p.desc_count <= 32u);
+        CHECK(fpvos_sched_spi_safe(p.spi_words, p.spi_count));
+        /* RFFE + RFIC strobe program must also pass the LIVE safety gate */
+        ar8030_s2_rfc_tx_fe_opts fe;
+        memset(&fe, 0, sizeof fe);
+        fe.tx_strobe_reg[0] = 0x26u;
+        fe.tx_strobe_reg[1] = 0x2eu;
+        fe.rffe_en = 1u;
+        fe.rffe_port = 0u;
+        fe.rffe_usid = 0x5u;
+        fe.rffe_tx_mode = 0x03u;
+        fe.rffe_rx_mode = 0x01u;
+        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u, 204800u, &fe, &p) == 0);
+        CHECK(p.spi_count <= 64u && p.desc_count <= 32u);
+        CHECK(fpvos_sched_spi_safe(p.spi_words, p.spi_count));
+        /* without the RX-restore tail the TX chain stays on: must be rejected */
+        size_t n_on = ar8030_s2_build_tx_on_spi(cm, 0x80u, 0x20u, raw_on, 32u);
+        for (uint32_t i = 0; i < n_on; i++) spi[i] = raw_on[i];
+        CHECK(!fpvos_sched_spi_safe(spi, (uint32_t)n_on));
+    }
+    uint32_t hot[4] = { 0x0780u, 0x7c05u, 0x25ffu, 0x7c00u };
+    CHECK(!fpvos_sched_spi_safe(hot, 4u));
+    uint32_t hot0[3] = { 0x0780u, 0x7c00u, 0x2516u };
+    CHECK(!fpvos_sched_spi_safe(hot0, 3u));
+    uint32_t other[4] = { 0x0780u, 0x7c06u, 0x1080u, 0x7c00u };
+    CHECK(!fpvos_sched_spi_safe(other, 4u));
+    uint32_t bad_rffe[2] = { 0x02000001u, 0x01u };
+    CHECK(!fpvos_sched_spi_safe(bad_rffe, 2u));
+
+    uint32_t d[AR8030_S2_TXDFE_DESC_WORDS];
+    const uint32_t slots[2] = { 0x73100000u, 0x7311e000u };
+    for (int k = 0; k < 2; k++) {
+        CHECK(ar8030_s2_build_txdfe_desc(slots[k], 25600u, (uint8_t)(0x50 + k), d) == 0);
+        CHECK(fpvos_sched_txdfe_ok(d, slots[k], 25600u));
+        CHECK(!fpvos_sched_txdfe_ok(d, slots[k ^ 1], 25600u));
+        CHECK(!fpvos_sched_txdfe_ok(d, slots[k], 24576u));
+    }
+    /* both slots, at full size, fit the TXDFE0 window */
+    CHECK(slots[0] + 25600u * 4u <= AR8030_S2_TXDFE_DMA_MAX_END);
+    CHECK(slots[1] + 25600u * 4u <= AR8030_S2_TXDFE_DMA_MAX_END);
+
+    /* Hold duration covers commit->next-sf offset when lat_total is uncalibrated (< 1 sf) */
+    CHECK(fpvos_sched_hold(5280u, 2u, ar8030_s2_txdfe_burst_ticks(1024u)) == 3u);
+    CHECK(fpvos_sched_hold(5280u, 2u, ar8030_s2_txdfe_burst_ticks(20864u)) == 4u);
+    CHECK(fpvos_sched_hold(5280u, 100000u, ar8030_s2_txdfe_burst_ticks(25600u)) == 5u);
+    CHECK(fpvos_sched_hold(128120u, 100000u, ar8030_s2_txdfe_burst_ticks(25600u)) == 5u);
+}
+
+int main(void) {
+    test_bb28();
+    test_split();
+    test_schedule(692293.6, AR8030_S2_PRE_SLOT_ADVANCE, 0u);
+    test_schedule(692293.6, AR8030_S2_PRE_SLOT_ADVANCE + 2000u, 1000u);
+    test_schedule(1384587.2, AR8030_S2_PRE_SLOT_ADVANCE, 513u);
+    test_catch_up();
+    test_gates();
+    if (g_fail) {
+        fprintf(stderr, "fpvos_tx_sched_test: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    printf("fpvos_tx_sched_test: OK\n");
+    return 0;
+}

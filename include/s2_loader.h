@@ -91,8 +91,29 @@ typedef struct {
 
 #define S2_TX_FLAG_DRYRUN   0x0001u /* verify DWT trigger timing without PA/FEM TX */
 #define S2_TX_SAFE_GAIN_MAX 3u      /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
-#define S2_TX_BUF_BASE      0x732e0000u /* quiet SHARERAM inside TXDFE 0x73100000..0x732ffff8 DMA range */
-#define S2_TX_MAX_SAMPLES   23040u      /* 1.500 ms @ 15.36 MS/s hard safety cap (92,160 B) */
+#define S2_TX_MAX_SAMPLES   25600u      /* 1.6667 ms @ 15.36 MS/s hard safety cap (102,400 B) */
+/* Two TX slots inside stock's own 2-slot TX SHARERAM DMA buffer (0x73100000..0x7313c307, 240 KiB,
+ * zero-initialized BSS; TXDFE2 hardware DMA only addresses the 0x73100000..0x731fffff 1 MiB bank).
+ * Slot 0 = 0x73100000..0x73118fff (100 KiB), Slot 1 = 0x7311e000..0x73136fff (100 KiB). */
+#if defined(__has_include)
+#if __has_include("tg_fpvos_contract.h")
+#include "tg_fpvos_contract.h"
+#endif
+#endif
+#ifdef TG_S2DSP_TX_BUF_BASE
+#define S2_TX_BUF_BASE      ((uint32_t)TG_S2DSP_TX_BUF_BASE)
+#else
+#define S2_TX_BUF_BASE      0x73100000u
+#endif
+#ifdef TG_S2DSP_TX_SLOT0_BASE
+#define S2_TX_SLOT0         ((uint32_t)TG_S2DSP_TX_SLOT0_BASE)
+#define S2_TX_SLOT1         ((uint32_t)TG_S2DSP_TX_SLOT1_BASE)
+#else
+#define S2_TX_SLOT0         0x73100000u
+#define S2_TX_SLOT1         0x7311e000u
+#endif
+#define S2_TXDFE_WIN_MIN    0x73100000u
+#define S2_TXDFE_WIN_END    0x731ffff8u
 
 typedef struct {
     uint32_t tx_buf_base;
@@ -184,12 +205,12 @@ int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms);
 /* Submit a one-shot slot-synchronous RFC timed-sequencer SPI program via L1C's RFC hook.
  * `target_sf`: 0 = fire on next idle 1 ms slot; `0x80000000 | sf` = fire on exact bb28 subframe. */
 int s2_bridge_rfc_splice(uint32_t target_sf,
-                         const uint16_t *spi_words, size_t spi_cnt,
+                         const uint32_t *spi_words, size_t spi_cnt,
                          const uint32_t *desc_words, size_t desc_cnt,
                          s2_rfc_splice_res *out, int timeout_ms);
 /* Same as s2_bridge_rfc_splice, plus optional synchronized 144 B (36-word) TXDFE0 CFG submission. */
 int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
-                               const uint16_t *spi_words, size_t spi_cnt,
+                               const uint32_t *spi_words, size_t spi_cnt,
                                const uint32_t *desc_words, size_t desc_cnt,
                                const uint32_t txdfe_desc[36], /* NULL = RFC-only */
                                s2_rfc_splice_res *out, int timeout_ms);
@@ -205,6 +226,79 @@ int s2_bridge_stream_fiq_cb(uint32_t ant_select, uint32_t n_frames,
 int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
                          uint8_t *out_buf, size_t out_cap,
                          uint32_t *out_frames, int timeout_ms);
+
+/* ---- Autonomous L1C one-reply-per-cycle TX scheduler (include/fpvos_tx_sched.h) ---- */
+#define S2_SCHED_F_LIVE      0x1u /* TXDFE0 + AFE_TX0 per fire (program must pass the AP gain/RX-restore gate) */
+#define S2_SCHED_F_WAIT      0x2u /* L1C patches desc_words[2..3] with the computed wait */
+#define S2_SLOT_FREE         0u
+#define S2_SLOT_READY        1u
+#define S2_SLOT_PLAYING      2u
+#define S2_FIQ_TLM_OFF       61504u /* 16 scheduler telemetry words inside each CMD_STREAM_DUPLEX slot */
+#define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words (empty DEV_READs, idle ms, frames) */
+#define S2_DUPLEX_MAX_FRAMES 65535u
+#define S2_DUPLEX_MAX_CHUNK  16384u
+
+typedef struct {
+    uint32_t        flags;          /* S2_SCHED_F_* */
+    uint32_t        period_q8;      /* TDD cycle in Q8 122.88 MHz ticks */
+    uint32_t        lat_total;      /* RFC start latency + AR8030_S2_PRE_SLOT_ADVANCE (ticks) */
+    uint32_t        burst_ticks;    /* TX-on -> burst end (ticks), <= 2.0 ms */
+    const uint32_t *spi_words;
+    size_t          spi_cnt;        /* 2..64 (16-bit SPI or 32-bit RFFE FIFO words) */
+    const uint32_t *desc_words;
+    size_t          desc_cnt;       /* 5..32; with F_WAIT desc_words[2..3] are WAIT words */
+    uint32_t        slot_addr[2];   /* S2_TX_SLOT0/1 */
+    uint32_t        slot_nsamp[2];  /* multiple of 1024, <= S2_TX_MAX_SAMPLES */
+    const uint32_t *txdfe[2];       /* LIVE: 36-word TXDFE0 desc per slot (ar8030_s2_build_txdfe_desc) */
+} s2_sched_cfg;
+
+typedef struct {
+    uint32_t cur_gen, next_tx, next_frac, consume_seq;
+    uint32_t fires, misses, late;
+    uint32_t last_bb28, last_wait, last_slot;
+    uint32_t hb_seen, hb_age, wd_trips, done;
+    uint32_t enabled;
+    uint32_t slot_state[2];
+    uint32_t slot_seq_lo[2];        /* low 14 / 10 bits of each slot's seq */
+    /* only from s2_bridge_sched_* (not from streamed slots): */
+    uint32_t duplex_writes, duplex_rejects, txdfe_hold, heartbeat;
+} s2_sched_tlm;
+
+int s2_bridge_sched_config(const s2_sched_cfg *cfg, s2_sched_tlm *out, int timeout_ms);
+/* Enable: next fire at on-air linear tick anchor_tx (+frac/256), first reply sequence first_seq. */
+int s2_bridge_sched_start(uint32_t anchor_tx, uint32_t anchor_frac, uint32_t first_seq,
+                          s2_sched_tlm *out, int timeout_ms);
+int s2_bridge_sched_anchor(uint32_t anchor_tx, uint32_t anchor_frac, s2_sched_tlm *out, int timeout_ms);
+int s2_bridge_sched_stop(s2_sched_tlm *out, int timeout_ms);
+int s2_bridge_sched_status(s2_sched_tlm *out, int timeout_ms);
+int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int timeout_ms);
+/* Write IQ into a configured TX slot (any length, chunked; slot must not be PLAYING). */
+int s2_bridge_tx_stage_at(uint32_t addr, const void *data, size_t len, int timeout_ms);
+/* Parse the telemetry the AP stamps into each CMD_STREAM_DUPLEX slot. */
+void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm *out);
+
+#define S2_DUPLEX_OP_WRITE   1u /* a0 = slot addr, a1 = len (<= S2_DUPLEX_MAX_CHUNK), data */
+#define S2_DUPLEX_OP_READY   2u /* a0 = slot (0/1), a1 = seq */
+#define S2_DUPLEX_OP_HB      3u /* keep the L1C heartbeat watchdog fed (send >= every 50 ms) */
+#define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
+#define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */
+
+typedef struct {
+    uint32_t    op, a0, a1;
+    const void *data;   /* OP_WRITE payload; copied before the callback's next invocation */
+    size_t      len;
+} s2_duplex_pkt;
+
+/* Return 1 with *pkt filled to send one host packet now, 0 if nothing to send. */
+typedef int (*s2_duplex_pull_cb)(void *ctx, s2_duplex_pkt *pkt);
+
+/* Like s2_bridge_stream_fiq_cb (n_frames <= S2_DUPLEX_MAX_FRAMES), while sending host packets
+ * from `pull` on bulk-OUT (one in flight at a time) for the AP to apply between frames. */
+int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
+                            s2_fiq_slot_cb cb, void *ctx,
+                            s2_duplex_pull_cb pull, void *pull_ctx,
+                            const volatile int *stop,
+                            uint32_t *out_frames, int timeout_ms);
 
 /* Build a 32-byte CEVA-XC record header + payload + 32-byte zero terminator into `out`.
  * Returns total bytes written, or negative on error. */

@@ -34,6 +34,9 @@ extern "C" {
 #define AR8030_TONES_10M        866u
 #define AR8030_DL_SYMBOLS       27u   /* sym 0 ref, 1..2 BPSK hdr, 3..26 = 2x12 data */
 #define AR8030_DL_DATA_SYMBOLS  24u
+#define AR8030_DL_HDR_SYMBOLS   (AR8030_DL_SYMBOLS - AR8030_DL_DATA_SYMBOLS) /* 3: sym 0..2 */
+#define AR8030_DL_PREAMBLE_5M   1010u /* preamble samples before sym 0 at 5.6 MS/s (or 2.8 MS/s in 2.5 MHz) */
+#define AR8030_DL_DS0_FROM_ONSET_5M (AR8030_DL_PREAMBLE_5M + AR8030_DL_HDR_SYMBOLS * AR8030_SYM_5M) /* 2642 samples */
 #define AR8030_UL_DATA_SYMBOLS  14u
 #define AR8030_UL_TONES         216u
 #define AR8030_TDD_CYCLE_US     5634u /* 5633.9 us exact */

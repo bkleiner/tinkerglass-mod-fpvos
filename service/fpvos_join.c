@@ -1,0 +1,1024 @@
+/*
+ * fpvos_join.c — fpvos_view join / reply-iq: replay fpvDROID bind/join replies over Sparrow2 TX.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#define _DEFAULT_SOURCE
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ar8030_tx.h"
+#include "fpvdroid_reply.h"
+#include "fpvos_join_policy.h"
+#include "fpvos_rx.h"
+#include "fpvos_view_internal.h"
+#include "open8030_dev.h"
+#include "open8030_mac.h"
+#include "s2_loader.h"
+#include "tg_fpvos_contract.h"
+#include "video_out.h"
+
+/* reply-iq <bodies.bin> <out.iq> [--chan-off=4e6] [--dl-hz=-480062.5] [--ul-rel=77e3] [--conj] [--first=N] [--count=N]
+ * Writes FPVDROID_OUT_SAMPLES ci16 per reply (host or goggles). */
+int cmd_reply_iq(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: fpvos_view reply-iq <bodies.bin> <out.iq> [--chan-off=HZ] [--dl-hz=HZ] [--ul-rel=HZ] [--conj] [--first=N] [--count=N] [--cache]\n");
+        return 2;
+    }
+    fpvdroid_reply_cfg cfg;
+    fpvdroid_reply_default_cfg(&cfg);
+    size_t first = 0, count = (size_t)-1;
+    int as_cache = 0;
+    for (int i = 4; i < argc; i++) {
+        if (!strncmp(argv[i], "--chan-off=", 11)) cfg.chan_off_hz = atof(argv[i] + 11);
+        else if (!strncmp(argv[i], "--dl-hz=", 8)) cfg.dl_hz = atof(argv[i] + 8);
+        else if (!strncmp(argv[i], "--ul-rel=", 9)) cfg.ul_rel_hz = atof(argv[i] + 9);
+        else if (!strcmp(argv[i], "--conj")) cfg.conj = 1;
+        else if (!strncmp(argv[i], "--first=", 8)) first = strtoul(argv[i] + 8, NULL, 0);
+        else if (!strncmp(argv[i], "--count=", 8)) count = strtoul(argv[i] + 8, NULL, 0);
+        else if (!strcmp(argv[i], "--cache")) as_cache = 1;
+    }
+    fpvdroid_reply_file f;
+    if (fpvdroid_reply_file_load(argv[2], &f) != 0) {
+        fprintf(stderr, "reply-iq: cannot load %s (must be N x %u bytes)\n", argv[2], FPVDROID_BODY_BYTES);
+        return 1;
+    }
+    if (as_cache) { /* <out> becomes a join-ready .s2iq cache of every reply (4 threads) */
+        int rc = fpvdroid_reply_cache_build(argv[3], &f, &cfg, 4);
+        printf("reply-iq: cache %s for %zu replies -> %s\n", rc == 0 ? "built" : "FAILED", f.count, argv[3]);
+        fpvdroid_reply_file_free(&f);
+        return rc == 0 ? 0 : 1;
+    }
+    FILE *out = fopen(argv[3], "wb");
+    ar8030_ci16 *iq = calloc(FPVDROID_OUT_SAMPLES, sizeof *iq);
+    int rc = (out && iq) ? 0 : 1;
+    size_t done = 0;
+    for (size_t i = first; rc == 0 && i < f.count && done < count && !g_stop; i++, done++) {
+        if (fpvdroid_body_to_s2(fpvdroid_reply_body(&f, i), &cfg, iq, FPVDROID_OUT_SAMPLES) != FPVDROID_OUT_SAMPLES ||
+            fwrite(iq, sizeof *iq, FPVDROID_OUT_SAMPLES, out) != FPVDROID_OUT_SAMPLES) rc = 1;
+    }
+    printf("reply-iq: %zu replies x %u samples (15.4375 MS/s ci16) -> %s\n", done, FPVDROID_OUT_SAMPLES, argv[3]);
+    if (out) fclose(out);
+    free(iq);
+    fpvdroid_reply_file_free(&f);
+    return rc;
+}
+
+/* ===================================================================================== *
+ * join — continuous fpvDROID-style bind/join uplink: one reply per TDD cycle, fired
+ * autonomously by the L1C scheduler (include/fpvos_tx_sched.h); the host only refills the
+ * two TX slots over CMD_STREAM_DUPLEX while FIQ1 RX streams into fpvos_rx -> video_out.
+ * ===================================================================================== */
+
+#define JOIN_TICKS_PER_US   122.88
+#define JOIN_WRAP           ((int64_t)AR8030_BB28_PERIOD_TICKS)
+#define JOIN_RXQ_SLOTS      256u /* while locking: holds a whole lock block */
+#define JOIN_RXQ_LIVE       32u  /* while replying: bounds the decoder's lag to ~0.1 s */
+#define JOIN_RXQ_RESUME     8u   /* ... after an overflow, refill from here: long unbroken runs, whole bursts */
+#define JOIN_SYNTH_RING     8u
+#define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
+#define JOIN_LOCK_FRAMES    200u
+#define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
+#define JOIN_ANCHOR_LEAD_US 30000.0
+#define JOIN_HB_US          40000u
+
+enum { JOIN_PH_BIND = 0, JOIN_PH_JOIN = 1, JOIN_PH_LOOP = 2 };
+static const char *const k_join_ph[] = { "BIND", "JOIN", "LOOP" };
+
+typedef struct {
+    ar8030_ci16 *iq;
+    uint32_t     gen;
+    uint32_t     phase;
+    uint32_t     reply;
+} join_item;
+
+typedef struct {
+    /* RX decode */
+    fpvos_rx        *rx;
+    fpvos_video_out *vout;
+    pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
+    uint8_t         *rxq;
+    uint32_t         rxq_head, rxq_tail, rxq_ovf;
+    pthread_mutex_t  q_mu;
+    pthread_cond_t   q_cv;
+    int              rx_done;
+    uint64_t         last_video_us; /* __atomic */
+    uint32_t         video_aus, beacons, mac_pkts;
+    volatile uint32_t ap_peer;       /* first allowed peer id in the last idle beacon (0 = none seen) */
+
+    /* reply source + synth worker */
+    fpvdroid_reply_file bind_f, join_f;
+    fpvdroid_reply_cache bind_c, join_c; /* precomputed S2 IQ (required for real time) */
+    int              have_bind;
+    fpvdroid_reply_cfg rcfg;
+    uint32_t         top;           /* loop start reply for the join file */
+    join_item        ring[JOIN_SYNTH_RING];
+    uint32_t         r_head, r_tail;    /* produced / consumed counters */
+    uint32_t         gen;               /* bumped on (re)join: stale items are dropped */
+    uint32_t         want_phase;        /* phase the producer starts at for `gen` */
+    int              synth_done;
+    pthread_mutex_t  s_mu;
+    pthread_cond_t   s_cv;
+    uint32_t         cur_phase, cur_reply; /* last reply handed to a slot */
+
+    /* duplex refill state (USB thread only, except anchor_req) */
+    s2_sched_tlm     tlm;
+    int              tlm_valid;
+    uint32_t         next_seq;
+    join_item        pend;          /* item being written */
+    int              pend_active;
+    uint32_t         pend_off, pend_addr;
+    uint32_t         slot_addr[2];
+    uint32_t         slot_bytes;
+    uint64_t         last_pkt_us;
+    uint32_t         writes, readies;
+    pthread_mutex_t  a_mu;
+    int              anchor_req;
+    uint32_t         anchor_tx, anchor_frac;
+
+    double           ul_us;         /* DL burst onset -> on-air reply burst start */
+    int64_t          rxq_ns[JOIN_RXQ_SLOTS]; /* arrival time of each queued slot */
+    int              rxq_live, rxq_skip;
+    double           ul_meas_us;    /* ... as scheduled at the last rhythm check (0: not checked yet) */
+    int              live_tx;       /* RF on: stop when the air unit is no longer decoded */
+    const char      *dump_path;     /* FPVOS_JOIN_DUMP: raw FIQ slots of undecodable bursts */
+    FILE            *dump_f;
+    uint32_t         dump_left, dump_cnt;
+    uint64_t         heard_n;       /* on-rhythm burst count at the last change, and when that was */
+    uint64_t         heard_us;
+    int              free_run;      /* DRYRUN only: no air unit, synthetic nominal-cycle anchor */
+    uint32_t         secs;          /* --seconds: stop the run (via g_stop) after this long */
+} join_ctx;
+
+static uint64_t join_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)(ts.tv_nsec / 1000);
+}
+
+/* ---- optional refill profiling (FPVOS_JOIN_PROF=1) ---- */
+#define JP_N 8192u
+static int      g_jp_on, g_jp_nofill;
+static uint64_t g_jp_fire[JP_N], g_jp_w0[JP_N], g_jp_rdy[JP_N];
+static uint32_t g_jp_prev_cons, g_jp_prev_miss, g_jp_have;
+static uint32_t g_jp_miss_nordy, g_jp_miss_rdy, g_jp_miss_nowrite;
+static uint64_t g_jp_last_frame;
+static uint32_t g_jp_ap[8];
+static uint32_t g_jp_last_seq, g_jp_frames, g_jp_skipped;
+static uint32_t g_jp_gap_hist[8]; /* host gaps between FIQ callbacks: <1.5,<3,<5,<10,<20,<50,<100,>=100 ms */
+
+static void jp_frame(const uint8_t *slot) {
+    if (!g_jp_on) return;
+    uint32_t seq;
+    memcpy(&seq, slot, 4);
+    if (g_jp_frames && (int32_t)(seq - g_jp_last_seq) > 1) g_jp_skipped += seq - g_jp_last_seq - 1u;
+    g_jp_last_seq = seq;
+    g_jp_frames++;
+    memcpy(g_jp_ap, slot + S2_FIQ_DXPROF_OFF, sizeof g_jp_ap);
+}
+
+static void jp_tlm(const s2_sched_tlm *t) {
+    if (!g_jp_on) return;
+    uint64_t now = join_now_us();
+    if (g_jp_last_frame) {
+        uint64_t g = now - g_jp_last_frame;
+        int b = g < 1500 ? 0 : g < 3000 ? 1 : g < 5000 ? 2 : g < 10000 ? 3 : g < 20000 ? 4 : g < 50000 ? 5 : g < 100000 ? 6 : 7;
+        g_jp_gap_hist[b]++;
+    }
+    g_jp_last_frame = now;
+    if (!g_jp_have) { g_jp_prev_cons = t->consume_seq; g_jp_prev_miss = t->misses; g_jp_have = 1; return; }
+    for (uint32_t q = g_jp_prev_cons; (int32_t)(t->consume_seq - q) > 0; q++) g_jp_fire[q % JP_N] = now;
+    if (t->misses != g_jp_prev_miss) {
+        uint32_t s = t->consume_seq; /* the reply that was not READY */
+        if (g_jp_rdy[s % JP_N] && g_jp_w0[s % JP_N]) g_jp_miss_rdy++;         /* READY pulled, not landed */
+        else if (g_jp_w0[s % JP_N]) g_jp_miss_nordy++;                           /* still writing */
+        else g_jp_miss_nowrite++;                                                /* not started */
+    }
+    g_jp_prev_cons = t->consume_seq;
+    g_jp_prev_miss = t->misses;
+}
+
+static int jp_cmp(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void jp_report(uint32_t first, uint32_t last) {
+    if (g_jp_on) printf("prof frames=%u skipped(L1C seq gaps)=%u | AP: empty-hdr %u/%ums max%u empty-pay %u/%ums max%u idle %ums frames %u\n",
+                        g_jp_frames, g_jp_skipped, g_jp_ap[0], g_jp_ap[1], g_jp_ap[2], g_jp_ap[3], g_jp_ap[4], g_jp_ap[5], g_jp_ap[6], g_jp_ap[7]);
+    if (!g_jp_on || last <= first + 8u) return;
+    static int64_t gate[JP_N], wdur[JP_N], slack[JP_N];
+    size_t ng = 0, nw = 0, ns = 0;
+    for (uint32_t s = first + 2u; s < last && s - first < JP_N - 2u; s++) {
+        uint64_t f2 = g_jp_fire[(s - 2u) % JP_N], w0 = g_jp_w0[s % JP_N], r = g_jp_rdy[s % JP_N], f = g_jp_fire[s % JP_N];
+        if (f2 && w0) gate[ng++] = (int64_t)(w0 - f2);
+        if (w0 && r) wdur[nw++] = (int64_t)(r - w0);
+        if (r && f) slack[ns++] = (int64_t)(f - r);
+    }
+    int64_t *arr[3] = { gate, wdur, slack };
+    size_t ns3[3] = { ng, nw, ns };
+    const char *nm[3] = { "gate(fire s-2 seen -> 1st write s)", "write(1st write -> READY pulled)", "slack(READY pulled -> fire s seen)" };
+    for (int i = 0; i < 3; i++) {
+        if (!ns3[i]) continue;
+        qsort(arr[i], ns3[i], sizeof(int64_t), jp_cmp);
+        printf("prof %-38s n=%zu p10=%lld p50=%lld p90=%lld max=%lld us\n", nm[i], ns3[i],
+               (long long)arr[i][ns3[i] / 10], (long long)arr[i][ns3[i] / 2],
+               (long long)arr[i][ns3[i] * 9 / 10], (long long)arr[i][ns3[i] - 1]);
+    }
+    printf("prof misses: not-started=%u writing=%u ready-pulled=%u | fiq cb gaps <1.5/<3/<5/<10/<20/<50/<100/>=100ms: %u %u %u %u %u %u %u %u\n",
+           g_jp_miss_nowrite, g_jp_miss_nordy, g_jp_miss_rdy, g_jp_gap_hist[0], g_jp_gap_hist[1], g_jp_gap_hist[2],
+           g_jp_gap_hist[3], g_jp_gap_hist[4], g_jp_gap_hist[5], g_jp_gap_hist[6], g_jp_gap_hist[7]);
+}
+
+/* ---- RX: USB thread enqueues FIQ1 slots, decode thread feeds fpvos_rx ---- */
+static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
+    join_ctx *c = (join_ctx *)ctx;
+    (void)is_keyframe;
+    uint64_t now = join_now_us();
+    __atomic_fetch_add(&c->video_aus, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->last_video_us, now, __ATOMIC_RELAXED);
+    if (c->vout) (void)fpvos_video_submit_au(c->vout, annexb, len, now);
+}
+
+static void join_on_beacon(int half, const uint8_t *payload, size_t len, void *ctx) {
+    (void)half;
+    join_ctx *c = (join_ctx *)ctx;
+    open8030_ap_ext ext;
+    if (!open8030_is_beacon_tail(payload, len)) return; /* also called for base-rate video/MAC blocks */
+    c->beacons++;
+    if (open8030_parse_ap_ext(payload + 16, len - 16u, 0u, &ext) == 0 && ext.allowed_count) {
+        const uint8_t *q = ext.allowed_peers[0]; /* ground station the air unit is paired to */
+        c->ap_peer = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
+    }
+}
+
+static void join_on_mac(const open8030_mac_packet *pkt, void *ctx) {
+    (void)pkt;
+    ((join_ctx *)ctx)->mac_pkts++;
+}
+
+static void *join_rx_worker(void *arg) {
+    join_ctx *c = (join_ctx *)arg;
+    for (;;) {
+        pthread_mutex_lock(&c->q_mu);
+        while (c->rxq_head == c->rxq_tail && !c->rx_done) pthread_cond_wait(&c->q_cv, &c->q_mu);
+        if (c->rxq_head == c->rxq_tail && c->rx_done) {
+            pthread_mutex_unlock(&c->q_mu);
+            break;
+        }
+        const uint8_t *slot = c->rxq + (size_t)(c->rxq_tail % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES;
+        int64_t arrival = c->rxq_ns[c->rxq_tail % JOIN_RXQ_SLOTS];
+        pthread_mutex_unlock(&c->q_mu);
+        pthread_mutex_lock(&c->rx_mu);
+        (void)fpvos_rx_push_slot_at(c->rx, slot, arrival);
+        pthread_mutex_unlock(&c->rx_mu);
+        pthread_mutex_lock(&c->q_mu);
+        c->rxq_tail++;
+        pthread_mutex_unlock(&c->q_mu);
+    }
+    return NULL;
+}
+
+static void join_enqueue(join_ctx *c, const uint8_t *slot) {
+    pthread_mutex_lock(&c->q_mu);
+    uint32_t fill = (uint32_t)(c->rxq_head - c->rxq_tail);
+    if (fill >= (c->rxq_live ? JOIN_RXQ_LIVE : JOIN_RXQ_SLOTS)) c->rxq_skip = 1;
+    else if (!c->rxq_live || fill <= JOIN_RXQ_RESUME) c->rxq_skip = 0;
+    if (c->rxq_skip) {
+        c->rxq_ovf++;
+    } else {
+        memcpy(c->rxq + (size_t)(c->rxq_head % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
+        c->rxq_ns[c->rxq_head % JOIN_RXQ_SLOTS] = fpvos_rx_host_ns();
+        c->rxq_head++;
+        pthread_cond_signal(&c->q_cv);
+    }
+    pthread_mutex_unlock(&c->q_mu);
+}
+
+static int join_fiq_cb(const uint8_t *slot, void *ctx) {
+    join_ctx *c = (join_ctx *)ctx;
+    join_enqueue(c, slot);
+    s2_sched_tlm_from_slot(slot, &c->tlm);
+    c->tlm_valid = 1;
+    jp_frame(slot);
+    jp_tlm(&c->tlm);
+    if (__atomic_load_n(&c->dump_left, __ATOMIC_ACQUIRE) != 0u) { /* tmpfs append: ~64 KB memcpy */
+        if (!c->dump_f) c->dump_f = fopen(c->dump_path, "ab");
+        if (c->dump_f) (void)fwrite(slot, 1, S2_FIQ_SLOT_BYTES, c->dump_f);
+        if (__atomic_sub_fetch(&c->dump_left, 1u, __ATOMIC_RELEASE) == 0u && c->dump_f) {
+            fclose(c->dump_f);
+            c->dump_f = NULL;
+        }
+    }
+    return 0;
+}
+
+static int join_lock_cb(const uint8_t *slot, void *ctx) {
+    join_enqueue((join_ctx *)ctx, slot);
+    return 0;
+}
+
+/* ---- synth worker: runs ahead producing 15.36 MS/s reply bursts in schedule order ---- */
+static void *join_synth_worker(void *arg) {
+    join_ctx *c = (join_ctx *)arg;
+    uint32_t my_gen = (uint32_t)-1, phase = 0u, reply = 0u;
+    for (;;) {
+        pthread_mutex_lock(&c->s_mu);
+        while (!c->synth_done && c->gen == my_gen && c->r_head - c->r_tail >= JOIN_SYNTH_RING)
+            pthread_cond_wait(&c->s_cv, &c->s_mu);
+        if (c->synth_done) {
+            pthread_mutex_unlock(&c->s_mu);
+            break;
+        }
+        if (c->gen != my_gen) { /* (re)join: drop everything queued, restart the schedule */
+            my_gen = c->gen;
+            phase = c->want_phase;
+            reply = 0u;
+            c->r_head = c->r_tail;
+        }
+        join_item *it = &c->ring[c->r_head % JOIN_SYNTH_RING];
+        pthread_mutex_unlock(&c->s_mu);
+
+        const fpvdroid_reply_file *f = (phase == JOIN_PH_BIND) ? &c->bind_f : &c->join_f;
+        const fpvdroid_reply_cache *rc = (phase == JOIN_PH_BIND) ? &c->bind_c : &c->join_c;
+        size_t n;
+        if (rc->iq) {
+            memcpy(it->iq, fpvdroid_reply_cache_get(rc, reply), FPVDROID_OUT_SAMPLES * sizeof *it->iq);
+            n = FPVDROID_OUT_SAMPLES;
+        } else {
+            n = fpvdroid_body_to_s2(fpvdroid_reply_body(f, reply), &c->rcfg, it->iq, FPVDROID_OUT_SAMPLES);
+        }
+        if (n < FPVDROID_OUT_SAMPLES) memset(it->iq + n, 0, (FPVDROID_OUT_SAMPLES - n) * sizeof *it->iq);
+
+        pthread_mutex_lock(&c->s_mu);
+        if (c->gen == my_gen) {
+            it->gen = my_gen;
+            it->phase = phase;
+            it->reply = reply;
+            c->r_head++;
+            /* solo.h order: bind loops; join 0..count-1, then loop [top..count) */
+            if (phase == JOIN_PH_BIND) {
+                reply = (reply + 1u) % (uint32_t)c->bind_f.count;
+            } else if (++reply >= c->join_f.count) {
+                phase = JOIN_PH_LOOP;
+                reply = c->top;
+            }
+            pthread_cond_broadcast(&c->s_cv);
+        }
+        pthread_mutex_unlock(&c->s_mu);
+    }
+    return NULL;
+}
+
+/* Take the next produced item (blocking up to timeout_us); returns 0 on success. */
+static int join_take(join_ctx *c, join_item *out, uint64_t timeout_us) {
+    uint64_t end = join_now_us() + timeout_us;
+    pthread_mutex_lock(&c->s_mu);
+    for (;;) {
+        if (c->r_head != c->r_tail) {
+            join_item *it = &c->ring[c->r_tail % JOIN_SYNTH_RING];
+            if (it->gen == c->gen) {
+                /* swap buffers so the producer never overwrites what we are still sending */
+                ar8030_ci16 *tmp = out->iq;
+                *out = *it;
+                it->iq = tmp;
+                c->r_tail++;
+                c->cur_phase = out->phase;
+                c->cur_reply = out->reply;
+                pthread_cond_broadcast(&c->s_cv);
+                pthread_mutex_unlock(&c->s_mu);
+                return 0;
+            }
+            c->r_tail++;
+            continue;
+        }
+        if (timeout_us == 0u || join_now_us() >= end) break;
+        pthread_mutex_unlock(&c->s_mu);
+        usleep(200);
+        pthread_mutex_lock(&c->s_mu);
+    }
+    pthread_mutex_unlock(&c->s_mu);
+    return -1;
+}
+
+static void join_restart(join_ctx *c, uint32_t phase) {
+    pthread_mutex_lock(&c->s_mu);
+    c->gen++;
+    c->want_phase = phase;
+    c->cur_phase = phase;
+    c->cur_reply = 0u;
+    pthread_cond_broadcast(&c->s_cv);
+    pthread_mutex_unlock(&c->s_mu);
+}
+
+/* ---- duplex OUT: one packet per call (slot chunk, READY, ANCHOR or heartbeat) ---- */
+static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
+    join_ctx *c = (join_ctx *)ctx;
+    uint64_t now = join_now_us();
+    if (!c->pend_active && c->tlm_valid && !g_jp_nofill) {
+        uint32_t s = c->next_seq;
+        int slot_ok = (int32_t)(s - (c->tlm.consume_seq + 2u)) < 0 &&
+                      c->tlm.slot_state[s & 1u] != S2_SLOT_PLAYING;
+        if (slot_ok && join_take(c, &c->pend, 0u) == 0) {
+            c->pend_active = 1;
+            c->pend_off = 0u;
+            c->pend_addr = c->slot_addr[s & 1u];
+        }
+    }
+    if (c->pend_active) {
+        if (c->pend_off < c->slot_bytes) {
+            uint32_t n = c->slot_bytes - c->pend_off;
+            if (n > S2_DUPLEX_MAX_CHUNK) n = S2_DUPLEX_MAX_CHUNK;
+            if (g_jp_on && c->pend_off == 0u) { g_jp_w0[c->next_seq % JP_N] = now; g_jp_rdy[c->next_seq % JP_N] = 0; }
+            pk->op = S2_DUPLEX_OP_WRITE;
+            pk->a0 = c->pend_addr + c->pend_off;
+            pk->a1 = n;
+            pk->data = (const uint8_t *)c->pend.iq + c->pend_off;
+            pk->len = n;
+            c->pend_off += n;
+            c->writes++;
+        } else {
+            if (g_jp_on) g_jp_rdy[c->next_seq % JP_N] = now;
+            pk->op = S2_DUPLEX_OP_READY;
+            pk->a0 = c->next_seq & 1u;
+            pk->a1 = c->next_seq;
+            c->next_seq++;
+            c->pend_active = 0;
+            c->readies++;
+        }
+        c->last_pkt_us = now;
+        return 1;
+    }
+    pthread_mutex_lock(&c->a_mu);
+    if (c->anchor_req) {
+        c->anchor_req = 0;
+        pk->op = S2_DUPLEX_OP_ANCHOR;
+        pk->a0 = c->anchor_tx;
+        pk->a1 = c->anchor_frac;
+        pthread_mutex_unlock(&c->a_mu);
+        c->last_pkt_us = now;
+        return 1;
+    }
+    pthread_mutex_unlock(&c->a_mu);
+    if (now - c->last_pkt_us >= JOIN_HB_US) {
+        pk->op = S2_DUPLEX_OP_HB;
+        c->last_pkt_us = now;
+        return 1;
+    }
+    return 0;
+}
+
+/* Predicted on-air reply start (linear ticks, Q8 frac) for the TDD cycle nearest `near_lin`
+ * (dir = 0) or the first one at/after it (dir = 1). Caller holds rx_mu. */
+static int join_predict(const join_ctx *c, uint32_t near_lin, int dir, uint32_t *tx, uint32_t *frac) {
+    const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(c->rx);
+    if (c->free_run && (!rt || !rt->locked)) { /* synthetic anchor: fire wherever asked, never re-anchor */
+        *tx = near_lin % JOIN_WRAP;
+        *frac = 0u;
+        return 0;
+    }
+    if (!rt || !rt->locked || rt->cycle_ticks <= 0.0) return -1;
+    int64_t near64;
+    if (fpvos_rx_unwrap_now(c->rx, near_lin % (uint32_t)JOIN_WRAP, &near64) != 0) return -1;
+    double x = (double)near64;
+    double ul_off = c->ul_us * JOIN_TICKS_PER_US;
+    double kf = (x - ul_off - (double)rt->t_anchor - rt->intercept) / rt->cycle_ticks;
+    double k = dir ? ceil(kf) : floor(kf + 0.5);
+    double p = (double)rt->t_anchor + rt->intercept + rt->cycle_ticks * k + ul_off;
+    double pi = floor(p);
+    int64_t lin = ((int64_t)pi % JOIN_WRAP + JOIN_WRAP) % JOIN_WRAP;
+    *tx = (uint32_t)lin;
+    *frac = (uint32_t)((p - pi) * 256.0) & 0xffu;
+    return 0;
+}
+
+static void join_fill_args(int argc, char **argv, int *ok, const char **assets, int *bind, uint8_t *ch,
+                           uint8_t *gain, int *live, uint32_t *ant, fpvdroid_reply_cfg *rc,
+                           int32_t *lat, double *ul_us, uint32_t *slots, uint32_t *secs,
+                           ar8030_s2_rfc_tx_fe_opts *fe) {
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strncmp(a, "--assets=", 9)) *assets = a + 9;
+        else if (!strcmp(a, "--bind")) *bind = 1;
+        else if (!strncmp(a, "--channel=", 10)) {
+            int v = atoi(a + 10);
+            if (v >= 0 && v < (int)OPEN8030_CHANNEL_COUNT) *ch = (uint8_t)v;
+            else *ok = 0;
+        } else if (!strncmp(a, "--tx-gain=", 10)) {
+            unsigned long g = strtoul(a + 10, NULL, 0);
+            if (g > 0xffu || !ar8030_s2_tx_gain_is_safe((uint8_t)g)) {
+                fprintf(stderr, "join: unsafe --tx-gain=0x%lx rejected (allowed 0x%02x..0x%02x)\n",
+                        g, AR8030_S2_TX_GAIN_SAFE_MIN, AR8030_S2_TX_GAIN_SAFE_MAX);
+                *ok = 0;
+            } else {
+                *gain = (uint8_t)g;
+            }
+        } else if (!strcmp(a, "--live-tx")) *live = 1;
+        else if (!strncmp(a, "--ant=", 6)) {
+            if (!strcmp(a + 6, "auto")) *ant = 0xffu;
+            else if (atoi(a + 6) >= 0 && atoi(a + 6) < 4) *ant = (uint32_t)atoi(a + 6);
+            else *ok = 0;
+        } else if (!strncmp(a, "--dl-hz=", 8)) rc->dl_hz = atof(a + 8);
+        else if (!strncmp(a, "--ul-rel=", 9)) rc->ul_rel_hz = atof(a + 9);
+        else if (!strncmp(a, "--chan-off=", 11)) rc->chan_off_hz = atof(a + 11);
+        else if (!strcmp(a, "--conj")) rc->conj = 1;
+        else if (!strncmp(a, "--latency=", 10)) *lat = (int32_t)strtol(a + 10, NULL, 0);
+        else if (!strncmp(a, "--ul-us=", 8)) *ul_us = atof(a + 8);
+        else if (!strncmp(a, "--slots=", 8)) {
+            char *e = NULL;
+            slots[0] = (uint32_t)strtoul(a + 8, &e, 0);
+            if (e && *e == ',') slots[1] = (uint32_t)strtoul(e + 1, NULL, 0);
+            else *ok = 0;
+        } else if (!strncmp(a, "--seconds=", 10)) *secs = (uint32_t)strtoul(a + 10, NULL, 0);
+        else if (!strncmp(a, "--rffe=", 7)) {
+            unsigned port = 0, usid = 0, txm = 0, rxm = 0;
+            if (sscanf(a + 7, "%u:%u:%x:%x", &port, &usid, &txm, &rxm) == 4 &&
+                port <= 3u && usid <= 15u && txm <= 0xffu && rxm <= 0xffu) {
+                fe->rffe_en = 1u; fe->rffe_port = (uint8_t)port; fe->rffe_usid = (uint8_t)usid;
+                fe->rffe_tx_mode = (uint8_t)txm; fe->rffe_rx_mode = (uint8_t)rxm;
+            } else {
+                fprintf(stderr, "join: bad --rffe=PORT:USID:TXHEX:RXHEX\n");
+                *ok = 0;
+            }
+        } else if (!strncmp(a, "--tx-strobe=", 12)) {
+            unsigned r0 = 0, r1 = 0;
+            int n = sscanf(a + 12, "%x,%x", &r0, &r1);
+            if (n >= 1 && r0 <= 0xffu && r1 <= 0xffu) {
+                fe->tx_strobe_reg[0] = (uint8_t)r0;
+                fe->tx_strobe_reg[1] = (uint8_t)((n >= 2) ? r1 : 0u);
+            } else {
+                fprintf(stderr, "join: bad --tx-strobe=R0HEX[,R1HEX]\n");
+                *ok = 0;
+            }
+        } else if (!strcmp(a, "--no-gpio")) fe->no_gpio = 1u;
+        else if (!strcmp(a, "--afe-gpio")) fe->afe_gpio_en = 1u;
+        else if (!strcmp(a, "--no-fem")) fe->fem_bank1_en = 0u;
+        else if (!strncmp(a, "--fem-tx=", 9)) {
+            fe->fem_bank1_en = 1u;
+            fe->fem_bank1_tx = (uint8_t)strtoul(a + 9, NULL, 16);
+            fe->fem_bank1_rx = 0x4bu;
+        }
+        else if (!strcmp(a, "--free-run")) { /* handled by cmd_join */ }
+        else {
+            fprintf(stderr, "join: unknown option %s\n", a);
+            *ok = 0;
+        }
+    }
+}
+
+typedef struct {
+    join_ctx          *c;
+    volatile int       stop;
+    uint64_t           t0;      /* run start */
+    fpvos_join_policy *policy;  /* bind -> join -> rejoin timing state */
+    uint32_t           idle_s, last_dec;
+    uint64_t           last_lk;
+} join_ctl;
+
+/* Control thread (runs while the USB thread is inside stream_duplex): keep the L1C anchor
+ * on the RX rhythm, run the bind -> join -> rejoin policy, and print a 1 s status line. */
+static void *join_ctl_worker(void *arg) {
+    join_ctl *k = (join_ctl *)arg;
+    join_ctx *c = k->c;
+    uint64_t t_status = join_now_us(), t_anchor = t_status;
+    while (!k->stop && !g_stop) {
+        usleep(50000);
+        uint64_t now = join_now_us();
+        if (c->secs && now - k->t0 >= (uint64_t)c->secs * 1000000u) {
+            g_stop = 1; /* --seconds elapsed: end the duplex stream now, not at the epoch boundary */
+            break;
+        }
+        s2_sched_tlm t = c->tlm;
+        if (c->tlm_valid && t.enabled && now - t_anchor >= 1000000u) {
+            t_anchor = now;
+            uint32_t tx = 0u, fr = 0u;
+            pthread_mutex_lock(&c->rx_mu);
+            const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(c->rx);
+            double cyc = rt ? rt->cycle_ticks : 0.0;
+            int64_t near64 = 0;
+            int ok = join_predict(c, t.next_tx, 0, &tx, &fr) == 0;
+            /* only from a fresh rhythm: then any error is real, however large, and is corrected */
+            ok = ok && rt && fpvos_rx_unwrap_now(c->rx, t.next_tx, &near64) == 0 &&
+                 near64 - rt->last_tick64 < (int64_t)(200000.0 * JOIN_TICKS_PER_US);
+            pthread_mutex_unlock(&c->rx_mu);
+            int64_t d = ((int64_t)tx - (int64_t)t.next_tx + JOIN_WRAP) % JOIN_WRAP;
+            if (d >= JOIN_WRAP / 2) d -= JOIN_WRAP;
+            double dd = (double)d + ((double)fr - (double)t.next_frac) / 256.0;
+            if (ok && cyc > 0.0) c->ul_meas_us = c->ul_us - dd / JOIN_TICKS_PER_US;
+            if (ok && fabs(dd) > 0.5 * JOIN_TICKS_PER_US) {
+                if (fabs(dd) > 50.0 * JOIN_TICKS_PER_US)
+                    printf("join: reply timing was %+.0f us off, corrected\n", -dd / JOIN_TICKS_PER_US);
+                pthread_mutex_lock(&c->a_mu);
+                c->anchor_tx = tx;
+                c->anchor_frac = fr;
+                c->anchor_req = 1;
+                pthread_mutex_unlock(&c->a_mu);
+            }
+        }
+
+        uint32_t aus = __atomic_load_n(&c->video_aus, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&c->s_mu);
+        uint32_t phase = c->cur_phase, reply = c->cur_reply;
+        pthread_mutex_unlock(&c->s_mu);
+        fpvos_join_action act = fpvos_join_policy_step(k->policy, now, aus, phase == JOIN_PH_LOOP);
+        if (act == FPVOS_JOIN_ACT_START_JOIN || act == FPVOS_JOIN_ACT_REJOIN)
+            join_restart(c, JOIN_PH_JOIN);
+
+        if (now - t_status >= 1000000u) {
+            t_status = now;
+            fpvos_rx_stats st;
+            pthread_mutex_lock(&c->rx_mu);
+            fpvos_rx_get_stats(c->rx, &st);
+            pthread_mutex_unlock(&c->rx_mu);
+            /* Never keep transmitting blind: stop once no bursts arrive on the air unit's rhythm.
+             * Decoded blocks are not required (the air unit may send something we cannot read). Our
+             * own leakage can look like bursts, but not on rhythm, so demand a tight lock. */
+            if (c->heard_us == 0u || (st.bursts_locked != c->heard_n && st.rhythm_locked && st.rms_us < 5.0)) {
+                c->heard_n = st.bursts_locked;
+                c->heard_us = now;
+            } else if (c->live_tx && !c->free_run && now - c->heard_us > JOIN_LOST_US) {
+                printf("join: air unit lost for %u s, stopping TX\n", (unsigned)(JOIN_LOST_US / 1000000u));
+                fflush(stdout);
+                g_stop = 1;
+                break;
+            }
+            /* FPVOS_JOIN_DUMP=FILE: bursts on rhythm but nothing decoded for ~2 s -> record 80 ms, up to 3 times.
+             * With --free-run or FPVOS_JOIN_DUMP_NOW: record once, to compare our own TX leakage with the
+             * intended replies (and, with an air unit, with its burst). */
+            uint32_t dec = c->beacons + c->mac_pkts + aus;
+            k->idle_s = (dec == k->last_dec && st.bursts_locked != k->last_lk) ? k->idle_s + 1u : 0u;
+            k->last_dec = dec;
+            k->last_lk = st.bursts_locked;
+            int own = c->free_run || getenv("FPVOS_JOIN_DUMP_NOW") != NULL;
+            if (own && t.fires > 50u && c->dump_cnt == 0u) k->idle_s = 2u;
+            if (k->idle_s >= 2u && c->dump_path && c->dump_left == 0u && c->dump_cnt < 3u) {
+                c->dump_cnt++;
+                k->idle_s = 0u;
+                printf("join: %s: recording to %s\n", own ? "own TX" : "bursts on rhythm but nothing decoded",
+                       c->dump_path);
+                __atomic_store_n(&c->dump_left, 80u, __ATOMIC_RELEASE);
+            }
+            printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u\n",
+                   (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
+                   reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
+                   t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
+                   st.rhythm_locked ? "LOCK" : "unlk", st.cycle_us, st.rms_us, c->rxq_ovf, k->policy->rejoins);
+            fflush(stdout);
+        }
+    }
+    return NULL;
+}
+
+/* join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx] [--ant=auto|N]
+ *      [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS] [--ul-us=US]
+ *      [--slots=A,B] [--seconds=N]
+ * Without --live-tx (DRYRUN) the scheduler splices a benign no-op RFC program and never enables
+ * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
+int cmd_join(int argc, char **argv) {
+    const char *assets = NULL;
+    int bind = 0, live = 0, ok = 1;
+    uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
+    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MAX;
+    uint32_t ant = 0xffu, secs = 0u;
+    int32_t lat = AR8030_S2_RFC_START_LATENCY_TICKS;
+    uint32_t slots[2] = { S2_TX_SLOT0, S2_TX_SLOT1 };
+    ar8030_s2_rfc_tx_fe_opts fe;
+    memset(&fe, 0, sizeof fe);
+    /* Goggles 3 5.8 GHz Band-4 Bank-1 external FEM: Ch0 PA TX = 0x57, RX restore = 0x4b */
+    fe.fem_bank1_en = 1u;
+    fe.fem_bank1_tx = 0x57u;
+    fe.fem_bank1_rx = 0x4bu;
+    join_ctx *c = calloc(1, sizeof *c);
+    if (!c) return 1;
+    fpvdroid_reply_default_cfg(&c->rcfg);
+    c->ul_us = 3298.0 - FPVDROID_OUT_LEAD_US;
+    join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->rcfg, &lat, &c->ul_us, slots, &secs, &fe);
+    for (int i = 2; i < argc; i++)
+        if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
+    c->secs = secs;
+    c->live_tx = live;
+    c->dump_path = getenv("FPVOS_JOIN_DUMP");
+    g_jp_on = getenv("FPVOS_JOIN_PROF") != NULL;
+    g_jp_nofill = getenv("FPVOS_JOIN_NOFILL") != NULL; /* profiling: stream + heartbeats only */
+    if (c->free_run && live && (secs == 0u || secs > 3u)) {
+        fprintf(stderr, "join: --free-run with --live-tx requires --seconds=1..3 (bench scheduler test)\n");
+        ok = 0;
+    }
+    if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
+        fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
+                        "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N]\n");
+        free(c);
+        return 2;
+    }
+    c->slot_addr[0] = slots[0];
+    c->slot_addr[1] = slots[1];
+    c->slot_bytes = FPVDROID_OUT_SAMPLES * 4u;
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/join.bin", assets);
+    if (fpvdroid_reply_file_load(path, &c->join_f) != 0 || c->join_f.count == 0u) {
+        fprintf(stderr, "join: cannot load %s (N x %u-byte reply bodies)\n", path, FPVDROID_BODY_BYTES);
+        free(c);
+        return 1;
+    }
+    if (bind) {
+        snprintf(path, sizeof path, "%s/bind.bin", assets);
+        if (fpvdroid_reply_file_load(path, &c->bind_f) != 0 || c->bind_f.count == 0u) {
+            fprintf(stderr, "join: cannot load %s\n", path);
+            fpvdroid_reply_file_free(&c->join_f);
+            free(c);
+            return 1;
+        }
+        c->have_bind = 1;
+    }
+    /* Live replay needs precomputed IQ: synthesis is ~tens of ms per reply on the A55 vs a
+     * 5.6 ms TDD cycle. Build <file>.s2iq once per cfg (4 threads), then mmap it. */
+    {
+        const char *names[2] = {"join.bin", "bind.bin"};
+        fpvdroid_reply_file *fs[2] = {&c->join_f, &c->bind_f};
+        fpvdroid_reply_cache *cs[2] = {&c->join_c, &c->bind_c};
+        for (int k = 0; k < (c->have_bind ? 2 : 1); k++) {
+            char cp[600];
+            snprintf(cp, sizeof cp, "%s/%s.s2iq", assets, names[k]);
+            if (fpvdroid_reply_cache_open(cp, fs[k], &c->rcfg, cs[k]) == 0) continue;
+            printf("join: building %s (%zu replies, 4 threads)...\n", cp, fs[k]->count);
+            fflush(stdout);
+            if (fpvdroid_reply_cache_build(cp, fs[k], &c->rcfg, 4) != 0 ||
+                fpvdroid_reply_cache_open(cp, fs[k], &c->rcfg, cs[k]) != 0) {
+                fprintf(stderr, "join: cannot build/open %s (falling back to live synthesis: too slow for every cycle)\n", cp);
+            }
+        }
+    }
+    /* fpvDROID solo.h: loop top 830 for 960-reply files; scale for other lengths */
+    c->top = (c->join_f.count == 960u) ? 830u : (uint32_t)((c->join_f.count * 830u) / 960u);
+    if (c->top >= c->join_f.count) c->top = 0u;
+
+    int rc = 1;
+    pthread_mutex_init(&c->rx_mu, NULL);
+    pthread_mutex_init(&c->q_mu, NULL);
+    pthread_cond_init(&c->q_cv, NULL);
+    pthread_mutex_init(&c->s_mu, NULL);
+    pthread_cond_init(&c->s_cv, NULL);
+    pthread_mutex_init(&c->a_mu, NULL);
+    for (uint32_t i = 0; i < JOIN_SYNTH_RING; i++) c->ring[i].iq = calloc(FPVDROID_OUT_SAMPLES, sizeof(ar8030_ci16));
+    c->pend.iq = calloc(FPVDROID_OUT_SAMPLES, sizeof(ar8030_ci16));
+    c->rxq = malloc((size_t)JOIN_RXQ_SLOTS * S2_FIQ_SLOT_BYTES);
+    int mem_ok = c->pend.iq && c->rxq;
+    for (uint32_t i = 0; i < JOIN_SYNTH_RING; i++) mem_ok = mem_ok && c->ring[i].iq;
+
+    size_t ap_len = 0, l1c_len = 0;
+    uint8_t *ap_hook = mem_ok ? load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len) : NULL;
+    uint8_t *l1c_hook = mem_ok ? load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len) : NULL;
+    int loaded = 0;
+    pthread_t rx_thr, syn_thr;
+    int rx_thr_ok = 0, syn_thr_ok = 0;
+
+    if (ap_hook && l1c_hook) {
+        s2_load_plan plan;
+        memset(&plan, 0, sizeof plan);
+        plan.ap_hook = ap_hook;
+        plan.ap_hook_len = ap_len;
+        plan.l1c_hook = l1c_hook;
+        plan.l1c_hook_len = l1c_len;
+        plan.widen_5g_band = 1;
+        loaded = (s2_radio_load_volatile(&plan, &g_stop) == 0);
+    }
+    uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
+    s2_rx_stats rst;
+    memset(&rst, 0, sizeof rst);
+    if (loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0) {
+        fpvos_rx_config rcfg;
+        memset(&rcfg, 0, sizeof rcfg);
+        rcfg.assets_dir = assets;
+        rcfg.on_au = join_on_au;
+        rcfg.on_beacon = join_on_beacon;
+        rcfg.on_mac = join_on_mac;
+        rcfg.cb_ctx = c;
+        c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
+        if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
+        c->rx = fpvos_rx_create(&rcfg);
+        rx_thr_ok = c->rx && pthread_create(&rx_thr, NULL, join_rx_worker, c) == 0;
+    }
+
+    /* 1. Lock the TDD rhythm on the VTX downlink. */
+    int locked = 0;
+    for (int tries = 0; rx_thr_ok && !locked && !g_stop && tries < 25; tries++) {
+        uint32_t got = 0u;
+        if (s2_bridge_stream_fiq_cb(ant, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000) != 0) break;
+        while (!g_stop) { /* let the decoder drain */
+            pthread_mutex_lock(&c->q_mu);
+            int empty = (c->rxq_head == c->rxq_tail);
+            pthread_mutex_unlock(&c->q_mu);
+            if (empty) break;
+            usleep(1000);
+        }
+        pthread_mutex_lock(&c->rx_mu);
+        const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(c->rx);
+        locked = rt && rt->locked;
+        pthread_mutex_unlock(&c->rx_mu);
+    }
+    printf("join: CH %u (%u MHz) %s gain=0x%02x, %zu join replies (loop %u..%zu)%s, rhythm %s\n",
+           ch, freq_mhz, live ? "LIVE-TX Band-4" : "DRYRUN (RF OFF)", gain,
+           c->join_f.count, c->top, c->join_f.count, c->have_bind ? " + bind" : "",
+           locked ? "LOCKED" : "NOT locked");
+    fflush(stdout);
+
+    /* 2. Configure the L1C scheduler. */
+    int cfg_ok = 0;
+    if (c->free_run && !locked) printf("join: --free-run: synthetic %.1f us cycle (DRYRUN scheduler test)\n", AR8030_TDD_CYCLE_5M_US);
+    if (locked || c->free_run) {
+        double cyc = AR8030_TDD_CYCLE_5M_US * JOIN_TICKS_PER_US;
+        pthread_mutex_lock(&c->rx_mu);
+        if (locked) cyc = fpvos_rx_rhythm(c->rx)->cycle_ticks;
+        pthread_mutex_unlock(&c->rx_mu);
+        s2_sched_cfg sc;
+        memset(&sc, 0, sizeof sc);
+        sc.period_q8 = (uint32_t)llround(cyc * 256.0);
+        sc.lat_total = (uint32_t)(lat + (int32_t)AR8030_S2_PRE_SLOT_ADVANCE);
+        sc.burst_ticks = ar8030_s2_txdfe_burst_ticks(FPVDROID_OUT_SAMPLES);
+        sc.slot_addr[0] = c->slot_addr[0];
+        sc.slot_addr[1] = c->slot_addr[1];
+        sc.slot_nsamp[0] = sc.slot_nsamp[1] = FPVDROID_OUT_SAMPLES;
+        static const uint32_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
+        static const uint32_t k_noop_desc[7] = {
+            0x383c0028u, 0x00000027u, 0x90000000u, 0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u
+        };
+        ar8030_s2_rfc_tx_prog prog;
+        uint32_t td[2][AR8030_S2_TXDFE_DESC_WORDS];
+        if (live) {
+            cfg_ok = ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, gain, 0x20u, sc.burst_ticks, &fe, &prog) == 0 &&
+                     ar8030_s2_build_txdfe_desc(c->slot_addr[0], FPVDROID_OUT_SAMPLES, 0x50u, td[0]) == 0 &&
+                     ar8030_s2_build_txdfe_desc(c->slot_addr[1], FPVDROID_OUT_SAMPLES, 0x51u, td[1]) == 0;
+            sc.flags = S2_SCHED_F_LIVE | S2_SCHED_F_WAIT;
+            sc.spi_words = prog.spi_words;
+            sc.spi_cnt = prog.spi_count;
+            sc.desc_words = prog.desc_words;
+            sc.desc_cnt = prog.desc_count;
+            sc.txdfe[0] = td[0];
+            sc.txdfe[1] = td[1];
+        } else {
+            cfg_ok = 1;
+            sc.flags = 0u; /* no TXDFE, no WAIT patch: the no-op program has no WAIT words */
+            sc.spi_words = k_noop_spi;
+            sc.spi_cnt = 2u;
+            sc.desc_words = k_noop_desc;
+            sc.desc_cnt = 7u;
+        }
+        s2_sched_tlm t;
+        cfg_ok = cfg_ok && s2_bridge_sched_config(&sc, &t, 3000) == 0;
+        printf("join: scheduler %s: T=%.3f us (q8=%u) lat_total=%u burst=%u slots=0x%08x/0x%08x ul=+%.1f us\n",
+               cfg_ok ? "configured" : "CONFIG FAILED", cyc / JOIN_TICKS_PER_US, sc.period_q8,
+               sc.lat_total, sc.burst_ticks, c->slot_addr[0], c->slot_addr[1], c->ul_us);
+        fflush(stdout);
+    }
+
+    /* 3. Start the reply synth worker. */
+    if (cfg_ok) {
+        c->gen = 1u;
+        c->want_phase = c->have_bind ? JOIN_PH_BIND : JOIN_PH_JOIN;
+        c->cur_phase = c->want_phase;
+        c->cur_reply = 0u;
+        syn_thr_ok = pthread_create(&syn_thr, NULL, join_synth_worker, c) == 0;
+    }
+
+    /* 4. Epoch loop: prefill both slots, anchor, then duplex-stream (RX + refills). */
+    uint64_t t_start = join_now_us();
+    fpvos_join_policy policy;
+    fpvos_join_policy_init(&policy, t_start, c->have_bind);
+    int stream_ok = syn_thr_ok;
+    uint32_t epoch_frames = JOIN_EPOCH_FRAMES;
+    const char *ef = getenv("FPVOS_JOIN_EPOCH"); /* bench: short epochs to exercise the restart */
+    if (ef && strtoul(ef, NULL, 0) >= 500u && strtoul(ef, NULL, 0) <= JOIN_EPOCH_FRAMES)
+        epoch_frames = (uint32_t)strtoul(ef, NULL, 0);
+    uint32_t epochs = 0u;
+    while (syn_thr_ok && stream_ok && !g_stop) {
+        for (int k = 0; k < 2 && stream_ok; k++) {
+            if (join_take(c, &c->pend, 2000000u) != 0) { stream_ok = 0; break; }
+            uint32_t s = c->next_seq;
+            stream_ok = s2_bridge_tx_stage_at(c->slot_addr[s & 1u], c->pend.iq, c->slot_bytes, 3000) == 0 &&
+                        s2_bridge_sched_ready(s & 1u, s, NULL, 2000) == 0;
+            c->next_seq++;
+        }
+        s2_tx_info txi;
+        uint32_t atx = 0u, afr = 0u;
+        int have_anchor = 0;
+        if (stream_ok && s2_bridge_tx_info(&txi, 2000) == 0) {
+            uint32_t now_lin = ar8030_bb28_to_ticks(txi.bb_now);
+            uint32_t want = (uint32_t)(((int64_t)now_lin + (int64_t)(JOIN_ANCHOR_LEAD_US * JOIN_TICKS_PER_US)) % JOIN_WRAP);
+            pthread_mutex_lock(&c->rx_mu);
+            have_anchor = join_predict(c, want, 1, &atx, &afr) == 0;
+            pthread_mutex_unlock(&c->rx_mu);
+        }
+        s2_sched_tlm t;
+        if (!have_anchor || s2_bridge_sched_start(atx, afr, c->next_seq - 2u, &t, 2000) != 0) {
+            fprintf(stderr, "join: scheduler start failed (anchor=%d)\n", have_anchor);
+            break;
+        }
+        c->tlm_valid = 0;
+        c->pend_active = 0;
+        pthread_mutex_lock(&c->q_mu);
+        c->rxq_live = 1;
+        pthread_mutex_unlock(&c->q_mu);
+        c->last_pkt_us = join_now_us();
+
+        join_ctl ctl = { c, 0, t_start, &policy, 0u, 0u, 0u };
+        pthread_t ctl_thr;
+        int ctl_ok = pthread_create(&ctl_thr, NULL, join_ctl_worker, &ctl) == 0;
+        (void)setpriority(PRIO_PROCESS, 0, -10);
+        uint32_t got = 0u;
+        int sr = s2_bridge_stream_duplex(ant, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
+                                         &g_stop, &got, (int)(epoch_frames * 2u + 5000u));
+        epochs++;
+        ctl.stop = 1;
+        if (ctl_ok) pthread_join(ctl_thr, NULL);
+        if (sr != 0 && !g_stop) {
+            fprintf(stderr, "join: duplex stream ended early (%u frames)\n", got);
+            stream_ok = 0;
+        }
+        if (secs && join_now_us() - t_start >= (uint64_t)secs * 1000000u) break;
+    }
+
+    s2_sched_tlm fin;
+    memset(&fin, 0, sizeof fin);
+    if (cfg_ok) {
+        (void)s2_bridge_sched_stop(&fin, 2000);
+        jp_report(2u, c->next_seq);
+        printf("join: done epochs=%u fires=%u done=%u misses=%u late=%u wd=%u writes=%u readies=%u video_au=%u rxq_ovf=%u (last_wait=%u hold=%u slots=%u/%u rej=%u)\n",
+               epochs, fin.fires, fin.done, fin.misses, fin.late, fin.wd_trips, c->writes, c->readies,
+               c->video_aus, c->rxq_ovf, fin.last_wait, fin.txdfe_hold, fin.slot_state[0], fin.slot_state[1],
+               fin.duplex_rejects);
+        uint32_t flag_w = 0u, info[2] = { 0u, 0u }, irq_sts = 0u, txd[14] = { 0u }, rcmd_tail[3] = { 0u }, rsv[3] = { 0u };
+        int ok_f = (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_FLAG_SHM, &flag_w, 4u, 1000) == 0);
+        int ok_i = (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_INFO_SHM, info, sizeof info, 1000) == 0);
+        int ok_q = (s2_bridge_read_shm((uint32_t)TG_S2DSP_TXDFE_IRQ_STS_MMIO, &irq_sts, 4u, 1000) == 0);
+        int ok_d = (s2_bridge_read_shm((uint32_t)TG_S2DSP_TXDFE_5G_MMIO + 0x3cu, txd, sizeof txd, 1000) == 0);
+        int ok_r = (s2_bridge_read_shm(0x733f83a0u, rcmd_tail, sizeof rcmd_tail, 1000) == 0);
+        int ok_v = (s2_bridge_read_shm(0x733f8524u, rsv, sizeof rsv, 1000) == 0);
+        s2_l1c_stat ls;
+        int ok_l = (s2_bridge_l1c_stat(&ls, 1000) == 0);
+        if (1) {
+            printf("join: diag assert(flag=%u file=0x%x line=0x%x) irq_sts=0x%08x",
+                   ok_f ? (flag_w & 0xffu) : 99u, ok_i ? info[0] : 0u, ok_i ? info[1] : 0u,
+                   ok_q ? irq_sts : 0u);
+            if (ok_d) printf(" txdfe(fsm=0x%x pend=0x%08x db=%u r68=0x%x sts=%u tag=0x%02x)",
+                             txd[0], txd[2], txd[10], txd[11], txd[12], txd[13] & 0xffu);
+            if (ok_r) printf(" rfc(stock_mid=%u req=0x%08x end=%u last_bb=0x%08x)",
+                             rcmd_tail[0], rcmd_tail[1], rcmd_tail[2], fin.last_bb28);
+            if (ok_v) printf(" stall(en=0x%08x c44b=%u->%u)", rsv[0], rsv[1], rsv[2]);
+            if (ok_l) printf(" l1c(rfc=%u idle=%u iq=%u ipc=%u c44b=%u msg=0x%x bad=%u cfg=0x%x d1c=0x%x b3=0x%x dcnt=%u samp=[%x %x %x %x] ap_ok=%u ap_err=0x%x)",
+                             ls.rfc_calls, ls.rfc_idle_slots, ls.iq_frames, ls.ipc_calls, ls.c44b_calls,
+                             ls.last_msg_id, ls.bad_banks, ls.rxdfe_cfg0, ls.rxdfe_desc1c, ls.last_banks[3],
+                             ls.rfc_last_dcnt, ls.rfc_sample[0], ls.rfc_sample[1], ls.rfc_sample[2],
+                             ls.rfc_sample[3], ls.ap_tx_ok, ls.ap_tx_err);
+            printf("\n");
+        }
+        rc = stream_ok || g_stop ? 0 : 1;
+    }
+
+    if (syn_thr_ok) {
+        pthread_mutex_lock(&c->s_mu);
+        c->synth_done = 1;
+        pthread_cond_broadcast(&c->s_cv);
+        pthread_mutex_unlock(&c->s_mu);
+        pthread_join(syn_thr, NULL);
+    }
+    if (rx_thr_ok) {
+        pthread_mutex_lock(&c->q_mu);
+        c->rx_done = 1;
+        pthread_cond_signal(&c->q_cv);
+        pthread_mutex_unlock(&c->q_mu);
+        pthread_join(rx_thr, NULL);
+    }
+    if (c->rx) fpvos_rx_destroy(c->rx);
+    if (c->vout) fpvos_video_close(c->vout);
+    if (c->dump_f) fclose(c->dump_f);
+    free(ap_hook);
+    free(l1c_hook);
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    (void)s2_radio_stock(1);
+
+    for (uint32_t i = 0; i < JOIN_SYNTH_RING; i++) free(c->ring[i].iq);
+    free(c->pend.iq);
+    free(c->rxq);
+    fpvdroid_reply_cache_close(&c->join_c);
+    fpvdroid_reply_cache_close(&c->bind_c);
+    fpvdroid_reply_file_free(&c->join_f);
+    if (c->have_bind) fpvdroid_reply_file_free(&c->bind_f);
+    pthread_mutex_destroy(&c->rx_mu);
+    pthread_mutex_destroy(&c->q_mu);
+    pthread_cond_destroy(&c->q_cv);
+    pthread_mutex_destroy(&c->s_mu);
+    pthread_cond_destroy(&c->s_cv);
+    pthread_mutex_destroy(&c->a_mu);
+    free(c);
+    return rc;
+}

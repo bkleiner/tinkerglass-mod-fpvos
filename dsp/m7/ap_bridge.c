@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../include/fpvos_tx_sched.h"
+
 typedef int      (*omc_init_fn)(void);
 typedef int      (*kal_task_create_fn)(void **handle, const void *attr);
 typedef void     (*vtask_delay_fn)(uint32_t ticks);
@@ -40,7 +42,8 @@ typedef void     (*pkt_free_fn)(void *pkt);
 #define DEV_WRITE           ((dev_write_fn)0x0000e425u)
 #define STOCK_PKT_INIT      ((pkt_init_fn)0x00021b5du)
 #define STOCK_PKT_FREE      ((pkt_free_fn)0x00021ca9u)
-#define IOCTL_USB_BULK_IN_Z 0x1061000du
+#define IOCTL_DEV_READ_TIMEOUT 0x10090000u /* f_bulk.c timeout read: arg[1]=buf, arg[2]=len, arg[4]=timeout_us */
+#define IOCTL_USB_BULK_IN_Z    0x1061000du
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -50,13 +53,27 @@ typedef void     (*pkt_free_fn)(void *pkt);
 #define COREDEBUG_DEMCR     0xe000edfcu
 #define DWT_CTRL            0xe0001000u
 #define DWT_CYCCNT          0xe0001004u
+#define M7_SCB_DCCMVAC      (*(volatile uint32_t *)0xe000ef68u)
+
+static void dcache_clean_range(uint32_t addr, uint32_t len) {
+    uint32_t p = addr & ~31u;
+    uint32_t end = addr + len;
+    __asm__ volatile("dsb sy" ::: "memory");
+    while (p < end) {
+        M7_SCB_DCCMVAC = p;
+        p += 32u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 #define DWT_LAR             0xe0001fb0u
 #define BB_TIMER_0          0x52000028u /* Live 122.88 MHz [31:20]=sf(0..1023), [19:0]=tick(0..122879) */
 #define BB_TIMER_0_CYCLE    0x5200002cu
 
-/* SHARERAM & read-only L1C DTCM ranges */
+/* SHARERAM & read-only L1C ITCM/DTCM ranges */
 #define SHM_MIN             0x73000000u
 #define SHM_MAX             0x73400000u
+#define L1C_ITCM_RO_MIN     0x71000000u
+#define L1C_ITCM_RO_MAX     0x71050000u
 #define L1C_DTCM_RO_MIN     0x71200000u
 #define L1C_DTCM_RO_MAX     0x71290000u
 #define WORK_SHM_MIN        0x733a4000u
@@ -115,9 +132,12 @@ typedef void     (*pkt_free_fn)(void *pkt);
  * high-to-low power (idx 0 = 0x16 max power -> idx 41..44 = 0x82..0x80 min power). */
 #define RF_NVRAM_B4_TX_OFF  (0x354u + 4u * 46u * 4u)
 #define RF_NVRAM_B4_MIN_IDX 44u    /* 0x80 = maximum attenuation / minimum bench TX power */
-#define TX_BUF_BASE         0x732e0000u /* inside TXDFE 0x73100000..0x732ffff8 18-bit DMA range */
-#define TX_MAX_SAMPLES      23040u      /* 1.500 ms @ 15.36 MS/s hard safety cap */
-#define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u) /* 92,160 B */
+#define TX_BUF_BASE         0x73100000u /* stock 2-slot TX SHARERAM DMA buffer (0x73100000..0x7313c307) */
+#define TX_MAX_SAMPLES      25600u      /* 1.6667 ms @ 15.36 MS/s hard safety cap (25 x 1024) */
+#define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u) /* 102,400 B */
+#define TXDFE_WIN_MIN       0x73100000u /* TXDFE2 SHARERAM DMA bank (0x73100000..0x731ffff8) */
+#define TXDFE_WIN_END       0x731ffff8u
+#define SCHED_MAX_BURST     245760u     /* 2.000 ms @ 122.88 MHz */
 #define L1C_TXDFE_DESC_SHM  0x733f8400u /* 144 B (36-word) TXDFE0 CFG descriptor */
 #define TX_SAFE_GAIN_MAX    3u     /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
 #define TX_WATCHDOG_MAX_MS  500u
@@ -143,6 +163,23 @@ typedef void     (*pkt_free_fn)(void *pkt);
 #define CMD_L1C_STAT        15u
 #define CMD_STREAM_FIQ      16u
 #define CMD_RFC_SPLICE      17u
+#define CMD_TX_STAGE_AT     18u /* a0 = absolute SHARERAM addr (TX slot), a1 = len (<= 16 KiB) */
+#define CMD_SCHED_CTL       19u /* a0 = op (SCHED_OP_*), a1 = payload bytes */
+#define CMD_STREAM_DUPLEX   20u /* CMD_STREAM_FIQ + host slot writes/heartbeats on bulk-OUT */
+#define SCHED_OP_CONFIG     1u
+#define SCHED_OP_START      2u
+#define SCHED_OP_ANCHOR     3u
+#define SCHED_OP_STOP       4u
+#define SCHED_OP_STATUS     5u
+#define SCHED_OP_READY      6u
+#define DUPLEX_MAGIC        0x57505646u /* 'FVPW' host -> AP packet during CMD_STREAM_DUPLEX */
+#define DUPLEX_OP_WRITE     1u /* a0 = addr, a1 = len, then len bytes */
+#define DUPLEX_OP_READY     2u /* a0 = slot, a1 = seq */
+#define DUPLEX_OP_HB        3u
+#define DUPLEX_OP_ANCHOR    4u /* a0 = anchor_tx, a1 = anchor_frac */
+#define DUPLEX_OP_END       5u /* host is done: leave the stream loop now (clean early stop) */
+#define DUPLEX_MAX_CHUNK    16384u
+#define FIQ_TLM_OFF         61504u /* 16 scheduler telemetry words inside each streamed FIQ1 slot */
 #define MAX_SHM_XFER        4096u
 
 /* L1C continuous 1 kHz FIQ1 ring + 4x 32 KiB AP async USB3 bounce pool (strictly below stock 0x732f7300) */
@@ -305,6 +342,231 @@ static uint32_t g_tx_last_hb_tick;
 static uint32_t g_tx_watchdog_ms;
 static uint32_t g_stream_tx_ok;
 static uint32_t g_stream_tx_err;
+static uint32_t g_duplex_writes;
+static volatile uint32_t g_duplex_end;
+static uint32_t g_duplex_rejects;
+static int usb_recv_all(void *dev, uint8_t *dst, uint32_t len);
+
+#define SCHED ((struct fpvos_sched *)(uintptr_t)FPVOS_SCHED_BASE)
+
+static void sched_stop(void) {
+    SCHED->enable = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void sched_hb(void) {
+    SCHED->heartbeat++;
+}
+
+/* A write of [addr, addr+len) is allowed only inside one configured scheduler slot (within the
+ * TXDFE DMA window). Returns 1 = ok, 0 = reject, 2 = slot still PLAYING after waiting wait_ms. */
+__attribute__((noinline, minsize))
+static int sched_slot_write_chk(uint32_t addr, uint32_t len, uint32_t wait_ms) {
+    struct fpvos_sched *sc = SCHED;
+    if ((addr & 3u) != 0u || (len & 3u) != 0u || len == 0u) return 0;
+    for (uint32_t k = 0u; k < 2u; k++) {
+        uint32_t b = sc->slot[k].addr;
+        if (b < TXDFE_WIN_MIN || b + TX_BUF_MAX_BYTES > TXDFE_WIN_END) continue;
+        if (addr < b || addr + len < addr || addr + len > b + TX_BUF_MAX_BYTES) continue;
+        for (uint32_t w = 0u; w < wait_ms && sc->slot[k].state == FPVOS_SLOT_PLAYING; w++) VTASK_DELAY(1u);
+        if (sc->slot[k].state == FPVOS_SLOT_PLAYING) return 2;
+        if (sc->slot[k].state == FPVOS_SLOT_READY) sc->slot[k].state = FPVOS_SLOT_FREE; /* rewrite */
+        return 1;
+    }
+    return 0;
+}
+
+__attribute__((noinline, minsize))
+static int sched_set_ready(uint32_t k, uint32_t seq) {
+    struct fpvos_sched *sc = SCHED;
+    if (k > 1u || sc->slot[k].state == FPVOS_SLOT_PLAYING) return -1;
+    sc->slot[k].seq = seq;
+    __asm__ volatile("dsb sy" ::: "memory");
+    sc->slot[k].state = FPVOS_SLOT_READY;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+/* CONFIG payload (words): flags, period_q8, lat_total, burst_ticks, spi_cnt, desc_cnt,
+ * slot_addr[2], slot_nsamp[2], spi[spi_cnt], desc[desc_cnt], txdfe[2][36] (LIVE only). */
+__attribute__((noinline, minsize))
+static uint32_t sched_config(const uint32_t *p, uint32_t nwords) {
+    struct fpvos_sched *sc = SCHED;
+    if (nwords < 10u) return 0xe0000020u;
+    uint32_t flags = p[0], period = p[1], lat = p[2], burst = p[3], scnt = p[4], dcnt = p[5];
+    uint32_t live = flags & FPVOS_SCHED_F_LIVE;
+    if (scnt < 2u || scnt > 64u || dcnt < 5u || dcnt > 32u) return 0xe0000021u;
+    if (nwords != 10u + scnt + dcnt + (live ? 72u : 0u)) return 0xe0000022u;
+    if (period < (4000u * 123u * 256u) || period > (8000u * 123u * 256u)) return 0xe0000023u;
+    if (lat > 4u * FPVOS_SCHED_TICKS_SF || burst > SCHED_MAX_BURST) return 0xe0000024u;
+    const uint32_t *spi = p + 10u, *desc = spi + scnt, *td = desc + dcnt;
+    if ((flags & FPVOS_SCHED_F_WAIT) && dcnt < FPVOS_SCHED_WAIT_IDX + 2u) return 0xe0000025u;
+    for (uint32_t k = 0u; k < 2u; k++) {
+        uint32_t a = p[6u + k], n = p[8u + k];
+        if ((a & 7u) != 0u || a < TXDFE_WIN_MIN || a + TX_BUF_MAX_BYTES > TXDFE_WIN_END) return 0xe0000026u;
+        if (n == 0u || n > TX_MAX_SAMPLES || (n & 1023u) != 0u) return 0xe0000027u;
+        if (live) {
+            if (!fpvos_sched_txdfe_ok(td + 36u * k, a, n)) return 0xe0000028u;
+            if (n * 8u > burst) return 0xe0000029u;
+        }
+    }
+    if (live && !fpvos_sched_spi_safe(spi, scnt)) return 0xe000002au;
+
+    sched_stop();
+    volatile uint32_t *rcmd = (volatile uint32_t *)(uintptr_t)L1C_RFC_CMD_BASE;
+    for (uint32_t w = 0u; w < 10u && rcmd[6] >= 2u; w++) VTASK_DELAY(1u); /* let a burst finish */
+    rcmd[0] = 0u;
+    if (rcmd[6] < 2u) rcmd[6] = 0u;
+    rcmd[2] = scnt;
+    rcmd[3] = dcnt;
+    for (uint32_t i = 0u; i < scnt; i++) rcmd[8u + i] = spi[i];
+    for (uint32_t i = 0u; i < dcnt; i++) rcmd[72u + i] = desc[i];
+    volatile uint32_t *z = (volatile uint32_t *)(uintptr_t)FPVOS_SCHED_BASE;
+    for (uint32_t i = 0u; i < FPVOS_SCHED_SIZE / 4u; i++) z[i] = 0u;
+    sc->flags = flags;
+    sc->period_q8 = period;
+    sc->lat_total = lat;
+    sc->burst_ticks = burst;
+    for (uint32_t k = 0u; k < 2u; k++) {
+        sc->slot[k].addr = p[6u + k];
+        sc->slot[k].nsamp = p[8u + k];
+        if (live) for (uint32_t i = 0u; i < 36u; i++) sc->txdfe[k][i] = td[36u * k + i];
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0u;
+}
+
+__attribute__((noinline, minsize))
+static void sched_anchor(uint32_t tx, uint32_t frac) {
+    struct fpvos_sched *sc = SCHED;
+    sc->anchor_tx = tx % FPVOS_SCHED_WRAP;
+    sc->anchor_frac = frac & 0xffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+    sc->anchor_gen++;
+}
+
+/* 14 L1C telemetry words + enable + packed slot states/seqs. */
+__attribute__((noinline, minsize))
+static void sched_tlm(volatile uint32_t *out) {
+    const volatile uint32_t *t = (const volatile uint32_t *)(uintptr_t)(FPVOS_SCHED_BASE + FPVOS_SCHED_TLM_OFF);
+    for (uint32_t i = 0u; i < FPVOS_SCHED_TLM_WORDS; i++) out[i] = t[i];
+    out[14] = SCHED->enable;
+    out[15] = SCHED->slot[0].state | (SCHED->slot[1].state << 4) |
+              ((SCHED->slot[0].seq & 0x3fffu) << 8) | ((SCHED->slot[1].seq & 0x3ffu) << 22);
+}
+
+/* Duplex receiver: never sleeps inside the stream loop. A WRITE payload is pulled in pieces as
+ * it arrives (state kept across polls), so a 16 KiB packet whose USB data is still in flight
+ * does not stall FIQ1 streaming for whole 1 ms RTOS ticks. A WRITE to a slot that is still
+ * PLAYING is deferred (header kept) until the burst has finished; order is preserved. */
+static uint32_t g_dx_addr, g_dx_left, g_dx_sink;
+static uint32_t g_dx_hold, g_dx_hold_addr, g_dx_hold_len;
+static uint32_t g_dx_nb_fallback;
+static uint32_t g_dx_prof[8]; /* [0] empty hdr reads [1] ms in them [2] max ms [3] empty payload reads [4] ms in them [5] max [6] idle-no-slot ms [7] frames */
+
+/* Non-blocking bulk-OUT read via f_bulk.c IOCTL_DEV_READ_TIMEOUT (timeout_us=0 -> -110 on
+ * empty, avoiding DEV_READ's 10 ms blocking timeout). Falls back cleanly to DEV_READ if the
+ * ioctl reports unsupported (-5) or uninitialized cqueue (-3). */
+static int dx_read(void *dev, void *dst, uint32_t len, uint32_t k) {
+    uint32_t t0 = XTASK_GET_TICK();
+    int n;
+    if (!g_dx_nb_fallback) {
+        uint32_t arg[5] = { 0u, (uint32_t)(uintptr_t)dst, len, 0u, 0u };
+        n = DEV_CONTROL(dev, IOCTL_DEV_READ_TIMEOUT, arg);
+        if (n == -110) {
+            n = 0;
+        } else if (n == -5 || n == -3) {
+            g_dx_nb_fallback = 1u;
+            n = DEV_READ(dev, 0u, dst, len);
+        }
+    } else {
+        n = DEV_READ(dev, 0u, dst, len);
+    }
+    if (n <= 0) {
+        uint32_t dt = XTASK_GET_TICK() - t0;
+        g_dx_prof[k]++;
+        g_dx_prof[k + 1u] += dt;
+        if (dt > g_dx_prof[k + 2u]) g_dx_prof[k + 2u] = dt;
+    }
+    return n;
+}
+
+static void duplex_reset(void) {
+    g_dx_addr = g_dx_left = g_dx_sink = 0u;
+    g_dx_hold = g_dx_hold_addr = g_dx_hold_len = 0u;
+    g_dx_nb_fallback = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) g_dx_prof[i] = 0u;
+}
+
+__attribute__((noinline, minsize))
+static int duplex_begin_write(uint32_t addr, uint32_t len) {
+    int ok = (len <= DUPLEX_MAX_CHUNK) ? sched_slot_write_chk(addr, len, 0u) : 0;
+    if (ok == 2) { /* slot still playing: keep the header, take the payload later */
+        g_dx_hold = 1u;
+        g_dx_hold_addr = addr;
+        g_dx_hold_len = len;
+        return 0;
+    }
+    g_dx_hold = 0u;
+    g_dx_addr = addr;
+    g_dx_left = (len < (1u << 20)) ? len : (1u << 20);
+    g_dx_sink = (ok == 1) ? 0u : 1u;
+    if (g_dx_sink) g_duplex_rejects++;
+    return 1;
+}
+
+/* Handle host packets already waiting on bulk-OUT (non-blocking); at most `max_pkts` headers
+ * and ~112 KiB of payload per call. Returns nonzero if anything was consumed. */
+__attribute__((noinline, minsize))
+static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
+    uint32_t handled = 0u, budget = 114688u, moved = 0u;
+    if (g_duplex_end) return 0u; /* after END the next OUT packet is a bridge command: leave it queued */
+    for (;;) {
+        if (g_dx_hold && !duplex_begin_write(g_dx_hold_addr, g_dx_hold_len)) break;
+        if (g_dx_left) {
+            uint32_t c = g_dx_left > MAX_SHM_XFER ? MAX_SHM_XFER : g_dx_left;
+            uint8_t *dst = g_dx_sink ? g_tx : (uint8_t *)(uintptr_t)g_dx_addr;
+            int n = dx_read(dev, dst, c, 3u);
+            if (n <= 0) break;
+            if ((uint32_t)n > c) n = (int)c;
+            if (!g_dx_sink) {
+                dcache_clean_range(g_dx_addr, (uint32_t)n);
+                g_dx_addr += (uint32_t)n;
+            }
+            g_dx_left -= (uint32_t)n;
+            moved = 1u;
+            if (g_dx_left == 0u && !g_dx_sink) {
+                __asm__ volatile("dsb sy" ::: "memory");
+                g_duplex_writes++;
+            }
+            if (budget <= (uint32_t)n) break;
+            budget -= (uint32_t)n;
+            continue;
+        }
+        if (handled >= max_pkts) break;
+        int n = dx_read(dev, g_rx, (uint32_t)sizeof(g_rx), 0u);
+        if (n < (int)sizeof(struct fpvs_req)) break;
+        const struct fpvs_req *h = (const struct fpvs_req *)g_rx;
+        if (h->magic != DUPLEX_MAGIC) continue;
+        handled++;
+        sched_hb();
+        if (h->cmd == DUPLEX_OP_WRITE) {
+            (void)duplex_begin_write(h->a0, h->a1);
+        } else if (h->cmd == DUPLEX_OP_READY) {
+            if (sched_set_ready(h->a0, h->a1) != 0) g_duplex_rejects++;
+        } else if (h->cmd == DUPLEX_OP_ANCHOR) {
+            sched_anchor(h->a0, h->a1);
+        } else if (h->cmd == DUPLEX_OP_END) {
+            g_duplex_end = 1u;
+            break;
+        } else if (h->cmd == DUPLEX_OP_HB) {
+            /* The host keeps one HB queued behind its real packets: stop here instead of issuing a
+             * DEV_READ on an empty bulk-OUT, which blocks the stream loop for a 10 ms timeout. */
+            break;
+        }
+    }
+    return handled + moved;
+}
 
 static void async_pkt_free_cb(void *raw_hdr) {
     struct ap_async_desc *d = (struct ap_async_desc *)raw_hdr;
@@ -333,9 +595,9 @@ static int async_pool_drain(void) {
     return -1;
 }
 
-static int async_alloc_pair(uint32_t *out_i0, uint32_t *out_i1) {
+static int async_alloc_pair(void *dev, uint32_t duplex, uint32_t *out_i0, uint32_t *out_i1) {
     struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
-    for (uint32_t wait = 0u; wait < 40u; wait++) {
+    for (uint32_t wait = 0u; wait < 200u; wait++) {
         uint32_t found = 0u, idx[2] = { 0u, 0u };
         for (uint32_t i = 0u; i < AP_ASYNC_NUM_DESCS && found < 2u; i++) {
             if (pool[i].w[15] == 0u) idx[found++] = i;
@@ -345,6 +607,7 @@ static int async_alloc_pair(uint32_t *out_i0, uint32_t *out_i1) {
             *out_i1 = idx[1];
             return 0;
         }
+        if (duplex) (void)duplex_poll(dev, 4u);
         VTASK_DELAY(1u);
     }
     return -1;
@@ -567,11 +830,15 @@ static void fpvos_ap_task(void *arg) {
         case CMD_READ_SHM: {
             uint32_t addr = req->a0 & ~3u;
             uint32_t len  = req->a1 & ~3u;
-            int in_shm = (addr >= SHM_MIN && addr <= SHM_MAX - len);
-            int in_l1c = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
-            int in_rf  = (addr >= 0x52000000u && addr <= 0x52090000u - len);
-            int in_afe = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
-            if (len == 0u || len > MAX_SHM_XFER || (!in_shm && !in_l1c && !in_rf && !in_afe)) {
+            int in_shm  = (addr >= SHM_MIN && addr <= SHM_MAX - len);
+            int in_itcm = (addr >= L1C_ITCM_RO_MIN && addr <= L1C_ITCM_RO_MAX - len);
+            int in_l1c  = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
+            int in_rf   = (addr >= 0x52000000u && addr <= 0x52090000u - len);
+            int in_afe  = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
+            /* read-only: stock L1C assert flag/file/line in cross-core SHM */
+            int in_asrt = (addr >= 0x61000400u && addr <= 0x61000600u - len);
+            if (len == 0u || len > MAX_SHM_XFER ||
+                (!in_shm && !in_itcm && !in_l1c && !in_rf && !in_afe && !in_asrt)) {
                 send_rsp(opened, CMD_READ_SHM, 0xe0000001u, NULL, 0u);
                 break;
             }
@@ -703,7 +970,7 @@ static void fpvos_ap_task(void *arg) {
             volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)addr;
             const uint32_t *src = (const uint32_t *)g_tx;
             for (uint32_t i = 0u; i < len / 4u; i++) dst[i] = src[i];
-            __asm__ volatile("dsb sy\n\t" ::: "memory");
+            dcache_clean_range(addr, len);
             send_rsp(opened, CMD_WRITE_SHM, 0u, NULL, 0u);
             break;
         }
@@ -787,7 +1054,7 @@ static void fpvos_ap_task(void *arg) {
             volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)(TX_BUF_BASE + off);
             const uint32_t *src = (const uint32_t *)g_tx;
             for (uint32_t i = 0u; i < len / 4u; i++) dst[i] = src[i];
-            __asm__ volatile("dsb sy\n\t" ::: "memory");
+            dcache_clean_range(TX_BUF_BASE + off, len);
             uint32_t end_samples = (off + len) / 4u;
             if (off == 0u || end_samples > g_tx_staged_samples) g_tx_staged_samples = end_samples;
             g_tx_last_hb_tick = XTASK_GET_TICK();
@@ -860,7 +1127,7 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_RF_PROBE: {
-            /* Read-only snapshot of live 122.88 MHz timers, TXDFE (0x52081000/4000), and RXDFE rings. */
+            /* Read-only snapshot of live 122.88 MHz timers, TXDFE0/TXDFE2 (0x52081000/7000), and RXDFE rings. */
             uint32_t out[32];
             out[0]  = REG32(0x52000028u);
             out[1]  = REG32(0x5200002cu);
@@ -881,12 +1148,12 @@ static void fpvos_ap_task(void *arg) {
             out[16] = REG32(0x52081060u);
             out[17] = REG32(0x52081064u);
             out[18] = REG32(0x52081078u);
-            out[19] = REG32(0x52084050u);
-            out[20] = REG32(0x52084054u);
-            out[21] = REG32(0x52084058u);
-            out[22] = REG32(0x5208405cu);
-            out[23] = REG32(0x52084060u);
-            out[24] = REG32(0x52084078u);
+            out[19] = REG32(0x52087050u);
+            out[20] = REG32(0x52087054u);
+            out[21] = REG32(0x52087058u);
+            out[22] = REG32(0x5208705cu);
+            out[23] = REG32(0x52087060u);
+            out[24] = REG32(0x52087078u);
             out[25] = REG32(0x520410a0u);
             out[26] = REG32(0x520410a4u);
             out[27] = REG32(0x520410a8u);
@@ -935,7 +1202,8 @@ static void fpvos_ap_task(void *arg) {
             rcmd[5] = 0u;
             rcmd[6] = has_txdfe;
             rcmd[7] = 0u;
-            for (uint32_t i = 0u; i < sc; i++) rcmd[8u + i] = pw[i] & 0xffffu;
+            rcmd[0x1a4u / 4u] = 0u; /* req_bb28 */
+            for (uint32_t i = 0u; i < sc; i++) rcmd[8u + i] = pw[i];
             for (uint32_t i = 0u; i < dc; i++) rcmd[72u + i] = pw[sc + i];
             if (has_txdfe) {
                 volatile uint32_t *td = (volatile uint32_t *)(uintptr_t)L1C_TXDFE_DESC_SHM;
@@ -944,6 +1212,12 @@ static void fpvos_ap_task(void *arg) {
             __asm__ volatile("dsb sy" ::: "memory");
             rcmd[0] = RFC_ARM_MAGIC;
             __asm__ volatile("dsb sy" ::: "memory");
+            if (tgt_sf & 0x40000000u) {
+                /* Non-blocking arm: reply 'armed' (2) at once; poll the mailbox via CMD_READ_SHM. */
+                uint32_t out[6] = { 2u, 0u, 0u, 0u, 0u, 0u };
+                send_rsp(opened, CMD_RFC_SPLICE, 0u, out, (uint32_t)sizeof(out));
+                break;
+            }
 
             uint32_t done = 0u;
             for (uint32_t w = 0u; w < 60u; w++) {
@@ -965,12 +1239,69 @@ static void fpvos_ap_task(void *arg) {
             send_rsp(opened, CMD_RFC_SPLICE, (done && rcmd[4] == 1u) ? 0u : out[0], out, (uint32_t)sizeof(out));
             break;
         }
-        case CMD_STREAM_FIQ: {
-            /* a0 = ant_select (0..3 fixed, 0xff auto), a1 = n_frames (1..4096, each 65,536 B = 1.000 ms) */
+        case CMD_TX_STAGE_AT: {
+            uint32_t addr = req->a0, len = req->a1;
+            if (len > DUPLEX_MAX_CHUNK || sched_slot_write_chk(addr, len, 5u) != 1) {
+                send_rsp(opened, CMD_TX_STAGE_AT, 0xe0000030u, NULL, 0u);
+                break;
+            }
+            if (usb_recv_all(opened, (uint8_t *)(uintptr_t)addr, len) < 0) {
+                send_rsp(opened, CMD_TX_STAGE_AT, 0xe000000au, NULL, 0u);
+                break;
+            }
+            dcache_clean_range(addr, len);
+            sched_hb();
+            send_rsp(opened, CMD_TX_STAGE_AT, 0u, NULL, 0u);
+            break;
+        }
+        case CMD_SCHED_CTL: {
+            uint32_t op = req->a0, plen = req->a1;
+            if ((plen & 3u) != 0u || plen > MAX_SHM_XFER ||
+                (plen > 0u && usb_recv_all(opened, g_tx, plen) < 0)) {
+                send_rsp(opened, CMD_SCHED_CTL, 0xe0000031u, NULL, 0u);
+                break;
+            }
+            const uint32_t *pw = (const uint32_t *)g_tx;
+            uint32_t st = 0u;
+            if (op == SCHED_OP_CONFIG) {
+                st = sched_config(pw, plen / 4u);
+            } else if (op == SCHED_OP_START || op == SCHED_OP_ANCHOR) {
+                if (plen < 8u || (op == SCHED_OP_START && plen < 12u)) {
+                    st = 0xe0000032u;
+                } else {
+                    if (op == SCHED_OP_START) {
+                        SCHED->consume_seq = pw[2];
+                        sched_hb();
+                    }
+                    sched_anchor(pw[0], pw[1]);
+                    if (op == SCHED_OP_START) SCHED->enable = FPVOS_SCHED_MAGIC;
+                }
+            } else if (op == SCHED_OP_STOP) {
+                sched_stop();
+            } else if (op == SCHED_OP_READY) {
+                st = (plen >= 8u && sched_set_ready(pw[0], pw[1]) == 0) ? 0u : 0xe0000033u;
+            } else if (op != SCHED_OP_STATUS) {
+                st = 0xe0000034u;
+            }
+            if (op != SCHED_OP_STOP) sched_hb();
+            uint32_t out[20];
+            sched_tlm(out);
+            out[16] = g_duplex_writes;
+            out[17] = g_duplex_rejects;
+            out[18] = ((volatile uint32_t *)(uintptr_t)L1C_RFC_CMD_BASE)[6]; /* txdfe_en hold */
+            out[19] = SCHED->heartbeat;
+            send_rsp(opened, CMD_SCHED_CTL, st, out, (uint32_t)sizeof(out));
+            break;
+        }
+        case CMD_STREAM_FIQ:
+        case CMD_STREAM_DUPLEX: {
+            /* a0 = ant_select (0..3 fixed, 0xff auto), a1 = n_frames (each 65,536 B = 1.000 ms;
+             * <= 4096, or <= 65535 for DUPLEX, which also takes host packets on bulk-OUT). */
+            uint32_t duplex   = (req->cmd == CMD_STREAM_DUPLEX);
             uint32_t ant_sel  = req->a0 & 0xffu;
             uint32_t n_frames = req->a1;
-            if (n_frames == 0u || n_frames > 4096u) {
-                send_rsp(opened, CMD_STREAM_FIQ, 0xe0000014u, NULL, 0u);
+            if (n_frames == 0u || n_frames > (duplex ? 65535u : 4096u)) {
+                send_rsp(opened, req->cmd, 0xe0000014u, NULL, 0u);
                 break;
             }
             volatile uint32_t *l1c = (volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
@@ -986,17 +1317,19 @@ static void fpvos_ap_task(void *arg) {
             __asm__ volatile("dsb sy" ::: "memory");
 
             /* Send 16-byte FPVS response header committing exact stream length */
-            struct fpvs_rsp hdr = { FPVS_MAGIC, CMD_STREAM_FIQ, 0u, n_frames * FIQ_SLOT_BYTES };
+            struct fpvs_rsp hdr = { FPVS_MAGIC, req->cmd, 0u, n_frames * FIQ_SLOT_BYTES };
             if (usb_send_all(opened, (const uint8_t *)&hdr, (uint32_t)sizeof(hdr)) < 0) {
                 l1c[0u] = 0u;
                 __asm__ volatile("dsb sy" ::: "memory");
                 break;
             }
 
-            uint32_t sent = 0u, idle_ms = 0u, no_yield = 0u;
+            uint32_t sent = 0u, idle_ms = 0u, no_yield = 0u, exit_why = 0u;
             uint32_t t_start = XTASK_GET_TICK();
             uint32_t max_ms = n_frames * 4u + 500u;
-            while (sent < n_frames && idle_ms < 250u &&
+            g_duplex_end = 0u;
+            duplex_reset();
+            while (sent < n_frames && !g_duplex_end && idle_ms < 500u &&
                    (uint32_t)(XTASK_GET_TICK() - t_start) < max_ms) {
                 /* Pick the oldest unpublished complete FIQ1 slot with seq > last_seq */
                 uint32_t best_seq = 0u, best_base = 0u;
@@ -1013,16 +1346,22 @@ static void fpvos_ap_task(void *arg) {
                     }
                 }
                 if (best_base == 0u) {
+                    if (duplex && duplex_poll(opened, 8u) != 0u) continue;
                     VTASK_DELAY(1u);
                     no_yield = 0u;
                     idle_ms++;
+                    g_dx_prof[6]++;
+                    if (idle_ms == 1u) SCHED->rsv0[1] = l1c[6u]; /* c44b at stall start */
+                    SCHED->rsv0[0] = l1c[0u];                    /* stream_en during stall */
+                    SCHED->rsv0[2] = l1c[6u];                    /* c44b at stall end */
                     continue;
                 }
                 idle_ms = 0u;
 
                 uint32_t i0 = 0u, i1 = 0u;
-                if (async_alloc_pair(&i0, &i1) != 0) {
+                if (async_alloc_pair(opened, duplex, &i0, &i1) != 0) {
                     g_stream_tx_err++;
+                    exit_why = 5u;
                     break;
                 }
                 uint32_t b0 = AP_BOUNCE_BASE + i0 * FIQ_CHUNK_BYTES;
@@ -1045,23 +1384,41 @@ static void fpvos_ap_task(void *arg) {
                     }
                     continue;
                 }
+                if (duplex) {
+                    volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)(b1 + (FIQ_TLM_OFF - FIQ_CHUNK_BYTES));
+                    sched_tlm(tw);
+                    g_dx_prof[7]++;
+                    for (uint32_t i = 0u; i < 8u; i++) tw[16u + i] = g_dx_prof[i]; /* S2_FIQ_DXPROF_OFF (pad) */
+                }
                 if (async_submit_32k(opened, i0, b0) != 0 ||
                     async_submit_32k(opened, i1, b1) != 0) {
                     g_stream_tx_err++;
+                    exit_why = 6u;
                     break;
                 }
                 last_seq = best_seq;
                 sent++;
                 g_stream_tx_ok++;
+                /* Not after the last frame: the host may already have queued its next bridge command,
+                 * and duplex_poll() would read and drop it (the epoch restart then failed). */
+                if (duplex && sent < n_frames) (void)duplex_poll(opened, 8u);
                 if (++no_yield >= 16u) {
                     VTASK_DELAY(1u); /* feed FreeRTOS watchdog only if we ran 16 frames without idling */
                     no_yield = 0u;
                 }
             }
+            if (exit_why == 0u) {
+                if (sent >= n_frames) exit_why = 1u;
+                else if (g_duplex_end) exit_why = 2u;
+                else if (idle_ms >= 250u) exit_why = 3u;
+                else exit_why = 4u;
+            }
+            g_stream_tx_err = (g_stream_tx_err & 0x0fffffffu) | (exit_why << 28);
 
             l1c[0u] = 0u;
             __asm__ volatile("dsb sy" ::: "memory");
             (void)async_pool_drain();
+            sched_stop(); /* no host left to feed the heartbeat: never leave the scheduler armed */
             break;
         }
         default:

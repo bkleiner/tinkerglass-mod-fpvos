@@ -42,6 +42,7 @@ typedef struct {
     double   rms_us;        /* rhythm lock residual RMS (us) */
     int      beacon_ok;     /* nonzero if AR8030L1 payload extracted */
     int      mac_pkts;      /* valid 0x58 MAC packets parsed in this burst */
+    int      mcs;           /* decoded MCS (0, 3, 5, 6), or -1 if none / unread */
 } fpvos_rx_burst_info;
 
 typedef void (*fpvos_rx_burst_cb)(const fpvos_rx_burst_info *info, void *ctx);
@@ -93,6 +94,10 @@ void      fpvos_rx_destroy(fpvos_rx *rx);
 /* Feed one 65,536-byte FIQ1 slot (1.000 ms @ 15.36 MS/s).
  * Returns 0 if slot header/seqlock is valid, negative if corrupt. */
 int  fpvos_rx_push_slot(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES]);
+/* Same, for a slot that waited in a queue: arrival_ns is fpvos_rx_host_ns() when it arrived. Timer wraps
+ * (1.024 s) are counted on this clock, so a late stamp would shift the predicted reply by whole wraps. */
+int     fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], int64_t arrival_ns);
+int64_t fpvos_rx_host_ns(void);
 
 /* Flush any trailing in-progress burst at end of stream / file. */
 void fpvos_rx_flush(fpvos_rx *rx);
@@ -100,6 +105,9 @@ void fpvos_rx_flush(fpvos_rx *rx);
 /* Query cumulative RX pipeline statistics and latest OSD/air telemetry. */
 void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out);
 const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);
+/* Unwrap a linear baseband tick close to now (+-0.5 s) into the rhythm tracker's 64-bit time line,
+ * also after a pause longer than the timer's 1.024 s wrap. Returns 0, or -1 before the first slot. */
+int fpvos_rx_unwrap_now(const fpvos_rx *rx, uint32_t lin, int64_t *tick64);
 const ar8030_osd_parser     *fpvos_rx_osd(const fpvos_rx *rx);
 
 /* Pack 15,360 complex int16 samples (1.000 ms @ 15.36 MS/s) into a valid 65,536-byte

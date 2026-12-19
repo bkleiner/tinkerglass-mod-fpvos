@@ -95,6 +95,13 @@ int open8030_parse_ap_ext(const uint8_t *buf, size_t len, uint16_t slot0, open80
     return 0;
 }
 
+int open8030_is_beacon_tail(const uint8_t *tail, size_t len) {
+    if (!tail || len < 21u) return 0;
+    open8030_ap_ext ext;
+    uint16_t slot0 = (uint16_t)((uint16_t)tail[0] | ((uint16_t)tail[1] << 8));
+    return open8030_parse_ap_ext(tail + 16u, len - 16u, slot0, &ext) == 0 && ext.ext_bitmap != 0u;
+}
+
 int open8030_ap_ext_allows_peer(const open8030_ap_ext *ext, const uint8_t local_id[4]) {
     if (!ext || !local_id) return 0;
     for (uint8_t i = 0; i < ext->allowed_count; i++) {

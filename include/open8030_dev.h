@@ -89,6 +89,10 @@ void open8030_dev_set_peer(open8030_dev_fsm *fsm, const uint8_t peer_id[4]);
 /* Parse AP full-control extension bytes starting at `ext_bitmap` (4-byte LE bitmap + TLVs).
  * Works on both full AP outband (`outband + 28`) and AR8030L1 beacon tails (`tail + 16`). */
 int  open8030_parse_ap_ext(const uint8_t *buf, size_t len, uint16_t slot0, open8030_ap_ext *out);
+
+/* Nonzero if `tail` is an AP idle beacon tail: slot map in bytes 0..15, then a non-empty 6-bit
+ * extension bitmap (upper 26 bits zero) whose fields fit. These blocks carry no CRC. */
+int open8030_is_beacon_tail(const uint8_t *tail, size_t len);
 int  open8030_ap_ext_allows_peer(const open8030_ap_ext *ext, const uint8_t local_id[4]);
 
 /* Feed a decoded 0x58 MAC packet (with full or compact AP outband control) into the FSM. */

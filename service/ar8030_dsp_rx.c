@@ -355,7 +355,7 @@ float ar8030_find_pilot_lock_5m(const ar8030_cf *sym_ant0, int avail_syms,
     float best_score = 0.0f;
     int best_off = 0;
 
-    for (int ds_off = -4; ds_off <= 17; ds_off++) {
+    for (int ds_off = -6; ds_off <= 17; ds_off++) {
         double sum_re = 0.0, sum_im = 0.0, sum_abs = 0.0;
         int pairs = 0;
         for (int s = 0; s + 6 < avail_syms; s++) {
@@ -938,11 +938,50 @@ size_t ar8030_wide_layout_apply(const ar8030_wide_layout *l, int block,
         uint8_t v = (uint8_t)(((block_bits[at >> 3] >> (7 - (at & 7))) & 1u) ^ l->bit_inv[block][i]);
         if (v) payload[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
     }
-    if (payload[0] == 0xfeu && payload[1] == 0xa5u) return 0; /* telemetry packet */
+    if (payload[0] == 0xfeu && payload[1] == 0xa5u) return (size_t)l->payload_bytes; /* telemetry packet */
     int len = l->payload_bytes;
     while (len > 0 && payload[len - 1] == 0u) len--;
     if (len == 0) return 0;
     return (l->payload_bytes - len >= 4) ? (size_t)len : (size_t)l->payload_bytes;
+}
+
+int ar8030_select_wide_layout(const ar8030_wide_layout *const *layouts,
+                              size_t count,
+                              const ar8030_cf hdr_syms[2 * AR8030_TONES_5M],
+                              int sign_known,
+                              int *out_sign) {
+    if (!layouts || count == 0u || !hdr_syms) return -1;
+    int best_idx = -1;
+    int best_sign = 1;
+    float best_score = 0.0f;
+    const int n_signs = sign_known ? 1 : 2;
+    for (size_t i = 0u; i < count; i++) {
+        const ar8030_wide_layout *w = layouts[i];
+        if (!w || w->header_count == 0u || !w->header) continue;
+        for (int si = 0; si < n_signs; si++) {
+            int sg = (si == 0) ? 1 : -1;
+            float score = 0.0f;
+            int wrong = 0;
+            for (size_t m = 0u; m < w->header_count; m++) {
+                uint16_t at = w->header[m].at;
+                if (at >= 2u * AR8030_TONES_5M) {
+                    wrong += 2;
+                    break;
+                }
+                float expect = w->header[m].bit ? 1.0f : -1.0f;
+                float v = hdr_syms[at].re * expect * (float)sg;
+                score += v;
+                if (v < 0.0f) wrong++;
+            }
+            if (wrong <= 1 && (best_idx < 0 || score > best_score)) {
+                best_idx = (int)i;
+                best_score = score;
+                best_sign = sg;
+            }
+        }
+    }
+    if (out_sign) *out_sign = best_sign;
+    return best_idx;
 }
 
 static int read_l1_check(FILE *f, ar8030_l1_check *c) {
@@ -1105,7 +1144,7 @@ size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
         while (len > 0 && payload[len - 1] == 0) len--;
     }
     if (len == 0) return 0;
-    if (require_video_checks && payload[0] == 0xfeu && payload[1] == 0xa5u) return 0;
+    if (payload[0] == 0xfeu && payload[1] == 0xa5u) return AR8030_BASE_PAYLOAD;
     return len;
 }
 

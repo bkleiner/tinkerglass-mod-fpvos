@@ -55,7 +55,52 @@ extern "C" {
 #define AR8030_S2_TX_GAIN_SAFE_MIN    0x80u
 #define AR8030_S2_TX_GAIN_SAFE_MAX    0x87u
 #define AR8030_S2_RFC_MAX_SPI_WORDS   64u
-#define AR8030_S2_RFC_MAX_DESC_WORDS  24u
+#define AR8030_S2_RFC_MAX_DESC_WORDS  32u
+
+/* RFC TX program layout CONTRACT (shared with dsp/m7/l1c_bridge.c, which may re-patch the
+ * wait at fire time):
+ *   desc_words[0..1]  stock slot header (0x383c0028, 0x00000027)
+ *   desc_words[2..3]  two leading WAIT words, 0x0000NNNN, each 1..0xffff ticks
+ *                     (AR8030_S2_RFC_WAIT_IDX, AR8030_S2_RFC_WAIT_WORDS); their sum is the
+ *                     delay from RFC program start to the TX-on SPI burst (pre-slot)
+ *   desc_words[4..]   TX-on SPI, TXDFE start strobe + gate ON, burst waits, TXDFE stop,
+ *                     gate OFF, unconditional RX-restore SPI, stock tail
+ * Timing model (122.88 MHz ticks, linear bb28 = sf * 122880 + tick):
+ *   on_air_ul = sf_start(splice_sf) + latency + wait + AR8030_S2_PRE_SLOT_ADVANCE
+ * where latency (AR8030_S2_RFC_START_LATENCY_TICKS, contract.json
+ * s2dsp.rfc_start_latency_ticks) is the measured RFC program start vs the subframe boundary
+ * plus any residual of the fixed TX-on -> on-air pipeline (TXDFE_ADVANCE is inside the
+ * program and folded into this calibration). Measure it with `fpvos_view tx-cal`. */
+#define AR8030_S2_RFC_WAIT_IDX        2u
+#define AR8030_S2_RFC_WAIT_WORDS      2u
+#define AR8030_S2_RFC_WAIT_MIN        2u                /* 1 + 1 tick */
+#define AR8030_S2_RFC_WAIT_MAX        (2u * 0xffffu)    /* 131,070 ticks > one 122,880-tick subframe */
+
+#if defined(__has_include)
+#if __has_include("tg_fpvos_contract.h")
+#include "tg_fpvos_contract.h"
+#endif
+#endif
+#ifdef TG_S2DSP_RFC_START_LATENCY_TICKS
+#define AR8030_S2_RFC_START_LATENCY_TICKS ((int32_t)(TG_S2DSP_RFC_START_LATENCY_TICKS))
+#else
+#define AR8030_S2_RFC_START_LATENCY_TICKS ((int32_t)0)
+#endif
+#ifdef TG_S2DSP_TXDFE_5G_LANE
+#define AR8030_S2_TXDFE_5G_LANE           ((uint32_t)(TG_S2DSP_TXDFE_5G_LANE))
+#else
+#define AR8030_S2_TXDFE_5G_LANE           0u
+#endif
+#ifdef TG_S2DSP_TXDFE_TAIL_TICKS
+#define AR8030_S2_TXDFE_TAIL_TICKS        ((uint32_t)(TG_S2DSP_TXDFE_TAIL_TICKS))
+#else
+#define AR8030_S2_TXDFE_TAIL_TICKS        8192u
+#endif
+
+/* TXDFE0 playback window: up to 25 x 1024 samples (1.6667 ms @ 15.36 MS/s), enough for a
+ * full fpvDROID/AR8030 uplink reply (FPVDROID_OUT_SAMPLES). */
+#define AR8030_S2_TXDFE_MAX_SYMS      25u
+#define AR8030_S2_TXDFE_MAX_SAMPLES   (AR8030_S2_TXDFE_MAX_SYMS * 1024u)
 
 typedef enum {
     AR8030_UL_MODE_5M  = 0, /* 5.6 MS/s -> 96/35 -> 15.36 MS/s, NCO -480,062.5 Hz */
@@ -113,7 +158,21 @@ typedef struct {
 } ar8030_ul_slot;
 
 typedef struct {
-    uint16_t spi_words[AR8030_S2_RFC_MAX_SPI_WORDS];
+    uint8_t  tx_strobe_reg[2]; /* optional bank-0 RFIC TX strobe reg per 5G chain (0 = omit; writes 0x7d then 0x7c) */
+    uint8_t  rffe_en;          /* nonzero to emit MIPI RFFE FEM TX-on / unconditional RX-restore pairs */
+    uint8_t  rffe_port;        /* MIPI RFFE master port (0..3) */
+    uint8_t  rffe_usid;        /* MIPI RFFE slave USID (0..15) */
+    uint8_t  rffe_tx_mode;     /* FEM reg 0x01 value for TX mode */
+    uint8_t  rffe_rx_mode;     /* FEM reg 0x01 value for RX restore */
+    uint8_t  afe_gpio_en;      /* nonzero: emit internal AFE lane T/R strobes (0x3e/0x3f); 0 (default) omits them so RXDFE reports stay continuous */
+    uint8_t  no_gpio;          /* nonzero: force-omit AFE RFC GPIO strobes even if afe_gpio_en is set */
+    uint8_t  fem_bank1_en;     /* nonzero: emit RFC GPIO_BANK 1 (0x5200c814, 5.8G FEM) TX-on & unconditional RX-restore */
+    uint8_t  fem_bank1_tx;     /* Bank 1 byte for TX (e.g. G3 Ch0 PA TX = 0x57, keeping Ch1/RX2/3 in RX) */
+    uint8_t  fem_bank1_rx;     /* Bank 1 byte for RX restore (e.g. G3 all-RX = 0x4b) */
+} ar8030_s2_rfc_tx_fe_opts;
+
+typedef struct {
+    uint32_t spi_words[AR8030_S2_RFC_MAX_SPI_WORDS]; /* RFC FIFO words: 16-bit SPI or 32-bit MIPI RFFE */
     uint32_t desc_words[AR8030_S2_RFC_MAX_DESC_WORDS];
     uint16_t spi_count;
     uint16_t desc_count;
@@ -155,6 +214,9 @@ int ar8030_rhythm_next_ul_u32(const ar8030_rhythm_tracker *rt,
 uint32_t ar8030_bb28_to_ticks(uint32_t bb28);
 uint32_t ar8030_ticks_to_bb28(int64_t ticks);
 int32_t  ar8030_bb28_diff_ticks(uint32_t newer_bb28, uint32_t older_bb28);
+/* The baseband timer wraps every 1.024 s. Unwrap linear tick `lin` to the 64-bit instant congruent to it
+ * that is nearest to ref_tick64 + elapsed_ticks (elapsed measured on another clock, good to +-0.5 s). */
+int64_t  ar8030_unwrap_lin(uint32_t lin, int64_t ref_tick64, int64_t elapsed_ticks);
 
 /* Feed a burst onset or predict next UL directly using Sparrow2's 0x52000028 baseband timer. */
 int ar8030_rhythm_observe_bb28(ar8030_rhythm_tracker *rt, uint32_t bb28);
@@ -165,24 +227,65 @@ int ar8030_rhythm_next_ul_bb28(const ar8030_rhythm_tracker *rt,
 
 /* Clean-room Band-4 5.8 GHz RFIC TX-on, unconditional RX-restore, and RFC timed-sequencer
  * slot program builders. Enforces safe min-power clamp (0x80..0x87) and <= 2.000 ms duration. */
-int    ar8030_s2_tx_gain_is_safe(uint8_t gain_code);
-size_t ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
-                                 uint16_t *out_words, size_t max_words);
-size_t ar8030_s2_build_rx_restore_spi(uint8_t chain_mask, uint16_t *out_words, size_t max_words);
-int    ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
-                                   uint8_t gain_code, uint8_t tx_lpf_code,
-                                   uint32_t burst_ticks, ar8030_s2_rfc_tx_prog *out);
+int      ar8030_s2_tx_gain_is_safe(uint8_t gain_code);
+uint32_t ar8030_s2_rfc_gpio_cmd(uint8_t pin, uint8_t val, uint16_t wait);
+uint32_t ar8030_s2_rfc_rffe_cmd(uint8_t rffe_port, uint8_t pair_count, uint16_t fifo_off);
+size_t   ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
+                                   uint16_t *out_words, size_t max_words);
+size_t   ar8030_s2_build_rx_restore_spi(uint8_t chain_mask, uint16_t *out_words, size_t max_words);
+int      ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
+                                        uint8_t gain_code, uint8_t tx_lpf_code,
+                                        uint32_t burst_ticks,
+                                        const ar8030_s2_rfc_tx_fe_opts *fe,
+                                        ar8030_s2_rfc_tx_prog *out);
+int      ar8030_s2_build_rfc_tx_prog(uint8_t spi_port, uint8_t chain_mask,
+                                     uint8_t gain_code, uint8_t tx_lpf_code,
+                                     uint32_t burst_ticks, ar8030_s2_rfc_tx_prog *out);
+
+/* Split a pre-slot delay into the two leading RFC WAIT words (each 1..0xffff).
+ * Returns 0, or -1 if wait_ticks is outside AR8030_S2_RFC_WAIT_MIN..AR8030_S2_RFC_WAIT_MAX. */
+int    ar8030_s2_rfc_split_wait(uint32_t wait_ticks, uint32_t out_words[AR8030_S2_RFC_WAIT_WORDS]);
+/* Patch desc_words[AR8030_S2_RFC_WAIT_IDX..+1] of a built program. Returns 0 or -1. */
+int    ar8030_s2_rfc_set_wait(ar8030_s2_rfc_tx_prog *prog, uint32_t wait_ticks);
+
+typedef struct {
+    uint32_t splice_sf;      /* subframe whose idle RFC slot carries the program (0..1023) */
+    uint32_t target_sf;      /* 0x80000000 | splice_sf, for s2_bridge_rfc_*splice / L1C */
+    uint32_t wait_ticks;     /* value for ar8030_s2_rfc_set_wait */
+    uint32_t prog_start_bb28;/* expected RFC program start (sf boundary + latency) */
+    uint32_t pre_slot_bb28;  /* expected TX-on SPI instant */
+    uint32_t ul_bb28;        /* requested on-air UL start (echo) */
+} ar8030_s2_rfc_timing;
+
+/* Given the requested on-air UL start (bb28 sf:tick) and the RFC start latency, choose the
+ * splice subframe and the leading wait so that the burst starts exactly at ul_bb28.
+ * Returns 0, or -1 on invalid bb28 (tick >= 122880). */
+int    ar8030_s2_rfc_timing_for_ul(uint32_t ul_bb28, int32_t latency_ticks,
+                                   ar8030_s2_rfc_timing *out);
+/* Same model, for a program that actually fires in `fire_sf` (e.g. L1C fired one subframe
+ * late under its 'diff <= 1' rule): wait needed from that subframe's boundary.
+ * Returns 0, or -1 if ul_bb28 is no longer reachable from fire_sf (wait out of range). */
+int    ar8030_s2_rfc_wait_in_sf(uint32_t ul_bb28, uint32_t fire_sf, int32_t latency_ticks,
+                                uint32_t *wait_ticks);
 
 /* Sparrow2 TXDFE0 SHARERAM DMA window (18-bit qword offset relative to 0x73100000). */
 #define AR8030_S2_TXDFE_DMA_BASE      0x73100000u
-#define AR8030_S2_TXDFE_DMA_MAX_END   0x732ffff8u
+#define AR8030_S2_TXDFE_DMA_MAX_END   0x731ffff8u /* TXDFE hardware DMA sees 0x73100000..0x731fffff bank only */
 #define AR8030_S2_TXDFE_DESC_WORDS    36u
 
 /* Build a clean-room 144-byte (36-word) TXDFE0 hardware CFG descriptor for 15.36 MS/s
  * SHARERAM IQ DMA playback (all DPD/CFR/NCO bypassed, unity gain). Rejects any buffer
- * outside 0x73100000..0x732ffff8 or > 23,040 samples (1.500 ms). Returns 0 on success. */
+ * outside 0x73100000..0x732ffff8 or > AR8030_S2_TXDFE_MAX_SAMPLES (25,600 = 1.6667 ms).
+ * Returns 0 on success. */
 int    ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
                                   uint8_t seq_tag, uint32_t desc_out[AR8030_S2_TXDFE_DESC_WORDS]);
+
+/* Minimum safe RFC burst_ticks (between 0x3001xxxx TXDFE START and the post-burst gate wait
+ * preceding 0x300001ea TXDFE STOP) for `n_samples` @ 15.36 MS/s: covers ceil(n_samples/1024)
+ * padded d0 chunks + the 1-symbol d1 zero-flush descriptor + 8,192-tick (1-symbol) filter/ramp
+ * drain tail so TXDFE2 never raises early-STOP IRQ (0x5208001c -> assert 0x400). Returns 0 on
+ * out-of-range n_samples. */
+uint32_t ar8030_s2_txdfe_burst_ticks(uint32_t n_samples);
 
 /* Reduce a 64-byte CEVA-XC DSP OP 3 (S2_DSP_JOB_IQ_DOT) output (16 packed complex int16 lanes)
  * into a scalar block energy sum. */
