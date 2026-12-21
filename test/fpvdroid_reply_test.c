@@ -143,23 +143,30 @@ static double cp_metric(const ar8030_ci16 *y, size_t n0) {
     return e > 0 ? sqrt(r * r + i * i) / e : 0.0;
 }
 
-/* Count OFDM symbols (SYM_TX samples each) with a clear cyclic prefix. */
+/* Count OFDM symbols (SYM_TX samples each) with a clear cyclic prefix. The symbol grid is the
+ * phase whose symbols correlate best in total: the single strongest CP peak is not a symbol
+ * start (the ~83 us sync preamble repeats and wins), and a grid placed on it misses every
+ * data symbol, also in fpvDROID's recorded goggles reply. */
 static int cp_symbols(const ar8030_ci16 *y, size_t *first) {
-    double best = 0;
-    size_t bi = 0;
-    for (size_t n = 0; n + 1411 + 88 < FPVDROID_OUT_SAMPLES; n++) {
-        double m = cp_metric(y, n);
-        if (m > best) { best = m; bi = n; }
+    enum { N = FPVDROID_OUT_SAMPLES - 1411 - 88, W = 4 };
+    static double m[N];
+    for (size_t n = 0; n < (size_t)N; n++) m[n] = cp_metric(y, n);
+    double best_sum = -1.0, f = W;
+    for (double ph = W; ph < SYM_TX + W; ph += 1.0) {
+        double sum = 0;
+        for (double sd = ph; sd + W < (double)N; sd += SYM_TX) {
+            size_t s = (size_t)lrint(sd);
+            double bm = 0;
+            for (size_t d = s - W; d <= s + W; d++) if (m[d] > bm) bm = m[d];
+            sum += bm;
+        }
+        if (sum > best_sum) { best_sum = sum; f = ph; }
     }
-    double f = fmod((double)bi, SYM_TX);
     int strong = 0;
-    for (double sd = f; sd + 1411 + 88 + 6 < (double)FPVDROID_OUT_SAMPLES; sd += SYM_TX) {
+    for (double sd = f; sd + W < (double)N; sd += SYM_TX) {
         size_t s = (size_t)lrint(sd);
         double bm = 0;
-        for (size_t d = s > 6 ? s - 6 : 0; d <= s + 6; d++) {
-            double m = cp_metric(y, d);
-            if (m > bm) bm = m;
-        }
+        for (size_t d = s - W; d <= s + W; d++) if (m[d] > bm) bm = m[d];
         strong += bm > 0.6;
     }
     if (first) *first = (size_t)f;
@@ -195,6 +202,7 @@ static void test_assets(const char *assets) {
         }
         printf("assets: %s %zu replies, %zu checked, %zu with >= 12 clean CP symbols, latest burst end %.1f us\n",
                files[fi], f.count, n, clean, (double)last_end / TX_MSPS);
+        CHECK(clean == n); /* every reply must come out as a clean AR8030 OFDM burst */
         fpvdroid_reply_file_free(&f);
     }
     free(syn);
