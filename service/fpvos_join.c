@@ -102,6 +102,7 @@ typedef struct {
 typedef struct {
     /* RX decode */
     fpvos_rx        *rx;
+    fpvos_rx        *rx_bind;       /* lock phase only: 2.5 MHz bind-mode probe on the same slots */
     fpvos_video_out *vout;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
     uint8_t         *rxq;
@@ -278,6 +279,7 @@ static void *join_rx_worker(void *arg) {
         pthread_mutex_unlock(&c->q_mu);
         pthread_mutex_lock(&c->rx_mu);
         (void)fpvos_rx_push_slot_at(c->rx, slot, arrival);
+        if (c->rx_bind) (void)fpvos_rx_push_slot_at(c->rx_bind, slot, arrival);
         pthread_mutex_unlock(&c->rx_mu);
         pthread_mutex_lock(&c->q_mu);
         c->rxq_tail++;
@@ -806,12 +808,21 @@ int cmd_join(int argc, char **argv) {
         c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
         c->rx = fpvos_rx_create(&rcfg);
+        /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
+         * docs/sparrow2-tx-plan.md), which the 5 MHz receiver never locks to. Probe for them
+         * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */
+        fpvos_rx_config bcfg;
+        memset(&bcfg, 0, sizeof bcfg);
+        bcfg.mode_2m5 = 1;
+        c->rx_bind = c->rx ? fpvos_rx_create(&bcfg) : NULL;
         rx_thr_ok = c->rx && pthread_create(&rx_thr, NULL, join_rx_worker, c) == 0;
     }
 
     /* 1. Lock the TDD rhythm on the VTX downlink. */
-    int locked = 0;
-    for (int tries = 0; rx_thr_ok && !locked && !g_stop && tries < 25; tries++) {
+    int locked = 0, bind_mode = 0;
+    fpvos_rx_stats bst;
+    memset(&bst, 0, sizeof bst);
+    for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < 25; tries++) {
         uint32_t got = 0u;
         if (s2_bridge_stream_fiq_cb(ant, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000) != 0) break;
         while (!g_stop) { /* let the decoder drain */
@@ -824,7 +835,22 @@ int cmd_join(int argc, char **argv) {
         pthread_mutex_lock(&c->rx_mu);
         const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(c->rx);
         locked = rt && rt->locked;
+        if (!locked && c->rx_bind) {
+            fpvos_rx_get_stats(c->rx_bind, &bst);
+            bind_mode = bst.rhythm_locked;
+        }
         pthread_mutex_unlock(&c->rx_mu);
+    }
+    pthread_mutex_lock(&c->rx_mu); /* the probe is for the lock phase only */
+    if (c->rx_bind) fpvos_rx_destroy(c->rx_bind);
+    c->rx_bind = NULL;
+    pthread_mutex_unlock(&c->rx_mu);
+    if (bind_mode) {
+        printf("join: air unit is in 2.5 MHz BIND MODE (half-clock bursts, T=%.1f us rms=%.2f us, %llu bursts)\n"
+               "join: fpvDROID bind/join replies are 5 MHz replies on the 5 MHz rhythm: not transmitting.\n"
+               "join: take the air unit out of bind mode (or power-cycle it) and rerun.\n",
+               bst.cycle_us, bst.rms_us, (unsigned long long)bst.bursts_locked);
+        fflush(stdout);
     }
     printf("join: CH %u (%u MHz) %s gain=0x%02x, %zu join replies (loop %u..%zu)%s, rhythm %s\n",
            ch, freq_mhz, live ? "LIVE-TX Band-4" : "DRYRUN (RF OFF)", gain,
@@ -835,7 +861,7 @@ int cmd_join(int argc, char **argv) {
     /* 2. Configure the L1C scheduler. */
     int cfg_ok = 0;
     if (c->free_run && !locked) printf("join: --free-run: synthetic %.1f us cycle (DRYRUN scheduler test)\n", AR8030_TDD_CYCLE_5M_US);
-    if (locked || c->free_run) {
+    if (!bind_mode && (locked || c->free_run)) {
         double cyc = AR8030_TDD_CYCLE_5M_US * JOIN_TICKS_PER_US;
         pthread_mutex_lock(&c->rx_mu);
         if (locked) cyc = fpvos_rx_rhythm(c->rx)->cycle_ticks;
