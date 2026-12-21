@@ -416,11 +416,11 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
         out->spi_words[fifo_n++] = 0x07u;
     }
 
-    /* Hardware-bounded RFC slot microcode (Goggles 3 Band-4 5.8 GHz -> TXDFE 2/3, lanes 2..3):
+    /* Hardware-bounded RFC slot microcode (Goggles 3 Band-4 5.8 GHz -> TXDFE 0/1, lanes 0..1):
      *   0. Two leading WAIT words (desc_words[2..3]) = delay from program start to pre-slot
      *   1. TX-on RFIC SPI burst + optional MIPI RFFE FEM TX switch + optional AFE lane strobe (0x3e/0x3f)
-     *   2. Synchronized TXDFE2/3 start strobe + TX gate ON (+2,700 ticks = 22.0 us)
-     *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE2/3 stop strobe
+     *   2. Synchronized TXDFE0/1 start strobe + TX gate ON (+2,700 ticks = 22.0 us)
+     *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE0/1 stop strobe
      *   4. TX gate OFF (+490 ticks = 4.0 us) + optional AFE GPIO TX-off + optional RFFE RX restore
      *   5. Unconditional RFIC RX-restore SPI burst (re-enables both 5G RX chains & disables TX) */
     uint32_t tx_mask_sh = ((uint32_t)cm) << (18u + AR8030_S2_TXDFE_5G_LANE);

@@ -283,7 +283,7 @@ int    ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
 /* Minimum safe RFC burst_ticks (between 0x3001xxxx TXDFE START and the post-burst gate wait
  * preceding 0x300001ea TXDFE STOP) for `n_samples` @ 15.36 MS/s: covers ceil(n_samples/1024)
  * padded d0 chunks + the 1-symbol d1 zero-flush descriptor + 8,192-tick (1-symbol) filter/ramp
- * drain tail so TXDFE2 never raises early-STOP IRQ (0x5208001c -> assert 0x400). Returns 0 on
+ * drain tail so TXDFE0 never raises early-STOP IRQ (0x5208001c -> assert 0x400). Returns 0 on
  * out-of-range n_samples. */
 uint32_t ar8030_s2_txdfe_burst_ticks(uint32_t n_samples);
 

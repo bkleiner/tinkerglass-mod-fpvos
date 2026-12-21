@@ -69,7 +69,7 @@ Verified on real Goggles 3 Sparrow2 `IQ_DUMP` (`15.36 MS/s`, 2 antennas, non-inv
 2. **Slot-synchronous L1C RFC timed-sequencer proof (DONE — Verified Live on Goggles 3):**
    - Verified `fpvos_view tx-probe` live 1 kHz `STOCK_L1C_RFC_COMMIT` hook (`0x71017abc` -> `0x7104d000` -> `0x73069004`), immediate & exact `bb28` subframe-targeted SPI0 splices (`want_sf == got_sf`), and `ar8030_s2_build_rfc_tx_prog` safety-clamped Band-4 min-gain (`0x80`) TX-on / RX-restore builder.
 3. **Single-shot TXDFE waveform playback & gated `--live-tx` bind (DONE — Hardware Verified on Goggles 3):**
-   - Verified single-slot synchronized L1C `TXDFE0` 2-descriptor (`payload` + end-of-burst flush, `0x52081064 = 2`) SHARERAM DMA playback (`0x732e0000..0x732f67ff`, strictly inside `TXDFE0`'s 18-bit qword window `0x73100000..0x732ffff8`, Q29 resampler ratio `0x20000000`) -> `AFE_TX0` DAC -> `TXDFE0_STS[0]` completion -> clean return to `5501` idle -> automatic reverse-order `AFE_TX0` power-down -> continuous 1 kHz RX -> stock O4 restore.
+   - Verified single-slot synchronized L1C `TXDFE0` 2-descriptor (`payload` + end-of-burst flush, `0x52081064 = 2`) SHARERAM DMA playback (first proven at `0x732e0000`, since moved to `0x73100000`: the DMA really only reaches `0x73100000..0x731ffff8`, Q29 resampler ratio `0x20000000`) -> `AFE_TX0` DAC -> `TXDFE0_STS[0]` completion -> clean return to `5501` idle -> automatic reverse-order `AFE_TX0` power-down -> continuous 1 kHz RX -> stock O4 restore.
    - Wired gated `fpvos_view bind --live-tx [--tx-gain=0x80] [--tx-iq=FILE]` using synchronized `TXDFE0` + Band-4 min-gain (`0x80..0x87`, `~1–4 mW`) RFC TX-on / unconditional RX-restore microcode + post-TX `FIQ1` beacon admission check. Remaining over-the-air pairing item: exact Artosyn AR8030 chip-level uplink PHY framing (preamble/scrambler/interleaver inside the 3,024-bit UL burst; testable immediately via `--tx-iq=<file.iq>` or once clean-room mapped).
 
 ### Stage A2 — Replayed fpvDROID replies, one per TDD cycle (2026-12-18)
@@ -92,14 +92,15 @@ recorded goggles replies: `bind.bin` (105) pairs any air unit to the recorded id
   25,600 samples (1.667 ms) starting 5 µs before onset, i.e. on air at DL burst start + 3,293 µs.
 - **Cost:** ~40 ms per reply on the A55 (vs a 5.63 ms cycle), so `join` precomputes `<file>.s2iq`
   (4 threads: `join.bin` 23 s, 98 MB; `bind.bin` 1.8 s) and mmaps it. `/data` is only 488 MB.
-- **TX buffers (measured with `shm-probe`, CH 15 Band-4 15.36 MS/s, FIQ1 streaming + idle):** quiet
-  inside the TXDFE window are `0x732e0000..0x732fffff` (pattern survived) and `0x731d8000..0x731fffff`
-  (never written); stock writes `0x73200000..0x73277fff`; `0x732f7300` is *not* written in this mode.
-  Slot 0 = `0x732e0000`, slot 1 = `0x731d8000` (`contract.json` `tx_slot0_base` / `tx_slot1_base`).
-  Never write below `0x731d8000` (L1C calibration data at `0x7319xxxx`).
+- **TX buffers:** TXDFE DMA only reaches the 1 MiB bank `0x73100000..0x731ffff8`; data staged at
+  `0x732e0000` played stale bus data (`docs/live-tx-problem.md` Round 4). The slots live in stock's
+  quiet 2-slot TX DMA region: slot 0 = `0x73100000`, slot 1 = `0x7311e000` (100 KiB each,
+  `contract.json` `tx_slot0_base` / `tx_slot1_base`). Do not touch `0x7319xxxx` (calibration tables)
+  or `0x731d7c00` (DSP task 1 scratch).
 - **Tick-exact start:** spliced RFC programs carry two leading WAIT words at `desc_words[2..3]`
   (`AR8030_S2_RFC_WAIT_IDX`); `ar8030_s2_rfc_timing_for_ul()` picks the splice subframe and wait.
-  RFC start latency (`rfc_start_latency_ticks`) is still uncalibrated (`fpvos_view tx-cal`).
+  RFC start latency `rfc_start_latency_ticks = 125,740` (±0.6 µs), calibrated with `fpvos_view tx-cal`
+  (`docs/live-tx-problem.md` Round 4).
 - **Per-cycle scheduler:** L1C fires slot `seq & 1` once per cycle from a Q8 period/anchor
   (`include/fpvos_tx_sched.h`, `0x733f8500`), only if READY with the expected sequence; 200 ms host
   heartbeat watchdog. The host refills over `CMD_STREAM_DUPLEX` (FIQ1 up, slot writes down, up to 8

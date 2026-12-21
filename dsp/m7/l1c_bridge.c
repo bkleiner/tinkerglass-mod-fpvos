@@ -69,16 +69,16 @@ typedef int  (*fn_rxdfe_commit_t)(uint32_t path, void *cfg, void *desc);
 #define RXDFE_POOL_MAX          0x73270000u
 
 /* Shared SHARERAM control/telemetry (0x733f8100) + one-shot RFC cmd mailbox (0x733f8200).
- * On Goggles 3 (board 0x8cc10000), Band-4 5.8 GHz TX ch0 routes TXDFE 2 -> AFE_TX 2 -> RFIC 0 5G ch0
- * (whereas TXDFE 0 -> AFE_TX 0 feeds RFIC 0 2.4 GHz TX). */
+ * On Goggles 3 (board 0x8cc10000), Band-4 5.8 GHz TX ch0 routes TXDFE 0 -> AFE_TX 0 -> RFIC 0 5G ch0
+ * (TXDFE 2/3 feed 2.4 GHz on zv902; the O4 air unit za530 is the other way round). */
 #define L1C_CTRL_BASE           0x733f8100u
 #define L1C_RFC_CMD_BASE        0x733f8200u
-#define L1C_TXDFE_DESC_SHM      0x733f8400u /* 144 B (36-word) TXDFE2 CFG descriptor staged by AP */
+#define L1C_TXDFE_DESC_SHM      0x733f8400u /* 144 B (36-word) TXDFE0 CFG descriptor staged by AP */
 #define L1C_RFC_SHADOW_BASE     0x7306d000u /* 2 x 2 KiB ping-pong shadow RFC reqs (0x7306d000/d800) */
-#define TXDFE_5G_WIDX_DTCM      ((uint32_t)TG_S2DSP_TXDFE_5G_WIDX_DTCM) /* 0x2000bd88 (lane 2) */
-#define TXDFE_5G_CFG_RING_DTCM  ((uint32_t)TG_S2DSP_TXDFE_5G_RING_DTCM) /* 0x2000c700 (8 x 144 B) */
-#define TXDFE_5G_DOORBELL_MMIO  ((uint32_t)TG_S2DSP_TXDFE_5G_MMIO + 0x64u) /* 0x52087064 */
-#define AFE_TX_5G_MMIO          ((uint32_t)TG_S2DSP_AFE_TX_5G_MMIO)      /* 0x48059600 (AFE_TX 2) */
+#define TXDFE_5G_WIDX_DTCM      ((uint32_t)TG_S2DSP_TXDFE_5G_WIDX_DTCM) /* 0x2000bd80 (lane 0) */
+#define TXDFE_5G_CFG_RING_DTCM  ((uint32_t)TG_S2DSP_TXDFE_5G_RING_DTCM) /* 0x2000be00 (8 x 144 B) */
+#define TXDFE_5G_DOORBELL_MMIO  ((uint32_t)TG_S2DSP_TXDFE_5G_MMIO + 0x64u) /* 0x52081064 */
+#define AFE_TX_5G_MMIO          ((uint32_t)TG_S2DSP_AFE_TX_5G_MMIO)      /* 0x48059400 (AFE_TX 0) */
 #define TXDFE_TAIL_TICKS        ((uint32_t)TG_S2DSP_TXDFE_TAIL_TICKS)
 #define L1C_STAT_MAGIC          0x43314c46u /* 'FL1C' */
 #define FIQ_MAGIC               0x31514946u /* 'FIQ1' */
@@ -356,10 +356,10 @@ static void copy36_u32(volatile uint32_t *dst, const volatile uint32_t *src) {
     for (uint32_t i = 0u; i < 36u; i++) dst[i] = src[i];
 }
 
-/* Stage the 2-descriptor TXDFE2 pair at the live ring slots (widx & 7 = payload,
- * (widx + 1) & 7 = end-of-burst flush matching stock FUN_00017fb4), power AFE_TX2 DAC,
- * advance widx by 2, and ring doorbell = 2 BEFORE arming the RFC TP so 0x3011xxxx never
- * races an empty TXDFE2 FIFO (0x5208001c -> assert 0x400, 0x45f/0x460). */
+/* Stage the 2-descriptor TXDFE0 pair at the live ring slots (widx & 7 = payload,
+ * (widx + 1) & 7 = end-of-burst flush matching stock FUN_00017fb4), power AFE_TX0 DAC,
+ * advance widx by 2, and ring doorbell = 2 BEFORE arming the RFC TP so 0x3005xxxx never
+ * races an empty TXDFE0 FIFO (0x5208001c -> assert 0x400, 0x449/0x44a). */
 __attribute__((noinline, minsize))
 static void txdfe_submit(const volatile uint32_t *src, struct fpvos_rfc_cmd *cmd) {
     afe_tx_power(1u);
