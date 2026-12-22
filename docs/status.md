@@ -77,10 +77,13 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. Move more of the demodulator into our DSP image. The FFT alone saves only ~6 %; the error correction and the demapping
-   are worth it.
+7. Move the rest of the receive chain into our DSP image, in the order the data flows: burst sync and FFT, equalising
+   and demapping, error correction. The first step alone saves only ~6 % of the ARM work, and error correction alone
+   would need the soft bits sent back to the DSP. With all of it there, only decoded packets cross the USB.
 8. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
-9. The gain control can only turn the receiver down. In the weak run (peak 200..500 of 2047) it had no way to turn it up.
+9. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
+   the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet;
+   in all recordings the channel is flat over the signal's width.
 10. Find out why one start heard no air unit. `join` now prints what it received.
 
 ## Bench rules
