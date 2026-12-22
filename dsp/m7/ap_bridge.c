@@ -16,7 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../../include/fpvos_bins_sched.h"
+#define FPVOS_TRACK_FN static __attribute__((noinline, minsize, unused))
+#include "../../include/fpvos_track.h"
 #include "../../include/fpvos_tx_sched.h"
 #include "../../gen/tg_fpvos_contract.h"
 
@@ -469,8 +470,11 @@ static void sched_tlm(volatile uint32_t *out) {
 static uint32_t g_dx_addr, g_dx_left, g_dx_sink; /* sink: 1 = nowhere, 2 = the DSP's table */
 static fpvos_bins_sched g_bins;     /* which symbols are in which block */
 static fpvos_bins_step  g_bins_step;
-static uint32_t         g_bins_tag, g_bins_soft;
+static uint32_t         g_bins_words; /* the DSP goes on to the data bits */
 static int32_t          g_bins_period;
+static fpvos_track      g_track;    /* then: keeps it on the bursts */
+static uint32_t         g_tab_new, g_block_lin, g_ul_known;
+static int32_t          g_ul_after; /* the replies' time after the bursts */
 static uint32_t g_dx_hold, g_dx_hold_addr, g_dx_hold_len;
 static uint32_t g_dx_nb_fallback;
 static uint32_t g_dx_prof[8]; /* [0] empty hdr reads [1] ms in them [2] max ms [3] empty payload reads [4] ms in them [5] max [6] idle-no-slot ms [7] frames */
@@ -504,7 +508,7 @@ static int dx_read(void *dev, void *dst, uint32_t len, uint32_t k) {
 
 static void duplex_reset(void) {
     g_dx_addr = g_dx_left = g_dx_sink = 0u;
-    g_bins.on = g_bins.run = g_bins.renew = 0u;
+    g_bins.on = g_bins.run = g_bins.renew = g_bins_words = g_tab_new = g_ul_known = 0u;
     g_dx_hold = g_dx_hold_addr = g_dx_hold_len = 0u;
     g_dx_nb_fallback = 0u;
     for (uint32_t i = 0u; i < 8u; i++) g_dx_prof[i] = 0u;
@@ -678,7 +682,11 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_TAB             0x1e000u    /* in DMEM: op 3's table, FPVOS_TAB_* */
 #define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
-#define SOFT_BYTES          26176u      /* the same for soft values (S2_FIQ_SOFT_OFF) */
+#define WIRE_WORDS          2048u       /* a slot with data bits on USB (S2_WIRE_WORDS), its telemetry */
+#define WIRE_WORDS_TLM      1728u
+#define TRACK_SURE          32u         /* bursts until the bridge times the replies */
+#define TRACK_ANCHOR        128u        /* bursts from one correction of theirs to the next */
+#define TRACK_REPLIES       0x80000000u /* S2_FIQ_TRACK_REPLIES */
 #define DSP_JOB_MAX         561600u     /* 900 us at 624 MHz: half a burst's correction takes the longest; the ring waits */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
@@ -741,7 +749,7 @@ static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t d
         DSP_DMEM(DSP_MB + 0x10u) = (uint32_t)g_bins_step.first;
         DSP_DMEM(DSP_MB + 0x14u) = g_bins_step.count;
         DSP_DMEM(DSP_MB + 0x18u) = g_bins_step.place;
-        DSP_DMEM(DSP_MB + 0x24u) = g_bins_soft ? 64u : 0u;
+        DSP_DMEM(DSP_MB + 0x24u) = g_bins_words ? 64u : 0u;
         DSP_DMEM(DSP_MB + 0x28u) = g_bins_step.k;
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -759,9 +767,9 @@ static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc, uint32_t len
     g_dsp_ticks += dt >> 3;
     if (dt > g_dsp_max) g_dsp_max = dt;
     if (ddc) {
-        /* (soft values: only the last word is always written) */
-        uint32_t soft = ddc == DSP_OP_BINS && g_bins_soft;
-        if (!len || ((soft || REG32(dst0) != DSP_UNTOUCHED) && REG32(dst0 + len - 4u) != DSP_UNTOUCHED)) return 1u;
+        /* (numbers: only the last one is always written) */
+        uint32_t words = ddc == DSP_OP_BINS && g_bins_words;
+        if (!len || ((words || REG32(dst0) != DSP_UNTOUCHED) && REG32(dst0 + len - 4u) != DSP_UNTOUCHED)) return 1u;
         g_dsp_bad++;
         return 0u;
     }
@@ -793,16 +801,41 @@ static void ring_copy(uint32_t dst, uint32_t src, uint32_t n) {
     );
 }
 
-/* Returns the chunks filled: 1 if the DSP has resampled the block, else 2 with the samples as they are */
+/* Its table for another carrier offset. Between two bursts only. */
+__attribute__((noinline))
+static void dsp_table(void) {
+    if (g_dsp_state != DSP_RUNS || DSP_DMEM(DSP_MB + 4u) != 0u) return;
+    for (uint32_t i = 0u; i < FPVOS_TAB_MAPS; i++) DSP_DMEM(DSP_TAB + 4u * i) = fpvos_tab_word(g_track.step, i);
+    __asm__ volatile("dsb sy" ::: "memory");
+    g_track.table = g_track.step;
+    g_tab_new = 0u;
+}
+
+/* What the DSP measured in this block; after a burst's last: on to the next, and the replies with it */
+__attribute__((noinline))
+static void track_block(uint32_t num) {
+    if (g_bins_step.count == 0u) return;
+    fpvos_burst_add(&g_track.b, (const volatile uint32_t *)(uintptr_t)num, g_bins_step.k, g_bins_step.count, g_bins_step.place);
+    if (g_bins_step.k + g_bins_step.count != FPVOS_BINS_SYMS) return;
+    fpvos_track_burst(&g_track, &g_bins);
+    g_bins_period = g_bins.period;
+    if (g_track.missed || !g_ul_known || g_track.taken % TRACK_ANCHOR != 0u) return;
+    uint32_t frac, tx = fpvos_track_reply(&g_bins, g_block_lin, g_ul_after, SCHED->next_tx, &frac);
+    sched_anchor(tx, fpvos_sched_anchor_word(frac, (uint32_t)fpvos_track_ticks(g_bins.period)));
+}
+
+/* Returns the slot's size on USB: a chunk or less if the DSP has worked on the block, else two with the samples as they are */
 __attribute__((noinline, minsize))
 static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28,
                            const volatile uint32_t *l1c, uint32_t cal, uint32_t ddc) {
     volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
     uint32_t len = 0u;
     if (ddc) {
+        if (g_bins.k == 0u && (g_tab_new || fpvos_track_retune(&g_track))) dsp_table();
         ddc = fpvos_bins_next(&g_bins, g_rr_seq, &g_bins_step) ? DSP_OP_BINS : DSP_OP_RESAMPLE;
+        g_block_lin = fpvos_sched_sub(fpvos_sched_lin(end_bb28), FPVOS_SCHED_TICKS_SF + 24u * 8u); /* the resampler's delay */
         len = ddc != DSP_OP_BINS ? DDC_BYTES : !g_bins_step.count ? 0u :
-              g_bins_soft ? FPVOS_SOFT_ROWS + g_bins_step.count * FPVOS_SOFT_ROW + 64u : g_bins_step.count * 2048u;
+              g_bins_words ? FPVOS_NUM_BYTES : g_bins_step.count * 2048u;
     }
     uint32_t by_dsp = dsp_start(src, b0 + 64u, b1, ddc, len);
     h[0] = h[2] = g_rr_seq;
@@ -825,19 +858,24 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
         h[11] = p[3];
         for (uint32_t i = 0u; i < 4u; i++) h[12u + i] = p[16u + 1000u + i];
     }
-    uint32_t n0 = FIQ_CHUNK_BYTES - 64u, chunks = 2u;
+    uint32_t n0 = FIQ_CHUNK_BYTES - 64u, wire = 2u * FIQ_CHUNK_BYTES;
     if (by_dsp && dsp_done(src, b0 + 64u, ddc, len)) {
         if (ddc) {
             h[7] = DDC_BYTES;
+            wire = FIQ_CHUNK_BYTES;
             if (ddc == DSP_OP_BINS) {
-                h[7] = g_bins_soft ? SOFT_BYTES : BINS_BYTES;
+                h[7] = g_bins_words ? FPVOS_WORDS_END : BINS_BYTES;
                 volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(b0 + 64u + h[7]);
                 w[0] = (uint32_t)g_bins_step.pos;
                 w[1] = g_bins_step.k | g_bins_step.count << 8 | g_bins_step.burst << 16;
-                w[2] = g_bins_tag;
+                w[2] = (uint32_t)g_track.table;
+                w[3] = g_track.taken | (g_ul_known ? TRACK_REPLIES : 0u);
+                if (g_bins_words) {
+                    wire = WIRE_WORDS;
+                    track_block(b0 + 64u);
+                }
             }
-            b1 = b0;
-            chunks = 1u;
+            b1 = b0 + wire - FIQ_CHUNK_BYTES;
         }
     } else {
         g_bins.hist = 0u; /* the DSP has not seen this block */
@@ -846,7 +884,7 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
     }
     REG32(b1 + (FIQ_CHUNK_BYTES - 4u)) = g_rr_seq;
     __asm__ volatile("dmb sy" ::: "memory");
-    return chunks;
+    return wire;
 }
 
 /* Handle host packets already waiting on bulk-OUT (non-blocking); at most `max_pkts` headers
@@ -867,13 +905,16 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 dcache_clean_range(g_dx_addr, (uint32_t)n);
                 g_dx_addr += (uint32_t)n;
             }
-            if (g_dx_sink == 2u) { /* the DSP's table, then what is for the bridge */
+            if (g_dx_sink == 2u) { /* what is for the bridge, then the DSP's table */
                 const uint32_t *v = (const uint32_t *)g_tx;
                 for (uint32_t i = 0u; i < (uint32_t)n / 4u; i++, g_dx_addr += 4u) {
-                    if (g_dx_addr < DSP_TAB + 4u * FPVOS_TAB_SOFT) DSP_DMEM(g_dx_addr) = v[i];
-                    else if (g_dx_addr == DSP_TAB + 4u * FPVOS_TAB_SOFT) g_bins_soft = v[i];
-                    else g_bins_period = (int32_t)v[i];
+                    const uint32_t k = g_dx_addr / 4u;
+                    if (k >= FPVOS_ORDER_TAB) DSP_DMEM(DSP_TAB + 4u * (FPVOS_TAB_MAPS + k - FPVOS_ORDER_TAB)) = v[i];
+                    else if (k == FPVOS_ORDER_WORDS_ON) g_bins_words = v[i];
+                    else if (k == FPVOS_ORDER_PERIOD) g_bins_period = (int32_t)v[i];
+                    else if (k == FPVOS_ORDER_STEP) fpvos_track_start(&g_track, (int32_t)v[i]);
                 }
+                g_tab_new |= g_dx_left == (uint32_t)n;
                 __asm__ volatile("dsb sy" ::: "memory");
             }
             g_dx_left -= (uint32_t)n;
@@ -899,15 +940,18 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
             if (sched_set_ready(h->a0, h->a1) != 0) g_duplex_rejects++;
         } else if (h->cmd == DUPLEX_OP_ANCHOR) {
             sched_anchor(h->a0, h->a1);
+            if (g_bins_words && g_bins.on && g_track.taken >= TRACK_SURE) {
+                g_ul_after = fpvos_track_reply_after(&g_bins, g_block_lin, h->a0, h->a1 & 0xffu);
+                g_ul_known = 1u;
+            }
         } else if (h->cmd == DUPLEX_OP_RXGAIN) {
             if (h->a0 < 2u && h->a1 < RXGAIN_STEPS) {
                 g_rxg_ant = h->a0;
                 g_rxg_down = h->a1;
                 rxgain_apply();
             }
-        } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * FPVOS_TAB_WORDS && g_dsp_state == DSP_RUNS) {
-            g_bins_tag = h->a0;
-            g_dx_addr = DSP_TAB;
+        } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * FPVOS_ORDER_WORDS && g_dsp_state == DSP_RUNS) {
+            g_dx_addr = 0u;
             g_dx_left = h->a1;
             g_dx_sink = 2u;
         } else if (h->cmd == DUPLEX_OP_BINS) {
@@ -971,14 +1015,14 @@ static int async_alloc_pair(void *dev, uint32_t duplex, uint32_t *out_i0, uint32
     return -1;
 }
 
-static int async_submit_32k(void *dev, uint32_t desc_idx, uint32_t baddr) {
+static int async_submit(void *dev, uint32_t desc_idx, uint32_t baddr, uint32_t len) {
     struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
     struct ap_async_desc *d = &pool[desc_idx];
-    STOCK_PKT_INIT((void *)d, (void *)(uintptr_t)baddr, FIQ_CHUNK_BYTES);
+    STOCK_PKT_INIT((void *)d, (void *)(uintptr_t)baddr, len);
     d->w[2]  = baddr;
     d->w[3]  = 0u;
-    d->w[4]  = FIQ_CHUNK_BYTES;
-    d->w[5]  = FIQ_CHUNK_BYTES;
+    d->w[4]  = len;
+    d->w[5]  = len;
     d->w[12] = (uint32_t)(uintptr_t)&async_pkt_free_cb;
     d->w[15] = 1u;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1765,11 +1809,11 @@ static void fpvos_ap_task(void *arg) {
                     break;
                 }
                 uint32_t b0 = AP_BOUNCE_BASE + i0 * FIQ_CHUNK_BYTES;
-                uint32_t b1 = AP_BOUNCE_BASE + i1 * FIQ_CHUNK_BYTES;
+                uint32_t b1 = AP_BOUNCE_BASE + i1 * FIQ_CHUNK_BYTES, wire = 2u * FIQ_CHUNK_BYTES;
                 if (ring) {
                     if (hold) search_hold_poll(l1c);
                     if (g_dsp_state == DSP_ARMED && SEARCH_IS_HELD()) dsp_swap(l1c);
-                    if (ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal, ddc) == 1u) b1 = b0; /* telemetry and all */
+                    wire = ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal, ddc);
                     goto filled;
                 }
                 /* Copy active 64 B header + 61,440 B IQ (61,504 B = 32,768 + 28,736; multiple of 128 B) + seq_tail */
@@ -1792,15 +1836,16 @@ static void fpvos_ap_task(void *arg) {
                 }
             filled:
                 if (duplex) {
-                    volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)(b1 + (FIQ_TLM_OFF - FIQ_CHUNK_BYTES));
+                    volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)(
+                        wire == WIRE_WORDS ? b0 + WIRE_WORDS_TLM : (wire == FIQ_CHUNK_BYTES ? b0 : b1) + (FIQ_TLM_OFF - FIQ_CHUNK_BYTES));
                     sched_tlm(tw);
                     g_dx_prof[7]++;
                     for (uint32_t i = 0u; i < 8u; i++) tw[16u + i] = g_dx_prof[i]; /* S2_FIQ_DXPROF_OFF (pad) */
                     rxgain_keep();
                     tw[24] = g_rxg_tlm; /* S2_FIQ_RXGAIN_OFF */
                 }
-                if (async_submit_32k(opened, i0, b0) != 0 ||
-                    (b1 != b0 && async_submit_32k(opened, i1, b1) != 0)) {
+                if (async_submit(opened, i0, b0, wire > FIQ_CHUNK_BYTES ? FIQ_CHUNK_BYTES : wire) != 0 ||
+                    (wire > FIQ_CHUNK_BYTES && async_submit(opened, i1, b1, FIQ_CHUNK_BYTES) != 0)) {
                     g_stream_tx_err++;
                     exit_why = 6u;
                     break;

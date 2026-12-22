@@ -18,7 +18,7 @@
 #ifndef FPVOS_AR8030_DSP_RX_H
 #define FPVOS_AR8030_DSP_RX_H
 
-#include "fpvos_bins_sched.h"
+#include "fpvos_track.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -114,27 +114,29 @@ void   ar8030_slot_ddc_init(ar8030_slot_ddc *d);
 void   ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar8030_ci16 out[AR8030_SLOT_OUT]);
 
 /* The symbols' transforms as our DSP image makes them (op_bins): a 512-point FFT, 1/AR8030_BINS_SCALE of the sum over the
- * samples as received, less the block's mean, turned by the mixer's last turn and `eps` tones of carrier offset counted from
- * the window's place in the cycle of 35. turn[]: the DSP's table. */
+ * samples as received, less the block's mean, turned by the mixer's last turn and the carrier offset counted from the window's
+ * place in the cycle of 35: tab[], for which ar8030_slot_table() does the bridge's part. */
 #define AR8030_BINS_SCALE     4
-void   ar8030_slot_turn(const ar8030_slot_ddc *d, float eps, uint32_t turn[FPVOS_BINS_TURN]);
+void   ar8030_slot_table(int32_t step, uint32_t tab[FPVOS_TAB_WORDS]);
 /* The DSP's job, for tests: `packed` is ar8030_slot_ddc_run()'s block, `time` keeps FPVOS_BINS_HIST samples ahead of it. */
-void   ar8030_slot_bins(const uint32_t turn[FPVOS_BINS_TURN], ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT],
-                        const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, int soft, ar8030_ci16 *bins);
-/* The same job goes on to soft values if tab[FPVOS_TAB_SOFT] says so (`soft`: the windows then begin at the symbols, not in
- * their prefixes, and eps takes the tones to their places). ar8030_soft_table() fills in the rest of the table: `sym0` is +-1
- * or 0 for each tone. The DSP's arithmetic to the bit; st lasts from symbol to symbol, out: FPVOS_SOFT_ROWS + rows. */
+void   ar8030_slot_bins(const uint32_t tab[FPVOS_TAB_WORDS], ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT],
+                        const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, int words, ar8030_ci16 *bins);
+/* The same job goes on to the data bits if it is told to (`words`: the windows then begin at the symbols, not in their
+ * prefixes, and the offset takes the tones to their places). ar8030_sym0_words() makes symbol 0's part of the table: `sign` is
+ * +-1 or 0 for each tone. ar8030_slot_soft() is the DSP's arithmetic to the bit: soft values, kept in st, the numbers, and by
+ * ar8030_slot_words() the bits. `maps`: fpvos_rx_maps(). */
 typedef struct {
     ar8030_ci16 head[3][AR8030_TONES_5M], h[AR8030_TONES_5M];
-    int         up;
-    ar8030_ci16 kept[12][AR8030_TONES_5M], by[12]; /* for ar8030_slot_words() */
+    ar8030_ci16 said[3][AR8030_TONES_5M];          /* the header symbols by the channel */
+    int         up, signs;                         /* which symbol 0 it was last */
+    ar8030_ci16 kept[12][AR8030_TONES_5M], by[12]; /* soft values, for ar8030_slot_words() */
     int         twice[12], rate;
 } ar8030_soft_state;
-void   ar8030_soft_table(float eps, const int8_t sym0[AR8030_TONES_5M], uint32_t tab[FPVOS_TAB_WORDS]);
-void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const ar8030_ci16 *bins,
-                        int k, int count, int place, uint8_t *out);
+void   ar8030_sym0_words(const int8_t sign[AR8030_TONES_5M], uint32_t out[AR8030_TONES_5M]);
+void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const uint32_t maps[FPVOS_MAPS_WORDS],
+                        const ar8030_ci16 *bins, int k, int count, int place, uint8_t out[FPVOS_WORDS_END]);
 
-/* From half a burst's soft values to its code words, for the rates above the base rate: exactly what our DSP image does
+/* From half a burst's soft values to its code words: exactly what our DSP image does
  * (dsp/ceva/words_kernel.py).
  * Words come in pairs with the same tones, six symbols apart, and the tones' roles repeat after six symbols: one table
  * (ar8030_words_table()) serves both words of a pair and both halves of a burst. */
@@ -156,11 +158,11 @@ int    ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, i
  * llr: [word][bit], > 0: a 0. */
 void   ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
                          const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]);
-/* What the DSP does behind ar8030_slot_soft(), with the same arguments and its output: find the rate, and if half a burst is
- * complete put its corrected data bits at out + FPVOS_WORDS_AT. The header tells the faster rates apart. The base rates differ
- * from those in too few of its tones, but their signal is on I alone, and at MCS -1 the two halves of the tones are alike. `maps`: fpvos_rx_maps(). (No limit to a block's work here.) */
+/* After symbol k: find the rate, and if it completes half a burst put the corrected data bits at out + FPVOS_WORDS_AT. The
+ * header tells the faster rates apart. The base rates differ from those in too few of its tones, but their signal is on I
+ * alone, and at MCS -1 the two halves of the tones are alike. (No limit to a block's work here.) */
 void   ar8030_slot_words(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const uint32_t maps[FPVOS_MAPS_WORDS],
-                         int k, int count, uint8_t *out);
+                         int k, uint8_t *out);
 /* The data bits as the DSP packs them (behind FPVOS_WORDS_HEAD): 2 * pairs words one after the other, a byte a bit. */
 void   ar8030_words_bits(const uint8_t *packed, int rate, int pairs, uint8_t *data);
 /* A burst's delay (samples, > 0: it is late) and leftover carrier offset (tones) by its pilots. */

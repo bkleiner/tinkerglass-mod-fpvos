@@ -74,7 +74,7 @@ typedef struct {
     uint64_t slots_bad;
     uint64_t slots_dropped;
     uint64_t slots_bins;     /* came as symbols (fpvos_rx_use_bins) */
-    uint64_t slots_soft;     /* came as soft values */
+    uint64_t slots_words;    /* came as data bits */
     uint64_t bursts_detected;
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
@@ -124,11 +124,11 @@ int fpvos_rx_takes_resampled(const fpvos_rx *rx);
  * be sent in this order: op, a0, a1 (S2_DUPLEX_OP_TURN, _BINS) and len bytes. Returns 0 if there is nothing to send. */
 typedef struct {
     uint32_t op, a0, a1, len;
-    uint32_t data[FPVOS_TAB_WORDS];
+    uint32_t data[FPVOS_ORDER_WORDS];
 } fpvos_rx_order;
-enum { FPVOS_RX_SAMPLES = 0, FPVOS_RX_BINS, FPVOS_RX_SOFT }; /* how far the DSP may go; the last needs symbol 0 to be known */
+enum { FPVOS_RX_SAMPLES = 0, FPVOS_RX_BINS, FPVOS_RX_WORDS }; /* how far the DSP may go; the last needs symbol 0 to be known */
 void fpvos_rx_use_bins(fpvos_rx *rx, int how);
-/* FPVOS_RX_SOFT: the DSP also corrects the code words, and nothing here does it for it. It needs their tables,
+/* FPVOS_RX_WORDS: the DSP goes on to the corrected data bits, and nothing here does it for it. It needs the code words' tables,
  * for the host to put where the DSP finds them (s2_bridge_dsp_maps()); -1 if a rate's is missing. `at`: that address; without
  * it (0) the DSP stops at the symbols, as with FPVOS_RX_BINS. */
 int  fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]);

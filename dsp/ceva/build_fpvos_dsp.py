@@ -34,7 +34,7 @@ import dsp_container  # noqa: E402
 import dsp_kernels as kern  # noqa: E402
 import ldpc_kernel as ldpc  # noqa: E402
 import words_kernel  # noqa: E402
-from words_kernel import fill, load, pointer, store  # noqa: E402
+from words_kernel import fill, if_negative, jump, load, pointer, store  # noqa: E402
 
 K = {k: int(str(v), 0) for k, v in json.loads((ROOT / "contract.json").read_text())["s2dsp"].items()
      if k in ("dsp_image_boot_base", "dsp_image_base", "dsp_maps_base", "dsp_magic")}
@@ -43,8 +43,8 @@ BOOT_BASE, STAGE_BASE, MAGIC = K["dsp_image_boot_base"], K["dsp_image_base"], K[
 PMEM_BASE, ENTRY = 0x2C0, 0x2D0
 # Mailbox in DMEM
 MB_MAGIC, MB_OP, MB_A0, MB_JOBS, MB_DC = 0x100, 0x104, 0x108, 0x11C, 0x120  # a0..a4 follow each other
-MB_SOFT, MB_K = 0x124, 0x128    # op_bins: 64 to go on to soft values, else 0; the first window's symbol in the burst
-UP, ROW_AT, INFO_AT = 0x12C, 0x130, 0x134   # the burst's shift; where the next row and its pilots' sum go
+MB_SOFT, MB_K = 0x124, 0x128    # op_bins: 64 to go on to the data bits, else 0; the first window's symbol in the burst
+UP, NUM_AT = 0x12C, 0x134        # the burst's shift; where the next symbol's pilots' sum goes
 FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
 OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
 OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
@@ -68,9 +68,9 @@ OUT_BYTES = PIECE * 10 // 96 * PHASES * 4
 # host writes it). TURN has one entry a sample, from the first window's place in the resampler's cycle of 35 on.
 SYMBOL, BINS_MAX = 544, 11
 TAB = 0x1E000                   # the host's table (include/fpvos_bins_sched.h, FPVOS_TAB_*)
-TAB_WORDS, MARKS = 1126, 12
+TAB_WORDS, MARKS = 1568, 12
 TURN = TAB                      # 35 + 512 + 15 words
-TAB_SYM0, TAB_LEAD, TAB_MAPS, TAB_MARKS = (TAB + 4 * i for i in (576, 1008, 1113, 1114))
+TAB_LEAD, TAB_MAPS, TAB_MARKS, TAB_SYM0 = (TAB + 4 * i for i in (576, 688, 689, 704))
 TIME = 0x2000                   # samples in time order, TIME_HIST of the block before ahead of them
 TIME_HIST = 576
 BINS = 0x9000
@@ -87,9 +87,10 @@ HEAD, HEAD_STEP = 0xE800, 0x700
 TONES = 0x20000                 # the symbol at work, and 8 words more
 SUM = 0x20840                   # with room for 5 words on both sides
 CHAN0 = 0x21000
-SOFT = 0x22000                  # as it goes out: FPVOS_SOFT_*
-SOFT_HEAD = 256
-SOFT_ROWS = SOFT_HEAD + 4 * ROW
+SIGNED = 0x21700                # symbol 0 times its signs
+NUM = 0x22000                   # as it goes out: FPVOS_NUM_*
+NUM_BYTES, NUM_UP, NUM_SLOPE, NUM_POWER, NUM_ALONG, NUM_ALL, NUM_SIGNS, NUM_END = 256, 33, 34, 36, 37, 38, 39, 63
+SAID = NUM + NUM_BYTES          # the header symbols by the channel
 SMOOTH = (10922, 10191, 8192, 5461, 2731, 732)
 # The SDK's 512 halves only from its third stage on, and noise at full scale wraps there. One halving moved from the
 # second pass (its last radix-4 stage is the /2 one, under the /4 label the SDK calls) to the first.
@@ -98,13 +99,14 @@ FFT_TABLES = kern.build_fft_tables(base_dmem=0x15780, specs=(FFT512,))
 
 # Error correction, of half a burst as soon as it is there (words_kernel.py): its rows are kept from block to block
 KEEP, INFO, HALF_ROWS, RATE_AT = 0x16B00, 0x200, 0x264, 0x268    # ..., how many of them there are, the burst's rate
+SIGNS, TRY, ALONG1, ALL1 = 0x26C, 0x270, 0x274, 0x278   # which symbol 0 it was last; while looking for it
 WORDS = words_kernel.Where(keep=KEEP, info=INFO, chan=CHAN, consts=0x8100, cells=0x280, big=0x29000, more=IQ + RING_BLOCK // 2)
-WORDS_AT, WORDS_BYTES = 26240, 64 + 20 * 64      # where the result goes in the payload: FPVOS_WORDS_*
+WORDS_AT, WORDS_BYTES = NUM_BYTES, 64 + 20 * 64      # where the result goes in the payload: FPVOS_WORDS_*
 WORDS_BUDGET = 20               # passes, for a job to end in time
 COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
-assert SOFT + SOFT_ROWS + BINS_MAX * ROW + 64 <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
+assert SAID + 3 * ROW <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
 
-DMEM_USE = [(0x100, 0x190), (INFO, RATE_AT + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+DMEM_USE = [(0x100, 0x190), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW + 4), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
             (WORDS.signs, WORDS.signs + len(WORDS.blob)),
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
@@ -438,8 +440,8 @@ def rows_at(a: ca.CevaAsm, label: str, n_src: int, body, n: int = ROW_VECS, stor
 
 
 def times_rows(a: ca.CevaAsm, label: str, by: int | None) -> None:
-    """A row from r0 times the conjugates of the row at `by`, or of vi9 in every place, to r2. Three vectors a pass."""
-    if by is not None:
+    """A row from r0 times the conjugates of the row at `by` (0: r1 is set), or of vi9 in every place, to r2. Three vectors a pass."""
+    if by:
         a.mov32_r(by, 1)
     a.mov32_r(64, "s0")
     a.mov32_d(ROW_VECS // 3 - 1, 1)
@@ -493,9 +495,49 @@ def emit_smooth(a: ca.CevaAsm, label: str, dst: int) -> None:
             rows(a, f"{label}_{i}", [SUM], dst, first)
 
 
+def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body) -> None:
+    """a4, a5: the sums of the low and of the high halves of what body makes in vi2 of the rows at `src`."""
+    a.vmovi(16, 0)
+    a.vmovi(-16, 1)
+    a.vxor("vo0", "vo0", "vo0")
+    a.vxor("vo1", "vo1", "vo1")
+    a.nop(2)
+
+    def add() -> None:
+        body()
+        a.vshift("vi2", 0, "vi6")
+        a.vshift("vi2", 1, "vi7")
+        a.nop(2)
+        a.vshift("vi6", 1, "vi6")
+        a.vadd32("vo1", "vi7", "vo1")
+        a.nop(2)
+        a.vadd32("vo0", "vi6", "vo0")
+        a.nop(2)
+
+    for i, at in enumerate(src):
+        a.mov32_r(at, i)
+    a.nop(2)
+    rows_at(a, label, len(src), add, store=False)
+    a.mov32_r(SUMS, 3)
+    a.nop(3)
+    a.vstdw("vo0", 3, mode="s0")
+    a.vstdw("vo1", 3, mode="s0")
+    a.nop(2)
+    a.mov32_r(SUMS, 3)
+    a.mov32_d(0, 4)
+    a.mov32_d(0, 5)
+    a.nop(5)
+    for i in range(32):
+        a.ldw(3, 2, post_inc=True)
+        a.nop(4)
+        a.add(4 + i // 16, 2, 4 + i // 16)
+        a.nop(4)
+    a.nop(1)
+
+
 def emit_soft_symbol(a: ca.CevaAsm) -> None:
     """The symbol transformed last (its bins at FFT_OUT, its place in the cycle of 35 in a4) to a row of soft values, or into
-    the channel. MB_K, ROW_AT and INFO_AT go on by one."""
+    the channel. MB_K and NUM_AT go on by one."""
     def copy() -> None:
         a.vxor("vi3", "vi0", "vi2")
         a.nop(2)
@@ -504,6 +546,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
         a.vshiftw("vi0", 0, "vi2", logical=True)
         a.nop(3)
 
+    num = lambda i: NUM + 4 * i
     # The used tones, -216..-1 and 1..216, side by side, shifted up; symbol 0 first as it is
     load(a, MB_K, 2)
     load(a, UP, 0)
@@ -703,7 +746,6 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.br("symbol_done")
     a.nop(4)
     a.label("head0")
-    product("signs", HEAD, TAB_SYM0, HEAD)
     a.mov32_d(0, 2)
     a.nop(5)
     store(a, 2, RATE_AT)
@@ -712,9 +754,18 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
 
     # The channel by symbol 0 tells the other two's signs, then all three together give it again
     a.label("head2")
+    a.mov32_d(0, 2)
+    a.nop(5)
+    store(a, 2, TRY)
+    store(a, 2, CHAN + ROW)             # (behind its last tone)
+    a.label("head_try")
+    load(a, SIGNS, 5)
+    a.nop(1)
+    pointer(a, 1, TAB_SYM0, 5, ROW)
+    product("signs", HEAD, 0, SIGNED)
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
-    rows(a, "sum0", [HEAD], SUM, copy)
+    rows(a, "sum0", [SIGNED], SUM, copy)
     emit_smooth(a, "chan0", CHAN0)
     a.vmovi(16, 0)
     a.vmovi(-31, 1)
@@ -739,11 +790,93 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
         a.mov32_r(SUM, 3)
         rows(a, f"sum{sym}", [HEAD + sym * HEAD_STEP, CHAN0], SUM, add_signed)
     emit_smooth(a, "chan", CHAN)
+    for sym in range(3):
+        product(f"said{sym}", HEAD + sym * HEAD_STEP if sym else SIGNED, CHAN, SAID + sym * ROW)
+
+    def slope() -> None:
+        a.vmpyxp_conj("vi1", "vi0", "vi2")
+        a.nop(4)
+
+    def power() -> None:
+        a.vmpyxp_conj("vi0", "vi0", "vi2")
+        a.nop(4)
+
+    def size() -> None:
+        a.vshiftw("vi0", 2, "vi1")
+        a.nop(3)
+        a.vxor("vi0", "vi1", "vi2")
+        a.nop(2)
+        a.vsub16("vi2", "vi1", "vi2")
+        a.nop(2)
+
+    emit_sums(a, "slope", [CHAN, CHAN + 4], slope)
+    store(a, 4, num(NUM_SLOPE))
+    store(a, 5, num(NUM_SLOPE + 1))
+    emit_sums(a, "power", [CHAN], power)
+    store(a, 4, num(NUM_POWER))
+    a.vmovi(-15, 2)
+    emit_sums(a, "size", [SAID], size)
+    a.add(4, 5, 4)
+    a.nop(5)
+    store(a, 4, num(NUM_ALL))
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
-    rows(a, "chan_out", [CHAN], SOFT + SOFT_HEAD, copy)
-    for sym in range(3):
-        product(f"head_out{sym}", HEAD + sym * HEAD_STEP, CHAN, SOFT + SOFT_HEAD + (sym + 1) * ROW)
+    emit_sums(a, "along", [SAID], copy)
+    store(a, 4, num(NUM_ALONG))
+
+    # Is it that symbol 0? If it is not clear the other signs, and then the ones that fit better
+    load(a, num(NUM_ALL), 5)
+    load(a, TRY, 6)
+    a.nop(1)
+    a.cmp_eq_zero(6, pr=0)
+    a.cmp_eq_imm4(6, 1, pr=1)
+    a.nop(3)
+    a.br("try_first", cc="pr0")
+    a.nop(4)
+    a.br("try_other", cc="pr1")
+    a.nop(4)
+    jump(a, "head_known")
+    a.label("try_first")
+    a.shift(4, 2, 7)
+    a.shift(5, 2, 8)
+    a.nop(5)
+    a.add(4, 7, 7)
+    a.nop(5)
+    a.sub(8, 7, 7)                      # below 0: sure
+    a.nop(5)
+    if_negative(a, 7, "head_known", 8)
+    a.shift(4, -9, 4)
+    a.shift(5, -9, 5)
+    a.nop(5)
+    store(a, 4, ALONG1)
+    store(a, 5, ALL1)
+    a.label("try_signs")
+    load(a, SIGNS, 2)
+    load(a, TRY, 6)
+    a.mov32_d(1, 3)
+    a.nop(5)
+    a.bxor(3, 2)
+    a.add(6, 3, 6)
+    a.nop(5)
+    store(a, 2, SIGNS)
+    store(a, 6, TRY)
+    jump(a, "head_try")
+    a.label("try_other")
+    load(a, ALONG1, 7)
+    load(a, ALL1, 8)
+    a.shift(4, -9, 4)
+    a.shift(5, -9, 5)
+    a.nop(5)
+    a.mpy(4, False, 8, False, 9)
+    a.mpy(7, False, 5, False, 10)
+    a.nop(6)
+    a.sub(9, 10, 9)
+    a.nop(5)
+    if_negative(a, 9, "try_signs", 10)
+    a.label("head_known")
+    load(a, SIGNS, 2)
+    a.nop(1)
+    store(a, 2, num(NUM_SIGNS))
     emit_rate(a)
     a.br("symbol_done")
     a.nop(4)
@@ -794,7 +927,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.add(4, 2, 4)
     a.add(5, 3, 5)
     a.nop(5)
-    load(a, INFO_AT, 2)
+    load(a, NUM_AT, 2)
     a.nop(5)
     a.mov_d_to_r(1, 2)
     a.nop(5)
@@ -841,11 +974,6 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.stw(4, 1)
     a.nop(2)
     fill(a, 4, "vi9")
-    load(a, ROW_AT, 2)
-    a.nop(5)
-    a.mov_d_to_r(2, 2)
-    a.nop(4)
-    product("row_out", TONES, None, None)
 
     # Kept for the error correction: row k - 3, or k - 15 in the burst's other half
     load(a, MB_K, 2)
@@ -872,12 +1000,9 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.stw(12, 0, post_inc=True)
     a.nop(2)
     a.stw(9, 0)
-    a.vxor("vi3", "vi3", "vi3")
-    load(a, ROW_AT, 2)
+    a.nop(2)
     pointer(a, 2, KEEP, 5, ROW)
-    a.mov_d_to_r(0, 2)
-    a.nop(4)
-    rows_at(a, "keep", 1, copy)
+    product("keep", TONES, None, None)
     load(a, HALF_ROWS, 2)
     a.mov32_d(0, 6)
     a.nop(5)
@@ -915,7 +1040,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     words_kernel.emit_words(a, WORDS, "dma_in")
 
     a.label("symbol_done")
-    for cell, step in ((ROW_AT, ROW), (INFO_AT, 12), (MB_K, 1)):
+    for cell, step in ((NUM_AT, 12), (MB_K, 1)):
         load(a, cell, 2)
         a.mov32_d(step, 3)
         a.nop(5)
@@ -927,7 +1052,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
 def emit_rate(a: ca.CevaAsm) -> None:
     """The burst's rate from its header: the one whose signs the marked tones follow best, by the sum of their sizes."""
     a.mov32_r(TAB_MARKS, 0)
-    a.mov32_d(SOFT + SOFT_HEAD + 2 * ROW, 7)
+    a.mov32_d(SAID + ROW, 7)
     a.mov32_d(0xFFFF, 15)
     for d in (4, 5, 6):
         a.mov32_d(0, d)
@@ -1034,6 +1159,9 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(4)
     a.stw(0, 0)
     a.stw(0, 1)
+    a.nop(2)
+    store(a, 0, SIGNS)
+    a.mov32_r(MB_MAGIC, 2)
     a.nop(2)
     a.stw(1, 2)
 
@@ -1161,7 +1289,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.stw(3, 5)
     a.stw(1, 6)
     a.nop(2)
-    for cell, at in ((ROW_AT, SOFT + SOFT_ROWS), (INFO_AT, SOFT), (WORDS.result, 0)):
+    for cell, at in ((NUM_AT, NUM), (WORDS.result, 0)):
         a.mov32_d(at, 2)
         store(a, 2, cell)
 
@@ -1248,25 +1376,12 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(3)
     dma(a, "dma_out")
     load(a, UP, 1)
-    store(a, 1, SOFT + 33 * 4)
-    load(a, ROW_AT, 2)                  # behind the last row, for the bridge: the job is done
-    a.mov32_d(60, 3)
-    a.nop(5)
-    a.add(2, 3, 2)
-    a.nop(5)
-    a.mov_d_to_r(5, 2)
-    a.nop(5)
-    a.stw(1, 5)
-    a.nop(2)
-    a.mov32_d(SOFT, 0)
-    load_arg(a, 3, 2)
-    a.mov32_d(ROW, 3)
-    a.mov32_d(SOFT_ROWS + 64, 4)
-    a.nop(6)
-    a.mpy(2, False, 3, False, 5)
-    a.nop(6)
-    a.add(4, 5, 2)
+    a.nop(1)
+    store(a, 1, NUM + 4 * NUM_UP)
+    store(a, 1, NUM + 4 * NUM_END)      # (for the bridge: the job is done)
+    a.mov32_d(NUM, 0)
     load_arg(a, 1, 1)
+    a.mov32_d(NUM_BYTES, 2)
     a.nop(5)
     dma(a, "dma_out")
     a.br("done")
@@ -1336,8 +1451,8 @@ class Sim(ceva_sim.CevaSim):
         return n
 
 
-# size in the ring, the shift that gives, the rate (0: no code words)
-SOFT_CASES = ((5.0, 3, 0), (60.0, -1, 0), (12.0, 1, 1), (12.0, 1, 2), (12.0, 1, 3), (12.0, 1, 4), (12.0, 1, 5))
+# size in the ring, the shift that gives, the rate (0: no code words), which of the two symbols 0 it is (2: neither)
+SOFT_CASES = ((5.0, 3, 0, 1), (60.0, -1, 0, 2), (12.0, 1, 1, 0), (12.0, 1, 2, 0), (12.0, 1, 3, 1), (12.0, 1, 4, 0), (12.0, 1, 5, 0))
 
 
 def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes, part: int) -> None:
@@ -1453,9 +1568,9 @@ def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> No
             print(f"bins: no symbol, {n} packets without the DMA")
 
 
-def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: int = 0) -> None:
+def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: int, which: int) -> None:
     """`size`: a tone's in the ring; the strong burst clips there, as a real one does. Three
-    blocks with a burst: the DSP's rows against the same integer steps from the DSP's own bins. The tones lie on four points, so
+    blocks with a burst: the DSP's rows and numbers against the same integer steps from the DSP's own bins. The tones lie on four points, so
     they must also come out as sent. With a rate, the tones carry code words, whose data bits must come out."""
     s16 = lambda v: v - 0x10000 if v & 0x8000 else v
     wrap = lambda v: s16(v & 0xFFFF)
@@ -1482,8 +1597,10 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
     for k in range(562):
         t = cmath.exp(2j * math.pi * ((FIRST[k % 35] + TAPS - 1) / 32 - eps * k / 512))
         s.write_u32(TURN + 4 * k, word(round(32767 * t.real), round(-32767 * t.imag)))
-    for t, v in enumerate(sym0):
-        s.write_u32(TAB_SYM0 + 4 * t, word(32767 * v, 0))
+    table = [sym0 if i == which else [rnd.choice((1, -1)) if t % 2 else 0 for t in range(n)] for i in (0, 1)]
+    for i in (0, 1):
+        for t, v in enumerate(table[i]):
+            s.write_u32(TAB_SYM0 + 4 * (n * i + t), word(32767 * v, 0))
     lead = [[cmath.exp(-2j * math.pi * eps * (544 * sym - r) / 512) for r in range(35)] for sym in range(3)]
     for sym in range(3):
         for r in range(35):
@@ -1563,22 +1680,39 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
             if k < 3:
                 by = pair(s.read_u32(TAB_LEAD + 4 * (35 * k + r)))
                 x = [mulc(v, by) for v in x]
-                if k == 0:
-                    x = [mulc(v, pair(s.read_u32(TAB_SYM0 + 4 * t))) for t, v in enumerate(x)]
                 state["head"][k] = x
                 if k == 2:
-                    h, tot = smooth(state["head"][0]), list(state["head"][0])
-                    for sym in (1, 2):
-                        for t, v in enumerate(state["head"][sym]):
-                            sg = -1 if mulc(v, h[t])[0] < 0 else 1
-                            tot[t] = (wrap(tot[t][0] + sg * v[0]), wrap(tot[t][1] + sg * v[1]))
-                    state["h"] = smooth(tot)
-                    assert rd(dst + SOFT_HEAD, n) == state["h"], "channel differs"
+                    def channel(signs: int) -> tuple[list, list, list]:
+                        heads = [[mulc(v, (32767 * w, 0)) for v, w in zip(state["head"][0], table[signs])], *state["head"][1:]]
+                        h, tot = smooth(heads[0]), list(heads[0])
+                        for sym in (1, 2):
+                            for t, v in enumerate(heads[sym]):
+                                sg = -1 if mulc(v, h[t])[0] < 0 else 1
+                                tot[t] = (wrap(tot[t][0] + sg * v[0]), wrap(tot[t][1] + sg * v[1]))
+                        h = smooth(tot)
+                        said = [[mulc(v, w) for v, w in zip(head, h)] for head in heads]
+                        slope = [mulc(v, w) for v, w in zip(h[1:], h)]
+                        return h, said, [sum(v[0] for v in slope), sum(v[1] for v in slope), sum(mulc(v, v)[0] for v in h),
+                                         sum(v[0] for v in said[0]), sum(abs(v[0]) + abs(v[1]) for v in said[0]), signs]
+
+                    tries = [channel(0)]
+                    if 5 * tries[0][2][3] <= 4 * tries[0][2][4]:
+                        tries.append(channel(1))
+                        (al0, all0), (al1, all1) = ((v[2][3] >> 9, v[2][4] >> 9) for v in tries)
+                        if al1 * all0 < al0 * all1:
+                            tries.append(tries[0])
+                    state["h"], said, numbers = tries[-1]
+                    assert which == 2 or numbers[5] == which, "the wrong symbol 0"
+                    tried = len(tries)
+                    assert rd(CHAN, n) == state["h"], "channel differs"
                     for sym in range(3):
-                        got = rd(dst + SOFT_HEAD + (sym + 1) * ROW, n)
-                        assert got == [mulc(v, w) for v, w in zip(state["head"][sym], state["h"])], f"header {sym} differs"
-                        wrong += sum((got[t][0] > 0) != (sent[sym][t] * (sym0[t] if sym == 0 else 1) > 0)
-                                     for t in range(n) if sent[sym][t])
+                        got = rd(SAID + sym * ROW, n)
+                        assert got == said[sym], f"header {sym} differs"
+                        if which < 2:
+                            wrong += sum((got[t][0] > 0) != (sent[sym][t] * (sym0[t] if sym == 0 else 1) > 0)
+                                         for t in range(n) if sent[sym][t])
+                    got = [s.read_u32(dst + 4 * i) for i in range(NUM_SLOPE, NUM_SIGNS + 1)]
+                    assert got == [v & 0xFFFFFFFF for v in numbers], (got, numbers)
             else:
                 y = [mulc(v, w) for v, w in zip(x, state["h"])]
                 c = [sum(y[t][part] * sg for t, sg in PILOT_TONES[k - 3]) for part in (0, 1)]
@@ -1589,14 +1723,14 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
                         re, im, seen = 2 * re, 2 * im, 2 * seen
                 have = [s.read_u32(dst + 12 * m + 4 * i) for i in range(3)]
                 assert have == [c[0] & 0xFFFFFFFF, c[1] & 0xFFFFFFFF, word(re, im)], f"symbol {k}: pilots differ"
-                got = rd(dst + SOFT_ROWS + m * ROW, n)
+                got = rd(KEEP + (k - 3) % 12 * ROW, n)
                 assert got == [mulc(v, (re, im)) for v in y], f"symbol {k}: row differs"
                 for t in range(n):
-                    if isinstance(sent[k][t], complex):
+                    if which < 2 and isinstance(sent[k][t], complex):
                         wrong += (got[t][0] > 0) != (sent[k][t].real > 0) or bool(sent[k][t].imag) and (got[t][1] > 0) != (sent[k][t].imag > 0)
             k += 1
         if count:
-            assert s.read_u32(dst + 33 * 4) == state["up"] & 0xFFFFFFFF
+            assert s.read_u32(dst + 4 * NUM_UP) == s.read_u32(dst + 4 * NUM_END) == state["up"] & 0xFFFFFFFF
         head = [s.read_u32(dst + WORDS_AT + 4 * i) for i in range(16)]
         if count and head[0]:
             assert head[0] == rate and head[1] == len(right) and head[2] == pairs and not any(head[4:8]), head
@@ -1607,9 +1741,8 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
                     assert got[i] == [coded[head[1]][p + i * pairs] >> j & 1 for j in range(len(got[i]))], (head[1], p, i)
             right.append(head[8:8 + pairs])
         first += count * SYMBOL - 5600
-        assert not count or s.read_u32(dst + SOFT_ROWS + count * ROW + 60) == state["up"] & 0xFFFFFFFF
     assert k == 27 and state["up"] == shift, state["up"]
-    print(f"soft values, shifted by {shift}: up to {packets} packets without the DMA, bit-exact, {wrong} of {27 * n} tones wrong"
+    print(f"soft values, shifted by {shift}, {tried} tries at the header: up to {packets} packets without the DMA, bit-exact, {wrong} of {27 * n} tones wrong"
           + (f"; rate {rate}: both halves' bits right, passes {right}" if rate else ""))
     assert len(right) == (2 if rate else 0)
     assert wrong <= (5 if rate else 0)

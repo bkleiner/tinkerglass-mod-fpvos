@@ -14,6 +14,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fpvos_bins_sched.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -174,11 +176,16 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
 #define S2_FIQ_BINS_BYTES    22528u      /* payload of a slot with symbols our DSP image has transformed: up to 11 x 512 bins */
-#define S2_FIQ_BINS_OFF      (64u + S2_FIQ_BINS_BYTES) /* 3 words: symbol 0's window (samples, signed), first symbol |
-                                                        * count << 8 | burst << 16, the table's tag */
-#define S2_FIQ_SOFT_BYTES    26176u      /* payload of a slot with soft values: FPVOS_SOFT_ROWS + up to 11 rows */
-#define S2_FIQ_SOFT_END      27648u      /* the slot up to there: the corrected bits follow (FPVOS_WORDS_AT) */
-#define S2_FIQ_SOFT_OFF      (64u + S2_FIQ_SOFT_BYTES) /* the same 3 words */
+#define S2_FIQ_BINS_OFF      (64u + S2_FIQ_BINS_BYTES) /* 4 words: symbol 0's window (samples, signed), first symbol |
+                                                        * count << 8 | burst << 16, the carrier offset in the DSP's table
+                                                        * (fpvos_track.h), S2_FIQ_TRACK_* */
+#define S2_FIQ_WORDS_BYTES   ((uint32_t)FPVOS_WORDS_END) /* payload of a slot with what the DSP found in the symbols: numbers, data bits */
+#define S2_FIQ_WORDS_OFF     (64u + S2_FIQ_WORDS_BYTES)  /* the same 4 words */
+#define S2_FIQ_TRACK_REPLIES 0x80000000u /* the bridge times the replies; below: bursts it has followed */
+/* On USB such a slot is short: up to these words, then the telemetry and the last word */
+#define S2_WIRE_WORDS        2048u
+#define S2_WIRE_WORDS_TLM    1728u
+#define S2_WIRE_TLM_BYTES    128u
 #define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */
 #define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */
 
@@ -307,9 +314,8 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_DUPLEX_OP_HB      3u /* keep the L1C heartbeat watchdog fed (send >= every 50 ms) */
 #define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
 #define S2_DUPLEX_OP_RXGAIN  6u /* a0 = antenna (0/1), a1 = 2 dB steps below the gain the stock L1C had set at first */
-#define S2_DUPLEX_OP_TURN    7u /* a0 = tag, a1 = len: the DSP's table (FPVOS_TAB_*), then the bursts' period in
-                                 * 1/256 samples at 5.6 MS/s */
-#define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (1/256 samples, signed); a0 = 0: samples */
+#define S2_DUPLEX_OP_TURN    7u /* a1 = len: what the DSP is to do and its table (FPVOS_ORDER_*) */
+#define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (samples / 4096, signed); a0 = 0: samples */
 #define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */
 
 typedef struct {

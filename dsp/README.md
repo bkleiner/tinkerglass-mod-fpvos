@@ -38,8 +38,10 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      Job 3 goes on to the 512-point FFTs of the symbols whose windows end in the block (63,000..91,600 packets, up to 250 us;
      `ar8030_slot_bins()` in C). Its error is -58 dB. The SDK's own 512-point scaling wraps on noise at full scale, so one
      halving is moved to the front.
-     With a table that says so it goes on to soft values (up to 109,600 packets; `ar8030_slot_soft()` in C, bit for bit): channel
-     from the header symbols, equalising, the pilots' phase. The build's check sends a weak and a clipping burst through it.
+     With an order that says so it goes on to soft values (`ar8030_slot_soft()` in C, bit for bit; up to 126,500 packets with
+     the second of two symbols 0, 143,300 when it has to go back to the first): channel from the header symbols, equalising,
+     the pilots' phase. They stay in its memory; out go 256 bytes of numbers for the bridge and the corrected bits. The build's
+     check sends a weak and a clipping burst through it, one with neither symbol 0, and each rate.
    - With the tables' address it finds the rate (from the header's marks, the base rates from the tones themselves) and goes on
      to corrected bits when a half burst is complete (`dsp/ceva/words_kernel.py`, decoder in
      `ldpc_kernel.py`; run either to check it against the C code). Two code words at once, 14,000 packets a pass at
@@ -48,8 +50,9 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      a pair gets 6 of them, at the base rates 12.
    - The tables are written by the host at start, to SHARERAM `dsp_maps_base` behind the image. They are never in the image.
 3. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 11,216 B
-     in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
+   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, ~22 KB of
+     24 KB in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
+   - Follows the bursts from the DSP's numbers, renews its table of turns and times the replies (`include/fpvos_track.h`).
    - Maps SHARERAM `0x73000000..0x733fffff` RW Non-Cacheable via MPU Region 12,
      calls stock `omc_init`, and serves the `FPVS` v2.1 protocol over unused USB
      bulk interface 10 (`usb0bulk10`):

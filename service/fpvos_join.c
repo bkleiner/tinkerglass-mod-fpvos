@@ -171,6 +171,7 @@ typedef struct {
     /* duplex refill state (USB thread only, except anchor_req) */
     s2_sched_tlm     tlm;
     int              tlm_valid;
+    uint32_t         track;           /* S2_FIQ_TRACK_*: bursts the bridge has followed, and whether it times the replies */
     uint32_t         next_seq;
     join_item        pend;          /* item being written */
     int              pend_active;
@@ -464,7 +465,8 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     jp_tlm(&c->tlm);
     uint32_t len;
     memcpy(&len, slot + 28u, 4u);
-    if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_SOFT_BYTES &&
+    if (len == S2_FIQ_WORDS_BYTES) memcpy(&c->track, slot + S2_FIQ_WORDS_OFF + 12u, 4u);
+    if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
         !(c->ring_runs && c->ring_head >= c->ring_n)) {
         uint32_t h = c->ring_head;
         memcpy(c->iqring + (size_t)(h % c->ring_n) * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
@@ -919,7 +921,9 @@ static void *join_ctl_worker(void *arg) {
             if (d >= JOIN_WRAP / 2) d -= JOIN_WRAP;
             double dd = (double)d + ((double)fr - (double)t.next_frac) / 256.0;
             if (ok && cyc > 0.0) c->ul_meas_us = c->ul_us - dd / JOIN_TICKS_PER_US;
-            if (ok && fabs(dd) > 0.5 * JOIN_TICKS_PER_US) {
+            /* Once the bridge follows the bursts it needs one more to know when the replies are due, and times them itself */
+            const int hand_over = !(c->track & S2_FIQ_TRACK_REPLIES) && c->track >= 40u;
+            if (ok && (fabs(dd) > 0.5 * JOIN_TICKS_PER_US || hand_over)) {
                 if (fabs(dd) > 50.0 * JOIN_TICKS_PER_US)
                     printf("join: reply timing was %+.0f us off, corrected\n", -dd / JOIN_TICKS_PER_US);
                 pthread_mutex_lock(&c->a_mu);
@@ -1076,7 +1080,7 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu soft=%llu/%llu link=%dkbps/%d%% ask=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1090,7 +1094,8 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.coded_bad[3], (unsigned long long)st.coded_blocks[3],
                    (unsigned long long)st.coded_bad[4], (unsigned long long)st.coded_blocks[4],
                    (unsigned long long)st.mac_missing, (unsigned long long)st.mac_late, (unsigned long long)st.mac_resent,
-                   (unsigned long long)st.slots_bins, (unsigned long long)st.slots_soft, (unsigned long long)st.slots_ok,
+                   (unsigned long long)st.slots_bins, (unsigned long long)st.slots_words, (unsigned long long)st.slots_ok,
+                   c->track & ~S2_FIQ_TRACK_REPLIES, c->track & S2_FIQ_TRACK_REPLIES ? "+replies" : "",
                    kbps, quality, c->rate.requests);
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
@@ -1445,6 +1450,7 @@ int cmd_join(int argc, char **argv) {
             break;
         }
         c->tlm_valid = 0;
+        c->track = 0u;
         c->pend_active = 0;
         pthread_mutex_lock(&c->q_mu);
         c->rxq_live = 1;
@@ -1462,7 +1468,7 @@ int cmd_join(int argc, char **argv) {
         /* Locked: let the DSP resample. The lock phase needs raw samples, it also looks for bind mode. */
         pthread_mutex_lock(&c->rx_mu);
         const uint32_t ddc_f = stream_f && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
-        c->use_bins = ddc_f ? FPVOS_RX_SOFT : FPVOS_RX_SAMPLES;
+        c->use_bins = ddc_f ? FPVOS_RX_WORDS : FPVOS_RX_SAMPLES;
         fpvos_rx_use_bins(c->rx, c->use_bins);
         pthread_mutex_unlock(&c->rx_mu);
         int sr = s2_bridge_stream_duplex(ant | stream_f | ddc_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,

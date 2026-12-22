@@ -46,11 +46,11 @@ static uint32_t rd_le32(const uint8_t *p) {
          | ((uint32_t)p[3] << 24);
 }
 
-/* What our DSP image has worked on fits one USB transfer. */
-static int slot_is_short(const uint8_t *slot) {
-    uint32_t n;
-    memcpy(&n, slot + 28u, 4u);
-    return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES || n == S2_FIQ_SOFT_BYTES;
+/* A slot's size on USB, by its head. What our DSP image has worked on is short. */
+static size_t slot_wire_bytes(const uint8_t *slot) {
+    const uint32_t n = rd_le32(slot + 28u);
+    if (n == S2_FIQ_WORDS_BYTES) return S2_WIRE_WORDS;
+    return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES ? S2_FIQ_SLOT_BYTES / 2u : S2_FIQ_SLOT_BYTES;
 }
 
 int s2_dsp_record_build(uint32_t type, uint32_t dst_addr,
@@ -1162,6 +1162,17 @@ int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                        stop, out_frames, timeout_ms);
 }
 
+/* The telemetry and the last word to their places */
+static void slot_unfold(uint8_t slot[S2_FIQ_SLOT_BYTES], size_t wire) {
+    if (wire == S2_FIQ_SLOT_BYTES) return;
+    if (wire == S2_WIRE_WORDS) {
+        memcpy(slot + S2_FIQ_TLM_OFF, slot + S2_WIRE_WORDS_TLM, S2_WIRE_TLM_BYTES);
+        memcpy(slot + S2_FIQ_SLOT_BYTES - 4u, slot + S2_WIRE_WORDS - 4u, 4u);
+        return;
+    }
+    memcpy(slot + S2_FIQ_TLM_OFF, slot + S2_FIQ_TLM_OFF - wire, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
+}
+
 static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                        s2_fiq_slot_cb cb, void *ctx,
                        s2_duplex_pull_cb pull, void *pull_ctx,
@@ -1349,18 +1360,15 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 size_t rem = (size_t)u->actual_length;
                 size_t copy_len = rem;
                 while (copy_len > 0u && got_frames < n_frames) {
-                    size_t need = S2_FIQ_SLOT_BYTES - slot_fill;
+                    const size_t wire = slot_fill < 64u ? 64u : slot_wire_bytes(slot_buf);
+                    size_t need = wire - slot_fill;
                     size_t take = (copy_len < need) ? copy_len : need;
                     memcpy(slot_buf + slot_fill, src, take);
                     src += take;
                     slot_fill += take;
                     copy_len -= take;
-                    if (slot_fill == URB_CHUNK && slot_is_short(slot_buf)) {
-                        /* all in one chunk, the telemetry at its place in the second */
-                        memcpy(slot_buf + S2_FIQ_TLM_OFF, slot_buf + S2_FIQ_TLM_OFF - URB_CHUNK, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
-                        slot_fill = S2_FIQ_SLOT_BYTES;
-                    }
-                    if (slot_fill == S2_FIQ_SLOT_BYTES) {
+                    if (slot_fill > 64u && slot_fill == wire) {
+                        slot_unfold(slot_buf, wire);
                         slot_fill = 0u;
                         got_frames++;
                         if (cb(slot_buf, ctx) != 0) {
@@ -1729,12 +1737,9 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 }
 
 void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_SLOT_BYTES]) {
-    uint32_t n;
-    memcpy(&n, src + 28u, 4u);
-    if (!slot_is_short(src)) {
-        memcpy(dst, src, S2_FIQ_SLOT_BYTES);
-        return;
-    }
-    memcpy(dst, src, n == S2_FIQ_SOFT_BYTES ? S2_FIQ_SOFT_END : S2_FIQ_BINS_OFF + 12u);
-    memcpy(dst + S2_FIQ_TLM_OFF, src + S2_FIQ_TLM_OFF, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
+    const size_t wire = slot_wire_bytes(src);
+    memcpy(dst, src, wire);
+    if (wire == S2_FIQ_SLOT_BYTES) return;
+    memcpy(dst + S2_FIQ_TLM_OFF, src + S2_FIQ_TLM_OFF, S2_WIRE_TLM_BYTES);
+    memcpy(dst + S2_FIQ_SLOT_BYTES - 4u, src + S2_FIQ_SLOT_BYTES - 4u, 4u);
 }

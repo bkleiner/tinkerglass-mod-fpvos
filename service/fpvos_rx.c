@@ -42,9 +42,8 @@
 #define FPVOS_GATE_SYM0       ((int)AR8030_DL_DS0_FROM_ONSET_5M - (int)(AR8030_DL_HDR_SYMBOLS * AR8030_SYM_5M) + \
                                (int)(FPVOS_GATE_LEAD_US * 5.6))
 #define FPVOS_BINS_CFO_BURSTS 8u     /* bursts that tell the carrier offset before the DSP takes over */
-#define FPVOS_BINS_CFO_TOL    0.004  /* tones it may be off in the DSP's table */
 #define FPVOS_BINS_REORDER    64u    /* slots between two orders of the position */
-#define FPVOS_SOFT_LOST       8u
+#define FPVOS_WORDS_LOST      8u     /* bursts in a row that made no sense to the DSP: look at the symbols again */
 #define FPVOS_BINS_SILENT     16u    /* slots of samples in a row: the DSP does not do it (any more) */
 #define FPVOS_GATE_MISSES     12u    /* consecutive misses that hand back to the energy detector */
 #define FPVOS_BASE_CODED      (12 * AR8030_WIDE_DATA_TONES) /* code bits in a base-rate block: 2 words */
@@ -109,13 +108,9 @@ typedef struct {
 
     int          from_bins; /* bins[] came from the DSP: eps_in is taken out of them, symbol 0 is where it was ordered */
     float        eps_in;
-    int          from_soft; /* the DSP has equalised them too: bins[] holds the tones, [27][AR8030_TONES_5M] of ar8030_ci16 */
-    uint32_t     soft_got;  /* symbols, a bit each */
-    ar8030_ci16  soft_h[AR8030_TONES_5M], soft_by[AR8030_DL_SYMBOLS];
-    int8_t       soft_signs[AR8030_TONES_5M]; /* symbol 0's, as the DSP was told */
-    float        soft_scale;                  /* its shift, undone */
-    int          soft_place[AR8030_DL_SYMBOLS]; /* the windows' places in the table of turns */
-    ar8030_cf    soft_c[AR8030_DL_SYMBOLS]; /* the pilots' sums, the table's turns taken out */
+    int          from_words; /* the DSP has done the rest too: this is what it measured, and the bits */
+    fpvos_burst  nums;
+    int32_t      step;      /* the offset in its table */
     struct {
         uint32_t rate;                      /* 1 + its index, 0: nothing came */
         uint32_t failing[AR8030_PAIRS_MAX]; /* checks, a pair's later word << 16 */
@@ -166,7 +161,9 @@ struct fpvos_rx {
     int                   l1_ok;
     ar8030_cf             sym0[2][AR8030_TONES_5M]; /* symbol 0 as learnt, by SYM0_*: it settles a burst's sign */
     int                   sym0_ok[2];
-    int8_t                sym0_sign[AR8030_TONES_5M]; /* its signs by the pilots', 0: not used; for the DSP */
+    int8_t                sym0_sign[2][AR8030_TONES_5M]; /* its signs by the pilots', 0: not used; for the DSP: the last two seen */
+    int                   sym0_last;      /* the newer of them */
+    unsigned              sym0_seen;      /* a bit each */
     int                   sym0_known;
     unsigned              sym0_ver;       /* goes up when they change */
     ar8030_wide_layout    wide[FPVOS_WIDE_RATE_COUNT];
@@ -254,24 +251,22 @@ struct fpvos_rx {
     unsigned              gate_miss;
 
     /* The DSP transforms the symbols (fpvos_rx_use_bins): it is told where they are, from the rhythm, and the carrier
-     * offset, from the bursts before. Samples come until the rhythm and the offset are known, and again when they get lost. */
+     * offset, from the bursts before. Samples come until the rhythm and the offset are known, and again when they get lost.
+     * Once it also finds the data bits the bridge keeps it on the bursts by itself (fpvos_track.h). */
     int                   bins_wanted, bins_ordered, bins_live;
-    int                   turn_soft[4];  /* that table takes it to soft values */
-    unsigned              turn_ver[4];   /* with these signs of symbol 0 */
-    int8_t                turn_signs[4][AR8030_TONES_5M];
-    unsigned              soft_lost;     /* bursts in a row whose soft values made no sense */
+    int                   order_words;   /* the last order: on to the data bits */
+    unsigned              order_ver;     /* with these signs of symbol 0 */
+    int32_t               order_step;    /* and this carrier offset */
+    unsigned              words_lost;    /* bursts in a row that made no sense to the DSP */
     unsigned              bins_since;    /* slots since the last order */
     unsigned              bins_silent;   /* slots without bins since */
     double                cfo;           /* the bursts' carrier offset, whole tones included */
     unsigned              cfo_n;
-    uint32_t              turn_tag;      /* the table ordered last; those before by tag */
-    float                 turn_eps[4];
-    int                   turn_kcfo[4];
     int                   want_turn, want_plan;
-    int32_t               plan_q8;
+    int32_t               plan_at;
     uint32_t              plan_seq;
     int                   bins_open;     /* a burst is being put together in cur */
-    int                   bins_soft;     /* of soft values */
+    int                   bins_words;    /* of numbers and bits */
     unsigned              bins_have;     /* its symbols so far */
     uint32_t              bins_burst;
 
@@ -1052,6 +1047,12 @@ static size_t load_resampled(const ar8030_slot_ddc *d, burst_job *job) {
     return n;
 }
 
+static int signs_differ(const int8_t *a, const int8_t *b) {
+    int n = 0;
+    for (int t = 0; t < (int)AR8030_TONES_5M; t++) n += a[t] != b[t];
+    return n;
+}
+
 /* Symbol 0's signs, as the DSP needs them: against the pilots'. The symbols of a burst that was decoded show them. */
 static void learn_signs(fpvos_rx *rx, const burst_job *job) {
     const ar8030_cf *y = job->Y_eq;
@@ -1070,8 +1071,13 @@ static void learn_signs(fpvos_rx *rx, const burst_job *job) {
         n += sign[t] != 0;
     }
     if (n != (int)AR8030_TONES_5M / 2) return;
-    rx->sym0_ver += memcmp(rx->sym0_sign, sign, sizeof sign) != 0;
-    memcpy(rx->sym0_sign, sign, sizeof sign);
+    int i = 0;
+    while (i < 2 && signs_differ(rx->sym0_sign[i], sign) > (int)AR8030_TONES_5M / 8) i++;
+    if (i == 2) i = !rx->sym0_last;
+    rx->sym0_ver += memcmp(rx->sym0_sign[i], sign, sizeof sign) != 0;
+    memcpy(rx->sym0_sign[i], sign, sizeof sign);
+    rx->sym0_last = i;
+    rx->sym0_seen |= 1u << i;
     rx->sym0_known = 1;
 }
 
@@ -1092,49 +1098,9 @@ static void words_take(const fpvos_rx *rx, burst_job *job) {
     }
 }
 
-/* Back to bins: the DSP's channel was wrong, as symbol 0 was not the one it had been told of (the air unit has one for
- * idling and one for a link). What it multiplied by is known, so nothing is lost. */
-static void soft_undo(burst_job *job) {
-    enum { N = AR8030_TONES_5M, F = AR8030_FFT_5M };
-    const ar8030_ci16 (*z)[N] = (const ar8030_ci16 (*)[N])(const void *)job->bins;
-    const int k = job->kcfo - 1;
-    const double e = (double)job->eps_in + k;
-    ar8030_cf *x = job->S_tmp;
-    for (int s = 0; s < (int)AR8030_DL_SYMBOLS; s++, x += N) {
-        /* A data symbol's own turn is in the pilots' sum; the header's is taken out on the DSP */
-        const double at = s * (int)AR8030_SYM_5M, a = 2.0 * FIQ_PI * k * (at + (int)AR8030_CP_5M / 2) / F -
-                                                      (s < 3 ? 0.0 : 2.0 * FIQ_PI * e * (at - job->soft_place[s]) / F);
-        const ar8030_ci16 by = s < 3 ? (ar8030_ci16){ 16384, 0 } : job->soft_by[s];
-        const float n2 = (float)(by.i * by.i + by.q * by.q);
-        const float g = n2 > 0.0f ? 1073741824.0f * AR8030_BINS_SCALE * job->soft_scale / n2 : 0.0f;
-        const float c = (float)cos(a) * g, i = (float)sin(a) * g, tr = by.i * c - by.q * i, ti = by.i * i + by.q * c;
-        for (int t = 0; t < N; t++) {
-            const ar8030_ci16 h = job->soft_h[t], v = z[s][t];
-            const float w = 1.0f / ((float)(h.i * h.i + h.q * h.q) + 1.0f);
-            const float hr = ((float)h.i * tr - (float)h.q * ti) * w, hi = ((float)h.i * ti + (float)h.q * tr) * w;
-            const float sg = s ? 1.0f : job->soft_signs[t] < 0 ? -1.0f : 1.0f;
-            x[t].re = ((float)v.i * hr - (float)v.q * hi) * sg;
-            x[t].im = ((float)v.i * hi + (float)v.q * hr) * sg;
-        }
-    }
-    memset(job->bins, 0, (size_t)AR8030_DL_SYMBOLS * F * sizeof *job->bins);
-    for (int t = 0; t < N; t++) {
-        const int tone = ar8030_tone_5m(t);
-        const double a = -2.0 * FIQ_PI * tone * (int)(AR8030_CP_5M / 2u) / F; /* those windows begin in the prefix */
-        const float c = (float)cos(a), i = (float)sin(a);
-        for (int s = 0; s < (int)AR8030_DL_SYMBOLS; s++) {
-            const ar8030_cf v = job->S_tmp[s * N + t];
-            ar8030_cf *o = &job->bins[s * F + ((tone + k) & (F - 1))];
-            o->re = v.re * c - v.im * i;
-            o->im = v.re * i + v.im * c;
-        }
-    }
-}
-
-/* A burst the DSP has equalised (op 3 with a table for soft values). Returns 0 if the ARM is to do it over, from its bins. */
-static int soft_demod(const fpvos_rx *rx, burst_job *job) {
-    enum { N = AR8030_TONES_5M, P = AR8030_WIDE_PILOTS, S = AR8030_DL_DATA_SYMBOLS, APART = 6 };
-    const ar8030_ci16 (*z)[N] = (const ar8030_ci16 (*)[N])(const void *)job->bins;
+/* A burst the DSP has done itself: what it measured, and the data bits. */
+static void words_demod(const fpvos_rx *rx, burst_job *job) {
+    const fpvos_burst_found f = fpvos_burst_end(&job->nums, job->step);
     job->detected = 1;
     job->used_alt = 0;
     job->cp_coh = 0.0;
@@ -1143,40 +1109,16 @@ static int soft_demod(const fpvos_rx *rx, burst_job *job) {
     job->dsoff = -(int)AR8030_DL_HDR_SYMBOLS;
     job->avail = (int)AR8030_DL_SYMBOLS;
     job->bad[0] = job->bad[1] = 0;
-
-    /* Is it one of the air unit's: symbol 0 along its signs, the pilots along theirs */
-    double along = 0.0, all = 1.0, p_along = 0.0, p_all = 1.0, er = 0.0, ei = 0.0, hr = 0.0, hi = 0.0;
-    for (int t = 0; t < N; t++) {
-        along += (double)z[0][t].i;
-        all += sqrt((double)(z[0][t].i * z[0][t].i + z[0][t].q * z[0][t].q));
-    }
-    for (int j = 0; j < S * P; j++) {
-        const ar8030_ci16 v = z[j / P + 3][rx->u_pilots[j]];
-        p_along += (double)(v.i * rx->u_signs[j]);
-        p_all += sqrt((double)(v.i * v.i + v.q * v.q));
-    }
-    job->pcoh = (float)(p_along / p_all);
-    if ((job->soft_got & 7u) != 7u) return 1; /* no header, no channel */
-    if (along < 0.75 * all || job->pcoh < 0.70f) return 0;
+    job->pcoh = f.ours ? 1.0f : 0.0f;
+    if (!f.ours) return;
     job->locked = 1;
-    for (int t = 0; t + 1 < N; t++) { /* the channel's slope over the carriers */
-        if (t == N / 2 - 1) continue;
-        const ar8030_ci16 a = job->soft_h[t], b = job->soft_h[t + 1];
-        hr += (double)b.i * a.i + (double)b.q * a.q;
-        hi += (double)b.q * a.i - (double)b.i * a.q;
-    }
-    job->delay = (float)(-atan2(hi, hr) * AR8030_FFT_5M / (2.0 * FIQ_PI));
-    for (int s = 3; s + APART < (int)AR8030_DL_SYMBOLS; s++) { /* the pilots' turn from symbol to symbol */
-        const ar8030_cf a = job->soft_c[s], b = job->soft_c[s + APART];
-        er += (double)(b.re * a.re + b.im * a.im);
-        ei += (double)(b.im * a.re - b.re * a.im);
-    }
-    job->drift = (float)(atan2(ei, er) * AR8030_FFT_5M / (2.0 * FIQ_PI * APART * AR8030_SYM_5M));
-    if (job->soft_got != (1u << AR8030_DL_SYMBOLS) - 1u && __builtin_popcount(job->soft_got) < (int)AR8030_DL_SYMBOLS * 3 / 4) return 1;
+    job->delay = (float)f.late / (float)FPVOS_BINS_ONE;
+    job->drift = (float)f.step / (float)FPVOS_STEP_TONE;
+    if (!f.whole) return;
     job->full = 1;
 
     const uint32_t *half[2] = { &job->dsp_words[0].rate, &job->dsp_words[1].rate };
-    if (!*half[0] && !*half[1]) return 1; /* neither came */
+    if (!*half[0] && !*half[1]) return; /* neither came */
     /* Should they differ, one of them was all noise */
     const int blk = !*half[0] || (*half[1] && *half[0] != *half[1] && (job->dsp_words[0].failing[0] & 0xffffu) > (job->dsp_words[1].failing[0] & 0xffffu));
     job->settled = 1;
@@ -1184,7 +1126,6 @@ static int soft_demod(const fpvos_rx *rx, burst_job *job) {
     job->rate = *half[blk] - 1u;
     job->kind = job->rate < FPVOS_WIDE_RATE_COUNT ? JOB_WIDE : JOB_BASE;
     words_take(rx, job);
-    return 1;
 }
 
 /* Demodulate one burst. `gated`: it was cut out on the rhythm, so symbol 0 is where the window says;
@@ -1201,11 +1142,9 @@ static void burst_demod(const fpvos_rx *rx, burst_job *job) {
     job->kind = JOB_NONE;
 
     job->delay = job->drift = 0.0f;
-    if (job->from_soft) {
-        if (soft_demod(rx, job)) return;
-        soft_undo(job);
-        job->from_soft = job->locked = job->full = 0;
-        job->kind = JOB_NONE;
+    if (job->from_words) {
+        words_demod(rx, job);
+        return;
     }
 
 retry_nco:
@@ -1385,9 +1324,11 @@ retry_nco:
  * air unit's. Called in the order the bursts arrived. */
 static int burst_finish(fpvos_rx *rx, burst_job *job) {
     rx->stats.bursts_detected += (uint64_t)(job->detected != 0);
-    if (job->from_soft) {
-        rx->soft_lost = job->locked ? 0u : rx->soft_lost + 1u;
-        if (rx->soft_lost >= FPVOS_SOFT_LOST) rx->sym0_known = 0; /* another air unit? learn it anew, from the symbols */
+    if (job->from_words) {
+        int right = 0; /* (a wrong symbol 0 can look like one of the two) */
+        for (int blk = 0; blk < 2 && job->locked && job->kind != JOB_NONE; blk++) right |= job->broken[blk] < 2 * rx->words_tab[job->rate]->pairs;
+        rx->words_lost = right ? 0u : rx->words_lost + 1u;
+        if (rx->words_lost >= FPVOS_WORDS_LOST) rx->sym0_known = 0; /* another symbol 0? learn it, from the symbols */
     }
     if (job->used_alt) {
         rx->nco_fallback_tried = 1;
@@ -1408,6 +1349,7 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
         const double cfo = (double)job->eps + (double)job->drift + job->kcfo;
         if (rx->cfo_n && fabs(cfo - rx->cfo) > 0.1) rx->cfo_n = 0u; /* another transmitter */
         rx->cfo += (cfo - rx->cfo) / (rx->cfo_n < 8u ? (double)++rx->cfo_n : 8.0);
+        if (job->from_bins) rx->last_kcfo = (int)lround(cfo);
     }
     ar8030_ul_mode ul_mode = rx->cfg.mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
     int64_t onset_tick = ar8030_burst_tick_from_sym0(job->tick, onset_off, ul_mode);
@@ -1424,11 +1366,11 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
     if (job->kind == JOB_WIDE) {
         burst_mcs = rx->wide[job->rate].mcs;
         decode_wide_burst(rx, job, &mac_cnt);
-        if (mac_cnt > 0 && !job->from_soft) learn_sym0(rx, job, SYM0_WIDE, job->Y_eq);
+        if (mac_cnt > 0 && !job->from_words) learn_sym0(rx, job, SYM0_WIDE, job->Y_eq);
     } else if (job->kind == JOB_BASE) {
         burst_mcs = 0;
         decode_l1_tracked(rx, job, &beacon_ok, &mac_cnt);
-        if ((beacon_ok || mac_cnt > 0) && !job->from_soft) learn_sym0(rx, job, SYM0_BASE, job->Y_l1);
+        if ((beacon_ok || mac_cnt > 0) && !job->from_words) learn_sym0(rx, job, SYM0_BASE, job->Y_l1);
     } else if (job->kind == JOB_PARTIAL) {
         ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M];
         int have_ds[AR8030_DL_DATA_SYMBOLS] = { 0 };
@@ -1452,7 +1394,7 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
         }
     }
 
-    if ((beacon_ok || mac_cnt > 0) && job->gated && !job->from_soft) learn_signs(rx, job);
+    if ((beacon_ok || mac_cnt > 0) && job->gated && !job->from_words) learn_signs(rx, job);
 
     if (rx->cfg.on_burst) {
         fpvos_rx_burst_info info;
@@ -1483,10 +1425,10 @@ static void burst_prepare(fpvos_rx *rx, burst_job *job, int gated) {
     job->tick    = rx->burst_tick122;
     job->seq     = rx->burst_seq;
     job->nco_hz  = rx->nco_hz;
-    job->kcfo    = rx->last_kcfo;
+    job->kcfo    = gated && rx->bins_open ? 1 : rx->last_kcfo; /* (bins_manage()) */
     job->resampled = rx->resampled;
     job->from_bins = gated && rx->bins_open;
-    job->from_soft = job->from_bins && rx->bins_soft;
+    job->from_words = job->from_bins && rx->bins_words;
     memcpy(job->sym0, rx->sym0, sizeof job->sym0);
     memcpy(job->sym0_ok, rx->sym0_ok, sizeof job->sym0_ok);
     job->try_alt = !gated && !rx->resampled && !rx->cfg.offset_override && !rx->cfg.mode_2m5 &&
@@ -1539,7 +1481,7 @@ static int dispatch_burst(fpvos_rx *rx, int gated) {
     size_t min_in = rx->cfg.mode_2m5 ? (30u * rx->per_sub) : (18u * rx->per_sub);
     if (job->n_in < min_in) return 0;
 
-    if (!gated || rx->n_workers == 0) {
+    if (!gated || rx->n_workers == 0 || job->from_words) { /* the last is no work */
         jobs_reap(rx, 0u);
         burst_demod(rx, job);
         int ours = burst_finish(rx, job);
@@ -1664,15 +1606,12 @@ static int window_place(int pos, int s) {
 }
 
 /* Both return a symbol's mean power, summed over its bins. */
-static double bins_take(const fpvos_rx *rx, burst_job *job, const ar8030_ci16 *v, unsigned t, int pos, unsigned k0, unsigned count) {
-    const float eps = rx->turn_eps[t];
+static double bins_take(burst_job *job, const ar8030_ci16 *v, int pos, unsigned k0, unsigned count) {
     double power = 0.0;
     for (unsigned n = 0u; n < count; n++) {
         const int s = (int)(k0 + n), at = s * (int)AR8030_SYM_5M + (int)(AR8030_CP_5M / 2u);
-        const int place = window_place(pos, s);
-        /* The table starts anew with each symbol: the phase it leaves, in the window's middle */
-        const double mid = 0.5 * AR8030_FFT_5M;
-        const double a = -2.0 * FIQ_PI * ((double)job->eps_in * (at + mid) - (double)eps * (place + mid)) / AR8030_FFT_5M;
+        /* The table starts anew with each symbol: the phase it leaves */
+        const double a = -2.0 * FIQ_PI * (double)job->eps_in * (at - window_place(pos, s)) / AR8030_FFT_5M;
         const float c = (float)(AR8030_BINS_SCALE * cos(a)), i = (float)(AR8030_BINS_SCALE * sin(a));
         ar8030_cf *o = job->bins + (size_t)s * AR8030_FFT_5M;
         float sum = 0.0f;
@@ -1688,24 +1627,10 @@ static double bins_take(const fpvos_rx *rx, burst_job *job, const ar8030_ci16 *v
     return power / count;
 }
 
-static double soft_take(const fpvos_rx *rx, burst_job *job, const uint8_t *in, unsigned t, int pos, unsigned k0, unsigned count) {
-    enum { N = AR8030_TONES_5M };
-    ar8030_ci16 (*z)[N] = (ar8030_ci16 (*)[N])(void *)job->bins;
-    const double e = (double)rx->turn_eps[t] + rx->turn_kcfo[t] - 1.0;
-    for (unsigned n = 0u; n < count; n++) {
-        const int s = (int)(k0 + n);
-        job->soft_got |= 1u << s;
-        job->soft_place[s] = window_place(pos, s);
-        if (s < 3) continue;
-        /* The table starts anew with each symbol; what it leaves turns the pilots' sum */
-        const double a = -2.0 * FIQ_PI * e * (s * (int)AR8030_SYM_5M - job->soft_place[s]) / AR8030_FFT_5M;
-        const float re = (float)(int32_t)rd_le32(in + 12u * n), im = (float)(int32_t)rd_le32(in + 12u * n + 4u);
-        const float c = (float)cos(a), i = (float)sin(a);
-        job->soft_c[s].re = re * c - im * i;
-        job->soft_c[s].im = re * i + im * c;
-        memcpy(&job->soft_by[s], in + 12u * n + 8u, sizeof job->soft_by[s]);
-        memcpy(z[s], in + FPVOS_SOFT_ROWS + n * FPVOS_SOFT_ROW, FPVOS_SOFT_ROW);
-    }
+static double numbers_take(burst_job *job, const uint8_t *in, int pos, unsigned k0, unsigned count) {
+    uint32_t num[FPVOS_NUM_BYTES / 4];
+    memcpy(num, in, sizeof num);
+    fpvos_burst_add(&job->nums, num, k0, count, (uint32_t)window_place(pos, (int)k0));
     const uint8_t *w = in + FPVOS_WORDS_AT;
     const uint32_t half = rd_le32(w + 4u), last = 2u + AR8030_HALF_SYMS * (half + 1u);
     if (rd_le32(w) - 1u < FPVOS_WORDS_RATES && half < 2u && last >= k0 && last < k0 + count) {
@@ -1714,54 +1639,43 @@ static double soft_take(const fpvos_rx *rx, burst_job *job, const uint8_t *in, u
         memcpy(job->dsp_words[half].bits, w + FPVOS_WORDS_HEAD, sizeof job->dsp_words[half].bits);
     }
     if (k0 > 2u || k0 + count < 3u) return 0.0;
-    double power = 0.0;
-    memcpy(job->soft_h, in + FPVOS_SOFT_HEAD, sizeof job->soft_h);
-    memcpy(z, in + FPVOS_SOFT_HEAD + FPVOS_SOFT_ROW, 3u * FPVOS_SOFT_ROW);
-    for (int k = 0; k < N; k++) {
-        const ar8030_ci16 h = job->soft_h[k];
-        power += (double)(h.i * h.i + h.q * h.q);
-    }
-    memcpy(job->soft_signs, rx->turn_signs[t], sizeof job->soft_signs);
-    job->soft_scale = (float)pow(0.5, (double)(int32_t)rd_le32(in + 4u * FPVOS_SOFT_UP));
     /* (the DSP's estimate: 2.7 times a tone of mean size) */
-    return power * (double)(job->soft_scale * job->soft_scale) / (2.7 * 2.7);
+    return 32768.0 * num[FPVOS_NUM_POWER] * pow(0.25, (double)(int32_t)num[FPVOS_NUM_UP]) / (2.7 * 2.7);
 }
 
-/* A slot of symbols, or of soft values: put the burst together, as if its samples had been turned and transformed here.
+/* A slot of symbols, or of what the DSP found in them: put the burst together, as if its samples had been turned and transformed here.
  * `start`: the tick of the slot's first resampled sample. */
-static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start, int soft) {
-    const uint8_t *step = slot + (soft ? S2_FIQ_SOFT_OFF : S2_FIQ_BINS_OFF);
+static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start, int words) {
+    const uint8_t *step = slot + (words ? S2_FIQ_WORDS_OFF : S2_FIQ_BINS_OFF);
     const int pos = (int)(int32_t)rd_le32(step);
-    const uint32_t what = rd_le32(step + 4u), tag = rd_le32(step + 8u);
+    const uint32_t what = rd_le32(step + 4u);
     const unsigned k0 = what & 0xffu, count = (what >> 8) & 0xffu, burst = what >> 16;
     rx->bins_live = 1;
     rx->bins_silent = 0u;
     rx->gate_open = 0;
-    if (rx->bins_open && (burst != rx->bins_burst || soft != rx->bins_soft)) bins_close(rx);
+    if (rx->bins_open && (burst != rx->bins_burst || words != rx->bins_words)) bins_close(rx);
     if (count && rx->bins_have && burst != rx->bins_burst && ((burst - rx->bins_burst) & 0xffffu) != 1u) {
         rx->stats.bursts_missing += ((burst - rx->bins_burst) & 0xffffu) - 1u;
     }
     if (!rx->gate_on || count == 0u) return;
-    if (k0 + count > AR8030_DL_SYMBOLS || count > FPVOS_BINS_MAX || rx->turn_tag - tag > 3u) return;
+    if (k0 + count > AR8030_DL_SYMBOLS || count > FPVOS_BINS_MAX) return;
     burst_job *job = rx->cur;
     if (!rx->bins_open) {
-        memset(job->bins, 0, (size_t)AR8030_DL_SYMBOLS * AR8030_FFT_5M * sizeof *job->bins);
-        memset(job->soft_c, 0, sizeof job->soft_c);
-        memset(job->soft_by, 0, sizeof job->soft_by);
-        job->soft_got = 0u;
+        if (!words) memset(job->bins, 0, (size_t)AR8030_DL_SYMBOLS * AR8030_FFT_5M * sizeof *job->bins);
+        job->nums.got = 0u;
         job->dsp_words[0].rate = job->dsp_words[1].rate = 0u;
-        job->eps_in = rx->turn_eps[tag & 3u];
-        rx->last_kcfo = rx->turn_kcfo[tag & 3u];
+        job->step = (int32_t)rd_le32(step + 8u);
+        job->eps_in = (float)job->step / (float)FPVOS_STEP_TONE;
         job->ddc.peak_mid = 0;
         rx->gate_tick = start + sample_ticks(rx, pos - (int)(AR8030_CP_5M / 2u) - FPVOS_GATE_SYM0);
         rx->gate_next = rx->gate_tick + GATE_TICKS;
         rx->bins_open = 1;
-        rx->bins_soft = soft;
+        rx->bins_words = words;
         rx->bins_have = 0u;
         rx->bins_burst = burst;
     }
-    const double power = soft ? soft_take(rx, job, slot + 64u, tag & 3u, pos, k0, count)
-                              : bins_take(rx, job, (const ar8030_ci16 *)(const void *)(slot + 64u), tag & 3u, pos, k0, count);
+    const double power = words ? numbers_take(job, slot + 64u, pos, k0, count)
+                               : bins_take(job, (const ar8030_ci16 *)(const void *)(slot + 64u), pos, k0, count);
     /* Without the samples: a burst's largest ones are some 3 times their mean */
     const int peak = (int)(3.0 * AR8030_BINS_SCALE * sqrt(0.5 * power) / AR8030_FFT_5M);
     if (peak > job->ddc.peak_mid) job->ddc.peak_mid = peak;
@@ -1778,30 +1692,28 @@ static void bins_manage(fpvos_rx *rx, uint32_t seq, int64_t start) {
             rx->want_turn = 0;
             rx->want_plan = 1;
             rx->plan_seq = 0u;
-            rx->plan_q8 = 0;
+            rx->plan_at = 0;
             rx->bins_ordered = 0;
             rx->bins_since = 0u;
         }
         return;
     }
     if (rx->cfo_n < FPVOS_BINS_CFO_BURSTS || rx->bins_open) return;
-    const uint32_t t = rx->turn_tag & 3u;
-    const int soft = rx->bins_wanted == FPVOS_RX_SOFT && rx->maps_at && rx->sym0_known;
-    if (!rx->bins_ordered || soft != rx->turn_soft[t] || (soft && rx->sym0_ver != rx->turn_ver[t]) ||
-        fabs(rx->cfo - (double)rx->turn_eps[t] - rx->turn_kcfo[t]) > FPVOS_BINS_CFO_TOL) {
-        const uint32_t n = ++rx->turn_tag & 3u;
-        rx->turn_kcfo[n] = (int)lround(rx->cfo);
-        rx->turn_eps[n] = (float)(rx->cfo - rx->turn_kcfo[n]);
-        rx->turn_soft[n] = soft;
-        rx->turn_ver[n] = rx->sym0_ver;
-        memcpy(rx->turn_signs[n], rx->sym0_sign, sizeof rx->turn_signs[n]);
+    const int words = rx->bins_wanted == FPVOS_RX_WORDS && rx->maps_at && rx->sym0_known;
+    /* The faster rates' tones are one off the base rate's: the table takes them to their places, what is left is one tone */
+    const int32_t step = (int32_t)lround((rx->cfo - 1.0) * FPVOS_STEP_TONE);
+    if (!rx->bins_ordered || words != rx->order_words || (words && rx->sym0_ver != rx->order_ver) ||
+        (!words && abs(step - rx->order_step) > FPVOS_TRACK_TOL)) {
+        rx->order_words = words;
+        rx->order_ver = rx->sym0_ver;
+        rx->order_step = step;
         rx->want_turn = 1;
-    } else if (rx->bins_since < (rx->gate_miss >= 2u ? FPVOS_BINS_REORDER / 4u : FPVOS_BINS_REORDER)) {
+    } else if (rx->gate_miss >= 2u ? rx->bins_since < FPVOS_BINS_REORDER / 4u : words || rx->bins_since < FPVOS_BINS_REORDER) {
         return;
     }
     const double at = (double)(gate_window_after(rx, start) - start) * AR8030_SLOT_OUT / (double)GRID_SLOT;
     rx->plan_seq = seq;
-    rx->plan_q8 = (int32_t)lround(256.0 * (at + FPVOS_GATE_SYM0 + (double)(AR8030_CP_5M / 2u)));
+    rx->plan_at = (int32_t)lround((double)FPVOS_BINS_ONE * (at + FPVOS_GATE_SYM0 + (double)(AR8030_CP_5M / 2u)));
     rx->want_plan = 1;
     rx->bins_ordered = 1;
     rx->bins_since = 0u;
@@ -1848,23 +1760,27 @@ int fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o) {
     if (rx->want_turn) {
         rx->want_turn = 0;
         o->op = S2_DUPLEX_OP_TURN;
-        o->a0 = rx->turn_tag;
         o->a1 = o->len = (uint32_t)sizeof o->data;
-        const unsigned t = rx->turn_tag & 3u;
-        const float eps = rx->turn_eps[t] + (float)(rx->turn_soft[t] ? rx->turn_kcfo[t] - 1 : 0);
         memset(o->data, 0, sizeof o->data);
-        ar8030_slot_turn(&rx->sddc, eps, o->data);
-        if (rx->turn_soft[t]) ar8030_soft_table(eps, rx->turn_signs[t], o->data);
-        o->data[FPVOS_TAB_MAPS] = rx->turn_soft[t] ? rx->maps_at : 0u;
-        if (rx->turn_soft[t]) (void)rate_marks(rx, &o->data[FPVOS_TAB_MARKS]);
-        o->data[FPVOS_TAB_PERIOD] = (uint32_t)lround(256.0 * rx->rhythm.cycle_ticks * AR8030_SLOT_OUT / (double)GRID_SLOT);
+        o->data[FPVOS_ORDER_WORDS_ON] = (uint32_t)rx->order_words;
+        o->data[FPVOS_ORDER_PERIOD] = (uint32_t)lround(rx->rhythm.cycle_ticks * AR8030_SLOT_OUT * FPVOS_BINS_ONE / (double)GRID_SLOT);
+        o->data[FPVOS_ORDER_STEP] = (uint32_t)rx->order_step;
+        if (rx->order_words) {
+            uint32_t *tab = &o->data[FPVOS_ORDER_TAB];
+            tab[0] = rx->maps_at;
+            (void)rate_marks(rx, &tab[FPVOS_TAB_MARKS - FPVOS_TAB_MAPS]);
+            for (int i = 0; i < 2; i++) { /* (the same twice if there was only one so far) */
+                const int8_t *sign = rx->sym0_sign[rx->sym0_seen >> i & 1 ? i : rx->sym0_last];
+                ar8030_sym0_words(sign, &tab[FPVOS_TAB_SYM0 - FPVOS_TAB_MAPS + i * (int)AR8030_TONES_5M]);
+            }
+        }
         return 1;
     }
     if (rx->want_plan) {
         rx->want_plan = 0;
         o->op = S2_DUPLEX_OP_BINS;
         o->a0 = rx->plan_seq;
-        o->a1 = (uint32_t)rx->plan_q8;
+        o->a1 = (uint32_t)rx->plan_at;
         return 1;
     }
     return 0;
@@ -2103,7 +2019,7 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
 
     if (magic != S2_FIQ_MAGIC || seq_head == 0u || seq_head != seq ||
         seq_tail != seq || (pay_len != S2_FIQ_PAYLOAD_BYTES &&
-                            ((pay_len != S2_FIQ_DDC_BYTES && pay_len != S2_FIQ_BINS_BYTES && pay_len != S2_FIQ_SOFT_BYTES) || rx->cfg.mode_2m5))) {
+                            ((pay_len != S2_FIQ_DDC_BYTES && pay_len != S2_FIQ_BINS_BYTES && pay_len != S2_FIQ_WORDS_BYTES) || rx->cfg.mode_2m5))) {
         rx->stats.slots_bad++;
         reset_burst_accum(rx);
         return -1;
@@ -2138,17 +2054,17 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     rx->last_host_ns = now_ns;
     rx->stats.slots_ok++;
 
-    if (pay_len == S2_FIQ_BINS_BYTES || pay_len == S2_FIQ_SOFT_BYTES) {
-        const int soft = pay_len == S2_FIQ_SOFT_BYTES;
+    if (pay_len == S2_FIQ_BINS_BYTES || pay_len == S2_FIQ_WORDS_BYTES) {
+        const int words = pay_len == S2_FIQ_WORDS_BYTES;
         int64_t at = 0;
-        rx->stats.slots_soft += (uint64_t)soft;
+        rx->stats.slots_words += (uint64_t)words;
         rx->stats.slots_fresh++;
         rx->stats.slots_bins++;
         if (!rx->resampled) set_rate(rx, 1);
         jobs_reap(rx, FPVOS_JOBS);
         if (grid_place(rx, slot_tick122, &at) == 0) return 0;
         at -= AR8030_SLOT_DDC_DELAY * 8;
-        bins_slot(rx, slot, at, soft);
+        bins_slot(rx, slot, at, words);
         bins_manage(rx, seq, at);
         return 0;
     }

@@ -262,23 +262,23 @@ static void test_slot_resampler(void) {
 
 /* The bridge's schedule: every symbol once and in its place, whatever block its window ends in. */
 static void test_bins_schedule(void) {
-    const int32_t period = 8076844; /* 5633.96 us */
+    const int32_t period = 129229504; /* 5633.96 us */
     const double first = 9000.4;    /* symbol 0's window of burst 0, in samples from block 100 */
     fpvos_bins_sched s;
     memset(&s, 0, sizeof s);
-    fpvos_bins_order(&s, 100u, (int32_t)(first * 256.0), period);
+    fpvos_bins_order(&s, 100u, (int32_t)(first * 4096.0), period);
     int seen = 0, bursts = 0, lost = 0;
     for (uint32_t seq = 103u; seq < 1500u; seq++) {
         fpvos_bins_step o;
         if (seq == 400u || seq == 401u) { lost++; continue; }                    /* the bridge skipped blocks */
         if (seq % 64u == 0u) {                                                   /* ordered anew, some blocks late */
-            double k = ceil(((double)(seq - 105u) * 5600.0 - first) * 256.0 / period);
-            fpvos_bins_order(&s, seq - 5u, (int32_t)((first - (double)(seq - 105u) * 5600.0) * 256.0 + k * period), period);
+            double k = ceil(((double)(seq - 105u) * 5600.0 - first) * 4096.0 / period);
+            fpvos_bins_order(&s, seq - 5u, (int32_t)((first - (double)(seq - 105u) * 5600.0) * 4096.0 + k * period), period);
         }
         if (!fpvos_bins_next(&s, seq, &o)) { assert(seq < 110u); continue; }
         const double at = (double)(seq - 100u) * 5600.0 + o.pos;                 /* symbol 0, on the whole time line */
-        const double n = (at - first) * 256.0 / period;
-        assert(fabs(n - floor(n + 0.5)) * period / 256.0 < 1.5);
+        const double n = (at - first) * 4096.0 / period;
+        assert(fabs(n - floor(n + 0.5)) * period / 4096.0 < 1.5);
         assert(o.first == o.pos + (int32_t)o.k * 544 && o.count <= FPVOS_BINS_MAX && o.k + o.count <= 27u);
         assert(!o.count || (o.first >= -FPVOS_BINS_HIST && o.first + (int32_t)(o.count - 1u) * 544 + 512 <= 5600));
         assert((int)o.place == ((o.first % 35) + 35) % 35);
@@ -301,10 +301,10 @@ static void test_slot_bins(void) {
     static ar8030_slot_ddc d;
     static ar8030_ci16 packed[AR8030_SLOT_OUT], keep[FPVOS_BINS_HIST + AR8030_SLOT_OUT], bins[FPVOS_BINS_MAX * 512];
     static ar8030_cf x[2 * AR8030_SLOT_OUT], ref[512];
-    static uint32_t turn[FPVOS_BINS_TURN];
+    static uint32_t tab[FPVOS_TAB_WORDS];
     const float eps = -0.47f;
     ar8030_slot_ddc_init(&d);
-    ar8030_slot_turn(&d, eps, turn);
+    ar8030_slot_table((int32_t)lround((double)eps * FPVOS_STEP_TONE), tab);
     uint32_t rng = 5u;
     double sig = 0.0, err = 0.0;
     for (int slot = 0; slot < 2; slot++) {
@@ -314,7 +314,7 @@ static void test_slot_bins(void) {
             packed[k].q = (int16_t)((int)((rng >> 4) & 0x3fffu) - 8192);
         }
         const int first = slot ? -300 : 0, count = slot ? 10 : 0, place = ((first % 35) + 35) % 35;
-        ar8030_slot_bins(turn, keep, packed, first, count, place, 0, bins);
+        ar8030_slot_bins(tab, keep, packed, first, count, place, 0, bins);
         for (int k = 0; k < AR8030_SLOT_OUT; k++) { /* time order, turned, scale 1 */
             const ar8030_ci16 v = packed[k / 560 * 560 + k % 35 * 16 + k / 35 % 16];
             const float r = d.rot_re[k % 35] / 8.0f, i = d.rot_im[k % 35] / 8.0f;
@@ -337,20 +337,27 @@ static void test_slot_bins(void) {
 }
 
 /* A burst's symbols as bins, over a channel that turns and tilts and fades away, to soft values: every tone right. */
-static void test_slot_soft(double size, int up) {
+static void test_slot_soft(double size, int up, int other_first) {
     enum { N = AR8030_TONES_5M };
     static uint32_t tab[FPVOS_TAB_WORDS];
     static ar8030_ci16 bins[11 * 512];
-    static uint8_t out[FPVOS_SOFT_ROWS + 11 * FPVOS_SOFT_ROW] __attribute__((aligned(8)));
+    static uint8_t out[FPVOS_WORDS_END];
     static ar8030_soft_state st;
+    static fpvos_burst burst;
     uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
     int8_t signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS], sym0[N], sent[11][N][2];
     const float eps = -1.3f;
     uint32_t rng = 9u;
     ar8030_gen_pilots_5m(pilots, signs, NULL);
     for (int t = 0; t < N; t++) sym0[t] = (int8_t)(t % 2 ? ((rng = rng * 1664525u + 1013904223u) >> 31 ? 1 : -1) : 0);
-    ar8030_soft_table(eps, sym0, tab);
-    assert(tab[FPVOS_TAB_SOFT] == 1u);
+    const int32_t step = (int32_t)lround((double)eps * FPVOS_STEP_TONE);
+    ar8030_slot_table(step, tab);
+    for (int i = 0; i < 2; i++) { /* one of them is another transmitter's, or for another state */
+        int8_t other[N];
+        for (int t = 0; t < N; t++) other[t] = (int8_t)(t % 2 ? ((rng = rng * 1664525u + 1013904223u) >> 31 ? 1 : -1) : 0);
+        ar8030_sym0_words(i == other_first ? sym0 : other, &tab[FPVOS_TAB_SYM0 + i * N]);
+    }
+    memset(&st, 0, sizeof st);
     int place = 7;
     for (int k = 0, count = 5; k < 27; k += count, count = 11) {
         for (int n = 0; n < count; n++) {
@@ -373,11 +380,14 @@ static void test_slot_soft(double size, int up) {
                 b->q = (int16_t)lround(g * (re * sin(a) + im * cos(a)));
             }
         }
-        ar8030_slot_soft(&st, tab, bins, k, count, place, out);
+        ar8030_slot_soft(&st, tab, NULL, bins, k, count, place, out);
+        uint32_t num[FPVOS_NUM_BYTES / 4];
+        memcpy(num, out, sizeof num);
+        fpvos_burst_add(&burst, num, (uint32_t)k, (uint32_t)count, (uint32_t)place);
         for (int n = 0; n < count; n++) {
             const int s = k + n;
             if (s < 3) continue;
-            const ar8030_ci16 *z = (const ar8030_ci16 *)(const void *)(out + FPVOS_SOFT_ROWS + n * FPVOS_SOFT_ROW);
+            const ar8030_ci16 *z = st.kept[(s - 3) % AR8030_HALF_SYMS];
             for (int t = 0; t < N; t++) {
                 assert((z[t].i > 0) == (sent[n][t][0] > 0));
                 if (sent[n][t][1]) assert((z[t].q > 0) == (sent[n][t][1] > 0));
@@ -385,7 +395,8 @@ static void test_slot_soft(double size, int up) {
             }
         }
         if (k == 0) {
-            const ar8030_ci16 *z = (const ar8030_ci16 *)(const void *)(out + FPVOS_SOFT_HEAD + FPVOS_SOFT_ROW);
+            const ar8030_ci16 *z = st.said[0];
+            assert(num[FPVOS_NUM_SIGNS] == (uint32_t)other_first);
             for (int t = 0; t < 3 * N; t++) {
                 if (t < N) assert(sym0[t] ? z[t].i > 0 : z[t].i <= 0 && z[t].i > -3);
                 else assert((z[t].i > 0) == (sent[t / N][t % N][0] > 0));
@@ -394,6 +405,86 @@ static void test_slot_soft(double size, int up) {
         place = (place + count * 544) % 35;
     }
     assert(st.up == up);
+    const fpvos_burst_found f = fpvos_burst_end(&burst, step);
+    assert(f.whole && f.ours);
+    printf("burst: %.3f samples late, tilted by %.3f\n", (double)f.late / FPVOS_BINS_ONE, -0.01 * 512.0 / (2.0 * M_PI));
+    assert(fabs((double)f.late / FPVOS_BINS_ONE + 0.01 * 512.0 / (2.0 * M_PI)) < 0.12); /* (products rounded down) */
+    assert(fabs((double)f.step / FPVOS_STEP_TONE - 0.002) < 0.0001);
+}
+
+/* The bridge's arithmetic, and what it makes of the bursts: a transmitter whose clock and carrier are off and drift, whose
+ * bursts begin at whole samples of its own and are missing now and then. */
+static void test_track(void) {
+    for (uint32_t i = 0u; i < 4000u; i++) {
+        const uint32_t p = i * 1073807u * 4u;
+        int32_t c, s;
+        fpvos_turn(p, &c, &s);
+        const double a = 2.0 * M_PI * p / 4294967296.0;
+        assert(fabs(c / 1073741824.0 - cos(a)) < 5e-7 && fabs(s / 1073741824.0 - sin(a)) < 5e-7);
+        const double size = i % 3 ? 3e5 : 4e13;
+        const int32_t d = (int32_t)((uint32_t)fpvos_angle((int64_t)(size * cos(a)), (int64_t)(size * sin(a))) - p);
+        assert(abs(d) < 60000);
+    }
+    for (int32_t t = -5000; t <= 129229504; t += 997331) assert(fabs(fpvos_track_ticks(t) - t * 48.0 / 35.0) < 2.0);
+
+    fpvos_bins_sched s;
+    fpvos_track tr;
+    memset(&s, 0, sizeof s);
+    memset(&tr, 0, sizeof tr);
+    double period = 31550.17, at = 9000.4, eps = -1.45; /* samples; tones */
+    fpvos_bins_order(&s, 1u, (int32_t)(at * FPVOS_BINS_ONE), (int32_t)(31550.0 * FPVOS_BINS_ONE));
+    fpvos_track_start(&tr, (int32_t)(-1.46 * FPVOS_STEP_TONE));
+    tr.table = tr.step;
+    double worst = 0.0, worst_eps = 0.0;
+    int tables = 0, bursts = 0;
+    for (uint32_t seq = 2u; seq < 6000u; seq++) {
+        fpvos_bins_step o;
+        at += seq == 2u ? period - 5600.0 : 0.0; /* it begins with one after the order */
+        if (s.k == 0u && fpvos_track_retune(&tr)) tr.table = tr.step, tables++;
+        const int run = fpvos_bins_next(&s, seq, &o);
+        if (run && o.count) {
+            uint32_t num[FPVOS_NUM_BYTES / 4] = { 0 };
+            const double late = floor(at + 0.5) - o.pos, left = eps - (double)tr.table / FPVOS_STEP_TONE;
+            const int lost = o.burst % 50u > 45u;
+            for (uint32_t n = 0u; n < o.count; n++) {
+                const uint32_t sy = o.k + n, place = (o.place + n * 544u) % 35u;
+                const double a = 2.0 * M_PI * (left * sy * 544.0 + (double)tr.table / FPVOS_STEP_TONE * (sy * 544.0 - place)) / 512.0 + 0.2;
+                num[3u * n] = (uint32_t)(int32_t)(lost ? (int)(xorshift32() % 60000u) - 30000 : 200000.0 * cos(a));
+                num[3u * n + 1u] = (uint32_t)(int32_t)(lost ? (int)(xorshift32() % 60000u) - 30000 : 200000.0 * sin(a));
+            }
+            num[FPVOS_NUM_SLOPE] = (uint32_t)(int32_t)(400000.0 * cos(-2.0 * M_PI * late / 512.0));
+            num[FPVOS_NUM_SLOPE + 1] = (uint32_t)(int32_t)(400000.0 * sin(-2.0 * M_PI * late / 512.0));
+            num[FPVOS_NUM_ALONG] = 90000u;
+            num[FPVOS_NUM_ALL] = 100000u;
+            fpvos_burst_add(&tr.b, num, o.k, o.count, o.place);
+            if (o.k + o.count == 27u) {
+                if (++bursts > 60) {
+                    if (fabs(late) > worst) worst = fabs(late);
+                    if (fabs(left) > worst_eps) worst_eps = fabs(left);
+                }
+                fpvos_track_burst(&tr, &s);
+                assert((tr.missed != 0u) == lost);
+                period += 1e-4;
+                eps += 2e-5;
+                at += period;
+            }
+        }
+        at -= 5600.0;
+    }
+    /* Replies: one 3600 us after a burst, also across the timer's end; then the one nearest to any time */
+    for (uint32_t i = 0u; i < 400u; i++) {
+        const uint32_t block = (uint32_t)((uint64_t)i * 40000003u % FPVOS_SCHED_WRAP), k = i * 7u % 80u;
+        const double cycle = fpvos_track_ticks(s.period) / 256.0, first = block + fpvos_track_ticks(s.pos) / 256.0 + 3600.0 * 122.88;
+        const double tx = fmod(first + (k - 40.0) * cycle + FPVOS_SCHED_WRAP, FPVOS_SCHED_WRAP);
+        const int32_t after = fpvos_track_reply_after(&s, block, (uint32_t)tx, (uint32_t)((tx - floor(tx)) * 256.0));
+        assert(fabs(after / 256.0 - 3600.0 * 122.88) < 0.5);
+        uint32_t frac;
+        const double near = fmod(tx + (i % 2u ? 0.45 : -0.45) * cycle + FPVOS_SCHED_WRAP, FPVOS_SCHED_WRAP);
+        const double got = fpvos_track_reply(&s, block, after, (uint32_t)near, &frac) + frac / 256.0;
+        assert(got < FPVOS_SCHED_WRAP && fabs(remainder(got - tx, FPVOS_SCHED_WRAP)) < 0.5);
+    }
+    printf("tracking: %d bursts, up to %.2f samples and %.4f tones off, %d tables\n", bursts, worst, worst_eps, tables);
+    assert(bursts > 1000 && worst < 2.0 && worst_eps < 0.006 && tables > 3 && tables < 12);
 }
 
 /* Half a burst of points, some of them hit by interference, back to its code words' bits. */
@@ -494,7 +585,7 @@ static void test_slot_words_base(int mcs, double noise) {
     static int8_t signs[24 * P];
     static uint8_t in_phase[24 * D], quadrature[24 * D], word[2][L], got[2 * L];
     static uint32_t tab[FPVOS_TAB_WORDS], maps[FPVOS_MAPS_WORDS];
-    static uint8_t out[FPVOS_WORDS_AT + FPVOS_WORDS_BYTES];
+    static uint8_t out[FPVOS_WORDS_END];
     static ar8030_words_tab w;
     static ar8030_soft_state st;
     ar8030_gen_pilots_5m(pilots, signs, data);
@@ -522,33 +613,28 @@ static void test_slot_words_base(int mcs, double noise) {
     }
     int sent[S][D];
     for (int v = 0; v < words; v++) for (int i = 0; i < L; i++) sent[map[mcs < 0][v * L + i] / used][map[mcs < 0][v * L + i] % used] = word[v][i] ^ (i < L / 2);
-    for (int k = 15, n; k < 27; k += n) {
-        n = k == 15 ? 11 : 1;
-        for (int m = 0; m < n; m++) {
-            const int s = k + m - 3, row = s - half * S;
-            ar8030_ci16 z[N];
-            const ar8030_ci16 by = { 2500 * 4, 0 }; /* doubled until it is over 8191 */
-            const int32_t c[2] = { 2500 * 16, 0 };
-            double x[N][2] = { { 0.0 } };
-            for (int j = 0; j < P; j++) x[pilots[s * P + j]][0] = 1.0;
-            for (int j = 0; j < D; j++) {
-                const int at = s * D + j;
-                if (mcs > 0) x[data[at]][0] = xorshift32() >> 31 ? sqrt(0.5) : -sqrt(0.5), x[data[at]][1] = xorshift32() >> 31 ? sqrt(0.5) : -sqrt(0.5);
-                else x[data[at]][0] = sent[row][j % used] != in_phase[at] ? 1.0 : -1.0;
-            }
-            for (int t = 0; t < N; t++) {
-                double g[2];
-                for (int a = 0; a < 2; a++) {
-                    g[a] = -6.0;
-                    for (int i = 0; i < 12; i++) g[a] += xorshift32() / 4294967296.0;
-                }
-                z[t] = (ar8030_ci16){ (int16_t)lround(4.0 * size * (x[t][0] + noise * g[0])), (int16_t)lround(4.0 * size * (x[t][1] + noise * g[1])) };
-            }
-            memcpy(out + 12 * m, c, sizeof c);
-            memcpy(out + 12 * m + 8, &by, sizeof by);
-            memcpy(out + FPVOS_SOFT_ROWS + m * FPVOS_SOFT_ROW, z, sizeof z);
+    for (int k = 15; k < 27; k++) {
+        const int s = k - 3, row = s - half * S;
+        ar8030_ci16 *z = st.kept[row];
+        const ar8030_ci16 by = { 2500 * 4, 0 }; /* doubled until it is over 8191 */
+        double x[N][2] = { { 0.0 } };
+        for (int j = 0; j < P; j++) x[pilots[s * P + j]][0] = 1.0;
+        for (int j = 0; j < D; j++) {
+            const int at = s * D + j;
+            if (mcs > 0) x[data[at]][0] = xorshift32() >> 31 ? sqrt(0.5) : -sqrt(0.5), x[data[at]][1] = xorshift32() >> 31 ? sqrt(0.5) : -sqrt(0.5);
+            else x[data[at]][0] = sent[row][j % used] != in_phase[at] ? 1.0 : -1.0;
         }
-        ar8030_slot_words(&st, tab, maps, k, n, out);
+        for (int t = 0; t < N; t++) {
+            double g[2];
+            for (int a = 0; a < 2; a++) {
+                g[a] = -6.0;
+                for (int i = 0; i < 12; i++) g[a] += xorshift32() / 4294967296.0;
+            }
+            z[t] = (ar8030_ci16){ (int16_t)lround(4.0 * size * (x[t][0] + noise * g[0])), (int16_t)lround(4.0 * size * (x[t][1] + noise * g[1])) };
+        }
+        st.by[row] = by;
+        st.twice[row] = 2;
+        ar8030_slot_words(&st, tab, maps, k, out);
     }
     uint32_t head[5];
     memcpy(head, out + FPVOS_WORDS_AT, sizeof head);
@@ -1340,22 +1426,21 @@ static void test_unwrap_after_pause(void) {
 static void test_slot_words_rate(void) {
     static const uint8_t neg[FPVOS_MARKS] = { 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 5, 6 }; /* bit i: negative at rate i + 1 */
     static uint32_t tab[FPVOS_TAB_WORDS];
-    static uint8_t out[FPVOS_WORDS_AT + FPVOS_WORDS_BYTES];
+    static uint8_t out[FPVOS_WORDS_END];
     static ar8030_soft_state st;
     for (int m = 0; m < FPVOS_MARKS; m++) tab[FPVOS_TAB_MARKS + m] = (uint32_t)(4 * (71 * m + 5)) | (uint32_t)neg[m] << 16;
     for (int rate = 1; rate <= FPVOS_WORDS_WIDE; rate++) {
         for (int wrong = -1; wrong < FPVOS_MARKS; wrong++) {
-            memset(out, 0, sizeof out);
             for (int m = 0; m < FPVOS_MARKS; m++) {
-                const int16_t v = (neg[m] >> (rate - 1) & 1) != (m == wrong) ? -900 : 900;
-                memcpy(out + FPVOS_SOFT_HEAD + 2 * FPVOS_SOFT_ROW + (tab[FPVOS_TAB_MARKS + m] & 0xffffu), &v, sizeof v);
+                const int at = (int)(tab[FPVOS_TAB_MARKS + m] & 0xffffu) / 4;
+                st.said[1 + at / AR8030_TONES_5M][at % AR8030_TONES_5M].i = (neg[m] >> (rate - 1) & 1) != (m == wrong) ? -900 : 900;
             }
             st.rate = 0;
-            ar8030_slot_words(&st, tab, NULL, 0, 2, out);
+            for (int k = 0; k < 2; k++) ar8030_slot_words(&st, tab, NULL, k, out);
             assert(st.rate == 0); /* symbol 2 is still to come */
-            ar8030_slot_words(&st, tab, NULL, 2, 1, out);
+            ar8030_slot_words(&st, tab, NULL, 2, out);
             assert(st.rate == rate);
-            ar8030_slot_words(&st, tab, NULL, 0, 1, out);
+            ar8030_slot_words(&st, tab, NULL, 0, out);
             assert(st.rate == 0); /* a new burst */
         }
     }
@@ -1369,9 +1454,11 @@ int main(void) {
     test_slot_resampler();
     test_bins_schedule();
     test_slot_bins();
-    test_slot_soft(500.0, 3); /* symbol 0 peaks at 990 */
-    test_slot_soft(60.0, 6);
-    test_slot_soft(9000.0, -2);
+    test_track();
+    test_slot_soft(500.0, 3, 0); /* symbol 0 peaks at 990 */
+    test_slot_soft(60.0, 6, 0);
+    test_slot_soft(9000.0, -2, 0);
+    test_slot_soft(500.0, 3, 1);
     for (int k = 0; k < 6; k++) test_soft_words(1 << k / 2, k & 1);
     test_slot_words_base(0, 0.1);
     test_slot_words_base(0, 0.75);   /* SNR -0.5 dB */

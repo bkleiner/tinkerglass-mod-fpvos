@@ -87,19 +87,20 @@ keeps the first slots from there; the DSP then goes on as before.
 | where the time goes (`simpleperf`, live, before) | error correction 23 %, demapping 17 %, USB receive thread 21 % (nearly all in the kernel), FFT 6 % |
 | the DSP reads the rate, no second try on the ARM, one 15 s run and ten short ones | every block of MCS 3, 5 and 6 right (0 of 3,826 failed in the long one, 821 of 821 pictures), also in the seconds in which the rate changes. On 13 recordings the same video as with the ARM's second try |
 | the base rates on the DSP too, no error correction on the ARM while linked | live 0 failed blocks after the first second in six runs: 3 held at MCS -1, 1 at MCS 0, 2 on automatic rate up to MCS 6. 794 of 794 pictures in 15 s at 54 % of a core with OSD (before: 56 %). DSP jobs at the base rates avg 187..192 us, longest 293. On 53 recordings the same as the ARM but for three weak ones: 93 failed MCS 0 blocks of 1,974 against 90; MCS -1 the same 13 of 754. Simulated, MCS -1 comes through at -3.8 dB |
+| only bytes over USB, the bridge follows the bursts and times the replies; 15 s runs in turn with the build before, two each | program 40.5 and 40.4 % of a core against 54.6 and 54.2 %, without OSD. Pictures 831 of 831 in both against 820 and 825; failed MCS 6 blocks 0 of 6,586 against 0 of 6,504. The replies stay within 0.1 us of 3,285 us after the burst, before they wandered by 1.6 us. The air unit repeated 33 and 74 packets against 804 and 808, skipped more numbers (430 and 393 against 267 and 224) and sent 14 % more video in the same time. At MCS 0 0 of 1,986 blocks failed, at MCS -1 0 of 2,400. DSP jobs avg 203 us, longest 394, none late. On 53 recordings 5,501 packets against 5,495 |
 | the ring reader slept past finished blocks (found 2026-12-23, there since the ring is used) | about one start in five lost 5 to 60 % of its bursts, in steps of 6 ms and without a gap in the block numbers. It hung on how far the radio had written when the reader woke. Since the fix none of 52 |
 
 ## Open items, in order
 
-1. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (577 in 12 s) and never
+1. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (3 a second) and never
    learns which one is missing. With the sequence numbers known, the reply could say so.
 2. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
 3. The pairing run's new policy (handshake once) is not tried live yet.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. No soft values over USB: only bytes, and any second try at a block happens in the modem. The burst's timing, the carrier
-   offset and the check for another symbol 0 then have to come from the DSP as numbers. A slot still takes a whole 32 KB transfer, also when it is empty.
+7. The start in the modem too: finding the rhythm and learning symbol 0's signs are still the ARM's, from samples and symbols.
+   Untried live since the bridge follows the bursts: losing the signal and finding it again.
 8. Bring `join` into the menu entry, and send the other commands to the air unit. The OSD shows over live video.
    Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
    decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In

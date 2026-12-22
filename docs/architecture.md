@@ -43,18 +43,20 @@ position, the period and a table that takes out the offset (`fpvos_rx_next_order
 end in each 1 ms block (`fpvos_bins_sched.h`) and has the DSP transform just those. The slot then carries up to 11 x 512
 bins instead of 5,600 samples. Without samples there are no cyclic prefixes to compare, so the pilots tell how late a
 burst was and what is left of the carrier offset (`ar8030_pilot_drift_5m()`), and the next order follows them. When bursts
-stop coming the receiver orders samples again.
+stop coming the receiver orders samples again. All this is only the way in: it lasts until symbol 0's signs are known, a
+fraction of a second.
 
-**Soft values from the DSP.** Once symbol 0's signs are known too, the DSP goes on (`ar8030_slot_soft()` is its arithmetic
+**Soft values on the DSP.** Once symbol 0's signs are known too, the DSP goes on (`ar8030_slot_soft()` is its arithmetic
 in C). Symbol 0 gives a first channel, that tells the signs of the two header symbols, and all three, smoothed over 11
 tones, give the channel used for the burst. A data symbol is multiplied by its conjugate, then by that of the pilots' sum.
 There is no division: the products are already the right soft values up to one factor a burst, and a symbol that fades
-counts less by itself. The DSP sends I and Q of all 432 tones, whatever the rate, and the bits are picked from them: at the faster
-rates I and Q are a bit each (16-QAM: another by their size), at the base rates a tone has a single bit, on I.
+counts less by itself. At the faster rates I and Q are a bit each (16-QAM: another by their size), at the base rates a tone
+has a single bit, on I.
 
 The air unit has two symbols 0, one while it idles and one for a link: the same tones, unrelated signs. The receiver
-learns them from bursts it has decoded. When the signs were the wrong ones, it takes the DSP's factors out again
-(`soft_undo()`), demodulates the burst itself, learns the new signs and sends the DSP a new table.
+learns them from bursts it has decoded and gives the DSP the last two it knew. The DSP tries the ones that were right last.
+If the header does not come out clearly on I, it tries the others too and keeps the better (`soft_header()`). After 8 bursts
+without a single right code word the receiver goes back to symbols and learns anew.
 
 **Corrected bits from the DSP.** The DSP also corrects a block as soon as its 12 symbols are there
 (`words_kernel.py`; `ar8030_slot_words()` is the step in C). It needs to know which soft value belongs
@@ -65,7 +67,7 @@ them to the radio's RAM at start (`fpvos_rx_maps()`).
 A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
 
 The DSP reads the rate from each burst's header: 12 of its bits differ between the three faster rates. It adds up their
-soft values with each rate's signs and takes the largest sum (`rate_marks()`, sent with the table of turns). With noise
+soft values with each rate's signs and takes the largest sum (`rate_marks()`, sent with the order). With noise
 added it never chose wrongly while any data still got through. So a change of rate costs no block.
 
 The base rates differ from MCS 6 in only 2 of those bits, and from each other in 2 more, too few for the weak signals they
@@ -76,9 +78,18 @@ are for. So the DSP looks at all tones of the block instead (`soft_rate()`), eac
 - If there is more on I at all, the sum of the tones' two halves against their difference: 1.9 times at MCS -1 at -5 dB,
   else at most 1.1 times. Over 5/4 is MCS -1.
 
-The result, with the failing checks of each code word, follows the soft values in the slot. The ARM does not try again: a
-word the DSP did not get right is lost. The soft values are still sent every time, for the burst's timing and for the case
-that symbol 0 was another one. They are to go: USB is to carry only bytes.
+A slot then has 2 KB on USB: the bits with the failing checks of each code word, and 256 bytes of numbers. The ARM does not
+try again: a word the DSP did not get right is lost.
+
+**Following the bursts.** The numbers are sums the DSP makes in passing: the pilots of each symbol, the channel's turn from
+tone to tone, its level, and how well the header fits. The AP bridge works out from them how late the burst was and what is
+left of the carrier offset (`fpvos_track.h`, integers only), and moves the window, the period and the DSP's table of turns
+for the next burst. The host starts it once with a position, a period and an offset. The receiver gets the same numbers and
+runs the same code, for its own rhythm and the signal display.
+
+The replies go with the bursts. The host works out the first one's time; the bridge notes how long after a burst that is and
+from then on sets the replies' clock itself, every 128 bursts. The host still compares with its own rhythm once a second and
+would correct a difference over 0.5 us.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
 for a reply's data takes up to 2.7 ms, so it has to count back over blocks it did not see. When it cannot tell the time it
