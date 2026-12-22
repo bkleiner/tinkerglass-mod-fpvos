@@ -42,7 +42,8 @@ static void *feed_thread(void *arg) {
     static fpvos_osd_msg m;
     dp_process_fn process = NULL;
     int on = 0, ui = 0, told = 0;
-    int64_t heard = 0, ticked = 0;
+    int pending = 0;                    /* m holds a screen that is not drawn yet; short messages leave it alone */
+    int64_t heard = 0, ticked = 0, began = 0;
     for (;;) {
         struct pollfd p = { .fd = g_sock, .events = POLLIN };
         const int busy = on || (ui && !stock_osd_settled());
@@ -64,19 +65,30 @@ static void *feed_thread(void *arg) {
                 }
                 on = 1;
                 told = 0;
+                began = now;
                 TG_LOG(H, TG_INFO, "OSD: started");
             }
-            if (screen && on) {
-                const int layout = stock_osd_layout();
-                if (layout == TG_OSD_UI_LAYOUT_HD) dp_screen(process, m.cell, m.page);
-                else if (layout && !told) {
-                    TG_LOG(H, TG_WARN, "no OSD: set the goggles' canvas layout to HD (53x20), it is %d", layout);
+            if (screen) pending = 1;
+        }
+        if (on && !end && pending) {
+            /* The UI asks for the canvas setting only when the overlay opens, which the first heartbeat does */
+            const int layout = stock_osd_layout();
+            if (layout == TG_OSD_UI_LAYOUT_HD) {
+                dp_screen(process, m.cell, m.page);
+                pending = 0;
+            } else if (!layout) {
+                dp_command(process, DP_HEARTBEAT);
+                if (!told && now - began > FPVOS_OSD_LOST_MS) {
+                    TG_LOG(H, TG_WARN, "no OSD: the UI does not tell its canvas layout");
                     told = 1;
                 }
+            } else if (!told) {
+                TG_LOG(H, TG_WARN, "no OSD: set the goggles' canvas layout to HD (53x20), it is %d", layout);
+                told = 1;
             }
         }
         if (end) {
-            on = 0;
+            on = pending = 0;
             dp_command(process, DP_RELEASE);
             TG_LOG(H, TG_INFO, "OSD: ended");
         }

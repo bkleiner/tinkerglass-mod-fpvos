@@ -58,8 +58,8 @@ learns them from bursts it has decoded. When the signs were the wrong ones, it t
 
 ### OSD
 
-DJI's own DisplayPort overlay draws it, so tinkerglass's `osd_fonts` and the goggles' FC type setting apply. Not tried on
-the goggles yet.
+DJI's own DisplayPort overlay draws it, so tinkerglass's `osd_fonts` and the goggles' FC type setting apply. Seen on
+the goggles with `osd-test`; not yet with an air unit and over video.
 
 - `fpvos_view join` sends every screen as a datagram to `run/fpvos/osd.sock` (`fpvos_osd_link.c`), at most once a second
   while nothing changes.
@@ -69,7 +69,8 @@ the goggles yet.
   gives the O4 parts of the OSD opacity 0, drops the two "connecting" notifications and puts off sleep. The buttons
   work DJI's UI meanwhile.
 - After 3 s without a message, or at the end of `join`, all of that is undone.
-- The canvas layout must be HD (53x20). With the other one nothing is drawn and the log says so.
+- The canvas layout must be HD (53x20). The UI only asks for that setting when the overlay opens, so a heartbeat goes
+  first and the screen waits until the layout is known. With the other one nothing is drawn and the log says so.
 - `fpvos_view osd-test [seconds]` shows a made-up screen without radio or picture.
 
 ### Transmit path

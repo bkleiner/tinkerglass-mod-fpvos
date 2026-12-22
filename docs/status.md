@@ -87,7 +87,7 @@ keeps the first slots from there; the DSP then goes on as before.
 6. Generate the training symbols from an identity instead of a recording.
 7. Move the last part of the receive chain, error correction, into our DSP image. Then only decoded packets cross the USB.
    Until then a slot still takes a whole 32 KB transfer, also when it is empty.
-8. Bring `join` into the menu entry, try the OSD on the goggles (`osd-test`, then `join`), and send the other commands to the air unit.
+8. Bring `join` into the menu entry, try the OSD with an air unit (`osd-test` works), and send the other commands to the air unit.
 9. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
    the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet
    (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
