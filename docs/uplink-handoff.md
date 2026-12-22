@@ -1,8 +1,8 @@
 # Uplink status and handoff (2026-12-22)
 
 **The uplink works.** The goggles (zv902, fw 01.00.1600) paired with a BETAFPV P1 AIO running fpvOS kestrel-air and
-linked to it. The air unit started its 1080p60 encoder and stepped its budget from 408 to 3192 kbps. **Open: the
-goggles decode no beacon and no video while linked** (`au=0 bcn=0`), so there is no picture yet.
+linked to it, and the link holds. The air unit steps its rate up to MCS 6 (3192 kbps) and its video decodes on the
+goggles: first pictures while linked on 2026-12-22, after ~10 s and with damage. **Open: steady, clean video.**
 
 ## What was wrong
 
@@ -36,24 +36,43 @@ bodies, at the recorded carrier offset. This is done offline into `bind.bin.s2iq
 never committed). Another air unit needs its own recording, or a generator for the identity sequence (not known yet).
 
 ```sh
-fpvos_view join --assets=DIR --bind --live-tx --tx-gain=0x15 --fem2=01:02 --ant=2 --ul-us=3285 --seconds=20
-fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=2 --ul-us=3285 --seconds=16
+fpvos_view join --assets=DIR --bind --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=20
+fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=16
 ```
 
 `--ul-us=3285` puts most replies on air at about +3307 us: the real start is ~20 us later than the option says, because
 the latency constant (125740 ticks) was calibrated on leakage. Some replies land at 3285..3297 us.
 Start the bind at least 8 s after the air unit's `pairing: start`.
 
+## Receiving while linked: what kept the picture away
+
+- **No tables.** Without `wifi*.layout` / `wifi*.ldpc` in the assets directory nothing can be decoded. `join` now refuses.
+- **Overload.** On the bench antennas 0 and 2 clip the converter; antenna 1 is clean. `join` warns when bursts clip.
+- **Our own uplink** is stronger than the downlink and merges with it for an energy detector. Once the rhythm is locked,
+  bursts are cut out where they are due instead.
+- **Jittery slot stamps** tore bursts at slot seams; slots are now placed on an exact 122,880-tick grid.
+- **Speed.** MCS 6 needs about 2.2 ms of CPU per 1 ms slot on the A55, so bursts are demodulated in worker threads.
+- **The keyframe.** The handshake's keyframe requests are answered at MCS -1, which we cannot decode (same tones and
+  pattern as MCS 0, other bit code), and with intra refresh no other keyframe follows. `join` sends its own request
+  (ground command `0x20`) once video arrives without a picture, from the optional asset `keyframe.s2iq`: 32 connected
+  replies with different message numbers (the air unit ignores a number it has seen).
+- **Damaged pictures** keep the hardware decoder busy for ~50 ms each; they are queued on a thread of their own.
+
+The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons:
+it sent none while linked (600 slots) and about 0.3 a slot when idle.
+
 ## Open items, in order
 
-1. **RX decode while linked.** `rxq_ovf` grows by about 800/s of about 1000 slots/s: the RX worker in
-   `service/fpvos_join.c` (`join_enqueue`, `JOIN_RXQ_LIVE`) cannot keep up, so most bursts never reach the decoder.
-   The same happens receive-only (`bcn=0` on antennas 0, 1 and 3). Not yet shown to be the only cause.
-2. **Rejoin drops a good link.** After 2.5 s without video and a full join pass, `fpvos_join_policy.h` restarts at reply 0,
-   whose handshake makes the air unit disconnect. `--bind` loops all of `bind.bin` with the same effect (~0.6 s links).
-3. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
-4. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
-5. Generate the training symbols from an identity instead of a recording.
+1. Steady video: slots still dropped at MCS 6, and the first picture takes ~10 s.
+2. Every ~11..100 ms a slot comes about 8 ms late: 10..15 % of the airtime is missing before it reaches the goggles'
+   CPU. Suspected: the stock search state machine's 6 ms cutouts.
+3. The bind run's new policy (handshake once) is not tried live yet.
+4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
+5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
+6. Generate the training symbols from an identity instead of a recording.
+7. Move the demodulator to the Sparrow2 DSP; tinkerglass-mod-open-ofdm's kernels are the likely base.
+
+The air unit's SoC reached 104 C on the bench without airflow and throttles until it is below 87 C.
 
 ## Bench rules
 
