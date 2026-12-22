@@ -113,8 +113,7 @@ keeps the first slots from there; the DSP then goes on as before.
 11. In one start the radio never took over a reply's READY, and the link hung after five replies. `join` now says it again
     after 30 ms and prints so (tried by dropping one in 150: every one recovered). Why it was lost is open.
 12. DJI's bitrate element showed 0.0 Mbps in several runs while `join` sent it about 2,000 kbps, and the right value in the
-    latest. Why is open. `fpvos.so` and
-    `fpvos_view` must be of the same build, or the OSD stays away without a message.
+    latest. Why is open. `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
 13. Once in some 190 starts the bridge on the radio stopped answering after 3 blocks, about where our DSP image is started.
     The stock radio came back and the next start was fine. The ring reader could then retry without limit, which would look
     like this; it is limited now and the 31 starts since were fine, too few to tell. Cause open.
