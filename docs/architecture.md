@@ -150,6 +150,18 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   4 address bytes; the generator is not known yet. Data coding and scrambling matched between two units.
 - Data bits depend only on the message and an 8-bit sequence. The header also carries about 27 bits that change on every
   reply (probably ranging); replaying them was accepted.
+- **Layout (5 MHz).** 14 BPSK symbols of 216 tones: 2 header, 12 data. Counting tones with the DC gap, the pilots are at
+  `tone % 9 == 8 - 3 * (symbol % 3)`. The data is one rate-1/2 word (`n = 2304`) with the interleaver of downlink MCS -1.
+  The header is a rate-1/2 word of `n = 576` shortened to 96 information bits: 28 PHY bits (5 of them a frame counter),
+  a 52-bit control message and CRC-16/XMODEM. The CRC is right on all 159 distinct headers recorded.
+- **Rate request.** The receiver chooses the downlink rate. The control message is 7 bytes (low nibble of the last only):
+  checksum, `command | ttl << 4`, `length << 1`, payload. Command 3 with TTL 31 and payload `00, 0xc0 | (MCS + 2)` asks
+  for a rate, `f3 05 00 c8` for MCS 6. It is repeated until the rate arrives; then the command goes to 0 and the rest
+  stays. `join.bin` asks for MCS -1, 0, 3, 5 and 6 in replies 28, 312, 578, 702 and 845, three replies each, the last
+  one also in every pass of the loop. In a logged run the received rate changed at 312, 578 and 702.
+  About half of the connected headers carry something else there that is not understood.
+- **Choosing the rate** (`fpvos_rate.h`, `join --mcs=`): these replies are played again when another rate is wanted, and
+  left out otherwise. They are ordinary status replies apart from the request. Automatic mode goes by failed blocks.
 - **Two phases:** a login handshake (report state 1), then connected replies (state 2). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link.
 

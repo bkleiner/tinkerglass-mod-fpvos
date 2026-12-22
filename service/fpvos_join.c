@@ -20,6 +20,7 @@
 #include "ar8030_tx.h"
 #include "fpvdroid_reply.h"
 #include "fpvos_join_policy.h"
+#include "fpvos_rate.h"
 #include "fpvos_osd_link.h"
 #include "fpvos_rx.h"
 #include "fpvos_rx_gain.h"
@@ -152,6 +153,9 @@ typedef struct {
     fpvdroid_reply_cache key_c;          /* optional keyframe.s2iq: JOIN_KEY_MSGS connected replies asking for a keyframe */
     uint32_t         key_left;           /* s_mu: replies still to be replaced by it */
     uint32_t         key_runs;           /* s_mu: requests made */
+    fpvos_rate       rate;               /* --mcs; stepped by the control thread, max and on never change */
+    int              rate_ask;           /* s_mu: index of the rate to request */
+    uint32_t         rate_left;          /* s_mu: replies of that request still to be played */
     fpvdroid_reply_cfg rcfg;
     uint32_t         top;           /* loop start reply for the join file */
     join_item        ring[JOIN_SYNTH_RING];
@@ -499,22 +503,27 @@ static void *join_synth_worker(void *arg) {
             c->r_head = c->r_tail;
         }
         join_item *it = &c->ring[c->r_head % JOIN_SYNTH_RING];
-        int key = c->key_left > 0u && phase != JOIN_PH_BIND;
+        const int ask = c->rate_left > 0u && phase == JOIN_PH_LOOP;
+        const uint32_t ask_reply = k_fpvos_rate[c->rate_ask].reply + FPVOS_RATE_RUN - c->rate_left;
+        if (ask) c->rate_left--;
+        int key = !ask && c->key_left > 0u && phase != JOIN_PH_BIND;
         uint32_t key_msg = (c->key_runs - 1u) % JOIN_KEY_MSGS;
         if (key) c->key_left--;
         pthread_mutex_unlock(&c->s_mu);
 
         const fpvdroid_reply_file *f = (phase == JOIN_PH_BIND) ? &c->bind_f : &c->join_f;
         const fpvdroid_reply_cache *rc = (phase == JOIN_PH_BIND) ? &c->bind_c : &c->join_c;
+        const uint32_t play = ask ? ask_reply : phase == JOIN_PH_BIND ? reply
+                            : fpvos_rate_reply(&c->rate, reply, phase == JOIN_PH_JOIN);
         size_t n;
         if (key) {
             memcpy(it->iq, fpvdroid_reply_cache_get(&c->key_c, key_msg), FPVDROID_OUT_SAMPLES * sizeof *it->iq);
             n = FPVDROID_OUT_SAMPLES;
         } else if (rc->iq) {
-            memcpy(it->iq, fpvdroid_reply_cache_get(rc, reply), FPVDROID_OUT_SAMPLES * sizeof *it->iq);
+            memcpy(it->iq, fpvdroid_reply_cache_get(rc, play), FPVDROID_OUT_SAMPLES * sizeof *it->iq);
             n = FPVDROID_OUT_SAMPLES;
         } else {
-            n = fpvdroid_body_to_s2(fpvdroid_reply_body(f, reply), &c->rcfg, it->iq, FPVDROID_OUT_SAMPLES);
+            n = fpvdroid_body_to_s2(fpvdroid_reply_body(f, play), &c->rcfg, it->iq, FPVDROID_OUT_SAMPLES);
         }
         if (n < FPVDROID_OUT_SAMPLES) memset(it->iq + n, 0, (FPVDROID_OUT_SAMPLES - n) * sizeof *it->iq);
 
@@ -575,6 +584,7 @@ static void join_restart(join_ctx *c, uint32_t phase) {
     c->cur_phase = phase;
     c->cur_reply = 0u;
     c->key_left = 0u;
+    c->rate_left = 0u;
     pthread_cond_broadcast(&c->s_cv);
     pthread_mutex_unlock(&c->s_mu);
 }
@@ -707,7 +717,7 @@ static void join_dfe_level(uint32_t *d) {
 static void join_fill_args(int argc, char **argv, int *ok, const char **assets, int *bind, uint8_t *ch,
                            uint8_t *gain, int *live, uint32_t *ant, fpvdroid_reply_cfg *rc,
                            int32_t *lat, double *ul_us, uint32_t *slots, uint32_t *secs,
-                           ar8030_s2_rfc_tx_fe_opts *fe) {
+                           ar8030_s2_rfc_tx_fe_opts *fe, fpvos_rate *rate) {
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (!strncmp(a, "--assets=", 9)) *assets = a + 9;
@@ -742,6 +752,12 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             if (e && *e == ',') slots[1] = (uint32_t)strtoul(e + 1, NULL, 0);
             else *ok = 0;
         } else if (!strncmp(a, "--seconds=", 10)) *secs = (uint32_t)strtoul(a + 10, NULL, 0);
+        else if (!strncmp(a, "--mcs=", 6)) {
+            if (fpvos_rate_parse(rate, a + 6) != 0) {
+                fprintf(stderr, "join: --mcs=-1|0|3|5|6|auto[:MAX]\n");
+                *ok = 0;
+            }
+        }
         else if (!strncmp(a, "--rffe=", 7)) {
             unsigned port = 0, usid = 0, txm = 0, rxm = 0;
             if (sscanf(a + 7, "%u:%u:%x:%x", &port, &usid, &txm, &rxm) == 4 &&
@@ -835,6 +851,7 @@ typedef struct {
     uint64_t           last_vbytes, last_key, last_ask;
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
+    uint64_t           last_osd, osd_bytes, osd_blocks, osd_bad; /* at the last values for DJI's OSD */
 } join_ctl;
 
 /* Control thread (runs while the USB thread is inside stream_duplex): keep the L1C anchor
@@ -844,6 +861,15 @@ static void *join_ctl_worker(void *arg) {
     k->sweep = getenv("FPVOS_GAIN_SWEEP") != NULL;
     join_ctx *c = k->c;
     uint64_t t_status = join_now_us(), t_anchor = t_status;
+    k->last_osd = t_status;
+    {
+        fpvos_rx_stats st; /* this thread starts anew every epoch, the counters go on */
+        pthread_mutex_lock(&c->rx_mu);
+        fpvos_rx_get_stats(c->rx, &st);
+        pthread_mutex_unlock(&c->rx_mu);
+        k->osd_bytes = st.video_bytes;
+        for (int i = 0; i < FPVOS_RATES; i++) { k->osd_blocks += st.coded_blocks[i]; k->osd_bad += st.coded_bad[i]; }
+    }
     while (!k->stop && !g_stop) {
         usleep(50000);
         uint64_t now = join_now_us();
@@ -892,6 +918,25 @@ static void *join_ctl_worker(void *arg) {
         if (act != FPVOS_JOIN_ACT_NONE) {
             printf("join: the air unit is still sending idle beacons: handshake again\n");
             join_restart(c, act == FPVOS_JOIN_ACT_BIND ? JOIN_PH_BIND : JOIN_PH_JOIN);
+        }
+
+        if (c->rate.on) {
+            fpvos_rx_stats rs;
+            pthread_mutex_lock(&c->rx_mu);
+            fpvos_rx_get_stats(c->rx, &rs);
+            pthread_mutex_unlock(&c->rx_mu);
+            const int was = c->rate.target;
+            const int ask = fpvos_rate_step(&c->rate, now, rs.coded_blocks, rs.coded_bad,
+                                            phase == JOIN_PH_LOOP && act == FPVOS_JOIN_ACT_NONE);
+            if (ask >= 0) {
+                pthread_mutex_lock(&c->s_mu);
+                c->rate_ask = ask;
+                c->rate_left = FPVOS_RATE_RUN;
+                pthread_mutex_unlock(&c->s_mu);
+            }
+            if (c->rate.target != was && c->rate.target >= 0)
+                printf("join: rate: MCS %d wanted, receiving MCS %d\n", k_fpvos_rate[c->rate.target].mcs,
+                       c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99);
         }
 
         /* FPVOS_GAIN_SWEEP (bench): 4 dB further down every 28 ms, over and over; the slots say which gain they had */
@@ -998,11 +1043,20 @@ static void *join_ctl_worker(void *arg) {
                        c->dump_path);
                 __atomic_store_n(&c->dump_left, 80u, __ATOMIC_RELEASE);
             }
-            fpvos_video_show_ui(c->vout, fpvos_osd_link_tick(&c->osd));
+            uint64_t blocks = 0u, bad = 0u;
+            for (int i = 0; i < FPVOS_RATES; i++) { blocks += st.coded_blocks[i]; bad += st.coded_bad[i]; }
+            const double secs = (double)(now - k->last_osd) / 1e6;
+            const int kbps = (int)((double)(st.video_bytes - k->osd_bytes) * 8e-3 / secs + 0.5);
+            const int quality = fpvos_rate_quality(blocks - k->osd_blocks, bad - k->osd_bad);
+            k->last_osd = now;
+            k->osd_bytes = st.video_bytes;
+            k->osd_blocks = blocks;
+            k->osd_bad = bad;
+            fpvos_video_show_ui(c->vout, fpvos_osd_link_tick(&c->osd, kbps, quality));
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu soft=%llu/%llu\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu soft=%llu/%llu link=%dkbps/%d%% ask=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1016,7 +1070,8 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.coded_bad[3], (unsigned long long)st.coded_blocks[3],
                    (unsigned long long)st.coded_bad[4], (unsigned long long)st.coded_blocks[4],
                    (unsigned long long)st.mac_missing, (unsigned long long)st.mac_late, (unsigned long long)st.mac_resent,
-                   (unsigned long long)st.slots_bins, (unsigned long long)st.slots_soft, (unsigned long long)st.slots_ok);
+                   (unsigned long long)st.slots_bins, (unsigned long long)st.slots_soft, (unsigned long long)st.slots_ok,
+                   kbps, quality, c->rate.requests);
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
                 printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): %s\n",
@@ -1031,7 +1086,7 @@ static void *join_ctl_worker(void *arg) {
 
 /* join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx] [--ant=auto|N]
  *      [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS] [--ul-us=US]
- *      [--slots=A,B] [--seconds=N]
+ *      [--slots=A,B] [--seconds=N] [--mcs=N|auto[:MAX]]
  * Without --live-tx (DRYRUN) the scheduler splices a benign no-op RFC program and never enables
  * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
 int cmd_join(int argc, char **argv) {
@@ -1052,7 +1107,7 @@ int cmd_join(int argc, char **argv) {
     if (!c) return 1;
     fpvdroid_reply_default_cfg(&c->rcfg);
     c->ul_us = 3298.0 - FPVDROID_OUT_LEAD_US;
-    join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->rcfg, &lat, &c->ul_us, slots, &secs, &fe);
+    join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->rcfg, &lat, &c->ul_us, slots, &secs, &fe, &c->rate);
     /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. One antenna only. */
     const char *re = getenv("FPVOS_RING");
     const uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
@@ -1090,7 +1145,7 @@ int cmd_join(int argc, char **argv) {
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|auto[:MAX]]\n");
         free(c);
         return 2;
     }
@@ -1148,6 +1203,10 @@ int cmd_join(int argc, char **argv) {
     /* fpvDROID solo.h: loop top 830 for 960-reply files; scale for other lengths */
     c->top = (c->join_f.count == 960u) ? 830u : (uint32_t)((c->join_f.count * 830u) / 960u);
     if (c->top >= c->join_f.count) c->top = 0u;
+    if (c->rate.on && c->join_f.count != FPVOS_RATE_JOIN_COUNT) {
+        printf("join: --mcs needs the join.bin with %u replies: the air unit's rate is left alone\n", FPVOS_RATE_JOIN_COUNT);
+        c->rate.on = 0;
+    }
 
     int rc = 1;
     (void)fpvos_osd_link_open(&c->osd, fpvos_run_root());

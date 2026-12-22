@@ -122,10 +122,10 @@ static void test_link(void) {
     s.attr[2][5] = 0x42; /* blinking, page 2 */
     assert(fpvos_osd_link_open(&l, root) == 0);
     fpvos_osd_link_screen(&l, &s);           /* nobody there */
-    assert(fpvos_osd_link_tick(&l) == 0);
+    assert(fpvos_osd_link_tick(&l, 3192, 80) == 0);
 
     int in = bound(path);
-    assert(fpvos_osd_link_tick(&l) == 0);    /* there, but had no screen */
+    assert(fpvos_osd_link_tick(&l, 3192, 80) == 0);    /* there, but had no screen */
     assert(take(in, &m) < 0);
     fpvos_osd_link_screen(&l, &s);
     assert(take(in, &m) == (ssize_t)sizeof m && m.magic == FPVOS_OSD_MAGIC && m.type == FPVOS_OSD_SCREEN);
@@ -135,15 +135,16 @@ static void test_link(void) {
     s.cell[2][6] = 'P';
     fpvos_osd_link_screen(&l, &s);
     assert(take(in, &m) == (ssize_t)sizeof m && m.cell[2][6] == 'P');
-    assert(fpvos_osd_link_tick(&l) == 1);
+    assert(fpvos_osd_link_tick(&l, 3192, 80) == 1);
     assert(take(in, &m) == (ssize_t)FPVOS_OSD_HEADER && m.type == FPVOS_OSD_ALIVE);
+    assert(m.kbps == 3192 && m.quality == 80);
 
     close(in);                               /* the UI restarts */
     unlink(path);
-    assert(fpvos_osd_link_tick(&l) == 0);
+    assert(fpvos_osd_link_tick(&l, 3192, 80) == 0);
     in = bound(path);
     fpvos_osd_link_screen(&l, &s);           /* the same screen, but new to this one */
-    assert(take(in, &m) == (ssize_t)sizeof m && fpvos_osd_link_tick(&l) == 1);
+    assert(take(in, &m) == (ssize_t)sizeof m && fpvos_osd_link_tick(&l, 3192, 80) == 1);
     assert(take(in, &m) == (ssize_t)FPVOS_OSD_HEADER);
     fpvos_osd_link_close(&l);
     assert(take(in, &m) == (ssize_t)FPVOS_OSD_HEADER && m.type == FPVOS_OSD_BYE);

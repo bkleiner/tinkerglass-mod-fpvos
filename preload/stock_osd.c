@@ -8,6 +8,7 @@
  *   and the goggles' own parts
  *   two notifications           dropped by their number: "Connecting to DJI O4 …", "Connection failed …";
  *                               all others pass: overheating, the goggles' battery …
+ *   bitrate, downlink signal    stay, and get our link's values the way an O4 link's arrive
  *   sleep, screensaver          are put off, as with a connected aircraft
  *
  * After mods/analog/stock_ui.c of tinkerglass, which found all of this. The functions exported here are found before
@@ -32,7 +33,7 @@
 
 static const tg_display_api *g_display;
 static int g_ready;                     /* feed thread */
-static int g_on, g_pending, g_settled = 1, g_layout; /* atomic */
+static int g_on, g_pending, g_settled = 1, g_layout, g_link; /* atomic */
 static void *g_root;                    /* atomic: the UI's root group */
 
 static struct {
@@ -49,6 +50,13 @@ static struct {
     void (*become_busy)(void *), (*leave_busy)(void *);
     int (*idle_state)(void *), (*has_reason)(void *);
 } U;
+
+/* DJI's elements for the link. Optional: without them the OSD works as before. */
+static struct {
+    int (*push_kbps)(int), (*push_signal)(int); /* they copy the value into the UI's message queue */
+    void (*debug_visible)(void *, void *);      /* the UI's own decision about the bitrate */
+    void *bitrate, *signal;
+} L;
 
 static int is_on(void) { return __atomic_load_n(&g_on, __ATOMIC_ACQUIRE); }
 
@@ -106,6 +114,16 @@ static void *child(void *group, void *vmt) {
     return NULL;
 }
 
+/* The OSD has two signal elements, for the uplink and the downlink; we know the downlink only. */
+static void *signal_down(void *osd) {
+    void *v = osd ? (char *)osd + TG_OSD_UI_SIGNAL_DOWN : NULL;
+    return v && vmt_of(v) == L.signal ? v : NULL;
+}
+
+static int is_link(void *osd, void *v) {
+    return __atomic_load_n(&g_link, __ATOMIC_RELAXED) && (vmt_of(v) == L.bitrate || v == signal_down(osd));
+}
+
 static void hide(void *v, int on) {
     for (int k = 0; k < NKEEP; k++) if (vmt_of(v) == g_keep[k]) return;
     const int image = is_a(v, U.image);
@@ -128,7 +146,10 @@ static void hide_all(void *root, void *osd, int on) {
     void *const groups[] = { osd, child(root, U.oa_layer) };
     for (int i = 0; i < g_ngone; i++) g_gone[i].seen = 0;
     for (int g = 0; g < 2; g++)
-        for (int i = 0, n = groups[g] ? U.count(groups[g]) : 0; i < n; i++) hide(U.at(groups[g], i), on);
+        for (int i = 0, n = groups[g] ? U.count(groups[g]) : 0; i < n; i++) {
+            void *v = U.at(groups[g], i);
+            hide(v, on && !is_link(osd, v));
+        }
     if (!on) g_ngone = 0;
     for (int i = 0; i < g_ngone;) /* a view the UI took away may be freed: forget it */
         if (g_gone[i].seen) i++;
@@ -159,6 +180,9 @@ static void apply(void *arg) {
     stay_awake(on);
     if (osd) {
         if (on || g_ngone) hide_all(root, osd, on);
+        void *rate = __atomic_load_n(&g_link, __ATOMIC_RELAXED) ? child(osd, L.bitrate) : NULL;
+        if (rate && on) U.set_visible(rate, 1);  /* normally a debug element */
+        if (rate && !on && was) L.debug_visible(osd, osd);
         if (on != was) { /* those shown now came before: let them look again */
             void *notes = child(root, U.notes), *c = child(notes, U.capsule), *t = child(notes, U.toast);
             if (c) U.capsule_event(c, c);
@@ -184,6 +208,13 @@ void stock_osd_set(int on) {
     if (g_display->ui_post(apply, NULL) < 0) __atomic_store_n(&g_pending, 0, __ATOMIC_RELEASE);
 }
 
+void stock_osd_link(int kbps, int quality) {
+    if (!L.push_kbps) return;
+    (void)L.push_kbps(kbps);
+    (void)L.push_signal(quality);
+    __atomic_store_n(&g_link, 1, __ATOMIC_RELAXED);
+}
+
 int stock_osd_start(const tg_host *host) {
     if (g_ready) return 0;
     int ok = 1;
@@ -204,6 +235,13 @@ int stock_osd_start(const tg_host *host) {
     S(U.idle_state, "MxPowerManagementIdleManager_OnGetState"); S(U.has_reason, "MxPowerManagementIdleManager_Busy");
     S(U.leave_busy, "MxPowerManagementIdleManager_onLeaveBusy");
     S(U.become_busy, "MxPowerManagementIdleManager_onBecomeBusy");
+    if (ok) {
+        S(L.push_signal, "DeviceVTSignalQualityDown_Push"); S(L.debug_visible, "DuOSDView_onConfirmDebugVisibleState");
+        S(L.bitrate, "__vmt_DuOSDFPVBitRate"); S(L.signal, "__vmt_DuOSDSignalStrengthGroup");
+        S(L.push_kbps, "DeviceVTDebugBitRate_Push");
+        if (!ok) L.push_kbps = NULL;
+        ok = 1;
+    }
 #undef S
     g_display = host->service_get(TG_SERVICE_DISPLAY, 2);
     g_ready = ok && g_display;

@@ -55,6 +55,7 @@ static void *feed_thread(void *arg) {
             const int screen = m.type == FPVOS_OSD_SCREEN && n == (ssize_t)sizeof m;
             heard = now;
             end = on && m.type == FPVOS_OSD_BYE;
+            if (on && m.type == FPVOS_OSD_ALIVE) stock_osd_link(m.kbps, m.quality);
             if (screen && !on) {
                 if (!process) *(void **)&process = dlsym(RTLD_DEFAULT, "DisplayPortProcess");
                 if (!ui) ui = stock_osd_start(H) == 0;
@@ -90,6 +91,7 @@ static void *feed_thread(void *arg) {
         if (end) {
             on = pending = 0;
             dp_command(process, DP_RELEASE);
+            stock_osd_link(0, 0);
             TG_LOG(H, TG_INFO, "OSD: ended");
         }
         if (ui && (end || now - ticked >= TICK_MS)) {

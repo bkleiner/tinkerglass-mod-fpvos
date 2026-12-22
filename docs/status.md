@@ -38,6 +38,16 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 `FPVOS_DDC=0` (resample on the ARM), `FPVOS_BINS=0` (the DSP resamples, the FFT stays on the ARM), `FPVOS_SOFT=0` (the DSP
 stops after the FFT).
 
+`--mcs=3` (or -1, 0, 5, 6) keeps the air unit at one rate, `--mcs=auto` follows the failed blocks, `--mcs=auto:3` with a
+maximum. Without it the air unit goes to MCS 6, because the recording asks for it. **Not tried on the goggles yet**, nor
+is the video rate and signal strength in DJI's own OSD elements. To check there:
+
+1. `--mcs=0`, `3`, `6`: the status line counts blocks only at that rate, and `ask=` stops rising. The recording only goes
+   up; that the air unit also goes down on request is from the protocol, not seen yet.
+2. `--mcs=auto` from close to far and back: `join: rate:` lines, no hunting.
+3. `osd-test`: DJI's bitrate shows 1.0 Mbps and rises by 0.1 a second, the signal bars fall by 5 % a second. Whether
+   55 % and less brings up a DJI warning. Both are gone or stock again after it ends.
+
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and
 keeps the first slots from there; the DSP then goes on as before.

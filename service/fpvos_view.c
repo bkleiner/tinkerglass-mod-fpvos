@@ -3622,7 +3622,7 @@ static int cmd_osd_test(int argc, char **argv) {
         memcpy(&s.cell[4][15], line, (size_t)n);
         for (int c = 0x20; c < 0x100; c++) s.cell[7 + (c - 0x20) / 32][10 + c % 32] = (uint8_t)c; /* the font */
         fpvos_osd_link_screen(&l, &s);
-        if (t % 10 == 0) taken = fpvos_osd_link_tick(&l);
+        if (t % 10 == 0) taken = fpvos_osd_link_tick(&l, 1000 + 100 * (t / 10), 100 - 5 * (t / 10 % 21));
         usleep(100000);
     }
     fpvos_osd_link_close(&l);

@@ -53,8 +53,8 @@ void fpvos_osd_link_screen(fpvos_osd_link *l, const ar8030_osd_screen *s) {
     pthread_mutex_unlock(&l->mu);
 }
 
-int fpvos_osd_link_tick(fpvos_osd_link *l) {
-    const fpvos_osd_msg m = { .magic = FPVOS_OSD_MAGIC, .type = FPVOS_OSD_ALIVE };
+int fpvos_osd_link_tick(fpvos_osd_link *l, int kbps, int quality) {
+    const fpvos_osd_msg m = { .magic = FPVOS_OSD_MAGIC, .type = FPVOS_OSD_ALIVE, .kbps = kbps, .quality = quality };
     pthread_mutex_lock(&l->mu);
     if (l->last_ms && !post(l, &m, FPVOS_OSD_HEADER)) l->last_ms = 0; /* the UI restarted: begin again */
     const int on = l->last_ms != 0;

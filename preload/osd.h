@@ -13,5 +13,7 @@ int  stock_osd_start(const tg_host *host);
 void stock_osd_set(int on);
 int  stock_osd_settled(void);
 int  stock_osd_layout(void);
+/* The link in DJI's own bitrate and signal elements, from any thread; they are shown from the first call on. */
+void stock_osd_link(int kbps, int quality);
 
 #endif
