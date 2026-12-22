@@ -760,6 +760,7 @@ typedef struct {
     uint32_t           idle_s, last_dec;
     int                clip_told;
     fpvos_rx_gain      gain;
+    int                gain_held;  /* the gain has been written at least once */
     int                sweep;
     uint64_t           t_gain, gain_n, gain_sum;
     float              peak;
@@ -843,7 +844,11 @@ static void *join_ctl_worker(void *arg) {
             uint32_t n = (uint32_t)(gs.bursts_locked - k->gain_n);
             if (n >= FPVOS_GAIN_MIN_BURSTS) {
                 k->peak = (float)(gs.peak_sum - k->gain_sum) / (float)n;
-                if (fpvos_rx_gain_step(&k->gain, k->peak, n)) {
+                /* Write the stock gain once too: until the first write the radio may be at another, far lower one. */
+                const int hold = !k->gain_held;
+                if (fpvos_rx_gain_step(&k->gain, k->peak, n) || hold) {
+                    k->gain_held = 1;
+                    k->gain.settle = 1;
                     pthread_mutex_lock(&c->a_mu);
                     c->gain_down = (uint32_t)k->gain.down;
                     c->gain_req = 1;
@@ -914,7 +919,7 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -922,10 +927,10 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.bursts_locked, (unsigned long long)st.bursts_detected,
                    (unsigned long long)st.bursts_missing, (unsigned long long)st.video_bytes, shown, c->au_drops, verr,
                    k->peak, 2 * k->gain.down, c->gain_tlm,
-                   (unsigned long long)st.wide_bad[0], (unsigned long long)st.wide_blocks[0],
-                   (unsigned long long)st.wide_bad[1], (unsigned long long)st.wide_blocks[1],
-                   (unsigned long long)st.wide_bad[2], (unsigned long long)st.wide_blocks[2],
-                   (unsigned long long)st.base_bursts);
+                   (unsigned long long)st.coded_bad[0], (unsigned long long)st.coded_blocks[0],
+                   (unsigned long long)st.coded_bad[1], (unsigned long long)st.coded_blocks[1],
+                   (unsigned long long)st.coded_bad[2], (unsigned long long)st.coded_blocks[2],
+                   (unsigned long long)st.coded_bad[3], (unsigned long long)st.coded_blocks[3]);
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
                 printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): %s\n",

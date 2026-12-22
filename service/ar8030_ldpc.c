@@ -48,6 +48,15 @@ int ar8030_ldpc_checks(ar8030_ldpc_rate rate) {
     return k_code[rate].rows * AR8030_LDPC_Z;
 }
 
+int ar8030_ldpc_check_bits(ar8030_ldpc_rate rate, int check, uint16_t bits[AR8030_LDPC_MAX_DEGREE]) {
+    const int8_t *row = k_code[rate].base[check / AR8030_LDPC_Z];
+    int n = 0;
+    for (int c = 0; c < AR8030_LDPC_COLS; c++) {
+        if (row[c] >= 0) bits[n++] = (uint16_t)(c * AR8030_LDPC_Z + (check % AR8030_LDPC_Z + row[c]) % AR8030_LDPC_Z);
+    }
+    return n;
+}
+
 static inline void rot_take_i16(const int16_t *in, int shift, int16_t *out) {
     int rem = AR8030_LDPC_Z - shift;
     memcpy(out, in + shift, (size_t)rem * sizeof(int16_t));

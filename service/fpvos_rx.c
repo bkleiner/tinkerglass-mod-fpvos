@@ -41,13 +41,18 @@
 #define GATE_TICKS            ((int64_t)FPVOS_GATE_WINDOW_US * GRID_SLOT / 1000)
 #define FPVOS_GATE_SYNC       64     /* timing search, +/- samples at 5.6 MS/s (11 us) */
 #define FPVOS_GATE_MISSES     12u    /* consecutive misses that hand back to the energy detector */
+#define FPVOS_UNSEEN_MAX      64u
+#define FPVOS_BASE_CODED      (12 * AR8030_WIDE_DATA_TONES) /* code bits in a base-rate block: 2 words */
 #define FPVOS_BURST_SYMS      32
 #define FPVOS_JOBS            6u     /* bursts in flight (one filling, the rest being demodulated) */
 #define FPVOS_MAX_WORKERS     3
 #define FPVOS_RAW_RUN         200u   /* raw slots in a row after which the DSP is taken to be gone */
 
 static const int k_wide_mcs[FPVOS_WIDE_RATE_COUNT] = { 3, 5, 6 };
-static const ar8030_ldpc_rate k_wide_ldpc[FPVOS_WIDE_RATE_COUNT] = { AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R12 };
+/* Error correction: the faster rates in the same order, then the base rate */
+enum { FPVOS_LDPC_BASE = FPVOS_WIDE_RATE_COUNT, FPVOS_LDPC_SETS };
+static const int k_ldpc_mcs[FPVOS_LDPC_SETS] = { 3, 5, 6, 0 };
+static const ar8030_ldpc_rate k_ldpc_code[FPVOS_LDPC_SETS] = { AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R12, AR8030_LDPC_R12 };
 
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -71,6 +76,14 @@ typedef struct {
     int8_t  *votes;   /* [2 * ldpc_block_checks()], clamped [-48..+48]; under ldpc_mu */
     uint32_t seen[2]; /* blocks observed per half */
 } fpvos_ldpc_state;
+
+/* Code bits that are not received (not in the map) leave their checks without a fixed result. The sum of such a check and
+ * one or more reference checks with the same bits has one: refs[at[k]..at[k + 1]) are those of check k (all words). The
+ * reference checks' own targets are 0, which only decides what value a missing bit is given. */
+typedef struct {
+    uint16_t *refs;
+    uint32_t *at;
+} fpvos_ldpc_refs;
 
 /* One burst on its way through the demodulator: its samples, scratch and result. The demodulation
  * (burst_demod) touches nothing else that changes, so bursts can be demodulated in parallel;
@@ -111,6 +124,7 @@ typedef struct {
     uint8_t     *sums[2];   /* faster rate: checks as received, per code word */
     uint8_t     *target;    /* scratch: what they should be */
     int          broken[2]; /* code words left wrong; -1: not known */
+    uint8_t      code[2][2 * AR8030_LDPC_N]; /* base rate: the corrected code words, a byte a bit */
     ar8030_cf   *Z_l1, *all_l1;
 
     int          done;
@@ -136,9 +150,17 @@ struct fpvos_rx {
     float                 l1_ref_median;
     ar8030_wide_layout    wide[FPVOS_WIDE_RATE_COUNT];
     int                   wide_ok[FPVOS_WIDE_RATE_COUNT];
-    ar8030_ldpc_map       ldpc_map[FPVOS_WIDE_RATE_COUNT];
-    int                   ldpc_ok[FPVOS_WIDE_RATE_COUNT];
-    fpvos_ldpc_state      ldpc_st[FPVOS_WIDE_RATE_COUNT];
+    ar8030_ldpc_map       ldpc_map[FPVOS_LDPC_SETS];
+    int                   ldpc_ok[FPVOS_LDPC_SETS];
+    fpvos_ldpc_state      ldpc_st[FPVOS_LDPC_SETS];
+    fpvos_ldpc_refs       ldpc_refs[FPVOS_LDPC_SETS];
+
+    /* Base rate: where in its half of the burst (symbol * AR8030_TONES_5M + tone) each of the 4608 code bits is, by data
+     * tone, and whether the tone's second copy of it is inverted (-1), not (1) or not known (0). The base rate is received
+     * one carrier off the faster ones: two of their data tones a symbol are out of its sight. */
+    uint16_t              base_at[2][FPVOS_BASE_CODED];
+    int8_t                base_copy[2][FPVOS_BASE_CODED];
+    int8_t                unseen_votes[2][FPVOS_UNSEEN_MAX]; /* l1.unsent: is the code word's bit inverted in the payload? */
 
     /* Recent delivered payloads (duplicate telemetry / resent video filter) */
     uint8_t              *recent_data; /* [FPVOS_RECENT_CAP * AR8030_WIDE_MAX_PAYLOAD] */
@@ -317,7 +339,7 @@ static void route_block_payload(fpvos_rx *rx, const uint8_t *buf, size_t len, in
 
 /* Checks in one block at a faster rate */
 static size_t ldpc_block_checks(const fpvos_rx *rx, size_t r) {
-    return (size_t)rx->ldpc_map[r].words * (size_t)ar8030_ldpc_checks(k_wide_ldpc[r]);
+    return (size_t)rx->ldpc_map[r].words * (size_t)ar8030_ldpc_checks(k_ldpc_code[r]);
 }
 
 /* Correct one block's code words that have 1..230 unsatisfied checks, against the check targets
@@ -326,7 +348,7 @@ static size_t ldpc_block_checks(const fpvos_rx *rx, size_t r) {
 static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_t bbits_len) {
     const ar8030_ldpc_map *map = &rx->ldpc_map[job->rate];
     const fpvos_ldpc_state *st = &rx->ldpc_st[job->rate];
-    const ar8030_ldpc_rate code = k_wide_ldpc[job->rate];
+    const ar8030_ldpc_rate code = k_ldpc_code[job->rate];
     const size_t n_checks = ldpc_block_checks(rx, job->rate), per_word = (size_t)ar8030_ldpc_checks(code);
     const int8_t *soft = job->ss[blk];
     uint8_t *bb = job->bb[blk];
@@ -357,6 +379,7 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
             was[k] = ub[bi < bbits_len ? bi : bbits_len];
         }
         int off = ar8030_ldpc_syndrome_at(code, was, target, sum);
+        if (job->rate == FPVOS_LDPC_BASE) memcpy(job->code[blk] + (size_t)w * AR8030_LDPC_N, was, sizeof was);
         if (!learned || off == 0) continue;
         if (off > FPVOS_LDPC_HOPELESS) {
             broken++;
@@ -375,6 +398,7 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
                 uint16_t bi = wmap[k];
                 if (bi < bbits_len) ub[bi] = dec[k];
             }
+            if (job->rate == FPVOS_LDPC_BASE) memcpy(job->code[blk] + (size_t)w * AR8030_LDPC_N, dec, sizeof dec);
             changed = 1;
         } else {
             broken++;
@@ -393,10 +417,13 @@ static void ldpc_learn(fpvos_rx *rx, const burst_job *job, int blk) {
     fpvos_ldpc_state *st = &rx->ldpc_st[job->rate];
     const size_t n_checks = ldpc_block_checks(rx, job->rate);
     const uint8_t *sum = job->sums[blk];
+    const fpvos_ldpc_refs *f = &rx->ldpc_refs[job->rate];
     pthread_mutex_lock(&rx->ldpc_mu);
     int8_t *votes = st->votes + (size_t)blk * n_checks;
     for (size_t i = 0u; i < n_checks; i++) {
-        int8_t v = (int8_t)(votes[i] + (sum[i] ? 1 : -1));
+        uint8_t one = sum[i];
+        for (uint32_t k = f->at[i]; k < f->at[i + 1u]; k++) one ^= sum[f->refs[k]];
+        int8_t v = (int8_t)(votes[i] + (one ? 1 : -1));
         v = v > 48 ? (int8_t)48 : v;
         votes[i] = v < -48 ? (int8_t)-48 : v;
     }
@@ -404,12 +431,115 @@ static void ldpc_learn(fpvos_rx *rx, const burst_job *job, int blk) {
     pthread_mutex_unlock(&rx->ldpc_mu);
 }
 
+/* See fpvos_ldpc_refs: elimination over the bits that are missing from the map */
+static int ldpc_refs_init(fpvos_rx *rx, size_t r) {
+    enum { MISSING_MAX = 64, REFS_MAX = 16 };
+    const ar8030_ldpc_map *map = &rx->ldpc_map[r];
+    const int per_word = ar8030_ldpc_checks(k_ldpc_code[r]);
+    const size_t n = ldpc_block_checks(rx, r);
+    fpvos_ldpc_refs *f = &rx->ldpc_refs[r];
+    f->at = calloc(n + 1u, sizeof *f->at);
+    f->refs = calloc(n * REFS_MAX, sizeof *f->refs);
+    if (!f->at || !f->refs) return -1;
+    uint32_t used = 0u;
+    for (int w = 0; w < map->words; w++) {
+        const uint16_t *wmap = map->map + (size_t)w * AR8030_LDPC_N;
+        int8_t slot[AR8030_LDPC_N];
+        int missing = 0;
+        for (int k = 0; k < AR8030_LDPC_N; k++) {
+            slot[k] = -1;
+            if (wmap[k] != 0xffffu) continue;
+            if (missing == MISSING_MAX) return -1;
+            slot[k] = (int8_t)missing++;
+        }
+        /* pivots: independent sums of reference checks, each led by one missing bit; `made` names the references */
+        uint64_t piv[MISSING_MAX] = { 0 }, made[MISSING_MAX] = { 0 };
+        uint16_t ref[MISSING_MAX];
+        int n_ref = 0;
+        for (int c = 0; c < per_word; c++) {
+            uint16_t bits[AR8030_LDPC_MAX_DEGREE];
+            int deg = ar8030_ldpc_check_bits(k_ldpc_code[r], c, bits);
+            uint64_t left = 0u, by = 0u;
+            for (int k = 0; k < deg; k++) if (slot[bits[k]] >= 0) left ^= 1ull << slot[bits[k]];
+            const size_t self = (size_t)w * (size_t)per_word + (size_t)c;
+            for (int b = 0; b < missing && left; b++) {
+                if (!(left >> b & 1u)) continue;
+                if (piv[b]) {
+                    left ^= piv[b];
+                    by ^= made[b];
+                } else {
+                    ref[n_ref] = (uint16_t)self;
+                    piv[b] = left;
+                    made[b] = by ^ 1ull << n_ref++;
+                    by = 1ull << (n_ref - 1); /* the check itself: always 0 */
+                    left = 0u;
+                }
+            }
+            f->at[self] = used;
+            for (int k = 0; k < n_ref; k++) {
+                if (!(by >> k & 1u)) continue;
+                if (used - f->at[self] == REFS_MAX) return -1;
+                f->refs[used++] = ref[k];
+            }
+            f->at[self + 1u] = used;
+        }
+    }
+    return 0;
+}
+
+/* Base rate: the code bits of one block, both copies of each added up, then corrected. */
+static void base_correct(const fpvos_rx *rx, burst_job *job, const float sure[AR8030_TONES_5M]) {
+    float mean = 1e-20f;
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) mean += sure[i] / (float)AR8030_TONES_5M;
+    job->rate = FPVOS_LDPC_BASE;
+    for (int blk = 0; blk < 2; blk++) {
+        const ar8030_cf *all = job->all_l1 + blk * (int)AR8030_BASE_BLOCK_BITS;
+        memset(job->bb[blk], 0, FPVOS_BASE_CODED / 8u);
+        for (int s = 0; s < 12; s++) {
+            const ar8030_cf *z = all + s * (int)AR8030_TONES_5M;
+            float power = 1e-20f;
+            for (int t = 0; t < (int)AR8030_TONES_5M; t++) power += z[t].re * z[t].re + z[t].im * z[t].im;
+            const float gain = 32.0f * sqrtf((float)AR8030_TONES_5M / (2.0f * power));
+            for (int j = s * AR8030_WIDE_DATA_TONES; j < (s + 1) * AR8030_WIDE_DATA_TONES; j++) {
+                const uint16_t at = rx->base_at[blk][j];
+                job->ss[blk][j] = 0;
+                if (at == 0xffffu) continue;
+                const ar8030_cf v = all[at];
+                const float one = job->turned ? -v.im : v.re, two = job->turned ? v.re : v.im;
+                const float w = sure[at % AR8030_TONES_5M] / mean;
+                float x = (one + (float)rx->base_copy[blk][j] * two) * gain * (w > 2.0f ? 2.0f : w);
+                x = x > 127.0f ? 127.0f : x < -127.0f ? -127.0f : x;
+                job->ss[blk][j] = (int8_t)x;
+                if (x > 0.0f) job->bb[blk][j >> 3] |= (uint8_t)(0x80u >> (j & 7));
+            }
+        }
+        job->broken[blk] = ldpc_correct_block(rx, job, blk, FPVOS_BASE_CODED);
+    }
+}
+
+/* Where the base rate's code bits are: on the data tones of the faster rates, one carrier down. */
+static void base_tones_init(fpvos_rx *rx) {
+    static uint16_t data[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES];
+    ar8030_gen_pilots_5m(NULL, NULL, data);
+    for (int blk = 0; blk < 2; blk++) {
+        for (int j = 0; j < FPVOS_BASE_CODED; j++) {
+            const int s = j / AR8030_WIDE_DATA_TONES;
+            const int t = shift_tone_idx(data[blk * FPVOS_BASE_CODED + j], -1);
+            rx->base_at[blk][j] = t < 0 ? 0xffffu : (uint16_t)(s * (int)AR8030_TONES_5M + t);
+            const size_t row = (size_t)(blk * 12 + s) * AR8030_BASE_DATA_TONES;
+            for (size_t k = row; t >= 0 && k < row + AR8030_BASE_DATA_TONES; k++) {
+                if (rx->l1.tones[k] == t) rx->base_copy[blk][j] = rx->l1.pattern[k] ? -1 : 1;
+            }
+        }
+    }
+}
+
 /* The targets were the same in every session with an air unit, but learning them takes the first 24 bursts of a
  * rate, just when the first keyframe comes. File: magic, then one byte (0/1) a check. */
 static const char k_checks_magic[8] = { 'F', 'P', 'V', 'C', 'H', 'K', '0', '1' };
 
 static void ldpc_checks_path(const fpvos_rx *rx, size_t r, const char *ext, char *path, size_t cap) {
-    snprintf(path, cap, "%s/wifi%d.checks%s", rx->cfg.learned_dir, k_wide_mcs[r], ext);
+    snprintf(path, cap, "%s/wifi%d.checks%s", rx->cfg.learned_dir, k_ldpc_mcs[r], ext);
 }
 
 static void ldpc_checks_load(fpvos_rx *rx, size_t r) {
@@ -425,7 +555,7 @@ static void ldpc_checks_load(fpvos_rx *rx, size_t r) {
     if (ok) {
         for (size_t i = 0u; i < n; i++) rx->ldpc_st[r].votes[i] = v[i] ? FPVOS_LDPC_KEPT : -FPVOS_LDPC_KEPT;
         rx->ldpc_st[r].seen[0] = rx->ldpc_st[r].seen[1] = FPVOS_LDPC_LEARN_BLKS;
-        fprintf(stderr, "fpvos_rx: error correction for MCS %d ready from the start\n", k_wide_mcs[r]);
+        fprintf(stderr, "fpvos_rx: error correction for MCS %d ready from the start\n", k_ldpc_mcs[r]);
     }
     free(v);
     fclose(f);
@@ -447,6 +577,14 @@ static void ldpc_checks_save(const fpvos_rx *rx, size_t r) {
     for (size_t i = 0u; ok && i < n; i++) ok = fputc(votes[i] > 0, f) != EOF;
     ok = fclose(f) == 0 && ok;
     if (!ok || rename(tmp, path) != 0) (void)remove(tmp);
+}
+
+static int ldpc_set_load(fpvos_rx *rx, size_t r, const char *path) {
+    if (ar8030_ldpc_map_load(&rx->ldpc_map[r], path) != 0) return -1;
+    rx->ldpc_st[r].votes = calloc(2u * ldpc_block_checks(rx, r), sizeof(int8_t));
+    rx->ldpc_ok[r] = rx->ldpc_st[r].votes && ldpc_refs_init(rx, r) == 0; /* the rest is freed with rx */
+    if (rx->ldpc_ok[r] && rx->cfg.learned_dir) ldpc_checks_load(rx, r);
+    return rx->ldpc_ok[r] ? 0 : -1;
 }
 
 static float compute_ref_median(const ar8030_cf ref[AR8030_TONES_5M]) {
@@ -566,13 +704,52 @@ static int classify_raw_l1(const uint8_t *pay, size_t plen) {
 }
 
 /* Decode MCS 0 base-rate blocks from tracked 24-symbol L1 constellation. */
-static void decode_l1_tracked(fpvos_rx *rx,
-                              const ar8030_cf z[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES],
-                              const ar8030_cf all[AR8030_DL_DATA_SYMBOLS * AR8030_TONES_5M],
-                              int turned, int sign_known,
+/* Payload bit `bit` in the corrected code words: the data half of each word in turn, after 25 bytes of header */
+static uint8_t base_code_bit(const burst_job *job, int blk, uint32_t bit) {
+    const uint32_t at = 200u + bit;
+    return job->code[blk][at / AR8030_LDPC_K * AR8030_LDPC_N + at % AR8030_LDPC_K] & 1u;
+}
+
+/* The payload of a base-rate block whose code words are verified. The layout's own checks tell video sent for the first
+ * time from anything else (resent video, telemetry); here they only show when the bits it works out itself, those on
+ * tones that are not received, can be trusted to learn the code words' inversion of them. */
+static size_t base_payload_verified(fpvos_rx *rx, const burst_job *job, int blk, const uint8_t *bits,
+                                    uint8_t pay[AR8030_BASE_PAYLOAD]) {
+    const ar8030_base_layout *l = &rx->l1;
+    const size_t n = l->unsent_count < FPVOS_UNSEEN_MAX ? l->unsent_count : FPVOS_UNSEEN_MAX;
+    int8_t *votes = rx->unseen_votes[blk];
+    if (ar8030_base_layout_apply(l, blk, bits, 1, pay) == AR8030_BASE_PAYLOAD) {
+        for (size_t i = 0u; i < n; i++) {
+            const uint32_t b = l->unsent[i].bit;
+            const int inv = (int)(pay[b >> 3] >> (7u - (b & 7u)) & 1u) ^ base_code_bit(job, blk, b);
+            if (inv && votes[i] < 48) votes[i]++;
+            if (!inv && votes[i] > -48) votes[i]--;
+        }
+    }
+    (void)ar8030_base_layout_apply(l, blk, bits, 0, pay);
+    for (size_t i = 0u; i < n; i++) {
+        const uint32_t b = l->unsent[i].bit;
+        const uint8_t m = (uint8_t)(0x80u >> (b & 7u));
+        if (abs(votes[i]) < 3) continue;
+        if (base_code_bit(job, blk, b) ^ (votes[i] > 0)) pay[b >> 3] |= m;
+        else pay[b >> 3] &= (uint8_t)~m;
+    }
+    size_t len = AR8030_BASE_PAYLOAD;
+    if (pay[0] == 0xfeu && pay[1] == 0xa5u) return len;
+    while (len > 0u && pay[len - 1u] == 0u) len--;
+    return len == 0u || AR8030_BASE_PAYLOAD - len >= 4u ? len : AR8030_BASE_PAYLOAD;
+}
+
+static void decode_l1_tracked(fpvos_rx *rx, const burst_job *job, int sign_known,
                               int *beacon_ok_out, int *mac_cnt_out) {
+    const ar8030_cf *z = job->Z_l1, *all = job->all_l1;
+    const int turned = job->turned;
 
     for (int h = 0; h < 2; h++) {
+        const int coded = rx->ldpc_ok[FPVOS_LDPC_BASE] && sign_known, coded_ok = coded && job->broken[h] == 0;
+        rx->stats.coded_blocks[FPVOS_LDPC_BASE]++;
+        rx->stats.coded_bad[FPVOS_LDPC_BASE] += !coded_ok;
+        if (coded) ldpc_learn(rx, job, h);
         /* Normalize each symbol's RMS so the 0.2 amplitude doubt gate is scale-independent. */
         int bad = 0;
         for (int s = 0; s < 12; s++) {
@@ -590,7 +767,7 @@ static void decode_l1_tracked(fpvos_rx *rx,
                 if (mm || fabsf(re) < 0.2f || fabsf(im) < 0.2f) bad++;
             }
         }
-        if (bad > FPVOS_BAD_TONE_LIMIT) continue;
+        if (!coded_ok && bad > FPVOS_BAD_TONE_LIMIT) continue;
 
         uint8_t bits[AR8030_BASE_BLOCK_BITS / 8];
         int n_flips = sign_known ? 1 : 2;
@@ -607,7 +784,19 @@ static void decode_l1_tracked(fpvos_rx *rx,
                 if (flip) b = !b;
                 if (b) bits[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
             }
+            for (int j = 0; coded_ok && j < FPVOS_BASE_CODED; j++) {
+                const uint16_t at = rx->base_at[h][j];
+                if (at == 0xffffu) continue;
+                const uint8_t m = (uint8_t)(0x80u >> (at & 7));
+                if (job->bb[h][j >> 3] & (0x80u >> (j & 7))) bits[at >> 3] |= m;
+                else bits[at >> 3] &= (uint8_t)~m;
+            }
             uint8_t pay[AR8030_BASE_PAYLOAD];
+            if (coded_ok) {
+                best_plen = base_payload_verified(rx, job, h, bits, best_pay);
+                raw_beacon = classify_raw_l1(best_pay, best_plen) == L1_RAW_BEACON;
+                break;
+            }
             size_t plen = ar8030_base_layout_apply(&rx->l1, h, bits, 1, pay);
             if (plen > 0u) {
                 memcpy(best_pay, pay, AR8030_BASE_PAYLOAD);
@@ -736,8 +925,8 @@ static void decode_wide_burst(fpvos_rx *rx, burst_job *job, int *mac_cnt_out) {
     for (int blk = 0; blk < 2; blk++) {
         if (rx->ldpc_ok[rate_idx]) ldpc_learn(rx, job, blk);
         int coded_ok = (job->broken[blk] == 0);
-        rx->stats.wide_blocks[rate_idx]++;
-        rx->stats.wide_bad[rate_idx] += !coded_ok;
+        rx->stats.coded_blocks[rate_idx]++;
+        rx->stats.coded_bad[rate_idx] += !coded_ok;
         if (!coded_ok && job->bad[blk] > FPVOS_BAD_TONE_LIMIT) {
             continue; /* too many doubtful tones and not verified by LDPC */
         }
@@ -1014,6 +1203,7 @@ retry_nco:
             if (n_try == (int)AR8030_DL_DATA_SYMBOLS) {
                 job->kind = JOB_BASE;
                 job->turned = differ > tested / 2;
+                if (rx->ldpc_ok[FPVOS_LDPC_BASE] && sign_known) base_correct(rx, job, sure_l1);
                 return;
             }
             n_try = (int)AR8030_DL_DATA_SYMBOLS;
@@ -1074,9 +1264,7 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
         decode_wide_burst(rx, job, &mac_cnt);
     } else if (job->kind == JOB_BASE) {
         burst_mcs = 0;
-        rx->stats.base_bursts++;
-        decode_l1_tracked(rx, job->Z_l1, job->all_l1, job->turned,
-                          rx->l1_ok && rx->l1_ref_median > 0.0f, &beacon_ok, &mac_cnt);
+        decode_l1_tracked(rx, job, rx->l1_ok && rx->l1_ref_median > 0.0f, &beacon_ok, &mac_cnt);
     } else if (job->kind == JOB_PARTIAL) {
         ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M];
         int have_ds[AR8030_DL_DATA_SYMBOLS] = { 0 };
@@ -1381,7 +1569,7 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
     ar8030_osd_init(&rx->osd);
 
     /* Optional external layouts: base rate (wifi.layout) + faster rates
-     * (wifi3.layout, wifi5.layout, wifi6.layout) + LDPC maps (wifi3.ldpc, wifi6.ldpc). */
+     * (wifi3.layout, wifi5.layout, wifi6.layout) + LDPC maps (wifi3.ldpc, wifi6.ldpc, and wifi0.ldpc for the base rate). */
     if (cfg->assets_dir && *cfg->assets_dir) {
         char path[512];
         char loaded[256];
@@ -1402,24 +1590,16 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
                 lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
                                          "%swifi%d.layout", lpos ? ", " : "", mcs);
             }
-            { /* MCS 5 lays its code words out like MCS 3 */
-                const int laid = mcs == 5 ? 3 : mcs;
-                snprintf(path, sizeof path, "%s/wifi%d.ldpc", cfg->assets_dir, laid);
-                if (ar8030_ldpc_map_load(&rx->ldpc_map[r], path) == 0) {
-                    size_t n_votes = 2u * ldpc_block_checks(rx, r);
-                    rx->ldpc_st[r].votes = calloc(n_votes, sizeof(int8_t));
-                    if (rx->ldpc_st[r].votes) {
-                        rx->ldpc_ok[r] = 1;
-                        if (cfg->learned_dir) ldpc_checks_load(rx, r);
-                        lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
-                                                 "%swifi%d.ldpc%s", lpos ? ", " : "", laid,
-                                                 laid != mcs ? " (MCS 5)" : "");
-                    } else {
-                        ar8030_ldpc_map_free(&rx->ldpc_map[r]);
-                    }
-                }
-            }
         }
+        for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) {
+            const int laid = k_ldpc_mcs[r] == 5 ? 3 : k_ldpc_mcs[r]; /* MCS 5 lays its code words out like MCS 3 */
+            snprintf(path, sizeof path, "%s/wifi%d.ldpc", cfg->assets_dir, laid);
+            if (ldpc_set_load(rx, r, path) != 0) continue;
+            lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos, "%swifi%d.ldpc%s", lpos ? ", " : "", laid,
+                                     laid != k_ldpc_mcs[r] ? " (MCS 5)" : "");
+        }
+        if (rx->l1_ok) base_tones_init(rx);
+        else rx->ldpc_ok[FPVOS_LDPC_BASE] = 0;
         fprintf(stderr, "fpvos_rx: loaded tables from %s: %s\n",
                 cfg->assets_dir, lpos ? loaded : "(none)");
     }
@@ -1454,8 +1634,12 @@ void fpvos_rx_destroy(fpvos_rx *rx) {
     if (rx->l1_ok) ar8030_base_layout_free(&rx->l1);
     for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
         if (rx->wide_ok[r]) ar8030_wide_layout_free(&rx->wide[r]);
+    }
+    for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) {
         if (rx->ldpc_ok[r] && rx->cfg.learned_dir) ldpc_checks_save(rx, r);
-        if (rx->ldpc_ok[r]) ar8030_ldpc_map_free(&rx->ldpc_map[r]);
+        ar8030_ldpc_map_free(&rx->ldpc_map[r]);
+        free(rx->ldpc_refs[r].at);
+        free(rx->ldpc_refs[r].refs);
         free(rx->ldpc_st[r].votes);
     }
     if (rx->vstream_ok) ar8030_stream_free(&rx->vstream);

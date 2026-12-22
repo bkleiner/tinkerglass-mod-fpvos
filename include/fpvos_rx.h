@@ -75,8 +75,7 @@ typedef struct {
     uint64_t bursts_detected;
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
-    uint64_t base_bursts;    /* at the base rate (MCS 0 and below) */
-    uint64_t wide_blocks[3], wide_bad[3]; /* at MCS 3, 5, 6: all, and those not verified by the error correction */
+    uint64_t coded_blocks[4], coded_bad[4]; /* at MCS 3, 5, 6 and the base rate: all, and those not verified by the error correction */
     uint64_t bursts_clipped; /* locked bursts that hit the converter's limit: another antenna or less gain */
     uint64_t bursts_missing;  /* due while locked, but the radio did not deliver enough of the slot */
     uint64_t beacons_ok;

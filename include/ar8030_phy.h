@@ -61,6 +61,8 @@ extern "C" {
 /* The code words' rate: MCS 3 and 6 use 1/2, MCS 5 uses 3/4 (802.16e's matrix B, 1728 data bits, 576 checks). */
 typedef enum { AR8030_LDPC_R12 = 0, AR8030_LDPC_R34 } ar8030_ldpc_rate;
 int ar8030_ldpc_checks(ar8030_ldpc_rate rate);
+/* The bits (at most AR8030_LDPC_MAX_DEGREE) that check `check` adds up; returns how many. */
+int ar8030_ldpc_check_bits(ar8030_ldpc_rate rate, int check, uint16_t bits[AR8030_LDPC_MAX_DEGREE]);
 int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDPC_N], const uint8_t *target, uint8_t *out_sum);
 int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out);
