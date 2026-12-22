@@ -1122,8 +1122,9 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
     size_t slot_fill = 0u;
     uint32_t got_frames = 0u;
     if (ok) {
-        /* 8 queued 32 KiB async URBs with dedicated staging buffers so ZLPs never scramble order */
-        enum { N_URBS = 8, URB_CHUNK = 32768 };
+        /* Queued 32 KiB async URBs with dedicated staging buffers so ZLPs never scramble order. The chip
+         * itself holds only ~4 ms: 32 of them (1 MB, 16 ms) cover the times this thread runs late. */
+        enum { N_URBS = 32, URB_CHUNK = 32768 };
         struct usbdevfs_urb urbs[N_URBS];
         uint8_t *ubufs[N_URBS];
         memset(urbs, 0, sizeof urbs);

@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1176,10 +1177,15 @@ int cmd_join(int argc, char **argv) {
         join_ctl ctl = { .c = c, .t0 = t_start, .policy = &policy };
         pthread_t ctl_thr;
         int ctl_ok = pthread_create(&ctl_thr, NULL, join_ctl_worker, &ctl) == 0;
-        (void)setpriority(PRIO_PROCESS, 0, -10);
+        /* Whatever this thread does not fetch in time is lost: ahead of all ordinary threads. It sleeps in
+         * poll() between slots. */
+        struct sched_param rt = { .sched_priority = 2 };
+        if (sched_setscheduler(0, SCHED_FIFO, &rt) != 0) (void)setpriority(PRIO_PROCESS, 0, -10);
         uint32_t got = 0u;
         int sr = s2_bridge_stream_duplex(ant, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
                                          &g_stop, &got, (int)(epoch_frames * 2u + 5000u));
+        rt.sched_priority = 0;
+        (void)sched_setscheduler(0, SCHED_OTHER, &rt);
         epochs++;
         ctl.stop = 1;
         if (ctl_ok) pthread_join(ctl_thr, NULL);
