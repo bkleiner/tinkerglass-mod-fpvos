@@ -67,6 +67,10 @@ Start the bind at least 8 s after the air unit's `pairing: start`.
   (antennas 0 and 1; `fpvos_rx_gain.h`, `DUPLEX_OP_RXGAIN`): it settled at -12 dB within the first second. The stock
   firmware writes its own gain back now and then, so ours is rewritten every 8 ms. The level is taken from the middle
   of a burst only: our own reply saturates the antenna at any gain, and earlier "overdriven" counts included it.
+- **Late first picture.** The first keyframe came but was refused for one or two wrong bits: error correction first
+  had to learn its check targets (24 bursts a rate). They are the same in every run, so `join` keeps them in the assets
+  directory (`wifi3.checks`, `wifi6.checks`). MCS 0 and 5 have no correction at all (no bit map). Keyframes are only
+  ~2 KB, so they are now asked for every 0.5 s. First picture after 3..4 s (4.5..14 s before); a 40 s run held.
 - **Damaged pictures** keep the hardware decoder busy for ~50 ms each; they are queued on a thread of their own.
 
 The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons:
@@ -76,8 +80,11 @@ it sent none while linked (600 slots) and about 0.3 a slot when idle.
 
 1. Clean video. With the gain control, 95 % of the slice records arrived intact in a 13 s run (70 % before); 1 % of
    the slots were dropped for lack of CPU and 4 % of the bursts were missing. Lost ones are never sent again.
-2. Every ~11..100 ms a slot comes about 8 ms late, before it reaches the goggles' CPU. Suspected: the stock search
-   state machine's 6 ms cutouts.
+2. The receiver pauses for exactly 8 ms at irregular times (4 times in 500 ms in two recordings without USB loss;
+   7 % of the time in a 6 s receive-only run). Each pause costs one or two bursts, so it explains much of the loss,
+   which was 4..18 % between runs. The stock search causes it. Holding the search (`rx-live --hold`) ends the pauses,
+   but then the radio no longer writes to the RXDFE banks we read (receiver on, power meters live, data frozen).
+   Next: read the IQ dump ring instead, as tinkerglass `mods/analog` does with the search held; untested with TX.
 3. The bind run's new policy (handshake once) is not tried live yet.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
