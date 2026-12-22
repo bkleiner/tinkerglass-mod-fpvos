@@ -307,7 +307,32 @@ static void test_osd_and_air_commands(void) {
     assert(cmd[12] == (uint8_t)(crc >> 24));
 }
 
+/* Rate 3/4: any word is a code word for the checks it gives itself, as with the scrambled ones on the air */
+static void test_ldpc_rate_34(void) {
+    uint8_t word[AR8030_LDPC_N], dec[AR8030_LDPC_N], target[AR8030_LDPC_CHECKS];
+    int16_t llr[AR8030_LDPC_N];
+    uint32_t x = 12345u;
+    assert(ar8030_ldpc_checks(AR8030_LDPC_R34) == 576 && ar8030_ldpc_checks(AR8030_LDPC_R12) == 1152);
+    for (int round = 0; round < 20; round++) {
+        for (int i = 0; i < AR8030_LDPC_N; i++) {
+            x = x * 1664525u + 1013904223u;
+            word[i] = (uint8_t)(x >> 31);
+        }
+        (void)ar8030_ldpc_syndrome_at(AR8030_LDPC_R34, word, NULL, target);
+        for (int i = 0; i < AR8030_LDPC_N; i++) llr[i] = word[i] ? -50 : 50;
+        for (int k = 0; k < 60; k++) { /* 2.6 % wrong, and less sure of themselves */
+            x = x * 1664525u + 1013904223u;
+            int at = (int)((x >> 8) % AR8030_LDPC_N);
+            llr[at] = word[at] ? 15 : -15;
+        }
+        int flips = 0;
+        assert(ar8030_ldpc_decode_word_at(AR8030_LDPC_R34, llr, target, 0, dec, &flips) == 0);
+        assert(memcmp(dec, word, sizeof word) == 0 && flips > 40 && flips <= 60);
+    }
+}
+
 int main(void) {
+    test_ldpc_rate_34();
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();
     test_osd_and_air_commands();

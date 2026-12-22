@@ -1,5 +1,5 @@
 /*
- * ar8030_ldpc.c — IEEE 802.16e (WiMAX) rate-1/2 QC-LDPC (n=2304, z=96).
+ * ar8030_ldpc.c — IEEE 802.16e (WiMAX) QC-LDPC (n=2304, z=96), rates 1/2 and 3/4.
  *
  * Layered normalized min-sum decoder (0.75 normalization via x - (x >> 2))
  * using fixed-point int16_t arrays over z=96 lanes (matches 3x 512-bit CEVA-XC
@@ -28,6 +28,26 @@ static const int8_t k_base[AR8030_LDPC_ROWS][AR8030_LDPC_COLS] = {
     {43, -1, -1, -1, -1, 66, -1, 41, -1, -1, -1, 26,  7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  0},
 };
 
+/* The same standard's rate-3/4 matrix B. That the air unit's MCS 5 uses it, with the interleaver of MCS 3, shows in
+ * recorded bursts: every check comes out the same in each of them (the code words are scrambled), with matrix A none does. */
+static const int8_t k_base34[6][AR8030_LDPC_COLS] = {
+    {-1, 81, -1, 28, -1, -1, 14, 25, 17, -1, -1, 85, 29, 52, 78, 95, 22, 92,  0,  0, -1, -1, -1, -1},
+    {42, -1, 14, 68, 32, -1, -1, -1, -1, 70, 43, 11, 36, 40, 33, 57, 38, 24, -1,  0,  0, -1, -1, -1},
+    {-1, -1, 20, -1, -1, 63, 39, -1, 70, 67, -1, 38,  4, 72, 47, 29, 60,  5, 80, -1,  0,  0, -1, -1},
+    {64,  2, -1, -1, 63, -1, -1,  3, 51, -1, 81, 15, 94,  9, 85, 36, 14, 19, -1, -1, -1,  0,  0, -1},
+    {-1, 53, 60, 80, -1, 26, 75, -1, -1, -1, -1, 86, 77,  1,  3, 72, 60, 25, -1, -1, -1, -1,  0,  0},
+    {77, -1, -1, -1, 15, 28, -1, 35, -1, 72, 30, 68, 85, 84, 26, 64, 11, 89,  0, -1, -1, -1, -1,  0},
+};
+
+static const struct {
+    int rows;
+    const int8_t (*base)[AR8030_LDPC_COLS];
+} k_code[2] = { { AR8030_LDPC_ROWS, k_base }, { 6, k_base34 } };
+
+int ar8030_ldpc_checks(ar8030_ldpc_rate rate) {
+    return k_code[rate].rows * AR8030_LDPC_Z;
+}
+
 static inline void rot_take_i16(const int16_t *in, int shift, int16_t *out) {
     int rem = AR8030_LDPC_Z - shift;
     memcpy(out, in + shift, (size_t)rem * sizeof(int16_t));
@@ -52,15 +72,24 @@ static inline int16_t clamp_i16(int v, int lo, int hi) {
     return (int16_t)v;
 }
 
-int ar8030_ldpc_syndrome(const uint8_t bits[AR8030_LDPC_N],
-                         const uint8_t *target,
-                         uint8_t *out_sum) {
+int ar8030_ldpc_syndrome(const uint8_t bits[AR8030_LDPC_N], const uint8_t *target, uint8_t *out_sum) {
+    return ar8030_ldpc_syndrome_at(AR8030_LDPC_R12, bits, target, out_sum);
+}
+
+int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target, int max_iters,
+                            uint8_t bits_out[AR8030_LDPC_N], int *flips_out) {
+    return ar8030_ldpc_decode_word_at(AR8030_LDPC_R12, llr_in, target, max_iters, bits_out, flips_out);
+}
+
+int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDPC_N], const uint8_t *target, uint8_t *out_sum) {
+    const int n_rows = k_code[rate].rows;
+    const int8_t (*base)[AR8030_LDPC_COLS] = k_code[rate].base;
     int failing = 0;
-    for (int r = 0; r < AR8030_LDPC_ROWS; r++) {
+    for (int r = 0; r < n_rows; r++) {
         uint8_t sum[AR8030_LDPC_Z];
         memset(sum, 0, sizeof sum);
         for (int c = 0; c < AR8030_LDPC_COLS; c++) {
-            int sh = k_base[r][c];
+            int sh = base[r][c];
             if (sh >= 0) xor_rot_u8(sum, bits + c * AR8030_LDPC_Z, sh);
         }
         for (int i = 0; i < AR8030_LDPC_Z; i++) {
@@ -109,11 +138,10 @@ void ar8030_ldpc_encode_word(const uint8_t info[AR8030_LDPC_K],
     }
 }
 
-int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
-                            const uint8_t *target,
-                            int max_iters,
-                            uint8_t bits_out[AR8030_LDPC_N],
-                            int *flips_out) {
+int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
+                               int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out) {
+    const int n_rows = k_code[rate].rows;
+    const int8_t (*base)[AR8030_LDPC_COLS] = k_code[rate].base;
     if (max_iters <= 0) max_iters = AR8030_LDPC_MAX_ITERS;
 
     int16_t llr[AR8030_LDPC_N];
@@ -123,7 +151,7 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
         init_hard[i] = (uint8_t)(llr_in[i] < 0 ? 1u : 0u);
     }
 
-    int failing = ar8030_ldpc_syndrome(init_hard, target, NULL);
+    int failing = ar8030_ldpc_syndrome_at(rate, init_hard, target, NULL);
     if (failing == 0) {
         memcpy(bits_out, init_hard, AR8030_LDPC_N);
         if (flips_out) *flips_out = 0;
@@ -131,17 +159,17 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
     }
 
     int16_t said[AR8030_LDPC_ROWS][AR8030_LDPC_MAX_DEGREE][AR8030_LDPC_Z];
-    memset(said, 0, sizeof said);
+    memset(said, 0, (size_t)n_rows * sizeof said[0]);
 
     int col_idx[AR8030_LDPC_ROWS][AR8030_LDPC_MAX_DEGREE];
     int col_sh[AR8030_LDPC_ROWS][AR8030_LDPC_MAX_DEGREE];
     int row_deg[AR8030_LDPC_ROWS];
-    for (int r = 0; r < AR8030_LDPC_ROWS; r++) {
+    for (int r = 0; r < n_rows; r++) {
         int d = 0;
         for (int c = 0; c < AR8030_LDPC_COLS; c++) {
-            if (k_base[r][c] >= 0) {
+            if (base[r][c] >= 0) {
                 col_idx[r][d] = c * AR8030_LDPC_Z;
-                col_sh[r][d] = k_base[r][c];
+                col_sh[r][d] = base[r][c];
                 d++;
             }
         }
@@ -149,7 +177,7 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
     }
 
     for (int iter = 0; iter < max_iters; iter++) {
-        for (int r = 0; r < AR8030_LDPC_ROWS; r++) {
+        for (int r = 0; r < n_rows; r++) {
             int deg = row_deg[r];
             int16_t in[AR8030_LDPC_MAX_DEGREE][AR8030_LDPC_Z];
             int16_t least[AR8030_LDPC_Z], next[AR8030_LDPC_Z], odd[AR8030_LDPC_Z];
@@ -194,7 +222,7 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
         }
 
         for (int i = 0; i < AR8030_LDPC_N; i++) bits_out[i] = (uint8_t)(llr[i] < 0 ? 1u : 0u);
-        failing = ar8030_ldpc_syndrome(bits_out, target, NULL);
+        failing = ar8030_ldpc_syndrome_at(rate, bits_out, target, NULL);
         if (failing == 0) break;
     }
 

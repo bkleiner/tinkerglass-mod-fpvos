@@ -49,7 +49,7 @@ extern "C" {
 #define AR8030_LDPC_N           (AR8030_LDPC_COLS * AR8030_LDPC_Z) /* 2304 bits */
 #define AR8030_LDPC_K           (12 * AR8030_LDPC_Z)               /* 1152 data bits */
 #define AR8030_LDPC_CHECKS      (AR8030_LDPC_ROWS * AR8030_LDPC_Z) /* 1152 checks */
-#define AR8030_LDPC_MAX_DEGREE  7
+#define AR8030_LDPC_MAX_DEGREE  15
 #define AR8030_LDPC_MAX_ITERS   12
 
 /*
@@ -58,6 +58,14 @@ extern "C" {
  * `bits` is one bit per byte (0 or 1), length AR8030_LDPC_N.
  * Returns number of unsatisfied parity checks (0 = valid codeword).
  */
+/* The code words' rate: MCS 3 and 6 use 1/2, MCS 5 uses 3/4 (802.16e's matrix B, 1728 data bits, 576 checks). */
+typedef enum { AR8030_LDPC_R12 = 0, AR8030_LDPC_R34 } ar8030_ldpc_rate;
+int ar8030_ldpc_checks(ar8030_ldpc_rate rate);
+int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDPC_N], const uint8_t *target, uint8_t *out_sum);
+int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
+                               int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out);
+
+/* The same at rate 1/2 */
 int ar8030_ldpc_syndrome(const uint8_t bits[AR8030_LDPC_N],
                          const uint8_t *target,
                          uint8_t *out_sum);

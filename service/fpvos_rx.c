@@ -47,6 +47,7 @@
 #define FPVOS_RAW_RUN         200u   /* raw slots in a row after which the DSP is taken to be gone */
 
 static const int k_wide_mcs[FPVOS_WIDE_RATE_COUNT] = { 3, 5, 6 };
+static const ar8030_ldpc_rate k_wide_ldpc[FPVOS_WIDE_RATE_COUNT] = { AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R12 };
 
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -67,7 +68,7 @@ static int shift_tone_idx(uint16_t idx, int shift) {
 }
 
 typedef struct {
-    int8_t  *votes;   /* [2 * words * AR8030_LDPC_CHECKS], clamped [-48..+48]; under ldpc_mu */
+    int8_t  *votes;   /* [2 * ldpc_block_checks()], clamped [-48..+48]; under ldpc_mu */
     uint32_t seen[2]; /* blocks observed per half */
 } fpvos_ldpc_state;
 
@@ -314,8 +315,9 @@ static void route_block_payload(fpvos_rx *rx, const uint8_t *buf, size_t len, in
     }
 }
 
-static size_t ldpc_votes_at(const ar8030_ldpc_map *map, int blk) {
-    return (size_t)blk * (size_t)map->words * AR8030_LDPC_CHECKS;
+/* Checks in one block at a faster rate */
+static size_t ldpc_block_checks(const fpvos_rx *rx, size_t r) {
+    return (size_t)rx->ldpc_map[r].words * (size_t)ar8030_ldpc_checks(k_wide_ldpc[r]);
 }
 
 /* Correct one block's code words that have 1..230 unsatisfied checks, against the check targets
@@ -324,14 +326,15 @@ static size_t ldpc_votes_at(const ar8030_ldpc_map *map, int blk) {
 static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_t bbits_len) {
     const ar8030_ldpc_map *map = &rx->ldpc_map[job->rate];
     const fpvos_ldpc_state *st = &rx->ldpc_st[job->rate];
-    const size_t n_checks = (size_t)map->words * AR8030_LDPC_CHECKS;
+    const ar8030_ldpc_rate code = k_wide_ldpc[job->rate];
+    const size_t n_checks = ldpc_block_checks(rx, job->rate), per_word = (size_t)ar8030_ldpc_checks(code);
     const int8_t *soft = job->ss[blk];
     uint8_t *bb = job->bb[blk];
     int broken = 0;
 
     pthread_mutex_lock((pthread_mutex_t *)&rx->ldpc_mu);
     const int learned = st->seen[blk] >= FPVOS_LDPC_LEARN_BLKS;
-    const int8_t *votes = st->votes + ldpc_votes_at(map, blk);
+    const int8_t *votes = st->votes + (size_t)blk * n_checks;
     for (size_t i = 0u; i < n_checks; i++) job->target[i] = votes[i] > 0;
     pthread_mutex_unlock((pthread_mutex_t *)&rx->ldpc_mu);
 
@@ -346,14 +349,14 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
 
     for (int w = 0; w < map->words; w++) {
         const uint16_t *wmap = map->map + (size_t)w * AR8030_LDPC_N;
-        const uint8_t *target = job->target + (size_t)w * AR8030_LDPC_CHECKS;
-        uint8_t *sum = job->sums[blk] + (size_t)w * AR8030_LDPC_CHECKS;
+        const uint8_t *target = job->target + (size_t)w * per_word;
+        uint8_t *sum = job->sums[blk] + (size_t)w * per_word;
         uint8_t was[AR8030_LDPC_N];
         for (int k = 0; k < AR8030_LDPC_N; k++) {
             uint16_t bi = wmap[k];
             was[k] = ub[bi < bbits_len ? bi : bbits_len];
         }
-        int off = ar8030_ldpc_syndrome(was, target, sum);
+        int off = ar8030_ldpc_syndrome_at(code, was, target, sum);
         if (!learned || off == 0) continue;
         if (off > FPVOS_LDPC_HOPELESS) {
             broken++;
@@ -367,7 +370,7 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
             /* soft > 0 means bit 1; ar8030_ldpc_decode_word expects > 0 = bit 0 */
             llr[k] = (bi < bbits_len) ? (int16_t)(-soft[bi]) : 0;
         }
-        if (ar8030_ldpc_decode_word(llr, target, 0, dec, NULL) == 0) {
+        if (ar8030_ldpc_decode_word_at(code, llr, target, 0, dec, NULL) == 0) {
             for (int k = 0; k < AR8030_LDPC_N; k++) {
                 uint16_t bi = wmap[k];
                 if (bi < bbits_len) ub[bi] = dec[k];
@@ -387,12 +390,11 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
 
 /* Majority vote over the received checks: the scrambled code's targets. */
 static void ldpc_learn(fpvos_rx *rx, const burst_job *job, int blk) {
-    const ar8030_ldpc_map *map = &rx->ldpc_map[job->rate];
     fpvos_ldpc_state *st = &rx->ldpc_st[job->rate];
-    const size_t n_checks = (size_t)map->words * AR8030_LDPC_CHECKS;
+    const size_t n_checks = ldpc_block_checks(rx, job->rate);
     const uint8_t *sum = job->sums[blk];
     pthread_mutex_lock(&rx->ldpc_mu);
-    int8_t *votes = st->votes + ldpc_votes_at(map, blk);
+    int8_t *votes = st->votes + (size_t)blk * n_checks;
     for (size_t i = 0u; i < n_checks; i++) {
         int8_t v = (int8_t)(votes[i] + (sum[i] ? 1 : -1));
         v = v > 48 ? (int8_t)48 : v;
@@ -411,7 +413,7 @@ static void ldpc_checks_path(const fpvos_rx *rx, size_t r, const char *ext, char
 }
 
 static void ldpc_checks_load(fpvos_rx *rx, size_t r) {
-    const size_t n = 2u * (size_t)rx->ldpc_map[r].words * AR8030_LDPC_CHECKS;
+    const size_t n = 2u * ldpc_block_checks(rx, r);
     char path[512], magic[sizeof k_checks_magic];
     ldpc_checks_path(rx, r, "", path, sizeof path);
     FILE *f = fopen(path, "rb");
@@ -431,7 +433,7 @@ static void ldpc_checks_load(fpvos_rx *rx, size_t r) {
 
 /* Keep the targets once nearly every check is settled well beyond what a kept one starts with. */
 static void ldpc_checks_save(const fpvos_rx *rx, size_t r) {
-    const size_t n = 2u * (size_t)rx->ldpc_map[r].words * AR8030_LDPC_CHECKS;
+    const size_t n = 2u * ldpc_block_checks(rx, r);
     const int8_t *votes = rx->ldpc_st[r].votes;
     size_t sure = 0u;
     for (size_t i = 0u; i < n; i++) sure += votes[i] >= 2 * FPVOS_LDPC_KEPT || votes[i] <= -2 * FPVOS_LDPC_KEPT;
@@ -734,6 +736,8 @@ static void decode_wide_burst(fpvos_rx *rx, burst_job *job, int *mac_cnt_out) {
     for (int blk = 0; blk < 2; blk++) {
         if (rx->ldpc_ok[rate_idx]) ldpc_learn(rx, job, blk);
         int coded_ok = (job->broken[blk] == 0);
+        rx->stats.wide_blocks[rate_idx]++;
+        rx->stats.wide_bad[rate_idx] += !coded_ok;
         if (!coded_ok && job->bad[blk] > FPVOS_BAD_TONE_LIMIT) {
             continue; /* too many doubtful tones and not verified by LDPC */
         }
@@ -1070,6 +1074,7 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
         decode_wide_burst(rx, job, &mac_cnt);
     } else if (job->kind == JOB_BASE) {
         burst_mcs = 0;
+        rx->stats.base_bursts++;
         decode_l1_tracked(rx, job->Z_l1, job->all_l1, job->turned,
                           rx->l1_ok && rx->l1_ref_median > 0.0f, &beacon_ok, &mac_cnt);
     } else if (job->kind == JOB_PARTIAL) {
@@ -1397,16 +1402,18 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
                 lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
                                          "%swifi%d.layout", lpos ? ", " : "", mcs);
             }
-            if (mcs == 3 || mcs == 6) {
-                snprintf(path, sizeof path, "%s/wifi%d.ldpc", cfg->assets_dir, mcs);
+            { /* MCS 5 lays its code words out like MCS 3 */
+                const int laid = mcs == 5 ? 3 : mcs;
+                snprintf(path, sizeof path, "%s/wifi%d.ldpc", cfg->assets_dir, laid);
                 if (ar8030_ldpc_map_load(&rx->ldpc_map[r], path) == 0) {
-                    size_t n_votes = 2u * (size_t)rx->ldpc_map[r].words * AR8030_LDPC_CHECKS;
+                    size_t n_votes = 2u * ldpc_block_checks(rx, r);
                     rx->ldpc_st[r].votes = calloc(n_votes, sizeof(int8_t));
                     if (rx->ldpc_st[r].votes) {
                         rx->ldpc_ok[r] = 1;
                         if (cfg->learned_dir) ldpc_checks_load(rx, r);
                         lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
-                                                 "%swifi%d.ldpc", lpos ? ", " : "", mcs);
+                                                 "%swifi%d.ldpc%s", lpos ? ", " : "", laid,
+                                                 laid != mcs ? " (MCS 5)" : "");
                     } else {
                         ar8030_ldpc_map_free(&rx->ldpc_map[r]);
                     }
