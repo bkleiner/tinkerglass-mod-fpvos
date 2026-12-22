@@ -66,14 +66,39 @@ A burst has a preamble and 27 symbols: 1 reference, 2 BPSK header, 2 blocks of 1
 
 | MCS (5 MHz) | Modulation | Bytes per block | Error correction here |
 |---|---|---:|---|
-| -1 | same tones and pattern as MCS 0, other bit code | | cannot be decoded |
-| 0 | | 260 | none (no bit map) |
+| -1 | as MCS 0, the upper 192 data tones repeat the lower 192 | 116 | rate 1/2 |
+| 0 | QPSK carrying each bit twice | 260 | rate 1/2 |
 | 3 | QPSK | 548 | rate 1/2 |
 | 5 | QPSK | 836 | rate 3/4, matrix B, interleaver of MCS 3 |
 | 6 | 16-QAM | 1,116 | rate 1/2 |
 
-The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`). Code words are scrambled, so the
-receiver learns the value each check should have (24 bursts per rate) and keeps it in `wifi*.checks`.
+The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`). A block has 1 (MCS -1), 2 (MCS 0),
+4 (MCS 3, 5) or 8 (MCS 6) code words. Two sequences lie on top of them, the same at every rate and in every burst:
+
+- **Tone signs**, `x^11 + x^9 + 1` along the carriers (DC counted), one carrier later with each data symbol. They turn the
+  sign of both bits of a tone; the in-phase one is inverted on even symbols. 16-QAM's amplitude bits have none.
+- **Data scrambler**, `x^15 + x + 1` over the block's data bits in order. Relative to the parity bits, the data bits are
+  sent inverted.
+
+All checks of a received block come out at zero with this, nothing is learned.
+
+**Bit order** (bench maps `wifi*.ldpc`): one permutation of 768 positions serves all rates. It gives the tone, turned by
+a multiple of 48 that depends on the rate and on `p mod 4` or `p mod 2`; the three thirds of a word follow each other
+through the symbols.
+
+**Block contents**, big-endian unless noted. MCS 6 has two parts of 576 bytes, every other rate one:
+
+| Bytes | Content |
+|---|---|
+| 0..1 | length of the MAC packet |
+| 2..3 | 0 |
+| 4 | low four bits of the sequence number, in the upper half |
+| 5.. | MAC packet (`open8030_mac_parse`): 8 bytes of header, 4 per payload, control message, payload; then zeros |
+| last 2 | CRC-16/XMODEM over the part |
+
+The second part repeats bytes 0..4 and goes on where the first ended. Payload port 3 is telemetry (`FE A5`), port 4
+video. An idle packet has no payload, only the full control message. A packet sent again keeps its sequence number and
+is the same byte for byte. The air unit also skips numbers now and then without any video missing; why is not known.
 
 ### Uplink (5 MHz mode, slot 0)
 

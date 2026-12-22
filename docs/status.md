@@ -2,7 +2,8 @@
 
 The goggles pair with a BETAFPV P1 AIO running fpvOS kestrel-air and link to it, and the link holds. The air unit steps
 its rate up to MCS 6 (3192 kbps), and its video shows live on the panel at 40..50 pictures/s from 3..4 s after the start.
-**Open: damaged pictures in the first seconds.** Tested with one air unit, on CH 15 (5839 MHz), on the bench.
+In three runs of 20 s, 1,103 of 1,114, 1,026 of 1,103 and 1,086 of 1,141 pictures were
+complete; the losses are nearly all in the first ~3 s. Tested with one air unit, on CH 15 (5839 MHz), on the bench.
 
 How it works: [architecture.md](architecture.md).
 
@@ -25,9 +26,8 @@ The assets directory is made at run time and **never committed**:
 |---|---|
 | `bind.bin`, `join.bin` | fpvDROID's reply bodies |
 | `bind.bin.s2iq`, `join.bin.s2iq` | the replies as IQ, made for **this** air unit (below) |
-| `wifi.layout`, `wifi3/5/6.layout`, `wifi3/6.ldpc` | receive tables; `join` refuses to start without `wifi.layout` |
+| `wifi.layout`, `wifi3/5/6.layout`, `wifi0/3/6.ldpc`, `wifim1.ldpc` | receive tables (`wifim1`: MCS -1); `join` refuses to start without `wifi.layout` |
 | `keyframe.s2iq` | optional: 32 connected replies that ask for a keyframe, with different message numbers |
-| `wifi*.checks` | written by `join`: what the error correction learned |
 
 The replies combine the preamble and training symbols of a real receiver recorded with this air unit and the data symbols
 of fpvDROID's bodies, at the recorded carrier offset. This is done offline. Without the `.s2iq` files `join` builds them
@@ -39,16 +39,19 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 ## Things to know before changing the receiver
 
 - **Speed.** MCS 6 needs about 2.2 ms of CPU per 1 ms slot on the A55, hence the worker threads.
-- **Keyframes.** The handshake's keyframe requests are answered at MCS -1, which we cannot decode, and with intra refresh
-  no other keyframe follows. `join` asks again every 0.5 s until a picture comes. The air unit ignores a message number
+- **Keyframes.** The handshake's keyframe requests are answered at MCS -1, and with intra refresh no other keyframe
+  follows. If that one is lost, `join` asks again every 0.5 s until a picture comes. The air unit ignores a message number
   it has seen.
 - **Receive gain.** Next to the air unit the stock gain compresses its bursts. `join` sets the gain itself (antennas 0
-  and 1; it settled at -12 dB) and rewrites it every 8 ms, because the stock firmware writes its own back. The level is
+  and 1; it settled between 0 and -18 dB) and rewrites it every 8 ms, because the stock firmware writes its own back. It
+  must do so from the start: in one run the radio stood ~20 dB lower until the first write, for 12 s. The level is
   taken from the middle of a burst: our own reply saturates the antenna at any gain.
 - **DSP image.** The L1C must stop sending to the stock DSP before the swap, or it stops the radio within 2 ms
   (`0x232:0x24df`). The M7 compares a few words of every block and copies it itself if they differ or the DSP is late.
   A block the DSP misses arrives raw and is resampled on the ARM.
-- **Damaged pictures** keep the hardware decoder busy for ~50 ms each, and it leaves their plane sizes at zero.
+- **Damaged pictures** keep the hardware decoder busy for ~50 ms each, and it leaves their plane sizes at zero. A
+  picture dropped because of that damages the next ones: one run showed only every third picture for 13 s. So when the
+  decoder falls behind, `join` empties its queue, asks for a keyframe and goes on with that (1.5 s at most).
 
 ## Measurements
 
@@ -56,19 +59,21 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 |---|---|
 | ring against RXDFE banks, one 14 s run each, before resampling on the DSP | bursts missed 0.1 % / 5.0 %, replies sent 98.6 % / 93.7 %, slice records intact 91 % / 86 %, pictures complete 85 % / 74 % |
 | resampling on the DSP, one 34 s run | no receive overflow, 1 of 6,197 bursts missed; about half of the first 250 pictures damaged, 7 of the ~1,800 after them |
+| all rates corrected, packets checked by CRC and number, three 20 s runs | pictures complete 1,103 of 1,114, 1,026 of 1,103, 1,086 of 1,141; slice records lost in the first 150 pictures 9, 79, 92 (before: 273 with error correction from MCS 3 up only, 55 with MCS 0 added and the gain held, one run each) |
 
 ## Open items, in order
 
-1. **The first ~4 s.** By its own log the air unit climbs through MCS -1, 0, 3, 5 to 6 in that time. MCS 5 now has error
-   correction (073e201), but no live run with it is recorded here. MCS 0 still has no bit map. Which rate the damaged
-   pictures came at is not checked; `join` now prints the unverified blocks per rate (`bad=` for MCS 3, 5, 6).
-2. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
-3. The pairing run's new policy (handshake once) is not tried live yet.
-4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
-5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
-6. Generate the training symbols from an identity instead of a recording.
-7. Move more of the demodulator into our DSP image, the FFT next.
-8. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
+1. **Failed blocks at MCS 0 and -1.** 0.5 % in one run, 5..9 % in two others, while MCS 6 lost none at the same level,
+   so it is not noise. They cause most of the losses in the first seconds.
+2. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (577 in 12 s) and never
+   learns which one is missing. With the sequence numbers known, the reply could say so.
+3. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
+4. The pairing run's new policy (handshake once) is not tried live yet.
+5. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
+6. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
+7. Generate the training symbols from an identity instead of a recording.
+8. Move more of the demodulator into our DSP image, the FFT next.
+9. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
 
 ## Bench rules
 
