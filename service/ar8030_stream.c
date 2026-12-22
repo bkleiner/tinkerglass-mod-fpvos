@@ -89,9 +89,10 @@ static int au_complete(const ar8030_video_stream *s) {
 static void flush_au(ar8030_video_stream *s) {
     if (s->has_slice) {
         if (!au_complete(s)) s->hurt = 1u;
-        /* Start on an intact keyframe only: whatever it lacks would be missing from every later picture. */
+        /* Prefer to start on an intact keyframe. After AR8030_KEYS_WAIT damaged ones take the next that has
+         * its parameter sets: intra refresh fills in what it lacks. */
         if (s->is_key) {
-            if (s->has_vps && !s->hurt) s->stream_open = 1u;
+            if (s->has_vps && (!s->hurt || s->keys_bad >= AR8030_KEYS_WAIT)) s->stream_open = 1u;
             else if (!s->stream_open) s->keys_bad++;
         }
         if (s->stream_open && s->on_au) {

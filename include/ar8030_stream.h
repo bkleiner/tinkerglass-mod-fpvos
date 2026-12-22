@@ -28,6 +28,7 @@ extern "C" {
 #define AR8030_SLICE_INDEX       0x1fu
 #define AR8030_SLICE_MORE        0x20u  /* others follow */
 #define AR8030_SLICE_LAST        0x40u
+#define AR8030_KEYS_WAIT         1u     /* damaged keyframes to pass over before starting on one */
 #define AR8030_STREAM_MAX_BUF    (256u * 1024u)
 
 typedef void (*ar8030_au_cb)(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx);

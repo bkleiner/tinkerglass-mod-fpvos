@@ -211,6 +211,15 @@ static void test_video_stream_records_and_framing(void) {
         ar8030_stream_free(&vs);
     }
 
+    /* Both keyframes miss their last slice: start on the second all the same, it has its parameter sets. */
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, at[1]);
+    ar8030_stream_push(&vs, wire + at[2], at[3] - at[2]);
+    ar8030_stream_push(&vs, wire + at[4], off - at[4]);
+    assert(ctx.count == 2 && ctx.keys == 1 && vs.keys_bad == 1 && ctx.damaged >= 1);
+    ar8030_stream_free(&vs);
+
     /* A record cut short by a loss: only that one is dropped. */
     memset(&ctx, 0, sizeof ctx);
     assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
