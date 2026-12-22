@@ -74,12 +74,6 @@ static inline void rot_take_i16(const int16_t *in, int shift, int16_t *out) {
     if (shift > 0) memcpy(out + rem, in, (size_t)shift * sizeof(int16_t));
 }
 
-static inline void rot_give_i16(const int16_t *in, int shift, int16_t *out) {
-    int rem = AR8030_LDPC_Z - shift;
-    memcpy(out + shift, in, (size_t)rem * sizeof(int16_t));
-    if (shift > 0) memcpy(out, in + rem, (size_t)shift * sizeof(int16_t));
-}
-
 static inline void xor_rot_u8(uint8_t *dst, const uint8_t *src, int shift) {
     int rem = AR8030_LDPC_Z - shift;
     for (int i = 0; i < rem; i++) dst[i] ^= src[i + shift] & 1u;
@@ -105,16 +99,26 @@ int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDP
     const int n_rows = k_code[rate].rows;
     const int8_t (*base)[AR8030_LDPC_COLS] = k_code[rate].base;
     int failing = 0;
+    /* Each column twice in a row: a turned one is then in one piece. */
+    uint8_t twice[AR8030_LDPC_COLS][2 * AR8030_LDPC_Z];
+    for (int c = 0; c < AR8030_LDPC_COLS; c++) {
+        memcpy(twice[c], bits + c * AR8030_LDPC_Z, AR8030_LDPC_Z);
+        memcpy(twice[c] + AR8030_LDPC_Z, bits + c * AR8030_LDPC_Z, AR8030_LDPC_Z);
+    }
     for (int r = 0; r < n_rows; r++) {
         uint8_t sum[AR8030_LDPC_Z];
         memset(sum, 0, sizeof sum);
         for (int c = 0; c < AR8030_LDPC_COLS; c++) {
-            int sh = base[r][c];
-            if (sh >= 0) xor_rot_u8(sum, bits + c * AR8030_LDPC_Z, sh);
+            if (base[r][c] < 0) continue;
+            const uint8_t *restrict turned = twice[c] + base[r][c];
+            for (int i = 0; i < AR8030_LDPC_Z; i++) sum[i] ^= turned[i];
         }
+        uint8_t wrong = 0; /* at most 96 */
         for (int i = 0; i < AR8030_LDPC_Z; i++) {
-            failing += sum[i] ^ (target ? (target[r * AR8030_LDPC_Z + i] & 1u) : 0u);
+            sum[i] &= 1u;
+            wrong = (uint8_t)(wrong + (sum[i] ^ (target ? (target[r * AR8030_LDPC_Z + i] & 1u) : 0u)));
         }
+        failing += wrong;
         if (out_sum) memcpy(out_sum + r * AR8030_LDPC_Z, sum, sizeof sum);
     }
     return failing;
@@ -184,6 +188,7 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
     int col_idx[AR8030_LDPC_ROWS][AR8030_LDPC_MAX_DEGREE];
     int col_sh[AR8030_LDPC_ROWS][AR8030_LDPC_MAX_DEGREE];
     int row_deg[AR8030_LDPC_ROWS];
+    int turned[AR8030_LDPC_COLS] = { 0 }; /* a column stays as the last row turned it */
     for (int r = 0; r < n_rows; r++) {
         int d = 0;
         for (int c = 0; c < AR8030_LDPC_COLS; c++) {
@@ -210,7 +215,9 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
             }
 
             for (int j = 0; j < deg; j++) {
-                rot_take_i16(llr + col_idx[r][j], col_sh[r][j], in[j]);
+                int *now = &turned[col_idx[r][j] / AR8030_LDPC_Z];
+                rot_take_i16(llr + col_idx[r][j], (col_sh[r][j] - *now + AR8030_LDPC_Z) % AR8030_LDPC_Z, in[j]);
+                *now = col_sh[r][j];
                 for (int i = 0; i < AR8030_LDPC_Z; i++) {
                     /* 16 bits hold it all: |llr| <= 8000 after the first pass, |said| <= 3000 */
                     int16_t t = (int16_t)(in[j][i] - said[r][j][i]);
@@ -226,7 +233,7 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
             }
 
             for (int j = 0; j < deg; j++) {
-                int16_t out[AR8030_LDPC_Z];
+                int16_t *restrict out = llr + col_idx[r][j];
                 for (int i = 0; i < AR8030_LDPC_Z; i++) {
                     int16_t t = in[j][i];
                     int16_t a = (int16_t)(t < 0 ? -t : t);
@@ -237,11 +244,14 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
                     said[r][j][i] = msg;
                     out[i] = (int16_t)(t + msg); /* within +/- 7000 */
                 }
-                rot_give_i16(out, col_sh[r][j], llr + col_idx[r][j]);
             }
         }
 
-        for (int i = 0; i < AR8030_LDPC_N; i++) bits_out[i] = (uint8_t)(llr[i] < 0 ? 1u : 0u);
+        for (int c = 0; c < AR8030_LDPC_COLS; c++) {
+            int16_t col[AR8030_LDPC_Z];
+            rot_take_i16(llr + c * AR8030_LDPC_Z, (AR8030_LDPC_Z - turned[c]) % AR8030_LDPC_Z, col);
+            for (int i = 0; i < AR8030_LDPC_Z; i++) bits_out[c * AR8030_LDPC_Z + i] = (uint8_t)(col[i] < 0 ? 1u : 0u);
+        }
         failing = ar8030_ldpc_syndrome_at(rate, bits_out, target, NULL);
         if (failing == 0) break;
     }

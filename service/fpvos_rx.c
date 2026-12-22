@@ -337,21 +337,21 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
     const uint8_t *bb = job->bb[blk];
     int broken = 0;
 
-    /* One byte a bit while the code words are gathered from all over the block; the last one stands for bits outside */
-    uint8_t ub[AR8030_DL_DATA_SYMBOLS / 2u * AR8030_WIDE_DATA_TONES * 4u + 1u];
-    if (bbits_len > sizeof ub - 1u) return map->words;
+    /* Soft value * 2 + hard bit, side by side: each is fetched only once while the code words are gathered from all
+     * over the block. The last one stands for bits outside. */
+    int16_t both[AR8030_DL_DATA_SYMBOLS / 2u * AR8030_WIDE_DATA_TONES * 4u + 1u];
+    if (bbits_len > sizeof both / sizeof *both - 1u) return map->words;
     for (size_t i = 0u; i < bbits_len / 8u; i++) {
-        for (int b = 0; b < 8; b++) ub[8u * i + (size_t)b] = (uint8_t)((bb[i] >> (7 - b)) & 1u);
+        for (int b = 0; b < 8; b++) both[8u * i + (size_t)b] = (int16_t)(soft[8u * i + (size_t)b] * 2 + ((bb[i] >> (7 - b)) & 1));
     }
-    ub[bbits_len] = 0u;
+    both[bbits_len] = 0;
 
     for (int w = 0; w < map->words; w++, flip += AR8030_LDPC_N) {
         const uint16_t *wmap = map->map + (size_t)w * AR8030_LDPC_N;
         uint8_t bits[AR8030_LDPC_N];
-        for (int k = 0; k < AR8030_LDPC_N; k++) {
-            uint16_t bi = wmap[k];
-            bits[k] = ub[bi < bbits_len ? bi : bbits_len] ^ flip[k];
-        }
+        int16_t got[AR8030_LDPC_N];
+        for (int k = 0; k < AR8030_LDPC_N; k++) got[k] = both[wmap[k] < bbits_len ? wmap[k] : bbits_len];
+        for (int k = 0; k < AR8030_LDPC_N; k++) bits[k] = (uint8_t)(got[k] & 1) ^ flip[k];
         const int off = ar8030_ldpc_syndrome_at(code, bits, NULL, NULL);
         if (off > FPVOS_LDPC_HOPELESS) {
             broken++;
@@ -359,9 +359,8 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
             int16_t llr[AR8030_LDPC_N];
             uint8_t dec[AR8030_LDPC_N];
             for (int k = 0; k < AR8030_LDPC_N; k++) {
-                uint16_t bi = wmap[k];
                 /* soft > 0 means bit 1; the decoder expects > 0 = bit 0 */
-                const int16_t v = bi < bbits_len ? soft[bi] : 0;
+                const int16_t v = (int16_t)(got[k] >> 1);
                 llr[k] = flip[k] ? v : (int16_t)-v;
             }
             if (ar8030_ldpc_decode_word_at(code, llr, NULL, 0, dec, NULL) == 0) memcpy(bits, dec, sizeof bits);
