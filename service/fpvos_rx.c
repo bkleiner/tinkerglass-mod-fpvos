@@ -478,8 +478,10 @@ static float compute_ref_median(const ar8030_cf ref[AR8030_TONES_5M]) {
 }
 
 /* Per-symbol fourth-power common phase + linear tilt tracker for the first `n_sym` MCS 0 base-rate
- * data symbols. A symbol that was never received (all zeros) keeps the turn of the one before. */
-static void track_l1_5m(int n_sym,
+ * data symbols. A symbol that was never received (all zeros) keeps the turn of the one before.
+ * The fourth power cannot tell quarter turns apart, and the phase can jump in a burst's last symbols (seen with our own
+ * radio transmitting soon after): the pilots, at -45 degrees when all is right, settle which quarter it is. */
+static void track_l1_5m(const fpvos_rx *rx, int n_sym,
                         const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
                         const uint16_t use_tones[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES],
                         ar8030_cf z_out[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES],
@@ -535,6 +537,28 @@ static void track_l1_5m(int n_sym,
             shift = mean_a - tilt * mean_x;
             turn += shift;
             slope += tilt;
+        }
+        float p_re = 0.0f, p_im = 0.0f, p_abs = 0.0f;
+        for (int k = s * AR8030_WIDE_PILOTS; k < (s + 1) * AR8030_WIDE_PILOTS; k++) {
+            const int t = shift_tone_idx(rx->u_pilots[k], -1);
+            if (t < 0) continue;
+            float sn, c;
+            ar8030_fast_sincos(-(turn + slope * (float)ar8030_tone_5m(t)), &sn, &c);
+            const float re = (y[t].re * c - y[t].im * sn) * (float)rx->u_signs[k];
+            const float im = (y[t].re * sn + y[t].im * c) * (float)rx->u_signs[k];
+            p_re += re;
+            p_im += im;
+            p_abs += sqrtf(re * re + im * im);
+        }
+        if (p_re * p_re + p_im * p_im > 0.25f * p_abs * p_abs) {
+            const float quarter = (float)(FIQ_PI * 0.5);
+            const int q = (int)nearbyintf((ar8030_fast_atan2(p_im, p_re) + 0.5f * quarter) / quarter);
+            turn += (float)q * quarter;
+            for (int j = 0; (q & 3) != 0 && j < N; j++) {
+                const float re = zr[j], im = zi[j];
+                zr[j] = (q & 3) == 1 ? im : (q & 3) == 2 ? -re : -im;
+                zi[j] = (q & 3) == 1 ? -re : (q & 3) == 2 ? -im : re;
+            }
         }
         for (int j = 0; j < N; j++) {
             z[j].re = zr[j];
@@ -1091,7 +1115,7 @@ retry_nco:
         int n_try = (sel >= 0) ? 4 : (int)AR8030_DL_DATA_SYMBOLS;
         for (;;) {
             int tested = 0;
-            track_l1_5m(n_try, job->Y_l1, rx->l1.tones, job->Z_l1, job->all_l1);
+            track_l1_5m(rx, n_try, job->Y_l1, rx->l1.tones, job->Z_l1, job->all_l1);
             int differ = l1_differ(rx, job, n_try, &tested);
             int astray = (differ < tested - differ) ? differ : (tested - differ);
             if (tested == 0 || (have_wide && astray > tested / 4)) break; /* not the base rate */
