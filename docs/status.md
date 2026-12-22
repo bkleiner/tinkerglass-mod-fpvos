@@ -2,8 +2,9 @@
 
 The goggles pair with a BETAFPV P1 AIO running fpvOS kestrel-air and link to it, and the link holds. The air unit steps
 its rate up to MCS 6 (3192 kbps), and its video shows live on the panel: the first picture within the first second, about
-60 pictures/s from 3 s on. In the last two runs of 20 s, 1,143 of 1,154 and 1,111 of 1,114 pictures were complete, and
-none of the first 300 was damaged. Tested with one air unit, on CH 15 (5839 MHz), on the bench.
+60 pictures/s from 3 s on. The last run of 25 s: 1,399 of 1,401 pictures complete. Runs differ: with a weak signal
+(1,172 of 1,366) blocks fail at MCS 6. One start in 12 heard no air unit at all, although it was sending. Tested with one
+air unit, on CH 15 (5839 MHz), on the bench.
 
 How it works: [architecture.md](architecture.md).
 
@@ -64,6 +65,8 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 | resampling on the DSP, one 34 s run | no receive overflow, 1 of 6,197 bursts missed; about half of the first 250 pictures damaged, 7 of the ~1,800 after them |
 | all rates corrected, packets checked by CRC and number, three 20 s runs | pictures complete 1,103 of 1,114, 1,026 of 1,103, 1,086 of 1,141; slice records lost in the first 150 pictures 9, 79, 92 (before: 273 with error correction from MCS 3 up only, 55 with MCS 0 added and the gain held, one run each) |
 | the same with the quarter turn of each base-rate symbol taken from the pilots, two 20 s runs | pictures complete 1,143 of 1,154 and 1,111 of 1,114; slice records lost in the first 150 pictures 0 and 0; failed base-rate blocks 2 of 1,236 and 0 of 1,228 |
+| ARM load while linked at MCS 6, 10 s each | before the faster error correction and demapping 278 % of a core (400 % = all four), whole system 88 % busy; after 235 % and 83 %. The first run had the weaker signal, which costs more; on one recording the receiver went from 1.29 to 1.10 cores |
+| where the time goes (`simpleperf`, live, before) | error correction 23 %, demapping 17 %, USB receive thread 21 % (nearly all in the kernel), FFT 6 % |
 
 ## Open items, in order
 
@@ -74,8 +77,11 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. Move more of the demodulator into our DSP image, the FFT next.
+7. Move more of the demodulator into our DSP image. The FFT alone saves only ~6 %; the error correction and the demapping
+   are worth it.
 8. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
+9. The gain control can only turn the receiver down. In the weak run (peak 200..500 of 2047) it had no way to turn it up.
+10. Find out why one start heard no air unit. `join` now prints what it received.
 
 ## Bench rules
 
