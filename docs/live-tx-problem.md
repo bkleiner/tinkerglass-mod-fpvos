@@ -1,5 +1,9 @@
 # Live TX on Sparrow2: root cause & resolution
 
+> **Correction (2026-12-22):** the lane 0 / RFIC SPI port 0 path, the `0x25` "TX gain" and the over-the-air levels below are
+> wrong: they were measured on leakage. 5.8 GHz TX on zv902 is lane 2 + SPI port 1, gain `0x17`. See
+> [uplink-handoff.md](uplink-handoff.md). The RFC, descriptor and scheduler findings still hold.
+
 ## Goal
 
 Get fpvOS (AR8030 / Open8030) video on DJI Goggles 3. The air unit only sends video after a ground

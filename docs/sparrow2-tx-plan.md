@@ -1,5 +1,9 @@
 # Sparrow2 Timed Uplink TX & Standalone Binding Plan
 
+> **Correction (2026-12-22):** the lane 0 / RFIC SPI port 0 path, the `0x25` "TX gain" and the over-the-air levels below are
+> wrong: they were measured on leakage. 5.8 GHz TX on zv902 is lane 2 + SPI port 1, gain `0x17`. See
+> [uplink-handoff.md](uplink-handoff.md). The RFC, descriptor and scheduler findings still hold.
+
 This document specifies the hardware architecture, TDD timing budget, and safe bench bring-up plan for adding low-power timed uplink TX on the DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) radio, enabling standalone fpvOS / Open8030 binding and link maintenance without an external USB Wi-Fi adapter or AR8030 ground module.
 
 ## 1. Why Direct Baseband TX on Sparrow2
