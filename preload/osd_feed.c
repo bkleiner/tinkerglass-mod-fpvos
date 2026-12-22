@@ -90,7 +90,10 @@ static void *feed_thread(void *arg) {
         }
         if (end) {
             on = pending = 0;
-            dp_command(process, DP_RELEASE);
+            /* Empty it; without heartbeats it closes after 5 s. Not DP_RELEASE: that waits for the overlay's timer thread
+             * while it holds the lock that thread takes at each tick, and once in a while neither ever goes on. */
+            dp_command(process, DP_CLEAR);
+            dp_command(process, DP_DRAW);
             stock_osd_link(0, 0);
             TG_LOG(H, TG_INFO, "OSD: ended");
         }
