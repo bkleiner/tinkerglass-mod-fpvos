@@ -253,6 +253,7 @@ static void queue_frame_return(fpvos_video_out *v, void *fb) {
 static int give_frame_to_vdec(fpvos_video_out *v, void *fb) {
     U32(fb, FRM_VALID_A) = 0;
     U32(fb, FRM_VALID_B) = 0;
+    U64(fb, FRM_PTS) = 0;
     void *req[2] = { fb, NULL };
     return H.decstrm(v->vdec, req);
 }
@@ -320,11 +321,19 @@ static int cb_frame_start(void *user, void *desc) {
 
 static int cb_frame_full(void *user, void *desc) {
     fpvos_video_out *v = user;
-    if (U32(desc, FRM_VALID_A) == 0 || U32(desc, FRM_VALID_B) == 0 || atomic_load(&v->stop)) {
+    const int whole = U32(desc, FRM_VALID_A) != 0 && U32(desc, FRM_VALID_B) != 0;
+    if ((!whole && U64(desc, FRM_PTS) == 0) || atomic_load(&v->stop)) { /* an empty buffer coming back */
         queue_frame_return(v, desc);
         return 0;
     }
-    atomic_fetch_add(&v->decoded, 1);
+    if (whole) {
+        atomic_fetch_add(&v->decoded, 1);
+    } else {
+        /* A picture with damage: the decoder leaves the plane sizes out. Show it all the same, the
+         * stream repairs itself by intra refresh and has no regular keyframes to wait for. */
+        U32(desc, FRM_VALID_A) = (uint32_t)(v->stride * v->h);
+        U32(desc, FRM_VALID_B) = (uint32_t)(v->stride * v->h / 2);
+    }
 
     pthread_mutex_lock(&v->mu);
     int slot = -1;
