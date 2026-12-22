@@ -1459,11 +1459,9 @@ int cmd_join(int argc, char **argv) {
         if (sched_setscheduler(0, SCHED_FIFO, &rt) != 0) (void)setpriority(PRIO_PROCESS, 0, -10);
         uint32_t got = 0u;
         /* Locked: let the DSP resample. The lock phase needs raw samples, it also looks for bind mode. */
-        const char *de = getenv("FPVOS_DDC");
         pthread_mutex_lock(&c->rx_mu);
-        const uint32_t ddc_f = stream_f && !(de && de[0] == '0') && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
-        const char *be = getenv("FPVOS_BINS"), *se = getenv("FPVOS_SOFT"); /* 0: the DSP only resamples; stops at symbols */
-        c->use_bins = !ddc_f || (be && be[0] == '0') ? FPVOS_RX_SAMPLES : se && se[0] == '0' ? FPVOS_RX_BINS : FPVOS_RX_SOFT;
+        const uint32_t ddc_f = stream_f && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
+        c->use_bins = ddc_f ? FPVOS_RX_SOFT : FPVOS_RX_SAMPLES;
         fpvos_rx_use_bins(c->rx, c->use_bins);
         pthread_mutex_unlock(&c->rx_mu);
         int sr = s2_bridge_stream_duplex(ant | stream_f | ddc_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,

@@ -18,7 +18,6 @@ uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len);
  * stock one. 0 = staged or not wanted */
 int fpvos_dsp_image_load(void);
 
-int cmd_shm_probe(int argc, char **argv); /* service/fpvos_cmd_probe.c */
 int cmd_tx_cal(int argc, char **argv);    /* service/fpvos_cmd_txcal.c */
 int cmd_join(int argc, char **argv);      /* service/fpvos_join.c */
 const char *fpvos_run_root(void);         /* tinkerglass's run directory */

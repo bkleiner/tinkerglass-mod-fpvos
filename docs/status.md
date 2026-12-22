@@ -34,9 +34,7 @@ The replies combine the preamble and training symbols of a real receiver recorde
 of fpvDROID's bodies, at the recorded carrier offset. This is done offline. Without the `.s2iq` files `join` builds them
 from the bodies alone, and an air unit with another identity ignores those. Another air unit needs its own recording.
 
-Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware),
-`FPVOS_DDC=0` (resample on the ARM), `FPVOS_BINS=0` (the DSP resamples, the FFT stays on the ARM), `FPVOS_SOFT=0` (the DSP
-stops after the FFT; the ARM demodulates and corrects everything).
+Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware).
 
 `join` chooses the air unit's rate by the failed blocks. For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
 -1, 0, 5, 6) keeps one rate; `--mcs=6` is what the recording alone did. **Not tried on the goggles yet**,
@@ -82,7 +80,7 @@ keeps the first slots from there; the DSP then goes on as before.
 | the same with the quarter turn of each base-rate symbol taken from the pilots, two 20 s runs | pictures complete 1,143 of 1,154 and 1,111 of 1,114; slice records lost in the first 150 pictures 0 and 0; failed base-rate blocks 2 of 1,236 and 0 of 1,228 |
 | ARM load while linked at MCS 6, 10 s each | before the faster error correction and demapping 278 % of a core (400 % = all four), whole system 88 % busy; after 235 % and 83 %. The first run had the weaker signal, which costs more; on one recording the receiver went from 1.29 to 1.10 cores |
 | FFT on the DSP, three runs of 14..20 s and one without for comparison | every burst received (2,383, 3,451, 2,374), DSP jobs avg 158 us, max 250 us, none late. Program 133 % of a core against 173 %, whole system 70 % against 74 %. Two of the three lost 7 and 8 slice records in the first 250 pictures, the third and the comparison none; every block received was right, so the cause is open |
-| soft values from the DSP, two runs of 20 s and one with `FPVOS_SOFT=0` | program 94 and 98 % of a core against 158 %, whole system 57 and 58 % against 72 %. In the last run every burst received (3,424), MCS 6 blocks failed 0 of 5,078, pictures decoded 1,087 of 1,087. DSP jobs avg 171 us, max 246 us, none late |
+| soft values from the DSP, two runs of 20 s and one without (an earlier build) | program 94 and 98 % of a core against 158 %, whole system 57 and 58 % against 72 %. In the last run every burst received (3,424), MCS 6 blocks failed 0 of 5,078, pictures decoded 1,087 of 1,087. DSP jobs avg 171 us, max 246 us, none late |
 | the same on recordings | same video as with the equaliser on the ARM on 7 of 7, also with every burst undone and done over on the ARM (4 of 5; the fifth is weak). With noise added the two are equal but at MCS 6's limit, where the DSP's loses slightly more (36 against 42 packets) |
 | error correction on the DSP, 15 s each with and without (an earlier build) | program 57.6 % of a core against 77.5 %; 28,320 code words right on the DSP, 56 on the ARM; no decoder error in either. DSP jobs avg 198 us, none late; the longest, in a run with a bad signal, 619 us |
 | its demapping on the ARM, recordings with noise added | failed MCS 6 blocks 181 -> 58 of 212, 48 -> 30 of 66, 19 -> 3 of 156, 6 -> 0 of 194; without noise the same video |
