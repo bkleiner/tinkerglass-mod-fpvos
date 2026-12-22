@@ -4,13 +4,11 @@
 Requires E420Z/Dji-N3-G3-ceva-x-dsp-sdk-asm-dsm on PYTHONPATH or passed via --sdk=PATH.
 Verifies:
   1. dsp/ceva/fpvos_dsp_phy.s == assets/fpvos_dsp_probe.bin (exact binary + OP 1..4 sim)
-  2. dsp/ceva/fpvos_fft512_proto.s (complete 512-pt radix-2 DIT FFT: 0 hazards, 0 QPSK errs)
-  3. dsp/ceva/fpvos_fir35_96_proto.s (512-bit SIMD 35/96 Q15 polyphase decimator: 0 hazards)
+The current image is checked by its own build (dsp/ceva/build_fpvos_dsp.py --check).
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
 import argparse
-import cmath
 import math
 import os
 import subprocess
@@ -35,48 +33,6 @@ def pack_c16(re, im):
 
 def asr_floor(v, shift):
     return v >> shift
-
-
-def bessel_i0(x):
-    s = 1.0
-    term = 1.0
-    for k in range(1, 40):
-        v = x / (2.0 * k)
-        term *= v * v
-        s += term
-    return s
-
-
-def make_resampler_taps(up, down, taps_per_phase):
-    total = up * taps_per_phase
-    if (total & 1) == 0:
-        total += 1
-    half = total // 2
-    fc = 0.90 / max(up, down)
-    beta = 7.5
-    i0b = bessel_i0(beta)
-    proto = []
-    for i in range(total):
-        m = float(i - half)
-        a = math.pi * fc * m
-        sinc = 1.0 if m == 0.0 else math.sin(a) / a
-        u = 2.0 * i / (total - 1) - 1.0
-        arg = max(0.0, 1.0 - u * u)
-        win = bessel_i0(beta * math.sqrt(arg)) / i0b
-        proto.append(fc * sinc * win)
-    tot_sum = sum(proto)
-    phases = []
-    for p in range(up):
-        psum = sum(proto[k * up + p] for k in range(taps_per_phase) if k * up + p < total)
-        scale = (32768.0 / psum) if psum > 1e-12 else (32768.0 * up / tot_sum)
-        taps = []
-        for k in range(taps_per_phase):
-            idx = k * up + p
-            v = proto[idx] * scale if idx < total else 0.0
-            q = max(-32768, min(32767, int(round(v))))
-            taps.append(q)
-        phases.append(taps)
-    return phases, half
 
 
 def make_sim_class(cevax_sim):
@@ -257,183 +213,6 @@ def assemble_check(sdk_dir, src_path, expected_bin=None, layout="line"):
             os.unlink(out_bin)
 
 
-def test_fft512_proto(SimClass, repo_dir, sdk_dir):
-    src = os.path.join(repo_dir, "dsp/ceva/fpvos_fft512_proto.s")
-    nb = assemble_check(sdk_dir, src, layout="pack")
-    lines = open(src).read().splitlines()
-
-    mem = {}
-    # 1. Pre-populate bit-reversal table (0x76000) and twiddle tables (0x75000 scalar, 0x75040 SIMD)
-    for i in range(512):
-        rev = int(f"{i:09b}"[::-1], 2)
-        mem[0x76000 + 4 * i] = 0x74000 + 4 * rev
-
-    tw_s = 0x75000
-    for half in (1, 2, 4, 8):
-        ln = 2 * half
-        for j in range(half):
-            ang = 2.0 * math.pi * j / ln  # pre-conjugated W* = exp(+j*2*pi*j/len)
-            wr = int(round(32767.0 * math.cos(ang)))
-            wi = int(round(32767.0 * math.sin(ang)))
-            mem[tw_s] = pack_c16(wr, wi)
-            tw_s += 4
-
-    tw_v = 0x75040
-    for half in (16, 32, 64, 128, 256):
-        ln = 2 * half
-        for j in range(half):
-            ang = 2.0 * math.pi * j / ln
-            wr = int(round(32767.0 * math.cos(ang)))
-            wi = int(round(32767.0 * math.sin(ang)))
-            mem[tw_v] = pack_c16(wr, wi)
-            tw_v += 4
-
-    # 2. Synthesize a 432-tone AR8030 QPSK OFDM symbol in frequency domain -> time domain
-    rng = 0xCAFEBABE
-    def nxt():
-        nonlocal rng
-        rng = (rng ^ ((rng << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        rng = (rng ^ (rng >> 17)) & 0xFFFFFFFF
-        rng = (rng ^ ((rng << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        return rng
-
-    X_tx = [0j] * 512
-    for i in range(432):
-        tone = (i - 216) if i < 216 else (i - 215)
-        b = (tone + 512) & 511
-        re = 1.0 if (nxt() & 1) else -1.0
-        im = 1.0 if (nxt() & 1) else -1.0
-        X_tx[b] = complex(re, im) * 16000.0 / math.sqrt(2.0)
-
-    # Inverse DFT to time domain
-    x_td = []
-    for n in range(512):
-        s = sum(X_tx[k] * cmath.exp(2j * math.pi * k * n / 512.0) for k in range(512)) / 512.0
-        x_td.append(s)
-    peak = max(max(abs(v.real), abs(v.imag)) for v in x_td)
-    gain = 18000.0 / peak
-    x_q = []
-    for n, v in enumerate(x_td):
-        qr = int(round(v.real * gain))
-        qi = int(round(v.imag * gain))
-        x_q.append(complex(qr, qi))
-        mem[0x74000 + 4 * n] = pack_c16(qr, qi)
-
-    # 3. Run cycle-accurate simulation with strict hazard checking
-    sim = SimClass(mem, check=True)
-    sim.run(lines, layout="pack")
-
-    # 4. Compare output 0x74800..0x74fff against exact float DFT / 512
-    sig_p = 0.0
-    err_p = 0.0
-    bit_errs = 0
-    for k in range(512):
-        w = sim.mem[0x74800 + 4 * k]
-        got = complex(s16(w), s16(w >> 16))
-        ref = sum(x_q[n] * cmath.exp(-2j * math.pi * k * n / 512.0) for n in range(512)) / 512.0
-        sig_p += abs(ref) ** 2
-        err_p += abs(got - ref) ** 2
-        if abs(X_tx[k]) > 0.0:
-            if (got.real >= 0) != (X_tx[k].real >= 0):
-                bit_errs += 1
-            if (got.imag >= 0) != (X_tx[k].imag >= 0):
-                bit_errs += 1
-
-    snr_db = 10.0 * math.log10(sig_p / max(err_p, 1e-12))
-    est_us = sim.packets / 800.0
-    print(f"ceva_sim_test: fpvos_fft512_proto.s OK ({nb} B, {sim.packets} pkts ~{est_us:.1f} us vs 97.1 us sym @ 800 MHz, "
-          f"SNR={snr_db:.2f} dB, QPSK errs={bit_errs}/864)")
-    assert bit_errs == 0, f"FFT QPSK errors: {bit_errs}"
-    assert snr_db > 40.0, f"FFT SNR too low: {snr_db:.2f} dB"
-    assert est_us < 97.14, f"FFT not real-time: {est_us:.1f} us >= 97.14 us"
-
-
-def test_fir35_96_proto(SimClass, repo_dir, sdk_dir):
-    src = os.path.join(repo_dir, "dsp/ceva/fpvos_fir35_96_proto.s")
-    nb = assemble_check(sdk_dir, src, layout="pack")
-    lines = open(src).read().splitlines()
-
-    up, down, nt = 35, 96, 16
-    phases, half = make_resampler_taps(up, down, nt)
-
-    # Build execution-ordered polyphase schedule for p = 0..34
-    mem = {}
-    t0 = half
-    prev_base = t0 // up
-    pad_lead = 15
-    for p in range(up):
-        tm = p * down + half
-        base_k = tm // up
-        ph = tm - base_k * up
-        # Reversed taps h[ph][15..0] packed as (0 << 16) | (tap & 0xFFFF)
-        for k in range(nt):
-            tap = phases[ph][nt - 1 - k]
-            mem[0x75000 + p * 64 + k * 4] = pack_c16(tap, 0)
-        tm_next = (p + 1) * down + half
-        base_next = tm_next // up
-        mem[0x75900 + p * 4] = (base_next - base_k) * 4
-
-    # 10 blocks -> 350 output samples @ 5.6 MS/s from ~960 input samples @ 15.36 MS/s
-    num_blocks = 10
-    n_out = num_blocks * up
-    n_in = num_blocks * down + 32
-    mem[0x76040] = num_blocks
-
-    # Input complex test signal: two in-band tones (+310 kHz and -720 kHz) @ 15.36 MS/s
-    x_in = []
-    for n in range(n_in):
-        p1 = 2.0 * math.pi * 310000.0 * n / 15.36e6
-        p2 = -2.0 * math.pi * 720000.0 * n / 15.36e6
-        xr = int(round(6000.0 * math.cos(p1) + 4500.0 * math.cos(p2)))
-        xi = int(round(6000.0 * math.sin(p1) + 4500.0 * math.sin(p2)))
-        x_in.append((xr, xi))
-
-    # Place input with `pad_lead` leading zeros so r0 starts at 0x74000 corresponding to base_k0 - 15
-    # Offset so index 0 of X_in[0] sits at byte address 0x74000 + (15 - prev_base)*4
-    offset_samps = pad_lead - prev_base
-    assert offset_samps >= 0
-    for i in range(offset_samps):
-        mem[0x74000 + 4 * i] = 0
-    for n, (xr, xi) in enumerate(x_in):
-        mem[0x74000 + 4 * (offset_samps + n)] = pack_c16(xr, xi)
-
-    sim = SimClass(mem, check=True)
-    sim.run(lines, layout="pack")
-
-    # Compare all 350 outputs against exact Q15 C11 reference ar8030_resample_ci16_to_cf
-    max_err = 0.0
-    sig_p = 0.0
-    err_p = 0.0
-    for m in range(n_out):
-        tm = m * down + half
-        base_k = tm // up
-        ph = tm - base_k * up
-        acc_i = 0
-        acc_q = 0
-        for k in range(nt):
-            idx = base_k - k
-            if 0 <= idx < n_in:
-                acc_i += x_in[idx][0] * phases[ph][k]
-                acc_q += x_in[idx][1] * phases[ph][k]
-        ref = complex(acc_i / 32768.0, acc_q / 32768.0)
-        w = sim.mem[0x76100 + 4 * m]
-        got = complex(s16(w), s16(w >> 16))
-        e = abs(got - ref)
-        if e > max_err:
-            max_err = e
-        sig_p += abs(ref) ** 2
-        err_p += e * e
-
-    snr_db = 10.0 * math.log10(sig_p / max(err_p, 1e-12))
-    est_us = sim.packets / 800.0
-    burst_us = n_out / 5.6
-    print(f"ceva_sim_test: fpvos_fir35_96_proto.s OK ({nb} B, {n_out} smp in {sim.packets} pkts "
-          f"~{est_us:.1f} us vs {burst_us:.1f} us RT, max_err={max_err:.2f} LSB, SNR={snr_db:.2f} dB)")
-    assert max_err < 10.0, f"FIR max error too high: {max_err}"
-    assert snr_db > 60.0, f"FIR SNR too low: {snr_db:.2f} dB"
-    assert est_us < burst_us, f"FIR not real-time: {est_us:.1f} us >= {burst_us:.1f} us"
-
-
 def test_dsp_phy_ops(SimClass, repo_dir, sdk_dir):
     src = os.path.join(repo_dir, "dsp/ceva/fpvos_dsp_phy.s")
     bin_path = os.path.join(repo_dir, "assets/fpvos_dsp_probe.bin")
@@ -549,14 +328,8 @@ def main():
     SimClass = make_sim_class(cevax_sim)
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # 1. Exact binary + OP 1..4 verification of production DSP worker fpvos_dsp_phy.s
+    # Exact binary + OP 1..4 verification of the probe's worker fpvos_dsp_phy.s
     test_dsp_phy_ops(SimClass, repo_dir, args.sdk)
-
-    # 2. Prototype 512-pt Radix-2 DIT FFT
-    test_fft512_proto(SimClass, repo_dir, args.sdk)
-
-    # 3. Prototype 35/96 Q15 Polyphase FIR Decimator
-    test_fir35_96_proto(SimClass, repo_dir, args.sdk)
 
     print("ceva_sim_test: all CEVA-XC DSP assembly & simulation tests passed")
 

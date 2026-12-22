@@ -30,20 +30,6 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
        DOT_ACC, `64/64` ADD16, **`1024/1024` 4 KiB two-source NCO_Q15**,
        `1024/1024` live RF IQ_ENER, `16/16` live RF IQ_DOT) and cycle-accurately
        simulated with 0 hazards via `test/ceva_sim_test.py`.
-   - **Simulated real-time Stage B kernels (`test/ceva_sim_test.py`, `--layout pack`, 0 timing hazards):**
-     - `dsp/ceva/fpvos_fft512_proto.s` (928 B): complete 9-stage 512-pt radix-2
-       DIT complex FFT (4-way unrolled bit-reversal + dedicated Stage 0 +
-       interleaved scalar stages 1..3 + 512-bit SIMD stages 4..8 via
-       `VA.vmpyxp{8op,conj}` `vps0=0` + `VB.vadd16`/`vsub16`), verified on a
-       432-tone AR8030 QPSK OFDM symbol in **`54,993` packets (`~68.7 µs` @ 800 MHz
-       vs `97.14 µs` symbol time — 1.41× faster than real-time)**, `0/864` bit
-       errors, `42.63 dB` SNR.
-     - `dsp/ceva/fpvos_fir35_96_proto.s` (448 B): 512-bit SIMD 16-tap Q15
-       `35/96` polyphase FIR decimator (`15.36 -> 5.6 MS/s`, `vps0=3` `>>14`
-       with 4-byte-aligned `LS0.vlddw`, 2-stage `VB.vadd16` `16->8->4` vector
-       fold + unrolled 4-word scalar sum), verified on 350 output samples in
-       **`22,937` packets (`~28.7 µs` @ 800 MHz vs `62.5 µs` RT — 2.18× faster
-       than real-time)**, `62.99 dB` SNR (`max_err = 7.16 LSB`).
 2. **Our own DSP image (`dsp/ceva/build_fpvos_dsp.py` -> `assets/fpvos_dsp_boot.bin`, `assets/fpvos_dsp.bin`):**
    - Replaces the stock DSP firmware at run time while the stock L1C runs on; built with the MIT toolchain in
      `dsp/ceva/sdk/`. The build simulates every job with the timing checks on; `--check` compares with `assets/`.
