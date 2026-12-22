@@ -1087,6 +1087,7 @@ int cmd_join(int argc, char **argv) {
     if (loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0) {
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
+        (void)fpvos_dsp_image_load();
         rcfg.assets_dir = assets;
         rcfg.learned_dir = assets;
         rcfg.workers = JOIN_RX_WORKERS;
@@ -1284,6 +1285,7 @@ int cmd_join(int argc, char **argv) {
                epochs, fin.fires, fin.done, fin.misses, fin.late, fin.wd_trips, c->writes, c->readies,
                c->video_aus, c->rxq_ovf, fin.last_wait, fin.txdfe_hold, fin.slot_state[0], fin.slot_state[1],
                fin.duplex_rejects);
+        s2_dsp_image_report();
         uint32_t flag_w = 0u, info[2] = { 0u, 0u }, irq_sts = 0u, txd[14] = { 0u }, rcmd_tail[3] = { 0u }, rsv[3] = { 0u };
         int ok_f = (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_FLAG_SHM, &flag_w, 4u, 1000) == 0);
         int ok_i = (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_INFO_SHM, info, sizeof info, 1000) == 0);

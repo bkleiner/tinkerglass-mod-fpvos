@@ -125,6 +125,8 @@ struct fpvos_l1c_shm {
     volatile uint32_t rxdfe_cfg0;     /* +0x7c: *(u16*)cfg | (c[0x0f]<<16) | (c[0x11]<<24) */
     volatile uint32_t rxdfe_desc1c;   /* +0x80: RXDFE desc+0x1c (after optional rate=6 force) */
     volatile uint32_t rxdfe_forced;   /* +0x84: count of rate=6 overrides applied */
+    volatile uint32_t dsp_ours;       /* +0x88: AP -> L1C: our DSP image runs, drop the messages to the stock one */
+    volatile uint32_t dsp_dropped;    /* +0x8c: messages dropped */
 };
 
 struct fpvos_rfc_cmd {
@@ -304,6 +306,12 @@ void fpvos_l1c_ipc_body(void *msg) {
         }
     }
 
+    if (st->dsp_ours == FIQ_MAGIC) {
+        /* The stock send waits until the DSP takes the message: with nobody there the L1C would hang and its
+         * watchdog stop the radio (0x232:0x24df). The DSP's answer (0xd00d) is only logged. */
+        st->dsp_dropped++;
+        return;
+    }
     STOCK_L1C_DSP_IPC_SEND(msg);
 }
 

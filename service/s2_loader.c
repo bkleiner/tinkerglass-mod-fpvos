@@ -702,6 +702,7 @@ done:
 #define FPVS_CMD_TX_STAGE_AT   18u
 #define FPVS_CMD_SCHED_CTL     19u
 #define FPVS_CMD_STREAM_DUPLEX 20u
+#define FPVS_CMD_DSP_CTL       21u
 #define FPVS_SCHED_OP_CONFIG   1u
 #define FPVS_SCHED_OP_START    2u
 #define FPVS_SCHED_OP_ANCHOR   3u
@@ -906,6 +907,54 @@ int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out,
         out->dsp_heartbeat = w[3];
     }
     return (st == 0u && got == sizeof w) ? 0 : -1;
+}
+
+void s2_dsp_image_report(void) {
+    static const char *const st[] = { "stock", "armed", "running", "FAILED" };
+    uint32_t w[16], w2[16], flag = 0u;
+    if (s2_bridge_dsp_status(w, 1000) != 0) { printf("dsp: no status\n"); return; }
+    if ((w[0] & 3u) == 0u) return;
+    usleep(20000);
+    (void)s2_bridge_dsp_status(w2, 1000);
+    (void)s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_FLAG_SHM, &flag, 4u, 1000);
+    printf("dsp: %s, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us, L1C %s (assert %08x)\n",
+           st[w[0] & 3u], w[1] / 122.88, w[2], w[3], w[4], w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0,
+           w2[14] != w[14] && w2[15] != w[15] ? "runs" : "STOPPED", flag);
+}
+
+static int write_shm_all(uint32_t addr, const uint8_t *p, size_t len) {
+    uint8_t buf[4096];
+    for (size_t off = 0u; off < len; off += sizeof buf) {
+        size_t n = len - off < sizeof buf ? len - off : sizeof buf, pad = (n + 3u) & ~(size_t)3u;
+        memset(buf, 0, sizeof buf);
+        memcpy(buf, p + off, n);
+        uint8_t got[4096];
+        const char *what = NULL;
+        if (s2_bridge_write_shm(addr + (uint32_t)off, buf, pad, 1000) != 0) what = "write";
+        else if (s2_bridge_read_shm(addr + (uint32_t)off, got, pad, 1000) != 0) what = "read back";
+        else if (memcmp(got, buf, pad) != 0) what = "compare";
+        if (what) {
+            fprintf(stderr, "s2_loader: DSP image: %s failed at 0x%08x\n", what, addr + (uint32_t)off);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len) {
+    if (!boot || !image || boot_len == 0u || boot_len > 0x1000u || image_len == 0u || image_len > 0x30000u) return -1;
+    if (write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, boot, boot_len) != 0 ||
+        write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BASE, image, image_len) != 0) return -1;
+    uint32_t w[16], got = 0u;
+    if (bridge_xfer_ex(FPVS_CMD_DSP_CTL, 0u, (uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, NULL, 0u, w, sizeof w, &got, NULL, 1000) == 0 &&
+        got == sizeof w) return 0;
+    fprintf(stderr, "s2_loader: DSP image: no answer to the arm command\n");
+    return -1;
+}
+
+int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
+    uint32_t got = 0u;
+    return (bridge_xfer_ex(FPVS_CMD_DSP_CTL, 1u, 0u, NULL, 0u, out, 64u, &got, NULL, timeout_ms) == 0 && got == 64u) ? 0 : -1;
 }
 
 int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
@@ -1505,6 +1554,16 @@ int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t 
 
 int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms) {
     (void)mode; (void)len_bytes; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len) {
+    (void)boot; (void)boot_len; (void)image; (void)image_len;
+    return -1;
+}
+
+int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
+    (void)out; (void)timeout_ms;
     return -1;
 }
 

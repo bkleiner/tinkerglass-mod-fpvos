@@ -149,6 +149,10 @@ int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_g
 int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
                                s2_iq_capture_meta *out_meta, int timeout_ms);
 int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms);
+/* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
+int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len);
+int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms);
+void s2_dsp_image_report(void);
 int s2_bridge_timers(uint32_t out[10], int timeout_ms);
 int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms);
 int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);

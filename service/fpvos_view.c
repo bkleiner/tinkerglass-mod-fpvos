@@ -344,6 +344,18 @@ uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len) 
     return NULL;
 }
 
+int fpvos_dsp_image_load(void) {
+    const char *on = getenv("FPVOS_DSP");
+    if (on && strcmp(on, "0") == 0) return 0;
+    size_t bl = 0u, il = 0u;
+    uint8_t *b = load_asset_file("fpvos_dsp_boot.bin", 4096u, &bl), *im = load_asset_file("fpvos_dsp.bin", 0x30000u, &il);
+    int rc = b && im ? s2_bridge_dsp_image(b, bl, im, il) : -1;
+    if (rc != 0) fprintf(stderr, "fpvos_view: our DSP image is not staged, the stock one stays\n");
+    free(b);
+    free(im);
+    return rc;
+}
+
 static int32_t asr_i64(int64_t v, int shift) {
     int64_t mask = ((int64_t)1 << shift) - 1;
     return (int32_t)((v >= 0) ? (v >> shift) : -(((-v) + mask) >> shift));
@@ -2939,6 +2951,7 @@ static int cmd_rx_live(int argc, char **argv) {
         s2_rx_stats rst;
         memset(&rst, 0, sizeof rst);
         if (s2_bridge_tune_5g(freq_mhz, no_hold ? 0x104u : 4u, &rst, 5000) == 0) {
+            (void)fpvos_dsp_image_load();
             rx_live_ctx ctx;
             memset(&ctx, 0, sizeof ctx);
             ctx.quiet = quiet;
@@ -3028,6 +3041,7 @@ static int cmd_rx_live(int argc, char **argv) {
                     printf("rx-live: rhythm LOCKED T_cycle=%.4f us RMS=%.3f us\n",
                            st.cycle_us, st.rms_us);
                 }
+                s2_dsp_image_report();
                 s2_l1c_stat lst;
                 if (s2_bridge_l1c_stat(&lst, 2000) == 0) {
                     printf("rx-live: L1C post-stream ipc=%u c44b=%u iq=%u bad=%u rxdfe=%u(cfg=%08x d1c=%08x frc=%u) ap_tx=%u/%u\n",

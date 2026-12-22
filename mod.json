@@ -29,7 +29,9 @@
     "adds an fpvOS page and settings to the tinkerglass console and a live status row on Home"
   ],
   "assets": [
-    "assets/fpvos_dsp_probe.bin"
+    "assets/fpvos_dsp_probe.bin",
+    "assets/fpvos_dsp_boot.bin",
+    "assets/fpvos_dsp.bin"
   ],
   "build": {
     "preload": {
