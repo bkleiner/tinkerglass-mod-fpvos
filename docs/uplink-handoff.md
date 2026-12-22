@@ -102,6 +102,8 @@ it sent none while linked (600 slots) and about 0.3 a slot when idle.
    Lost records are never sent again.
 2. The first ~4 s. With the DSP resampling, one 34 s run had no receive overflow (134..598 blocks lost per 14 s before) and
    missed 1 of 6,197 bursts. Of the first 250 pictures about half were damaged, of the ~1,800 after them 7.
+   By its own log the air unit climbs through MCS -1, 0, 3, 5 to 6 in that time, and only 3 and 6 have an error correction
+   map here. So maps for 5 and 0 are the likely cure; which rate the damaged pictures came at is not checked yet.
    One start of our DSP image in eight gave no sign of life; the bridge now tries up to three times. Cause unknown.
 3. The bind run's new policy (handshake once) is not tried live yet.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
