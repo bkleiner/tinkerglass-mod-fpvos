@@ -379,26 +379,26 @@ size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, doubl
 }
 
 void ar8030_slot_ddc_init(ar8030_slot_ddc *d) {
-    enum { UP = AR8030_SLOT_PHASES, DOWN = 96, NT = AR8030_SLOT_TAPS, HALF = UP * NT / 2 };
+    enum { UP = AR8030_SLOT_PHASES, NT = AR8030_SLOT_TAPS };
     const double beta = 4.5, i0b = bessel_i0(beta);
     for (int p = 0; p < UP; p++) {
-        const int newest = (HALF + p * DOWN) / UP, phase = (HALF + p * DOWN) % UP;
         double v[NT], sum = 0.0;
         for (int k = 0; k < NT; k++) {
-            double m = (double)(k * UP + phase - HALF), a = PI_D * m / (double)DOWN, u = 2.0 * m / (double)(UP * NT);
-            double arg = 1.0 - u * u;
-            v[k] = (m == 0.0 ? 1.0 : sin(a) / a) * bessel_i0(beta * sqrt(arg > 0.0 ? arg : 0.0)) / i0b;
+            double m = (double)k - 0.5 * (NT - 1), a = PI_D * m / 2.0, u = 2.0 * m / NT;
+            v[k] = sin(a) / a * bessel_i0(beta * sqrt(1.0 - u * u)) / i0b;
             sum += v[k];
         }
-        for (int k = 0; k < NT; k++) { /* times exp(-j 2 pi k / 32), conjugated */
-            double w = 2.0 * PI_D * (double)k / 32.0, g = 32767.0 * v[k] / sum;
-            d->c_re[p][NT - 1 - k] = (int16_t)floor(g * cos(w) + 0.5);
-            d->c_im[p][NT - 1 - k] = (int16_t)floor(g * sin(w) + 0.5);
+        d->first[p] = 2 * p - (NT - 1);
+        /* Up by 480 kHz, less the turn that is left for later (fpvos_tab_word() has it too: 96 / 35 / 32 a sample, in whole
+         * 32nds); conjugated */
+        const int at = p * 96 / 35 % 32;
+        for (int k = 0; k < NT; k++) {
+            double w = 2.0 * PI_D * (3.0 * (d->first[p] + k) / 70.0 - at / 32.0), g = 32767.0 * v[k] / sum;
+            d->c_re[p][k] = (int16_t)floor(g * cos(w) + 0.5);
+            d->c_im[p][k] = (int16_t)floor(-g * sin(w) + 0.5);
         }
-        const int at = newest - AR8030_SLOT_DDC_DELAY;
-        d->first[p] = at - (NT - 1);
-        d->rot_re[p] = (float)cos(2.0 * PI_D * (double)(at & 31) / 32.0);
-        d->rot_im[p] = (float)sin(2.0 * PI_D * (double)(at & 31) / 32.0);
+        d->rot_re[p] = (float)cos(2.0 * PI_D * at / 32.0);
+        d->rot_im[p] = (float)sin(2.0 * PI_D * at / 32.0);
     }
 }
 
@@ -406,7 +406,7 @@ void ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar8030
     for (int t = 0; t < AR8030_SLOT_IN / AR8030_SLOT_PIECE; t++) {
         for (int p = 0; p < AR8030_SLOT_PHASES; p++) {
             for (int n = 0; n < AR8030_SLOT_LANES; n++) {
-                const ar8030_ci16 *x = in + t * AR8030_SLOT_PIECE + n * 96 + d->first[p];
+                const ar8030_ci16 *x = in + t * AR8030_SLOT_PIECE + n * AR8030_SLOT_STEP + d->first[p];
                 int sr = 0, si = 0;
                 for (int k = 0; k < AR8030_SLOT_TAPS; k++) {
                     int xr = x[k].i * AR8030_SLOT_DDC_GAIN, xi = x[k].q * AR8030_SLOT_DDC_GAIN;
@@ -473,6 +473,44 @@ void ar8030_sym0_words(const int8_t sign[AR8030_TONES_5M], uint32_t out[AR8030_T
 static inline ar8030_ci16 mulc16(ar8030_ci16 a, ar8030_ci16 b) {
     const ar8030_ci16 r = { (int16_t)((a.i * b.i + a.q * b.q) >> 15), (int16_t)((a.q * b.i - a.i * b.q) >> 15) };
     return r;
+}
+
+/* What the DSP tells of a block while the air unit is not found yet (fpvos_search.h): `time` as ar8030_slot_bins() leaves it. */
+void ar8030_slot_seek(const ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT], uint32_t num[FPVOS_SEEK_WORDS]) {
+    enum { S = AR8030_SYM_5M, ALL = FPVOS_BINS_HIST + AR8030_SLOT_OUT };
+    ar8030_ci16 x[ALL], c[S + 64] = { { 0, 0 } };
+    int seen = 0, up;
+    for (int k = 0; k < ALL; k++) seen |= (time[k].i ^ (time[k].i >> 15)) | (time[k].q ^ (time[k].q >> 15));
+    up = seen >= 16384 ? -3 : seen >= 8192 ? -2 : seen >= 4096 ? -1 : 0;
+    for (; up < 6 && seen < 2048; up++) seen *= 2;
+    for (int k = 0; k < ALL; k++) {
+        x[k].i = up < 0 ? (int16_t)(time[k].i >> -up) : (int16_t)(uint16_t)((uint32_t)time[k].i << up);
+        x[k].q = up < 0 ? (int16_t)(time[k].q >> -up) : (int16_t)(uint16_t)((uint32_t)time[k].q << up);
+    }
+    memset(num, 0, FPVOS_SEEK_WORDS * sizeof *num);
+    for (int k = 0; k < AR8030_SLOT_OUT; k++) {
+        num[FPVOS_SEEK_POWER + k / FPVOS_SEEK_PIECE] += (uint32_t)mulc16(x[FPVOS_BINS_HIST + k], x[FPVOS_BINS_HIST + k]).i;
+    }
+    for (int k = 0; k < 10 * S; k++) {
+        const ar8030_ci16 p = mulc16(x[k + AR8030_FFT_5M], x[k]);
+        c[k % S].i = (int16_t)(c[k % S].i + p.i);
+        c[k % S].q = (int16_t)(c[k % S].q + p.q);
+    }
+    for (int k = 0; k < S; k++) c[k].i >>= 3, c[k].q >>= 3;
+    memcpy(c + S, c, 64 * sizeof *c);
+    for (int by = 1; by < 32; by *= 2) {
+        for (int k = 0; k + by < S + 64; k++) c[k].i = (int16_t)(c[k].i + c[k + by].i), c[k].q = (int16_t)(c[k].q + c[k + by].q);
+    }
+    int32_t best = -1;
+    for (int k = 0; k < S; k++) {
+        const int32_t m = (int32_t)(((uint32_t)(c[k].i * c[k].i) + (uint32_t)(c[k].q * c[k].q)) >> 10);
+        num[FPVOS_SEEK_ALL] += (uint32_t)m;
+        if (m > best) best = m, num[FPVOS_SEEK_AT] = (uint32_t)k;
+    }
+    num[FPVOS_SEEK_UP] = num[FPVOS_SEEK_WORDS - 1] = (uint32_t)up;
+    num[FPVOS_SEEK_BEST] = (uint32_t)best;
+    num[FPVOS_SEEK_RE] = (uint32_t)(int32_t)c[num[FPVOS_SEEK_AT]].i;
+    num[FPVOS_SEEK_IM] = (uint32_t)(int32_t)c[num[FPVOS_SEEK_AT]].q;
 }
 
 /* A raised cosine over 11 tones, sum 2, mirrored at the ends */

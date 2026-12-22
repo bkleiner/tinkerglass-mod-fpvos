@@ -34,7 +34,10 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - Replaces the stock DSP firmware at run time while the stock L1C runs on; built with the MIT toolchain in
      `dsp/ceva/sdk/`. The build simulates every job with the timing checks on; `--check` compares with `assets/`.
    - Mailbox in DMEM `0x100`: magic, op, a0..a4, jobs done. Job 1 brings one block of the IQ dump ring to the USB buffers.
-     Job 2 also resamples it to 5.6 MS/s (54,156 packets, 130..136 us with the DMA); `ar8030_slot_ddc_run()` is the same in C.
+     Job 2 also resamples it to 5.6 MS/s (41,982 packets without the DMA; the radio delivers 11.2 MS/s once this image runs, so it is a plain 2:1 filter); `ar8030_slot_ddc_run()` is the same in C.
+     Job 4 looks for the air unit while there is no link (114,216 packets): loudness per 40 us and
+     the symbols' cyclic prefix, 64 words a block. The bridge decides from them (`include/fpvos_search.h`) and has the burst
+     tracker try it; only a burst whose data comes out right counts. `ar8030_slot_seek()` is the same in C.
      Job 3 goes on to the 512-point FFTs of the symbols whose windows end in the block (63,000..91,600 packets, up to 250 us;
      `ar8030_slot_bins()` in C). Its error is -58 dB. The SDK's own 512-point scaling wraps on noise at full scale, so one
      halving is moved to the front.

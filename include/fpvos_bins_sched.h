@@ -26,9 +26,11 @@
 #define FPVOS_TAB_SYM0      704   /* [2][432] */
 #define FPVOS_TAB_WORDS     (FPVOS_TAB_SYM0 + 2 * 432)
 
-/* The host's order: 0: transform only, 1: go on to the data bits; the bursts' period (samples / 4096); the carrier offset
+/* The host's order: 0: transform only, 1: go on to the data bits, FPVOS_ORDER_SEEK more: and find the bursts without the host, now
+ * and whenever they are lost (fpvos_search.h; the carrier offset is a hint then, 0: none); the bursts' period (samples / 4096); the carrier offset
  * (fpvos_track.h); then the table from FPVOS_TAB_MAPS on. */
 #define FPVOS_ORDER_WORDS_ON 0
+#define FPVOS_ORDER_SEEK    2u
 #define FPVOS_ORDER_PERIOD  1
 #define FPVOS_ORDER_STEP    2
 #define FPVOS_ORDER_TAB     4

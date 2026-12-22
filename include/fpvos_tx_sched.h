@@ -164,6 +164,18 @@ static inline void fpvos_sched_advance(uint32_t *tx, uint32_t *frac, uint32_t pe
     *tx = t;
 }
 
+/* Whether SPI port 0 is free of our reply's own writes (rx_mute switches ant 0/1 off at its start and on again after it), by
+ * the cycle alone: next_tx may be the coming reply or, once that is handed over, the one after it. With room on both sides
+ * for the start's calibration, the words after the burst, and a caller that is held up after asking. */
+#define FPVOS_SCHED_SPI0_GUARD  12288u      /* 100 us */
+static inline int fpvos_sched_spi0_free(uint32_t now, uint32_t next_tx, uint32_t period_q8, uint32_t burst_ticks) {
+    const uint32_t period = period_q8 >> 8;
+    if (period <= burst_ticks + 2u * FPVOS_SCHED_SPI0_GUARD) return 1; /* not set up */
+    uint32_t d = fpvos_sched_sub(now, next_tx);
+    d = d < FPVOS_SCHED_WRAP / 2u ? d % period : period - 1u - (FPVOS_SCHED_WRAP - 1u - d) % period;
+    return d > burst_ticks + FPVOS_SCHED_SPI0_GUARD && d < period - FPVOS_SCHED_SPI0_GUARD;
+}
+
 /* AFE/TXDFE hold for txdfe_en (3 -> 2 -> 0 protocol generalised): the burst ends
  * lat_eff + w + burst_ticks after the commit's subframe base (where req actually starts near
  * the end of the commit subframe when lat_total is still uncalibrated < 1 sf). While

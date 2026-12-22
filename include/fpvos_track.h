@@ -12,6 +12,7 @@
 #endif
 #define FPVOS_STEP_TONE     (1 << 23)
 #define FPVOS_TRACK_TOL     33554     /* 0.004 tones the offset may be away from the table's */
+#define FPVOS_TRACK_FAR     (4 * FPVOS_TRACK_TOL)
 #define FPVOS_TRACK_JUMP    (16 * 4096) /* a burst moves the next one by an eighth of its delay, up to this one */
 #define FPVOS_PILOT_SYMS    (FPVOS_BINS_SYMS - 3)
 #define FPVOS_PILOT_APART   6         /* symbols, after which the pilots are on the same tones again */
@@ -120,7 +121,11 @@ FPVOS_TRACK_FN fpvos_burst_found fpvos_burst_end(const fpvos_burst *b, int32_t s
         all += ((int64_t)p[0] * p[0] + (int64_t)p[1] * p[1] + (int64_t)q[0] * q[0] + (int64_t)q[1] * q[1]) >> 13;
     }
     const int32_t *h = b->head;
-    f.ours = all > 0 && re > all * 22938 /* 0.7 */ && FPVOS_SYM0_FITS(h[FPVOS_NUM_ALONG - FPVOS_NUM_HEAD], h[FPVOS_NUM_ALL - FPVOS_NUM_HEAD]);
+    /* All of the pilots turned alike, whichever way: the carrier may be off by up to 0.07 tones, f.step says by how much */
+    int64_t x = re >> 15, y = im >> 15, size = all;
+    while (size >= (1 << 28)) x >>= 1, y >>= 1, size >>= 1;
+    f.ours = size > 0 && 100 * (x * x + y * y) > 49 * size * size /* 0.7 */ &&
+             FPVOS_SYM0_FITS(h[FPVOS_NUM_ALONG - FPVOS_NUM_HEAD], h[FPVOS_NUM_ALL - FPVOS_NUM_HEAD]);
     f.step = fpvos_angle(re, im) / (FPVOS_PILOT_APART * FPVOS_BINS_SYMBOL);
     f.late = -(fpvos_angle(h[FPVOS_NUM_SLOPE - FPVOS_NUM_HEAD], h[FPVOS_NUM_SLOPE + 1 - FPVOS_NUM_HEAD]) >> 11);
     return f;
@@ -153,7 +158,8 @@ FPVOS_TRACK_FN void fpvos_track_burst(fpvos_track *t, fpvos_bins_sched *s) {
     e = e > FPVOS_TRACK_JUMP ? FPVOS_TRACK_JUMP : e < -FPVOS_TRACK_JUMP ? -FPVOS_TRACK_JUMP : e;
     s->pos += e / 8;
     s->period += e / 256;
-    t->step += (t->table + f.step - t->step) / 8;
+    if (f.step > FPVOS_TRACK_FAR || f.step < -FPVOS_TRACK_FAR) t->step = t->table + f.step; /* it was a guess */
+    else t->step += (t->table + f.step - t->step) / 8;
 }
 
 /* Is the DSP to get a new table (t->step)? Only between two bursts. */

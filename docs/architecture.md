@@ -11,8 +11,9 @@ What works today, how to run it and what is open: [status.md](status.md).
 ```text
 Sparrow2 radio (volatile RAM, stock O4 restored on exit)
   stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
+                      (ant 0/1 are off while our reply is on air)
   our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna,
-                      mixes and resamples 15.36 -> 5.6 MS/s; once linked, also cuts out
+                      mixes and resamples 11.2 -> 5.6 MS/s; once linked, also cuts out
                       the burst's symbols, transforms (FFT) and equalises them, and corrects
                       the errors (LDPC) at every rate
   AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes

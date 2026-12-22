@@ -232,7 +232,7 @@ static void test_slot_resampler(void) {
     static ar8030_ci16 in[AR8030_SLOT_HIST + 2 * AR8030_SLOT_IN], out[AR8030_SLOT_OUT];
     static ar8030_slot_ddc d;
     for (int n = 0; n < AR8030_SLOT_HIST + 2 * AR8030_SLOT_IN; n++) {
-        double t = (double)(n - AR8030_SLOT_HIST) / 15.36e6, a = 2.0 * PI_D * 220e3 * t, b = 2.0 * PI_D * 6.0e6 * t;
+        double t = (double)(n - AR8030_SLOT_HIST) / 11.2e6, a = 2.0 * PI_D * 220e3 * t, b = 2.0 * PI_D * 4.5e6 * t;
         in[n].i = (int16_t)lround(900.0 * cos(a) + 900.0 * cos(b));
         in[n].q = (int16_t)lround(900.0 * sin(a) + 900.0 * sin(b));
     }
@@ -248,8 +248,8 @@ static void test_slot_resampler(void) {
                     double re = (v.i * d.rot_re[p] - v.q * d.rot_im[p]) / AR8030_SLOT_DDC_GAIN;
                     double im = (v.i * d.rot_im[p] + v.q * d.rot_re[p]) / AR8030_SLOT_DDC_GAIN;
                     /* sample time on the input's clock, less the delay; the mixer's phase starts with each slot */
-                    double at = (double)m * 96.0 / 35.0 - AR8030_SLOT_DDC_DELAY;
-                    double ph = 2.0 * PI_D * (220e3 * (at + slot * AR8030_SLOT_IN) + 480e3 * at) / 15.36e6;
+                    double at = (double)m * 2.0 - 17.5;
+                    double ph = 2.0 * PI_D * (220e3 * (at + slot * AR8030_SLOT_IN) + 480e3 * at) / 11.2e6;
                     double e = hypot(re - 900.0 * cos(ph), im - 900.0 * sin(ph));
                     if (e > worst) worst = e;
                 }
@@ -485,6 +485,120 @@ static void test_track(void) {
     }
     printf("tracking: %d bursts, up to %.2f samples and %.4f tones off, %d tables\n", bursts, worst, worst_eps, tables);
     assert(bursts > 1000 && worst < 2.0 && worst_eps < 0.006 && tables > 3 && tables < 12);
+}
+
+/* The start without the host: an air unit that comes, goes and comes back, over noise, as the bridge and the DSP find it. `eps`:
+ * its carrier, in tones; `stranger`: it is not the one looked for. Bursts are 1 (rms), the noise is `noise` in the same band. */
+static void test_seek(double eps, double noise, int stranger) {
+    enum { N = AR8030_TONES_5M, LONG = FPVOS_SEEK_LEAD + 27 * 544, BLOCKS = 900 };
+    static double wave[LONG][2];
+    static ar8030_ci16 packed[AR8030_SLOT_OUT], time[FPVOS_BINS_HIST + AR8030_SLOT_OUT], bins[11 * 512];
+    static uint32_t tab[FPVOS_TAB_WORDS];
+    static uint8_t out[FPVOS_WORDS_END];
+    static ar8030_soft_state st;
+    static fpvos_seek seek;
+    static fpvos_track track;
+    static fpvos_bins_sched sched;
+    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    int8_t signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS], sym0[2][N];
+    double turn[512][2], last[N][2]; /* the last symbol's tones */
+    ar8030_gen_pilots_5m(pilots, signs, NULL);
+    for (int i = 0; i < 512; i++) turn[i][0] = cos(2.0 * M_PI * i / 512.0), turn[i][1] = sin(2.0 * M_PI * i / 512.0);
+    memset(&st, 0, sizeof st);
+    memset(&seek, 0, sizeof seek);
+    memset(&track, 0, sizeof track);
+    memset(&sched, 0, sizeof sched);
+    memset(time, 0, sizeof time);
+    memset(tab, 0, sizeof tab);
+    for (int i = 0; i < 2; i++) {
+        for (int t = 0; t < N; t++) sym0[i][t] = (int8_t)(t % 2 ? (xorshift32() >> 31 ? 1 : -1) : 0);
+        ar8030_sym0_words(sym0[i], &tab[FPVOS_TAB_SYM0 + i * N]);
+    }
+    if (stranger) for (int t = 1; t < N; t += 2) sym0[1][t] = (int8_t)(xorshift32() >> 31 ? 1 : -1);
+    for (int s = 0; s < 27; s++) {
+        double tone[N][2];
+        for (int t = 0; t < N; t++) {
+            tone[t][0] = s ? (xorshift32() >> 31 ? 0.707 : -0.707) : 1.414 * sym0[1][t];
+            tone[t][1] = s > 2 ? (xorshift32() >> 31 ? 0.707 : -0.707) : 0.0;
+            if (s == 1 || s == 2) tone[t][0] *= 1.414;
+        }
+        for (int j = 0; s > 2 && j < AR8030_WIDE_PILOTS; j++) {
+            const int k = (s - 3) * AR8030_WIDE_PILOTS + j;
+            tone[pilots[k]][0] = signs[k], tone[pilots[k]][1] = 0.0;
+        }
+        memcpy(last, tone, sizeof last);
+        for (int n = 0; n < 512; n++) {
+            double re = 0.0, im = 0.0;
+            for (int t = 0; t < N; t++) {
+                const double *w = turn[(t < N / 2 ? 512 - N / 2 + t : t - N / 2 + 1) * n % 512];
+                re += tone[t][0] * w[0] - tone[t][1] * w[1];
+                im += tone[t][0] * w[1] + tone[t][1] * w[0];
+            }
+            double *to = wave[FPVOS_SEEK_LEAD + s * 544 + 32 + n];
+            to[0] = re / sqrt((double)N), to[1] = im / sqrt((double)N);
+        }
+        memcpy(wave[FPVOS_SEEK_LEAD + s * 544], wave[FPVOS_SEEK_LEAD + s * 544 + 512], 32 * sizeof *wave);
+    }
+    for (int n = 0; n < FPVOS_SEEK_LEAD; n++) memcpy(wave[n], wave[FPVOS_SEEK_LEAD + 1 + n * 3 % 9000], sizeof *wave);
+
+    const double size = noise > 1.0 ? 2500.0 / noise : 2500.0, period = 31550.2;
+    double at = 5600.0 * 40.0 + 1234.0; /* the first burst; from block 300 to 500 it is away, and then it is elsewhere */
+    int got = -1, again = -1, lost = -1, wrong = 0, bursts = 0;
+    for (int b = 0; b < BLOCKS; b++) {
+        const uint32_t seq = 77u + (uint32_t)b;
+        fpvos_bins_step q = { 0, 0u, 0u, 0u, 0, 0u };
+        if (b == 500) at += 9876.0;
+        for (int n = 0; n < AR8030_SLOT_OUT; n++) {
+            const double now = b * 5600.0 + n;
+            if (now >= floor(at) + LONG) at += period;
+            const int on = now >= floor(at) && (b < 300 || b >= 500), i = (int)(now - floor(at));
+            const double g = size * noise * sqrt(-log((xorshift32() + 1.0) / 4294967297.0)), h = 2.0 * M_PI * rand_uniform();
+            const double a = 2.0 * M_PI * (eps * fmod(now, 512.0 * 100000.0) / 512.0 - 3.0 * (n % 35) / 35.0), c = cos(a), s = sin(a);
+            const double re = on ? size * wave[i][0] : 0.0, im = on ? size * wave[i][1] : 0.0;
+            const int part = n % 560;
+            ar8030_ci16 *p = &packed[n - part + part % 35 * 16 + part / 35];
+            p->i = (int16_t)fmax(-24000.0, fmin(24000.0, re * c - im * s + g * cos(h)));
+            p->q = (int16_t)fmax(-24000.0, fmin(24000.0, re * s + im * c + g * sin(h)));
+        }
+        if (seek.state != FPVOS_SEEK_ING && sched.k == 0u && fpvos_track_retune(&track)) {
+            for (uint32_t i = 0u; i < FPVOS_TAB_MAPS; i++) tab[i] = fpvos_tab_word(track.step, i);
+            track.table = track.step;
+        }
+        const int ing = seek.state == FPVOS_SEEK_ING;
+        if (!ing) (void)fpvos_bins_next(&sched, seq, &q);
+        ar8030_slot_bins(tab, time, packed, q.first, (int)q.count, (int)q.place, 1, bins);
+        if (ing) {
+            uint32_t num[FPVOS_SEEK_WORDS];
+            ar8030_slot_seek(time, num);
+            if (fpvos_seek_block(&seek, seq, num)) fpvos_seek_try(&seek, seq, &sched, &track);
+        } else if (q.count) {
+            uint32_t num[FPVOS_NUM_BYTES / 4];
+            ar8030_slot_soft(&st, tab, NULL, bins, (int)q.k, (int)q.count, (int)q.place, out);
+            memcpy(num, out, sizeof num);
+            fpvos_burst_add(&track.b, num, q.k, q.count, q.place);
+            if (q.k + q.count < 27u) continue;
+            fpvos_track_burst(&track, &sched);
+            int same = 0; /* no code words here: they come out right if the points do, and not at all with wrong signs */
+            for (int t = 0; t < N; t++) same += (st.kept[11][t].i > 0) == (last[t][0] > 0.0);
+            if (fpvos_seek_burst(&seek, seq, &sched, &track, same > N * 3 / 4)) lost = b;
+            if (seek.state != FPVOS_SEEK_HAS) continue;
+            if (got < 0) got = b;
+            if (b >= 500 && again < 0) again = b;
+            if (b > 306 && b < 500 && track.missed == 0u) wrong++;
+            bursts += track.missed == 0u;
+        }
+    }
+    printf("search: carrier %.2f, noise %.2f: found after %d ms, lost after %d, found again after %d, %d bursts, %d wrong\n",
+           eps, noise, got < 0 ? -1 : got - 40, lost < 0 ? -1 : lost - 300, again < 0 ? -1 : again - 500, bursts, wrong);
+    assert(wrong == 0);
+    if (stranger) {
+        assert(got < 0);
+        return;
+    }
+    const int most = eps < -0.8 && eps > -1.7 ? 25 : 120; /* else some tones are tried in vain first */
+    assert(got >= 40 && got < 40 + most && lost > 300 && lost < 300 + 85 && again >= 500 && again < 500 + 25);
+    assert(bursts > (BLOCKS - 240 - 2 * most) * 10 / 57);
+    assert(fabs((double)track.step / FPVOS_STEP_TONE - eps) < 0.01);
 }
 
 /* Half a burst of points, some of them hit by interference, back to its code words' bits. */
@@ -907,7 +1021,7 @@ static void test_rhythm_tracker_and_burst_onset(void) {
     printf("ar8030_dsp_rx_test: rhythm lock T=%.4f us (true=%.4f) rms=%.3f us ul_err=%.3f us\n",
            est_cycle_us, true_cycle_us, rt.rms_us, ul_err_us);
 
-    /* 2. Burst onset detection from simulated DSP OP 3 (S2_DSP_JOB_IQ_DOT) 64 B blocks */
+    /* 2. Burst onset detection from simulated DSP OP 3 64 B blocks */
     int64_t energies[64];
     const size_t spb = 128; /* 128 samples @ 15.36 MS/s = 8.333 us / block */
     const int64_t cap_arm = 10000000;
@@ -1455,6 +1569,12 @@ int main(void) {
     test_bins_schedule();
     test_slot_bins();
     test_track();
+    test_seek(-1.45, 0.1, 0);
+    test_seek(-1.3, 1.0, 0);  /* SNR 0 dB */
+    test_seek(-1.0, 1.26, 0); /* -2 dB */
+    test_seek(-2.4, 0.3, 0);
+    test_seek(-0.2, 0.3, 0);
+    for (int k = 0; k < 4; k++) test_seek(-1.45, 0.1, 1);
     test_slot_soft(500.0, 3, 0); /* symbol 0 peaks at 990 */
     test_slot_soft(60.0, 6, 0);
     test_slot_soft(9000.0, -2, 0);

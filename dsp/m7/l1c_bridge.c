@@ -127,6 +127,7 @@ struct fpvos_l1c_shm {
     volatile uint32_t rxdfe_forced;   /* +0x84: count of rate=6 overrides applied */
     volatile uint32_t dsp_ours;       /* +0x88: AP -> L1C: our DSP image runs, drop the messages to the stock one */
     volatile uint32_t dsp_dropped;    /* +0x8c: messages dropped */
+    volatile uint32_t rx_rate2;       /* +0x90: AP -> L1C: FIQ_MAGIC: receive at 11.2 MS/s */
 };
 
 struct fpvos_rfc_cmd {
@@ -681,6 +682,13 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
         if (mode == 0x0404u && c[0x74u] == 0u && c[0x0fu] == 0u && c[0x11u] == 0u) {
             d[0x1cu / 4u] = (d[0x1cu / 4u] & 0x1fffffffu) | (6u << 29);
             st->rxdfe_forced++;
+            /* 11.2 MS/s, twice the AR8030's. The window is in samples: 10 symbols of 1024 + 96 are 1 ms again (stock: 14 of
+             * 1024 + 72 / 80). Only with the search held and the stock DSP out of the way: it waits for its own captures. */
+            if (st->rx_rate2 == FIQ_MAGIC) {
+                d[0]  = (96u << 17) | (6u << 13) | 96u;
+                d[1]  = 0x100a0000u;
+                d[32] = 0x2c1b6db6u; /* 247 MHz / 16 / 11.2 MHz, times 2^29 */
+            }
         }
         st->rxdfe_desc1c = d[0x1cu / 4u];
     }

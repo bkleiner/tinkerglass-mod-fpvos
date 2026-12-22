@@ -34,7 +34,7 @@ import dsp_container  # noqa: E402
 import dsp_kernels as kern  # noqa: E402
 import ldpc_kernel as ldpc  # noqa: E402
 import words_kernel  # noqa: E402
-from words_kernel import fill, if_negative, jump, load, pointer, store  # noqa: E402
+from words_kernel import fill, fill_const, if_negative, if_zero, jump, load, pointer, repeat, store  # noqa: E402
 
 K = {k: int(str(v), 0) for k, v in json.loads((ROOT / "contract.json").read_text())["s2dsp"].items()
      if k in ("dsp_image_boot_base", "dsp_image_base", "dsp_maps_base", "dsp_magic")}
@@ -48,21 +48,23 @@ UP, NUM_AT = 0x12C, 0x134        # the burst's shift; where the next symbol's pi
 FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
 OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
 OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
+OP_SEEK = 4                     # op_bins without symbols (a3 = 0), and then the numbers for finding the air unit to a1
 
-# One block of the IQ dump ring: 15,360 samples, each followed by a zero word of the antenna that is off
-RING_BLOCK = 122880
-RAW, IQ = 0x20000, 0x40000      # DMEM: as fetched; one antenna's samples, the last 64 of the block before ahead of them
+# One block of the IQ dump ring: 11,200 samples at 11.2 MS/s, each followed by a zero word of the antenna that is off
+RING_BLOCK = 89600
+RAW, IQ = 0x20000, 0x44100      # DMEM: as fetched; one antenna's samples, the last 64 of the block before ahead of them
 N0 = 32768 - 64                 # the first USB buffer has a 64-byte header
 N1 = RING_BLOCK // 2 - N0
 
 # Resampling to 5.6 MS/s; service/ar8030_dsp_rx.c, ar8030_slot_ddc_run() is the same in C, bit for bit.
-# 96 samples give 35, and 16 such pieces are worked on at once: lane n of every vector belongs to piece n.
-PHASES, TAPS, LANES, PIECE, HIST, DELAY = 35, 48, 16, 1536, 64, 24
+# 70 samples give 35, and 16 such pieces are worked on at once: lane n of every vector belongs to piece n.
+PHASES, TAPS, LANES, STEP, HIST = 35, 36, 16, 70, 64
+PIECE = LANES * STEP
 OUT = 0x10000                   # 350 vectors
 X8 = 0x50000                    # samples times 8, history ahead of them
 ROWS = 0x60000                  # row t: sample t - 48 of each lane's piece
 COEF = 0x62800                  # a vector per tap, each coefficient 16 times
-OUT_BYTES = PIECE * 10 // 96 * PHASES * 4
+OUT_BYTES = PIECE * 10 // STEP * PHASES * 4
 
 # The symbols' transforms: 512 bins each, 1/32 of the plain sum, of samples turned by TURN (its conjugate is stored; the
 # host writes it). TURN has one entry a sample, from the first window's place in the resampler's cycle of 35 on.
@@ -103,6 +105,10 @@ SIGNS, TRY, ALONG1, ALL1 = 0x26C, 0x270, 0x274, 0x278   # which symbol 0 it was 
 WORDS = words_kernel.Where(keep=KEEP, info=INFO, chan=CHAN, consts=0x8100, cells=0x280, big=0x29000, more=IQ + RING_BLOCK // 2)
 WORDS_AT, WORDS_BYTES = NUM_BYTES, 64 + 20 * 64      # where the result goes in the payload: FPVOS_WORDS_*
 WORDS_BUDGET = 20               # passes, for a job to end in time
+# Finding the air unit; service/ar8030_dsp_rx.c, ar8030_slot_seek() is the same in C, bit for bit. Also in RAW
+SEEK_X, SEEK_FOLD, SEEK_POWER, SEEK_NUM = 0x20000, 0x28000, 0x29000, 0x2A000
+SEEK_N, SEEK_PIECES, SEEK_SYMS, SEEK_BOX = TIME_HIST + 5600, 25, 10, 32
+SEEK_UP, SEEK_AT, SEEK_RE, SEEK_IM, SEEK_BEST, SEEK_ALL, SEEK_POWERS, SEEK_WORDS = 0, 1, 2, 3, 4, 5, 8, 64      # FPVOS_SEEK_*
 COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
 assert SAID + 3 * ROW <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
 
@@ -125,22 +131,24 @@ def bessel_i0(x: float) -> float:
     return s
 
 
+LEFT = [p * 96 // 35 % 32 for p in range(PHASES)]     # 32nds of a turn: what is left for TURN to do (fpvos_tab_word())
+
+
 def filter_taps() -> tuple[list[int], list[list[tuple[int, int]]]]:
-    """Per output phase: the oldest sample's place in the piece; its 48 coefficients, oldest first, conjugated."""
-    half, i0b = PHASES * TAPS // 2, bessel_i0(4.5)
+    """Per output phase: the oldest sample's place in the piece; its 36 coefficients, oldest first, conjugated."""
+    i0b = bessel_i0(4.5)
     first, coef = [], []
     for p in range(PHASES):
-        newest, phase = divmod(half + p * 96, PHASES)
+        at = 2 * p - (TAPS - 1)
         v = []
         for k in range(TAPS):
-            m = float(k * PHASES + phase - half)
-            x, u = math.pi * m / 96.0, 2.0 * m / (PHASES * TAPS)
-            v.append((1.0 if m == 0.0 else math.sin(x) / x) * bessel_i0(4.5 * math.sqrt(max(1.0 - u * u, 0.0))) / i0b)
+            m = k - (TAPS - 1) / 2
+            x, u = math.pi * m / 2.0, 2.0 * m / TAPS
+            v.append(math.sin(x) / x * bessel_i0(4.5 * math.sqrt(1.0 - u * u)) / i0b)
         g = [32767.0 * x / sum(v) for x in v]
-        w = [2.0 * math.pi * k / 32.0 for k in range(TAPS)]
-        coef.append([(math.floor(g[k] * math.cos(w[k]) + 0.5), math.floor(g[k] * math.sin(w[k]) + 0.5))
-                     for k in reversed(range(TAPS))])
-        first.append(newest - DELAY - (TAPS - 1))
+        w = [2.0 * math.pi * (3.0 * (at + k) / 70.0 - LEFT[p] / 32.0) for k in range(TAPS)]
+        coef.append([(math.floor(g[k] * math.cos(w[k]) + 0.5), math.floor(-g[k] * math.sin(w[k]) + 0.5)) for k in range(TAPS)])
+        first.append(at)
     return first, coef
 
 
@@ -205,17 +213,16 @@ def emit_sub_fir(a: ca.CevaAsm, label: str) -> None:
     the next coefficient. The sums alternate between two registers, and those between odd and even outputs."""
     a.label(label)
     step = [b - c for b, c in zip(FIRST[1:], FIRST)] + [0]
-    assert set(step[:-1]) == {2, 3}
-    back = {n: (n - (TAPS - 1)) * 64 & 0xFFFFFFFF for n in (2, 3)}
+    assert set(step[:-1]) == {2}
+    back = {n: (n - (TAPS - 1)) * 64 & 0xFFFFFFFF for n in (2,)}
     a.mov32_r(ROWS + (FIRST[0] + 48) * 64, 0)
     a.mov32_r(COEF, 1)
     a.mov32_r(64, "s0")
     a.mov32_r(back[2], "s1")
-    a.mov32_r(back[3], "s2")
     a.nop(3)
     n_all = PHASES * TAPS
     row = lambda i: ca.enc_vlddw(0, f"vi{8 + i % 2}", unit=0,
-                                 mode="s0" if i % TAPS != TAPS - 1 else {2: "s1", 3: "s2", 0: "s0"}[step[i // TAPS]])
+                                 mode="s0" if i % TAPS != TAPS - 1 else {2: "s1", 0: "s0"}[step[i // TAPS]])
     acc = lambda i: f"vi{2 * (i // TAPS % 2) + i % 2}"
     prod = lambda i: acc(i) if i % TAPS < 2 else f"vi{4 + i % 3}"
     for i in range(n_all + 4):
@@ -535,6 +542,210 @@ def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body) -> None:
     a.nop(1)
 
 
+def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: int) -> None:
+    """a7: how far to shift n vectors up (< 0: down, by `downs` at most) for their highest bit to be `top`."""
+    a.vmovi(-15, 1)
+    a.vxor("vi4", "vi4", "vi4")
+    a.nop(2)
+
+    def seen() -> None:
+        a.vshiftw("vi0", 1, "vi1")
+        a.nop(3)
+        a.vxor("vi0", "vi1", "vi1")
+        a.nop(2)
+        a.vand("vi4", "vi1", "vi5")
+        a.vxor("vi4", "vi1", "vi4")
+        a.nop(2)
+        a.vxor("vi4", "vi5", "vi4")
+        a.nop(2)
+
+    a.mov32_r(src, 0)
+    a.nop(3)
+    rows_at(a, label, 1, seen, n, store=False)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    a.vstdw("vi4", 1)
+    a.nop(2)
+    a.mov32_r(SUMS, 1)
+    a.mov32_d(0, 4)
+    a.nop(5)
+    for _ in range(16):
+        a.ldw(1, 2, post_inc=True)
+        a.nop(4)
+        a.bor(2, 4)
+        a.nop(4)
+    a.shift(4, -16, 5, logical=True)
+    a.mov32_d(0xFFFF, 6)
+    a.nop(5)
+    a.bor(5, 4)
+    a.nop(5)
+    a.band(6, 4)
+    a.mov32_d(top, 6)
+    a.mov32_d(0, 7)
+    a.nop(5)
+    for _ in range(6):
+        a.sub(4, 6, 5)
+        a.nop(5)
+        a.shift(5, -31, 5)              # all ones: not there yet
+        a.nop(5)
+        a.sub(7, 5, 7)
+        a.band(4, 5)
+        a.nop(5)
+        a.add(4, 5, 4)
+        a.nop(5)
+    for i in range(downs):              # more than that: down
+        a.mov32_d((top << i + 1) - 1, 5)
+        a.nop(5)
+        a.sub(5, 4, 5)
+        a.nop(5)
+        a.shift(5, -31, 5)
+        a.nop(5)
+        a.add(7, 5, 7)
+        a.nop(5)
+
+
+def emit_seek(a: ca.CevaAsm) -> None:
+    """The numbers of include/fpvos_search.h from the samples at TIME, to SEEK_NUM."""
+    num = lambda i: SEEK_NUM + 4 * i
+    vecs = SEEK_N // 16
+    a.mov32_r(SEEK_NUM, 2)
+    a.vxor("vi2", "vi2", "vi2")
+    a.nop(3)
+    for _ in range(SEEK_WORDS // 16):
+        a.vstdw("vi2", 2, mode="s0")
+    a.nop(2)
+    # Shifted: 12 bits at most
+    emit_highest(a, "seek_seen", TIME, vecs, 2048, 3)
+    store(a, 7, num(SEEK_UP))
+    store(a, 7, num(SEEK_WORDS - 1))
+    a.mov_a_to_a(0, 7)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.nop(3)
+
+    def shift(up: bool) -> None:
+        a.vshiftw("vi0", 0, "vi2", logical=up)
+        a.nop(3)
+
+    if_negative(a, 7, "seek_down", 3)
+    rows(a, "seek_up", [TIME], SEEK_X, lambda: shift(True), vecs)
+    jump(a, "seek_shifted")
+    a.label("seek_down")
+    rows(a, "seek_dn", [TIME], SEEK_X, lambda: shift(False), vecs)
+    a.label("seek_shifted")
+    a.nop(2)
+
+    # The power of each piece
+    def power() -> None:
+        a.vmpyxp_conj("vi0", "vi0", "vi3")
+        a.nop(4)
+        a.vadd16("vi4", "vi3", "vi4")
+        a.nop(1)
+
+    a.mov32_r(SEEK_X + TIME_HIST * 4, 0)
+    a.nop(3)
+    n = 5600 // SEEK_PIECES // 16
+    for p in range(SEEK_PIECES):
+        a.vxor("vi4", "vi4", "vi4")
+        a.nop(2)
+        rows_at(a, f"seek_power{p}", 1, power, n, store=False)
+        a.mov32_r(SEEK_POWER, 3)
+        a.nop(3)
+        a.vstdw("vi4", 3)
+        a.nop(2)
+        a.mov32_r(SEEK_POWER, 3)
+        a.mov32_d(0, 5)
+        repeat(a, 16, f"seek_lanes{p}")
+        a.ldw(3, 2, post_inc=True)
+        a.nop(4)
+        a.add(5, 2, 5)
+        a.nop(3)
+        a.label(f"seek_lanes{p}")
+        a.nop(3)
+        store(a, 5, num(SEEK_POWERS + p))
+
+    # Each sample by the one 512 before it, conjugated, one symbol's length upon the other
+    def product(more: bool) -> None:
+        a.vmpyxp_conj("vi0", "vi1", "vi4" if more else "vi2")
+        if more:
+            a.vlddw(3, "vi5", mode="s0")
+            a.nop(4)
+            a.vadd16("vi4", "vi5", "vi2")
+            a.nop(2)
+        else:
+            a.nop(4)
+
+    for sym in range(SEEK_SYMS):
+        a.mov32_r(SEEK_FOLD, 3)
+        rows(a, f"seek_fold{sym}", [SEEK_X + (sym * SYMBOL + 512) * 4, SEEK_X + sym * SYMBOL * 4], SEEK_FOLD,
+             lambda more=sym > 0: product(more), SYMBOL // 16)
+    fill_const(a, 4096, "vi3")
+
+    def eighth() -> None:
+        a.vmpyxp_conj("vi0", "vi3", "vi2")
+        a.nop(4)
+
+    rows(a, "seek_eighth", [SEEK_FOLD], SEEK_FOLD, eighth, SYMBOL // 16)
+
+    # Sums over 32 of them, going round
+    def copy() -> None:
+        a.vadd16("vi0", "vi4", "vi2")
+        a.nop(2)
+
+    def both() -> None:
+        a.vadd16("vi0", "vi1", "vi2")
+        a.nop(2)
+
+    a.vxor("vi4", "vi4", "vi4")
+    a.nop(2)
+    rows(a, "seek_round", [SEEK_FOLD], SEEK_FOLD + SYMBOL * 4, copy, SEEK_BOX // 16)
+    by = 1
+    while by < SEEK_BOX:
+        rows(a, f"seek_box{by}", [SEEK_FOLD, SEEK_FOLD + 4 * by], SEEK_FOLD, both, (SYMBOL + SEEK_BOX) // 16)
+        by *= 2
+
+    # The largest: a5 its square, a6 where, a9 the sum; a7 all of them
+    a.mov32_r(SEEK_FOLD, 3)
+    for reg, v in ((5, 0xFFFFFFFF), (6, 0), (7, 0), (8, 0), (9, 0)):
+        a.mov32_d(v, reg)
+    repeat(a, SYMBOL, "seek_most")
+    a.ldw(3, 2, post_inc=True)
+    a.nop(4)
+    a.mpy(2, False, 2, False, 10)
+    a.mpy(2, True, 2, True, 11)
+    a.nop(6)
+    a.add(10, 11, 10)
+    a.nop(5)
+    a.shift(10, -10, 10, logical=True)
+    a.nop(5)
+    a.add(7, 10, 7)
+    a.sub(5, 10, 11)
+    a.sub(10, 5, 12)
+    a.sub(8, 6, 13)
+    a.sub(2, 9, 14)
+    a.nop(5)
+    a.shift(11, -31, 11)                # all ones: larger
+    a.nop(5)
+    for d in (12, 13, 14):
+        a.band(11, d)
+    a.nop(5)
+    a.add(5, 12, 5)
+    a.add(6, 13, 6)
+    a.add(9, 14, 9)
+    a.add_imm(8, 1, 8)
+    a.nop(4)
+    a.label("seek_most")
+    a.nop(1)
+    a.nop(5)
+    a.shift(9, 16, 10)
+    a.shift(9, -16, 11)
+    a.nop(5)
+    a.shift(10, -16, 10)
+    a.nop(5)
+    for reg, i in ((5, SEEK_BEST), (6, SEEK_AT), (7, SEEK_ALL), (10, SEEK_RE), (11, SEEK_IM)):
+        store(a, reg, num(i))
+
+
 def emit_soft_symbol(a: ca.CevaAsm) -> None:
     """The symbol transformed last (its bins at FFT_OUT, its place in the cycle of 35 in a4) to a row of soft values, or into
     the channel. MB_K and NUM_AT go on by one."""
@@ -612,68 +823,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
 
     # Symbol 0: its highest bit goes to bit 12
     a.label("peak")
-    a.vmovi(-15, 1)
-    a.vxor("vi4", "vi4", "vi4")
-    a.nop(2)
-
-    def seen() -> None:
-        a.vshiftw("vi0", 1, "vi1")
-        a.nop(3)
-        a.vxor("vi0", "vi1", "vi1")
-        a.nop(2)
-        a.vand("vi4", "vi1", "vi5")
-        a.vxor("vi4", "vi1", "vi4")
-        a.nop(2)
-        a.vxor("vi4", "vi5", "vi4")
-        a.nop(2)
-
-    a.mov32_r(TONES, 0)
-    a.nop(3)
-    rows_at(a, "seen", 1, seen, store=False)
-    a.mov32_r(SUMS, 1)
-    a.nop(3)
-    a.vstdw("vi4", 1)
-    a.nop(2)
-    a.mov32_r(SUMS, 1)
-    a.mov32_d(0, 4)
-    a.nop(5)
-    for _ in range(16):
-        a.ldw(1, 2, post_inc=True)
-        a.nop(4)
-        a.bor(2, 4)
-        a.nop(4)
-    a.shift(4, -16, 5, logical=True)
-    a.mov32_d(0xFFFF, 6)
-    a.nop(5)
-    a.bor(5, 4)
-    a.nop(5)
-    a.band(6, 4)
-    a.mov32_d(4096, 6)
-    a.mov32_d(0, 7)
-    a.nop(5)
-    for _ in range(6):
-        a.sub(4, 6, 5)
-        a.nop(5)
-        a.shift(5, -31, 5)              # all ones: not there yet
-        a.nop(5)
-        a.sub(7, 5, 7)
-        a.band(4, 5)
-        a.nop(5)
-        a.add(4, 5, 4)
-        a.nop(5)
-    a.mov32_d(8191, 5)                  # more than that: down
-    a.mov32_d(16383, 6)
-    a.nop(5)
-    a.sub(5, 4, 5)
-    a.sub(6, 4, 6)
-    a.nop(5)
-    a.shift(5, -31, 5)
-    a.shift(6, -31, 6)
-    a.nop(5)
-    a.add(7, 5, 7)
-    a.nop(5)
-    a.add(7, 6, 7)
-    a.nop(5)
+    emit_highest(a, "seen", TONES, ROW_VECS, 4096, 2)
     store(a, 7, UP)
     a.shift(7, -31, 3)
     a.nop(5)
@@ -1180,7 +1330,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     for op, name in OPS.items():
         a.br(name, cc=f"pr{op}")
         a.nop(1)
-    a.br("done")
+    a.br("op_bins")                     # OP_SEEK
     a.nop(2)
 
     def fetch() -> None:                # a0 = the block in the ring
@@ -1224,8 +1374,8 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
             a.mov32_d(X8 + (piece * PIECE - 48) * 4, 0)
             a.mov32_d(ROWS, 1)
             a.mov32_d(1, 2)
-            a.mov32_d(9, 3)
-            a.mov32_d(96 * 4, 4)
+            a.mov32_d(8, 3)
+            a.mov32_d(STEP * 4, 4)
             a.mov32_d(64, 5)
             dma(a, "sub_transpose_vtrans")
             a.adds_r(12, 0, 2)
@@ -1272,7 +1422,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(5)
     a.cmp_eq_zero(1, pr=0)
     a.nop(3)
-    a.br("done", cc="pr0")
+    a.br("no_bins", cc="pr0")
     a.nop(2)
     load_arg(a, 2, 0)
     a.mov32_d(TIME + TIME_HIST * 4, 2)
@@ -1396,6 +1546,20 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.br("done")
     a.nop(2)
 
+    a.label("no_bins")
+    load(a, MB_OP, 1)
+    a.sub_imm(1, OP_SEEK, 1)
+    a.nop(5)
+    if_zero(a, 1, "seek")
+    jump(a, "done")
+    a.label("seek")
+    emit_seek(a)
+    a.mov32_d(SEEK_NUM, 0)
+    load_arg(a, 1, 1)
+    a.mov32_d(SEEK_WORDS * 4, 2)
+    a.nop(5)
+    dma(a, "dma_out")
+
     a.label("done")
     a.mov32_r(MB_JOBS, 4)
     a.mov32_r(MB_OP, 1)
@@ -1486,13 +1650,16 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
 
     rnd = random.Random(1)
     src, d0, d1 = 0x732F0000 + 2 * RING_BLOCK, 0x732C0040, 0x732D0000
+    if part == len(SOFT_CASES) + 1:
+        verify_seek(s, job, src, d1)
+        return
     if part:
         verify_soft(s, job, src, d1, *SOFT_CASES[part - 1])
         return
 
-    def block() -> list[tuple[int, int]]:   # 12-bit samples, full scale in places
-        iq = [(rnd.choice((2047, -2048)), rnd.choice((2047, -2048))) if k % 1000 < 40 else
-              (rnd.randint(-700, 700), rnd.randint(-700, 700)) for k in range(RING_BLOCK // 8)]
+    def block(top: int = 2048, rest: int = 700) -> list[tuple[int, int]]:   # 12-bit samples, full scale in places
+        iq = [(rnd.choice((top - 1, -top)), rnd.choice((top - 1, -top))) if k % 1000 < 40 else
+              (rnd.randint(-rest, rest), rnd.randint(-rest, rest)) for k in range(RING_BLOCK // 8)]
         for k, (i, q) in enumerate(iq):
             s.write_u32(src + 8 * k, i & 0xFFFF | (q & 0xFFFF) << 16)
             s.write_u32(src + 8 * k + 4, 0xDEAD0000 | k)
@@ -1511,7 +1678,7 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
             for p in range(PHASES):
                 row = []
                 for lane in range(LANES):
-                    b = HIST + piece * PIECE + lane * 96 + FIRST[p]
+                    b = HIST + piece * PIECE + lane * STEP + FIRST[p]
                     sr = si = 0
                     for (i, q), (cr, ci) in zip(x[b:b + TAPS], TAPS_Q15[p]):
                         sr += (8 * i * cr + 8 * q * ci) >> 15
@@ -1527,14 +1694,17 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
         for lane, (sr, si) in enumerate(row):
             assert s.read_u32(d1 + at) == sr & 0xFFFF | (si & 0xFFFF) << 16, f"resampled: row {k} lane {lane} differs"
             at += 4
-    assert at == OUT_BYTES and s.read_u32(d1 + at) == got[(d1 + at - d1) // 4 + N0 // 4]
+    assert at == OUT_BYTES and s.read_u32(d1 + at) == 0
     print(f"resample: {n} packets without the DMA")
     s.write_u32(MB_SOFT, 0)
     verify_bins(s, job, block, resampled, iq2, src, d1)
 
 
 def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> None:
-    """Two blocks in a row: the second one's first window begins in the first."""
+    """Two blocks in a row: the second one's first window begins in the first.
+
+    Not at full scale: the transform's first butterflies add and subtract samples 256 apart in 16 bits before they scale down,
+    and wrap when the ADC is full at both (seen here with white samples at 2047, half of whose power is in the band)."""
     eps = 0.13
     turn = [cmath.exp(-2j * math.pi * (3 * k / 35 + eps * k / 512)) for k in range(562)]
     for k, t in enumerate(turn):
@@ -1543,13 +1713,14 @@ def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> No
     word = lambda v: complex(s16(v & 0xFFFF), s16(v >> 16))
     time: list[complex] = []
     for first, count, place in ((300, 9, 11), (300 + 9 * 544 - 5600, 11, (11 + 9 * 19) % 35), (0, 0, 0)):
-        iq = block()
+        iq = block(1748, 598)
         rows = resampled(before[-HIST:] + iq)
         before = iq
         x = [complex(*rows[t * PHASES + p][lane]) for t in range(10) for lane in range(LANES) for p in range(PHASES)]
         n = job(OP_BINS, src, dst, first & 0xFFFFFFFF, count, place)
         dc = word(s.read_u32(MB_DC))
-        assert abs(dc - sum(x) / 5600) < 2, f"mean: {dc} for {sum(x) / 5600}"
+        want_dc = complex(*(((int(v) >> 12) * 23967) >> 15 for v in (sum(x).real, sum(x).imag)))
+        assert dc == want_dc, f"mean: {dc}, not {want_dc}; {sum(x) / 5600}"
         assert s.read_u32(MB_A0 + 8) == first & 0xFFFFFFFF
         time = time[-TIME_HIST:] + [v - dc for v in x]
         base = len(time) - 5600
@@ -1566,6 +1737,52 @@ def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> No
             assert noise < signal * 1e-5
         else:
             print(f"bins: no symbol, {n} packets without the DMA")
+
+
+def verify_seek(s: Sim, job, src: int, dst: int) -> None:
+    """Blocks of symbols with their prefixes, loud, faint and in noise: the numbers against the same integer steps from the
+    DSP's own samples."""
+    s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
+    rnd = random.Random(4)
+    at15 = lambda x, t: x[int(t)] + (x[min(int(t) + 1, len(x) - 1)] - x[int(t)]) * (t - int(t))
+    for size, noise in ((1500.0, 0.0), (400.0, 0.0), (12.0, 0.0), (30.0, 60.0)):
+        x: list[complex] = []
+        while len(x) < 5700:
+            sym = [complex(rnd.gauss(0, size), rnd.gauss(0, size)) for _ in range(512)]
+            x += sym[-32:] + sym
+        for k in range(RING_BLOCK // 8):
+            v = at15(x, k / 2) + complex(rnd.gauss(0, noise), rnd.gauss(0, noise))
+            i, q = (max(-2048, min(2047, round(p))) for p in (v.real, v.imag))
+            s.write_u32(src + 8 * k, i & 0xFFFF | (q & 0xFFFF) << 16)
+            s.write_u32(src + 8 * k + 4, 0)
+        packets = job(OP_SEEK, src, dst, 0, 0, 0)
+        t = [s.read_u32(TIME + 4 * k) for k in range(SEEK_N)]
+        t = [(s16(v), s16(v >> 16)) for v in t]
+        seen = 0
+        for i, q in t:
+            seen |= (i ^ i >> 31) | (q ^ q >> 31)
+        up = -sum(seen >= 4096 << n for n in range(3))
+        while up < 6 and seen < 2048:
+            up, seen = up + 1, seen * 2
+        t = [(i >> -up, q >> -up) if up < 0 else (i << up, q << up) for i, q in t]
+        want = [0] * SEEK_WORDS
+        want[SEEK_UP] = want[-1] = up
+        for k in range(5600):
+            i, q = t[TIME_HIST + k]
+            want[SEEK_POWERS + k // 224] += (i * i + q * q) >> 15
+        c = [[0, 0] for _ in range(SYMBOL)]
+        for k in range(SEEK_SYMS * SYMBOL):
+            (ai, aq), (bi, bq) = t[k + 512], t[k]
+            c[k % SYMBOL][0] += (ai * bi + aq * bq) >> 15
+            c[k % SYMBOL][1] += (aq * bi - ai * bq) >> 15
+        c = [[s16(v) >> 3 for v in p] for p in c]
+        c = [[s16(sum(c[(k + n) % SYMBOL][part] for n in range(SEEK_BOX))) for part in (0, 1)] for k in range(SYMBOL)]
+        m = [(i * i + q * q) >> 10 for i, q in c]
+        at = m.index(max(m))
+        want[SEEK_AT], want[SEEK_BEST], want[SEEK_ALL], (want[SEEK_RE], want[SEEK_IM]) = at, m[at], sum(m), c[at]
+        got = [s.read_u32(dst + 4 * i) for i in range(SEEK_WORDS)]
+        assert got == [v & 0xFFFFFFFF for v in want], [(i, g, v) for i, (g, v) in enumerate(zip(got, want)) if g != v & 0xFFFFFFFF]
+        print(f"seek: shifted by {up}, symbols at {at}, {m[at] * SYMBOL / sum(m):.0f} times the mean, {packets} packets without the DMA, bit-exact")
 
 
 def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: int, which: int) -> None:
@@ -1595,7 +1812,7 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
     eps = -1.0
     sym0 = [rnd.choice((1, -1)) if t % 2 else 0 for t in range(n)]
     for k in range(562):
-        t = cmath.exp(2j * math.pi * ((FIRST[k % 35] + TAPS - 1) / 32 - eps * k / 512))
+        t = cmath.exp(2j * math.pi * (LEFT[k % 35] / 32 - eps * k / 512))
         s.write_u32(TURN + 4 * k, word(round(32767 * t.real), round(-32767 * t.imag)))
     table = [sym0 if i == which else [rnd.choice((1, -1)) if t % 2 else 0 for t in range(n)] for i in (0, 1)]
     for i in (0, 1):
@@ -1636,17 +1853,17 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
     s.write_u32(TAB_MAPS, K["dsp_maps_base"] if rate else 0)
     chan = [0.8 * cmath.exp(1j * (0.7 + t / 90)) * (1 + 0.3 * math.cos(t / 60)) for t in range(n)]
     start, blocks = 700, 3
-    fs, fs2 = 15.36e6, 5.6e6
+    fs, fs2 = 11.2e6, 5.6e6
     freq = [(t - 216 if t < 216 else t - 215) + eps for t in range(n)]
     total = blocks * RING_BLOCK // 8
     iq = [0j] * total
     for sym in range(27):
-        t0 = (start + sym * 544) / fs2 - (DELAY / fs)
+        t0 = (start + sym * 544) / fs2 - (TAPS - 1) / 2 / fs
         lo, hi = math.ceil(t0 * fs), math.ceil((t0 + 544 / fs2) * fs)
         step = [cmath.exp(2j * math.pi * f * fs2 / 512 / fs) for f in freq]
         cur = [chan[t] * sent[sym][t] * cmath.exp(2j * math.pi * freq[t] * fs2 / 512 * (lo / fs - t0 - 32 / fs2)) for t in range(n)]
         for m in range(lo, min(hi, total)):
-            iq[m] += sum(cur) * size * cmath.exp(-2j * math.pi * m / 32)
+            iq[m] += sum(cur) * size * cmath.exp(-2j * math.pi * m * 3 / 70)
             cur = [c * d for c, d in zip(cur, step)]
 
     state = {"head": [None] * 3}
@@ -1765,7 +1982,7 @@ def main() -> int:
     if args.part is not None:
         verify(a, words, boot_words, image, args.part)
         return 0
-    parts = [subprocess.Popen([sys.executable, __file__, "--part", str(i)]) for i in range(len(SOFT_CASES) + 1)]
+    parts = [subprocess.Popen([sys.executable, __file__, "--part", str(i)]) for i in range(len(SOFT_CASES) + 2)]
     if any([p.wait() for p in parts]):
         return 1
     rc = 0

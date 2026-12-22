@@ -18,6 +18,7 @@
 #ifndef FPVOS_AR8030_DSP_RX_H
 #define FPVOS_AR8030_DSP_RX_H
 
+#include "fpvos_search.h"
 #include "fpvos_track.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -90,18 +91,19 @@ int    ar8030_ddc_init(ar8030_ddc *d, int up, int down, int taps);
 void   ar8030_ddc_free(ar8030_ddc *d);
 
 /* The same down-converter for whole 1 ms slots, as the Sparrow2 DSP runs it (dsp/ceva/build_fpvos_dsp.py; this is its
- * bit-exact reference). 15,360 samples give 5,600 at 5.6 MS/s, eight times the input's scale, AR8030_SLOT_DDC_DELAY
- * input samples late. The mixer's 480 kHz is folded into the filter: what is left is a turn by one of 35 fixed angles
+ * bit-exact reference). 11,200 samples at 11.2 MS/s give 5,600 at 5.6, eight times the input's scale, AR8030_SLOT_DELAY_TICKS
+ * of the 122.88 MHz timer late. The mixer's 480 kHz is folded into the filter: what is left is a turn by one of 35 fixed angles
  * (rot_re/rot_im, by output index mod 35), done by whoever reads the samples. Before it, DC is still DC.
  * Output order: 10 pieces of 560; in each, output p + 35 n is at [16 p + n]. */
-#define AR8030_SLOT_IN        15360
+#define AR8030_SLOT_IN        11200
 #define AR8030_SLOT_OUT       5600
 #define AR8030_SLOT_HIST      64    /* input samples needed ahead of the slot */
-#define AR8030_SLOT_TAPS      48
+#define AR8030_SLOT_TAPS      36
 #define AR8030_SLOT_PHASES    35
 #define AR8030_SLOT_LANES     16
-#define AR8030_SLOT_PIECE     1536
-#define AR8030_SLOT_DDC_DELAY 24
+#define AR8030_SLOT_STEP      70    /* input samples from lane to lane: 35 outputs */
+#define AR8030_SLOT_PIECE     (AR8030_SLOT_STEP * AR8030_SLOT_LANES)
+#define AR8030_SLOT_DELAY_TICKS 192 /* 17.5 input samples */
 #define AR8030_SLOT_DDC_GAIN  8
 typedef struct {
     int16_t c_re[AR8030_SLOT_PHASES][AR8030_SLOT_TAPS]; /* conjugated, oldest sample first */
@@ -121,6 +123,8 @@ void   ar8030_slot_table(int32_t step, uint32_t tab[FPVOS_TAB_WORDS]);
 /* The DSP's job, for tests: `packed` is ar8030_slot_ddc_run()'s block, `time` keeps FPVOS_BINS_HIST samples ahead of it. */
 void   ar8030_slot_bins(const uint32_t tab[FPVOS_TAB_WORDS], ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT],
                         const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, int words, ar8030_ci16 *bins);
+/* The DSP's numbers for finding the air unit (fpvos_search.h), of the samples ar8030_slot_bins() leaves in `time` */
+void   ar8030_slot_seek(const ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT], uint32_t num[FPVOS_SEEK_WORDS]);
 /* The same job goes on to the data bits if it is told to (`words`: the windows then begin at the symbols, not in their
  * prefixes, and the offset takes the tones to their places). ar8030_sym0_words() makes symbol 0's part of the table: `sign` is
  * +-1 or 0 for each tone. ar8030_slot_soft() is the DSP's arithmetic to the bit: soft values, kept in st, the numbers, and by

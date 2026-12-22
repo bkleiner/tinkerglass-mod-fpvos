@@ -49,12 +49,6 @@ typedef struct {
 } s2_load_plan;
 
 typedef struct {
-    uint32_t ap_tick;
-    uint32_t bridge_version;
-    uint32_t mailbox[4]; /* SHARERAM 0x733f8000..0x733f800c */
-} s2_bridge_ping;
-
-typedef struct {
     uint32_t cur_nf;        /* L1C_RF_CUR_NF (low 16 bits = freq_mhz - 3186) */
     uint32_t meta;          /* settle_ms (from tune) or ap_tick (from rx_stats) */
     uint32_t rx_power[4];   /* RXDFE_POWER(0..3): mean I^2+Q^2 over last 1 ms */
@@ -63,36 +57,6 @@ typedef struct {
     uint32_t dsp_heartbeat; /* CEVA-XC persistent worker poll counter */
 } s2_rx_stats;
 
-typedef struct {
-    uint32_t ack_seq;
-    uint32_t ack_status;
-    uint32_t elapsed_ticks;
-    uint32_t dsp_heartbeat;
-} s2_dsp_job_result;
-
-#define S2_DSP_SLOT_X       0x733a4000u
-#define S2_DSP_SLOT_Y       0x733a5000u
-#define S2_DSP_SLOT_Z       0x733a6000u
-
-#define S2_DSP_JOB_CMPY     1u   /* Z = X * conj(Y) >> 11 (SHARERAM slots X/Y -> Z) */
-#define S2_DSP_JOB_IQ_ENER  2u   /* Z = IQ * conj(IQ) >> 11 (IQ_RING 0x732f0000 -> Z) */
-#define S2_DSP_JOB_NCO_Q15  3u   /* Z = X * conj(Y) >> 15 (Q15 NCO shift, X/Y -> Z) */
-#define S2_DSP_JOB_DOT_ACC  4u   /* Z[0..15] = sum(X * conj(Y) >> 11) (64 B reduced) */
-#define S2_DSP_JOB_ADD16    5u   /* Z = X + Y (16-bit complex lane add, X/Y -> Z) */
-#define S2_DSP_JOB_IQ_DOT   6u   /* Z[0..15] = sum(IQ * conj(IQ) >> 11) (64 B reduced) */
-#define S2_DSP_JOB_EXIT     0xffu
-
-typedef struct {
-    uint32_t dwt_arm;        /* AP Cortex-M7 DWT_CYCCNT (624.00 MHz) right before IQ_DUMP arm */
-    uint32_t dwt_first_wr;   /* DWT_CYCCNT when IQ_DUMP write pointer first advanced */
-    uint32_t dwt_done;       /* DWT_CYCCNT when capture completed */
-    uint32_t first_wr_bytes; /* bytes already written at dwt_first_wr */
-    uint32_t bb_first_wr;    /* 122.88 MHz BB timer (0x52000028) at first_wr: [31:20]=sf,[19:0]=tick */
-    uint32_t bb_done;        /* 122.88 MHz BB timer (0x52000028) at capture completion */
-} s2_iq_capture_meta;
-
-#define S2_TX_FLAG_DRYRUN   0x0001u /* verify DWT trigger timing without PA/FEM TX */
-#define S2_TX_SAFE_GAIN_MAX 3u      /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
 #define S2_TX_MAX_SAMPLES   25600u      /* 1.6667 ms @ 15.36 MS/s hard safety cap (102,400 B) */
 /* Two TX slots inside stock's own 2-slot TX SHARERAM DMA buffer (0x73100000..0x7313c307, 240 KiB,
  * zero-initialized BSS; TXDFE2 hardware DMA only addresses the 0x73100000..0x731fffff 1 MiB bank).
@@ -126,44 +90,21 @@ typedef struct {
     uint32_t bb_cycle;         /* 122.88 MHz BB cycle 0x5200002c */
     uint32_t band4_tx_gain[4]; /* lowest-power 4 Band 4 TX gain codes (0x80..0x82) */
     uint32_t staged_samples;
-    uint32_t bursts_done;
-    uint32_t watchdog_trips;
 } s2_tx_info;
 
-typedef struct {
-    uint32_t flags;
-    uint32_t late;          /* 0 = on time, 1 = target already passed, 2 = timeout */
-    uint32_t gain_idx;
-    uint32_t target_dwt;
-    uint32_t fire_dwt;
-    uint32_t end_dwt;
-    uint32_t gain_word;
-    uint32_t bursts_done;
-} s2_tx_arm_res;
-
 /* Query our volatile AP bridge on 2ca3:1020 interface 10 (usb0bulk10). */
-int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms);
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
 int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout_ms);
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
-int s2_bridge_rx_stats(s2_rx_stats *out, int timeout_ms);
 int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms);
-int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
-                               s2_iq_capture_meta *out_meta, int timeout_ms);
-int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms);
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
 int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len);
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms);
 /* The code words' tables for our DSP image (fpvos_rx_maps()). Returns where it finds them, 0 on error. */
 uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words);
 void s2_dsp_image_report(void);
-int s2_bridge_timers(uint32_t out[10], int timeout_ms);
 int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms);
 int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
-int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
-                     uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
-                     s2_tx_arm_res *out, int timeout_ms);
-int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 
 #define S2_STREAM_F_DDC      0x800u      /* with RING: our DSP image resamples to 5.6 MS/s (S2_FIQ_DDC_BYTES). A slot it has
                                           * missed still comes as raw samples */
@@ -182,10 +123,12 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 #define S2_FIQ_WORDS_BYTES   ((uint32_t)FPVOS_WORDS_END) /* payload of a slot with what the DSP found in the symbols: numbers, data bits */
 #define S2_FIQ_WORDS_OFF     (64u + S2_FIQ_WORDS_BYTES)  /* the same 4 words */
 #define S2_FIQ_TRACK_REPLIES 0x80000000u /* the bridge times the replies; below: bursts it has followed */
+#define S2_FIQ_SEEK_BYTES    256u        /* payload while the modem looks for the air unit: FPVOS_SEEK_* (fpvos_search.h) */
 /* On USB such a slot is short: up to these words, then the telemetry and the last word */
 #define S2_WIRE_WORDS        2048u
 #define S2_WIRE_WORDS_TLM    1728u
 #define S2_WIRE_TLM_BYTES    128u
+#define S2_FIQ_RAW2_BYTES    44800u      /* payload of a slot at 11.2 MS/s: the radio's rate once our DSP image runs */
 #define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */
 #define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */
 
@@ -295,18 +238,13 @@ int s2_bridge_sched_config(const s2_sched_cfg *cfg, s2_sched_tlm *out, int timeo
 /* Enable: next fire at on-air linear tick anchor_tx (+frac/256), first reply sequence first_seq. */
 int s2_bridge_sched_start(uint32_t anchor_tx, uint32_t anchor_frac, uint32_t first_seq,
                           s2_sched_tlm *out, int timeout_ms);
-int s2_bridge_sched_anchor(uint32_t anchor_tx, uint32_t anchor_frac, s2_sched_tlm *out, int timeout_ms);
 int s2_bridge_sched_stop(s2_sched_tlm *out, int timeout_ms);
-int s2_bridge_sched_status(s2_sched_tlm *out, int timeout_ms);
 int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int timeout_ms);
 /* Write IQ into a configured TX slot (any length, chunked; slot must not be PLAYING). */
 int s2_bridge_tx_stage_at(uint32_t addr, const void *data, size_t len, int timeout_ms);
 /* Parse the telemetry the AP stamps into each CMD_STREAM_DUPLEX slot. */
 /* A slot without the unused part of a resampled one */
 void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_SLOT_BYTES]);
-/* Bench, right after a stream with S2_STREAM_F_DDC: the last block's samples and their resampled form out of the DSP's
- * memory. in: 64 + 15,360 samples, out: 5,600 */
-int s2_bridge_dsp_last_block(uint32_t *in, uint32_t *out);
 void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm *out);
 
 #define S2_DUPLEX_OP_WRITE   1u /* a0 = slot addr, a1 = len (<= S2_DUPLEX_MAX_CHUNK), data */

@@ -5,7 +5,7 @@
  *   1. Multi-burst OLS rhythm tracker regressing (t_0, T_cycle) against Sparrow2's
  *      122.88 MHz hardware tick clock (with 32-bit wrap unwrapping, missed-burst
  *      bridging, outlier rejection, and deterministic RFC pre-slot / UL TX timing).
- *   2. Burst onset detection from CEVA-XC DSP OP 3 (S2_DSP_JOB_IQ_DOT) 64-byte
+ *   2. Burst onset detection from CEVA-XC DSP OP 3 64-byte
  *      reduced energy blocks or fine 5.6 / 2.8 MS/s CP sync offsets.
  *   3. Direct 5 MHz (96/35, -480,062.5 Hz) and 2.5 MHz bind (192/35, -240,000 Hz)
  *      uplink baseband synthesizer to Sparrow2's native 15.36 MS/s DAC rate, plus
@@ -96,6 +96,14 @@ extern "C" {
 #else
 #define AR8030_S2_TX_5G_SPI_PORT          1u
 #endif
+/* RFC SPI master of the RFIC whose two 5G RX chains are ant 0 and 1 (not the one that transmits). */
+#ifdef TG_S2DSP_RFIC_RX_5G_SPI_PORT
+#define AR8030_S2_RX_5G_SPI_PORT          ((uint8_t)(TG_S2DSP_RFIC_RX_5G_SPI_PORT))
+#else
+#define AR8030_S2_RX_5G_SPI_PORT          0u
+#endif
+/* Wait for an SPI burst to finish before one on the other port: stock leaves 281 ticks after 4 words. */
+#define AR8030_S2_RFC_SPI_WORD_TICKS      72u
 #ifdef TG_S2DSP_TXDFE_5G_LANE
 #define AR8030_S2_TXDFE_5G_LANE           ((uint32_t)(TG_S2DSP_TXDFE_5G_LANE))
 #else
@@ -190,7 +198,11 @@ typedef struct {
                                 * bank 3/8 0x72=0x91, then 0x16/0x3e=0x7b instead of 0x6b */
     uint8_t  tx_wake;          /* nonzero: broadcast TX banks (0x78c3, bank 2) 0x42=0x69 wake before TX, 0x68 sleep after
                                 * (s2-docs 04 idle deep wake/sleep; TX chains may be asleep outside a stock link) */
-    uint8_t  rx_off;           /* nonzero: stock 5G RX chain off before TX (0x2000/0x2800), restore 0x2001,0x217d,0x217c after */
+    uint8_t  rx_off;           /* nonzero: 5G RX chain of the transmitting RFIC (ant 2/3) off before TX (0x2000/0x2800),
+                                * restore 0x2001,0x217d,0x217c after; ant 0/1 stay on */
+    uint8_t  rx_mute;          /* nonzero: both 5G RX chains of the other RFIC (ant 0/1) off during the burst, as stock does
+                                * for its own TX (s2-docs 07), to avoid the DC steps in the 1 ms after our reply. Off right
+                                * after the TXDFE start strobe (the start time stays), on again after TX off */
     uint8_t  tx_route;         /* nonzero: write 5G TX block +1 (0x11/0x39) before TX on; 0x0b = normal output.
                                 * Boot IqCali leaves it at 0x4b (internal loopback) on goggles that never TX. */
 } ar8030_s2_rfc_tx_fe_opts;
@@ -252,7 +264,8 @@ int ar8030_rhythm_next_ul_bb28(const ar8030_rhythm_tracker *rt,
 /* Clean-room Band-4 5.8 GHz RFIC TX-on, unconditional TX-off, and RFC timed-sequencer slot program
  * builders. TX on (stock L1C 0x12b28 gain + 0x13304 enable): 0x17/0x3f gain, then
  * 0x16/0x3e = 0x0f, 0x10/0x38 = 0x07, 0x16/0x3e = 0x6b. TX off: 0x10/0x38 = 0x00, 0x16/0x3e = 0x0f
- * (RX-only idle state). RX registers (0x20/0x21/0x25, 0x28/0x29/0x2d) are never written.
+ * (RX-only idle state). RX registers (0x20/0x21/0x25, 0x28/0x29/0x2d) are not written, except for
+ * chain off/on with rx_off or rx_mute.
  * Enforces the TX gain clamp (AR8030_S2_TX_GAIN_SAFE_MIN..MAX) and <= 2.000 ms duration. */
 int      ar8030_s2_tx_gain_is_safe(uint8_t gain_code);
 uint32_t ar8030_s2_rfc_gpio_cmd(uint8_t pin, uint8_t val, uint16_t wait);
@@ -314,7 +327,7 @@ int    ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
  * out-of-range n_samples. */
 uint32_t ar8030_s2_txdfe_burst_ticks(uint32_t n_samples);
 
-/* Reduce a 64-byte CEVA-XC DSP OP 3 (S2_DSP_JOB_IQ_DOT) output (16 packed complex int16 lanes)
+/* Reduce a 64-byte CEVA-XC DSP OP 3 output (16 packed complex int16 lanes)
  * into a scalar block energy sum. */
 int64_t ar8030_iq_dot_block_energy(const uint32_t dot_z[16]);
 
@@ -337,7 +350,7 @@ int64_t ar8030_burst_tick_from_sym0(int64_t cap_arm_tick64, double sym0_offset, 
 void ar8030_ul_default_tones(int16_t tone_bins[AR8030_UL_TONES]);
 
 /* Generate a pre-conjugated Q15 NCO table `exp(-j * 2*pi * freq_hz * n / fs_hz)` suitable
- * for CEVA-XC DSP OP 2 (`S2_DSP_JOB_NCO_Q15`, where `Z = X * conj(Y) >> 15` shifts X by +freq_hz). */
+ * for CEVA-XC DSP OP 2 (where `Z = X * conj(Y) >> 15` shifts X by +freq_hz). */
 void ar8030_ul_gen_nco_q15(ar8030_ci16 *nco_conj_out, size_t len, double freq_hz, double fs_hz);
 
 /* Synthesize a complete 14-symbol uplink OFDM burst at Sparrow2's native 15.36 MS/s DAC rate:

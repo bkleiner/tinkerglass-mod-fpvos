@@ -126,6 +126,24 @@ static void test_catch_up(void) {
     CHECK(tx > sf * FPVOS_SCHED_TICKS_SF);
 }
 
+/* Gain writes against the mute words of rx_mute, over whole cycles, across the timer's wrap and with next_tx either way round */
+static void test_spi0_free(void) {
+    const uint32_t pq8 = 177228834u, period = pq8 >> 8, burst = 221184u, G = FPVOS_SCHED_SPI0_GUARD;
+    for (uint32_t start = 1000u; start < FPVOS_SCHED_WRAP; start += FPVOS_SCHED_WRAP / 7u) {
+        uint32_t open = 0u, n = 0u;
+        for (uint32_t t = 0u; t < period; t += 977u, n++) {
+            const uint32_t now = (start + t) % FPVOS_SCHED_WRAP;
+            const int want = t > burst + G && t < period - G;
+            CHECK(fpvos_sched_spi0_free(now, start, pq8, burst) == want);                                  /* its own start */
+            CHECK(fpvos_sched_spi0_free(now, (start + period) % FPVOS_SCHED_WRAP, pq8, burst) == want);     /* the one after */
+            CHECK(fpvos_sched_spi0_free(now, (start + 2u * period) % FPVOS_SCHED_WRAP, pq8, burst) == want);
+            open += (uint32_t)want;
+        }
+        CHECK(open > n / 2u);
+    }
+    CHECK(fpvos_sched_spi0_free(5u, 0u, 0u, 0u) == 1); /* no scheduler */
+}
+
 static void test_gates(void) {
     ar8030_s2_rfc_tx_prog p;
     uint16_t raw_on[32];
@@ -197,6 +215,51 @@ static void test_gates(void) {
         ar8030_s2_rfc_tx_prog pp;
         CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, 0x15u, 0x20u, 2000u, &fo, &pp) == 0);
         CHECK(fpvos_sched_spi_safe(pp.spi_words, pp.spi_count));
+    }
+    /* rx_mute: ant 0/1 (the other RFIC, SPI port 0) off during the burst; nothing else in the program moves */
+    for (uint32_t v = 0u; v < 4u; v++) {
+        const uint32_t burst = (v & 1u) ? 2000u : AR8030_S2_MAX_TX_BURST_TICKS;
+        ar8030_s2_rfc_tx_fe_opts fo; memset(&fo, 0, sizeof fo);
+        fo.fem_bank1_en = 1u; fo.fem_bank1_tx = 0x57u; fo.fem_bank1_rx = 0x4bu;
+        if (v & 2u) { fo.fem_bank2_en = 1u; fo.fem_bank2_tx = 1u; fo.fem_bank2_rx = 2u; }
+        ar8030_s2_rfc_tx_prog a, b;
+        CHECK(ar8030_s2_build_rfc_tx_prog_ex(1u, 1u, 0x15u, 0x20u, burst, &fo, &a) == 0);
+        fo.rx_mute = 1u;
+        CHECK(ar8030_s2_build_rfc_tx_prog_ex(1u, 1u, 0x15u, 0x20u, burst, &fo, &b) == 0);
+        CHECK(b.spi_count <= 64u && b.desc_count <= 32u);
+        CHECK(fpvos_sched_spi_safe(b.spi_words, b.spi_count));
+        CHECK(!fpvos_sched_spi_safe(b.spi_words, b.spi_count - 7u)); /* chains left off */
+
+        static const uint32_t off_w[4] = { 0x0780u, 0x7c00u, 0x2000u, 0x2800u };
+        static const uint32_t on_w[8] = { 0x0780u, 0x7c00u, 0x2001u, 0x217du, 0x217cu, 0x2801u, 0x297du, 0x297cu };
+        uint32_t left[32], n = 0u, port0 = 0u, start = 0u, stop = 0u, off_at = 0u, on_at = 0u, tx_off_at = 0u;
+        for (uint32_t i = 0u; i < b.desc_count; i++) {
+            const uint32_t w = b.desc_words[i];
+            if (w == 0x30110a8cu) start = i;
+            if (w == 0x301001eau) stop = i;
+            if ((w & 0xfe000000u) == 0x92000000u && stop) tx_off_at = i;
+            if ((w & 0xfe000000u) == 0x90000000u) {
+                const uint32_t cnt = ((w >> 19) & 0x3fu) + 2u, at = w & 0xffffu;
+                if (port0++ == 0u) {
+                    off_at = i;
+                    CHECK(cnt == 4u && memcmp(&b.spi_words[at], off_w, sizeof off_w) == 0);
+                } else {
+                    on_at = i;
+                    CHECK(cnt == 8u && memcmp(&b.spi_words[at], on_w, sizeof on_w) == 0);
+                    CHECK(b.desc_words[i - 1u] == 6u * AR8030_S2_RFC_SPI_WORD_TICKS); /* the TX-off burst has ended */
+                    n--;                                                          /* that wait is ours too */
+                }
+                continue;
+            }
+            left[n++] = w;
+        }
+        CHECK(port0 == 2u);
+        CHECK(off_at == start + 1u);                             /* after the start strobe: on-air time unchanged */
+        CHECK(stop > off_at && tx_off_at > stop && on_at == tx_off_at + 2u);
+        CHECK(b.desc_words[on_at + 1u] == 0x0000000au);          /* then the stock tail */
+        CHECK(n == a.desc_count && memcmp(left, a.desc_words, n * 4u) == 0);
+        CHECK(memcmp(a.spi_words, b.spi_words, a.spi_count * 4u) == 0);
+        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x15u, 0x20u, burst, &fo, &b) != 0); /* port 0 transmits */
     }
     /* stock's second enable variant: exact words only, still must end off */
     for (uint8_t cm = 1u; cm <= 3u; cm++) {
@@ -325,6 +388,7 @@ int main(void) {
     test_strip_fem1();
     test_catch_up();
     test_gates();
+    test_spi0_free();
     if (g_fail) {
         fprintf(stderr, "fpvos_tx_sched_test: %d failure(s)\n", g_fail);
         return 1;

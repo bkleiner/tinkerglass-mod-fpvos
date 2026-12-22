@@ -51,7 +51,6 @@
 #define FPVOS_SYM0_MATCH      0.5    /* coherence: ~0.99 for the right symbol, < 0.2 for another */
 #define FPVOS_JOBS            6u     /* bursts in flight (one filling, the rest being demodulated) */
 #define FPVOS_MAX_WORKERS     3
-#define FPVOS_RAW_RUN         200u   /* raw slots in a row after which the DSP is taken to be gone */
 
 static const int k_wide_mcs[FPVOS_WIDE_RATE_COUNT] = { 3, 5, 6 };
 /* Error correction: the faster rates in the same order, then the base rate and half of it (each bit on two tones) */
@@ -166,6 +165,9 @@ struct fpvos_rx {
     unsigned              sym0_seen;      /* a bit each */
     int                   sym0_known;
     unsigned              sym0_ver;       /* goes up when they change */
+    unsigned              sym0_saved;     /* the one in the file */
+    int                   search;         /* the modem finds the bursts */
+    unsigned              search_wait;    /* slots until it is told (again) */
     ar8030_wide_layout    wide[FPVOS_WIDE_RATE_COUNT];
     int                   wide_ok[FPVOS_WIDE_RATE_COUNT];
     ar8030_ldpc_map       ldpc_map[FPVOS_LDPC_SETS];
@@ -217,10 +219,9 @@ struct fpvos_rx {
     uint8_t               bank_sig[8][32];
     int                   bank_cnt;
 
-    /* Samples come at 15.36 MS/s, or resampled to 5.6 by our DSP image (S2_FIQ_DDC_BYTES). Once they do, a raw slot
+    /* Samples come at 15.36 MS/s, or, once our DSP image runs, at 11.2 (S2_FIQ_RAW2_BYTES) and resampled to 5.6 by it (S2_FIQ_DDC_BYTES). Once they do, a raw slot
      * in between is resampled here. */
     int                   resampled;
-    unsigned              raw_run;      /* raw slots in a row since */
     size_t                per_slot, per_sub; /* samples in 1 ms and in 100 us */
     ar8030_slot_ddc       sddc;
     ar8030_ci16           ordered[AR8030_SLOT_OUT], packed[AR8030_SLOT_OUT];
@@ -1328,7 +1329,7 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
         int right = 0; /* (a wrong symbol 0 can look like one of the two) */
         for (int blk = 0; blk < 2 && job->locked && job->kind != JOB_NONE; blk++) right |= job->broken[blk] < 2 * rx->words_tab[job->rate]->pairs;
         rx->words_lost = right ? 0u : rx->words_lost + 1u;
-        if (rx->words_lost >= FPVOS_WORDS_LOST) rx->sym0_known = 0; /* another symbol 0? learn it, from the symbols */
+        if (rx->words_lost >= FPVOS_WORDS_LOST && !rx->search) rx->sym0_known = 0; /* another symbol 0? learn it, from the symbols */
     }
     if (job->used_alt) {
         rx->nco_fallback_tried = 1;
@@ -1657,6 +1658,11 @@ static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start, int word
     if (count && rx->bins_have && burst != rx->bins_burst && ((burst - rx->bins_burst) & 0xffffu) != 1u) {
         rx->stats.bursts_missing += ((burst - rx->bins_burst) & 0xffffu) - 1u;
     }
+    if (rx->search && !rx->gate_on) { /* it has found them */
+        rx->gate_on = 1;
+        rx->gate_miss = 0u;
+        reset_burst_accum(rx);
+    }
     if (!rx->gate_on || count == 0u) return;
     if (k0 + count > AR8030_DL_SYMBOLS || count > FPVOS_BINS_MAX) return;
     burst_job *job = rx->cur;
@@ -1682,6 +1688,67 @@ static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start, int word
     if (peak > rx->stats.peak_iq) rx->stats.peak_iq = peak;
     rx->bins_have += count;
     if (k0 + count == AR8030_DL_SYMBOLS) bins_close(rx);
+}
+
+/* Symbol 0's signs belong to the pair and stay: kept from one start to the next. */
+#define SYM0_FILE "sym0.signs"
+static int sym0_load(fpvos_rx *rx) {
+    char path[512];
+    int8_t sign[2][AR8030_TONES_5M + 1];
+    int ok = 1;
+    if (rx->sym0_seen == 3u) return 1;
+    if (!rx->cfg.assets_dir) return 0;
+    snprintf(path, sizeof path, "%s/" SYM0_FILE, rx->cfg.assets_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    for (int i = 0; i < 2; i++) {
+        int n = 0;
+        ok = ok && fread(sign[i], 1u, AR8030_TONES_5M, f) == AR8030_TONES_5M;
+        for (int t = 0; ok && t < (int)AR8030_TONES_5M; t++) {
+            n += sign[i][t] != 0;
+            ok = sign[i][t] >= -1 && sign[i][t] <= 1;
+        }
+        ok = ok && n == (int)AR8030_TONES_5M / 2;
+    }
+    fclose(f);
+    if (!ok) return 0;
+    for (int i = 0; i < 2; i++) memcpy(rx->sym0_sign[i], sign[i], AR8030_TONES_5M);
+    rx->sym0_seen = 3u;
+    rx->sym0_known = 1;
+    rx->sym0_saved = ++rx->sym0_ver;
+    return 1;
+}
+
+static void sym0_save(fpvos_rx *rx) {
+    char path[512], tmp[520];
+    if (rx->sym0_seen != 3u || rx->sym0_ver == rx->sym0_saved || !rx->cfg.assets_dir) return;
+    snprintf(path, sizeof path, "%s/" SYM0_FILE, rx->cfg.assets_dir);
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = fwrite(rx->sym0_sign, 1u, sizeof rx->sym0_sign, f) == sizeof rx->sym0_sign;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, path) != 0) (void)remove(tmp);
+}
+
+int fpvos_rx_use_search(fpvos_rx *rx, int on) {
+    if (!rx) return 0;
+    rx->search = on && rx->maps_at && sym0_load(rx);
+    rx->search_wait = 0u;
+    return rx->search;
+}
+
+/* The modem searches: it gets the tables, and no positions. `samples`: it does not search yet, it still sends samples. */
+static void search_manage(fpvos_rx *rx, int samples) {
+    if (rx->search_wait) rx->search_wait -= samples != 0;
+    else if (samples) {
+        rx->order_words = 1;
+        rx->order_step = rx->cfo_n ? (int32_t)lround((rx->cfo - 1.0) * FPVOS_STEP_TONE) : 0;
+        rx->order_ver = rx->sym0_ver;
+        rx->want_turn = 1;
+        rx->want_plan = 0;
+        rx->search_wait = 100u; /* again if it does not follow */
+    }
 }
 
 /* Tell the DSP where the symbols are, or to go back to samples. `start` as above, of slot `seq`. */
@@ -1720,7 +1787,9 @@ static void bins_manage(fpvos_rx *rx, uint32_t seq, int64_t start) {
 }
 
 void fpvos_rx_use_bins(fpvos_rx *rx, int how) {
-    if (rx) rx->bins_wanted = fpvos_rx_takes_resampled(rx) ? how : FPVOS_RX_SAMPLES;
+    if (!rx) return;
+    rx->bins_wanted = fpvos_rx_takes_resampled(rx) ? how : FPVOS_RX_SAMPLES;
+    rx->search_wait = 0u;
 }
 
 /* The header tones that tell the faster rates apart, for the DSP: every layout names the same ones. -1 if not. */
@@ -1762,7 +1831,7 @@ int fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o) {
         o->op = S2_DUPLEX_OP_TURN;
         o->a1 = o->len = (uint32_t)sizeof o->data;
         memset(o->data, 0, sizeof o->data);
-        o->data[FPVOS_ORDER_WORDS_ON] = (uint32_t)rx->order_words;
+        o->data[FPVOS_ORDER_WORDS_ON] = (uint32_t)rx->order_words | (rx->search ? FPVOS_ORDER_SEEK : 0u);
         o->data[FPVOS_ORDER_PERIOD] = (uint32_t)lround(rx->rhythm.cycle_ticks * AR8030_SLOT_OUT * FPVOS_BINS_ONE / (double)GRID_SLOT);
         o->data[FPVOS_ORDER_STEP] = (uint32_t)rx->order_step;
         if (rx->order_words) {
@@ -1931,6 +2000,7 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
 
 void fpvos_rx_destroy(fpvos_rx *rx) {
     if (!rx) return;
+    sym0_save(rx);
     pthread_mutex_lock(&rx->job_mu);
     rx->job_quit = 1;
     pthread_cond_broadcast(&rx->job_cv);
@@ -2019,7 +2089,8 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
 
     if (magic != S2_FIQ_MAGIC || seq_head == 0u || seq_head != seq ||
         seq_tail != seq || (pay_len != S2_FIQ_PAYLOAD_BYTES &&
-                            ((pay_len != S2_FIQ_DDC_BYTES && pay_len != S2_FIQ_BINS_BYTES && pay_len != S2_FIQ_WORDS_BYTES) || rx->cfg.mode_2m5))) {
+                            ((pay_len != S2_FIQ_DDC_BYTES && pay_len != S2_FIQ_RAW2_BYTES && pay_len != S2_FIQ_BINS_BYTES && pay_len != S2_FIQ_WORDS_BYTES &&
+                              pay_len != S2_FIQ_SEEK_BYTES) || rx->cfg.mode_2m5))) {
         rx->stats.slots_bad++;
         reset_burst_accum(rx);
         return -1;
@@ -2054,6 +2125,11 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     rx->last_host_ns = now_ns;
     rx->stats.slots_ok++;
 
+    if (pay_len == S2_FIQ_SEEK_BYTES) { /* the modem looks for the air unit: nothing in it for us */
+        rx->stats.slots_seek++;
+        rx->bins_live = 1;
+        return 0;
+    }
     if (pay_len == S2_FIQ_BINS_BYTES || pay_len == S2_FIQ_WORDS_BYTES) {
         const int words = pay_len == S2_FIQ_WORDS_BYTES;
         int64_t at = 0;
@@ -2063,9 +2139,10 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
         if (!rx->resampled) set_rate(rx, 1);
         jobs_reap(rx, FPVOS_JOBS);
         if (grid_place(rx, slot_tick122, &at) == 0) return 0;
-        at -= AR8030_SLOT_DDC_DELAY * 8;
+        at -= AR8030_SLOT_DELAY_TICKS;
         bins_slot(rx, slot, at, words);
-        bins_manage(rx, seq, at);
+        if (rx->search) search_manage(rx, 0);
+        else bins_manage(rx, seq, at);
         return 0;
     }
 
@@ -2095,10 +2172,9 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
      * of this slot starts at slot_tick122 - 122,880 ticks.
      * Subtract any slot DC offset (measured past the 32-sample RXDFE DCOC transient). */
     const ar8030_ci16 *raw_iq = (const ar8030_ci16 *)(const void *)(slot + 64u);
-    const int resampled = pay_len == S2_FIQ_DDC_BYTES;
-    rx->raw_run = resampled ? 0u : rx->raw_run + 1u;
-    if (resampled != rx->resampled && (resampled || rx->raw_run >= FPVOS_RAW_RUN)) set_rate(rx, resampled);
-    if (rx->resampled) raw_iq = unpack_resampled(rx, raw_iq, resampled);
+    const int resampled = pay_len == S2_FIQ_DDC_BYTES, wide = pay_len == S2_FIQ_PAYLOAD_BYTES;
+    if (wide == rx->resampled) set_rate(rx, !wide);
+    if (!wide) raw_iq = unpack_resampled(rx, raw_iq, resampled);
     const int raw_scale = rx->resampled ? AR8030_SLOT_DDC_GAIN : 1;
     int64_t sum_i = 0, sum_q = 0;
     for (size_t k = 128u; k < rx->per_slot; k += 8u) {
@@ -2114,7 +2190,11 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
         reset_burst_accum(rx);
         return 0;
     }
-    if (rx->resampled) slot_start -= AR8030_SLOT_DDC_DELAY * 8;
+    if (rx->resampled) slot_start -= AR8030_SLOT_DELAY_TICKS;
+    if (rx->search && rx->bins_wanted == FPVOS_RX_WORDS) {
+        if (resampled) search_manage(rx, 1);
+        return 0;
+    }
     if (rx->bins_live) { /* the DSP missed this one, or is back at samples */
         if (rx->gate_on && rx->bins_ordered && ++rx->bins_silent < FPVOS_BINS_SILENT) return 0;
         rx->bins_live = rx->bins_open = rx->bins_ordered = 0;

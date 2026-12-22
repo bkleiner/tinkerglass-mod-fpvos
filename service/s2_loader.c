@@ -49,7 +49,7 @@ static uint32_t rd_le32(const uint8_t *p) {
 /* A slot's size on USB, by its head. What our DSP image has worked on is short. */
 static size_t slot_wire_bytes(const uint8_t *slot) {
     const uint32_t n = rd_le32(slot + 28u);
-    if (n == S2_FIQ_WORDS_BYTES) return S2_WIRE_WORDS;
+    if (n == S2_FIQ_WORDS_BYTES || n == S2_FIQ_SEEK_BYTES) return S2_WIRE_WORDS;
     return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES ? S2_FIQ_SLOT_BYTES / 2u : S2_FIQ_SLOT_BYTES;
 }
 
@@ -690,20 +690,12 @@ done:
 
 #define FPVS_USB_IFACE      10u
 #define FPVS_MAGIC          0x53565046u
-#define FPVS_CMD_PING       1u
 #define FPVS_CMD_RDSHM      2u
-#define FPVS_CMD_WRMBOX     3u
 #define FPVS_CMD_TUNE_5G    4u
-#define FPVS_CMD_RX_STATS   5u
 #define FPVS_CMD_CAPTURE_IQ 6u
-#define FPVS_CMD_DSP_JOB       7u
 #define FPVS_CMD_WRSHM         8u
-#define FPVS_CMD_TIMERS        9u
-#define FPVS_CMD_CAPTURE_TIMED 10u
 #define FPVS_CMD_TX_INFO       11u
 #define FPVS_CMD_TX_STAGE      12u
-#define FPVS_CMD_TX_ARM        13u
-#define FPVS_CMD_RF_PROBE      14u
 #define FPVS_CMD_L1C_STAT      15u
 #define FPVS_CMD_STREAM_FIQ    16u
 #define FPVS_CMD_RFC_SPLICE    17u
@@ -805,19 +797,6 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
     return -1;
 }
 
-int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms) {
-    if (!out) return -1;
-    uint32_t words[6] = { 0 };
-    uint32_t got = 0;
-    if (bridge_xfer_ex(FPVS_CMD_PING, 0u, 0u, NULL, 0u, words, sizeof words, &got, NULL, timeout_ms) < 0 ||
-        got != sizeof words)
-        return -1;
-    out->ap_tick = words[0];
-    out->bridge_version = words[1];
-    memcpy(out->mailbox, words + 2, sizeof out->mailbox);
-    return 0;
-}
-
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms) {
     if (!out || len == 0u || len > 4096u) return -1;
     uint32_t got = 0;
@@ -856,17 +835,6 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
     return (st == 0u && got == sizeof w) ? 0 : -1;
 }
 
-int s2_bridge_rx_stats(s2_rx_stats *out, int timeout_ms) {
-    if (!out) return -1;
-    uint32_t w[12] = { 0 };
-    uint32_t got = 0;
-    if (bridge_xfer_ex(FPVS_CMD_RX_STATS, 0u, 0u, NULL, 0u, w, sizeof w, &got, NULL, timeout_ms) < 0 ||
-        got != sizeof w)
-        return -1;
-    unpack_rx_stats(w, out);
-    return 0;
-}
-
 int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms) {
     if (!out || len < 64u || len > 733184u) return -1;
     uint32_t got = 0;
@@ -874,47 +842,6 @@ int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_g
         return -1;
     if (out_got) *out_got = (size_t)got;
     return (got > 0u) ? 0 : -1;
-}
-
-int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
-                               s2_iq_capture_meta *out_meta, int timeout_ms) {
-    if (!out || len < 64u || len > 733184u) return -1;
-    uint8_t *tmp = malloc(len + 24u);
-    if (!tmp) return -1;
-    uint32_t got = 0;
-    int rc = bridge_xfer_ex(FPVS_CMD_CAPTURE_TIMED, ant_mask, (uint32_t)len,
-                            NULL, 0u, tmp, len + 24u, &got, NULL, timeout_ms);
-    if (rc < 0 || got <= 24u) {
-        free(tmp);
-        return -1;
-    }
-    if (out_meta) {
-        out_meta->dwt_arm        = rd_le32(tmp + 0);
-        out_meta->dwt_first_wr   = rd_le32(tmp + 4);
-        out_meta->dwt_done       = rd_le32(tmp + 8);
-        out_meta->first_wr_bytes = rd_le32(tmp + 12);
-        out_meta->bb_first_wr    = rd_le32(tmp + 16);
-        out_meta->bb_done        = rd_le32(tmp + 20);
-    }
-    size_t iq_len = (size_t)(got - 24u);
-    memcpy(out, tmp + 24u, iq_len);
-    free(tmp);
-    if (out_got) *out_got = iq_len;
-    return 0;
-}
-
-int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms) {
-    uint32_t w[4] = { 0 };
-    uint32_t got = 0, st = 0;
-    if (bridge_xfer_ex(FPVS_CMD_DSP_JOB, mode, len_bytes, NULL, 0u, w, sizeof w, &got, &st, timeout_ms) < 0)
-        return -1;
-    if (out && got == sizeof w) {
-        out->ack_seq       = w[0];
-        out->ack_status    = w[1];
-        out->elapsed_ticks = w[2];
-        out->dsp_heartbeat = w[3];
-    }
-    return (st == 0u && got == sizeof w) ? 0 : -1;
 }
 
 void s2_dsp_image_report(void) {
@@ -928,18 +855,6 @@ void s2_dsp_image_report(void) {
     printf("dsp: %s, failed starts %u, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us, L1C %s (assert %08x)\n",
            st[w[0] & 3u], w[0] >> 8 & 0xffu, w[1] / 122.88, w[2], w[3], w[4], w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0,
            w2[14] != w[14] && w2[15] != w[15] ? "runs" : "STOPPED", flag);
-}
-
-int s2_bridge_dsp_last_block(uint32_t *in, uint32_t *out) {
-    const uint32_t base = (uint32_t)TG_S2DSP_DSP_DMEM_AXI;
-    const struct { uint32_t at, n; uint32_t *to; } part[2] = { { 0x40000u - 256u, 256u + S2_FIQ_PAYLOAD_BYTES, in }, { 0x10000u, S2_FIQ_DDC_BYTES, out } };
-    for (int p = 0; p < 2; p++) {
-        for (uint32_t o = 0u; o < part[p].n; o += 4096u) {
-            uint32_t n = part[p].n - o < 4096u ? part[p].n - o : 4096u;
-            if (s2_bridge_read_shm(base + part[p].at + o, part[p].to + o / 4u, n, 1000) != 0) return -1;
-        }
-    }
-    return 0;
 }
 
 static int write_shm_all(uint32_t addr, const uint8_t *p, size_t len) {
@@ -983,16 +898,9 @@ int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
     return (bridge_xfer_ex(FPVS_CMD_DSP_CTL, 1u, 0u, NULL, 0u, out, 64u, &got, NULL, timeout_ms) == 0 && got == 64u) ? 0 : -1;
 }
 
-int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
-    if (!out) return -1;
-    uint32_t got = 0;
-    return (bridge_xfer_ex(FPVS_CMD_TIMERS, 0u, 0u, NULL, 0u, out, 40u, &got, NULL, timeout_ms) == 0 &&
-            got == 40u) ? 0 : -1;
-}
-
 int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
     if (!out) return -1;
-    uint32_t w[12] = { 0 };
+    uint32_t w[11] = { 0 };
     uint32_t got = 0;
     if (bridge_xfer_ex(FPVS_CMD_TX_INFO, 0u, 0u, NULL, 0u, w, sizeof w, &got, NULL, timeout_ms) < 0 ||
         got != sizeof w) {
@@ -1006,8 +914,6 @@ int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
     out->bb_cycle         = w[5];
     for (int i = 0; i < 4; i++) out->band4_tx_gain[i] = w[6 + i];
     out->staged_samples   = w[10];
-    out->bursts_done      = w[11] & 0xffffu;
-    out->watchdog_trips   = w[11] >> 16;
     return 0;
 }
 
@@ -1025,38 +931,6 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms) {
         off += chunk;
     }
     return 0;
-}
-
-int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
-                     uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
-                     s2_tx_arm_res *out, int timeout_ms) {
-    if (n_samples == 0u || n_samples > S2_TX_MAX_SAMPLES || gain_idx > S2_TX_SAFE_GAIN_MAX) return -1;
-    uint32_t a0 = (flags & 0xffu) | ((gain_idx & 0xffu) << 8) | ((ant_mask & 0xfu) << 16);
-    uint32_t params[4] = { n_samples, target_dwt, watchdog_ms, 0u };
-    uint32_t w[6] = { 0 };
-    uint32_t got = 0u, st = 0u;
-    if (bridge_xfer_ex(FPVS_CMD_TX_ARM, a0, (uint32_t)sizeof params,
-                       params, sizeof params, w, sizeof w, &got, &st, timeout_ms) < 0) {
-        return -1;
-    }
-    if (out && got == sizeof w) {
-        out->flags       = w[0] & 0xffu;
-        out->late        = (w[0] >> 8) & 0xffu;
-        out->gain_idx    = (w[0] >> 16) & 0xffu;
-        out->target_dwt  = w[1];
-        out->fire_dwt    = w[2];
-        out->end_dwt     = w[3];
-        out->gain_word   = w[4];
-        out->bursts_done = w[5];
-    }
-    return (st == 0u && got == sizeof w) ? 0 : -1;
-}
-
-int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
-    if (!out) return -1;
-    uint32_t got = 0u;
-    return (bridge_xfer_ex(FPVS_CMD_RF_PROBE, 0u, 0u, NULL, 0u, out, 128u, &got, NULL, timeout_ms) == 0 &&
-            got == 128u) ? 0 : -1;
 }
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms) {
@@ -1478,17 +1352,8 @@ int s2_bridge_sched_start(uint32_t anchor_tx, uint32_t anchor_frac, uint32_t fir
     return sched_ctl(FPVS_SCHED_OP_START, pay, 3u, out, timeout_ms);
 }
 
-int s2_bridge_sched_anchor(uint32_t anchor_tx, uint32_t anchor_frac, s2_sched_tlm *out, int timeout_ms) {
-    uint32_t pay[2] = { anchor_tx, anchor_frac };
-    return sched_ctl(FPVS_SCHED_OP_ANCHOR, pay, 2u, out, timeout_ms);
-}
-
 int s2_bridge_sched_stop(s2_sched_tlm *out, int timeout_ms) {
     return sched_ctl(FPVS_SCHED_OP_STOP, NULL, 0u, out, timeout_ms);
-}
-
-int s2_bridge_sched_status(s2_sched_tlm *out, int timeout_ms) {
-    return sched_ctl(FPVS_SCHED_OP_STATUS, NULL, 0u, out, timeout_ms);
 }
 
 int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int timeout_ms) {
@@ -1551,16 +1416,6 @@ int s2_radio_stock(int wait) {
     return -1;
 }
 
-int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms) {
-    (void)out; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_dsp_last_block(uint32_t *in, uint32_t *out) {
-    (void)in; (void)out;
-    return -1;
-}
-
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms) {
     (void)addr; (void)out; (void)len; (void)timeout_ms;
     return -1;
@@ -1576,24 +1431,8 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
     return -1;
 }
 
-int s2_bridge_rx_stats(s2_rx_stats *out, int timeout_ms) {
-    (void)out; (void)timeout_ms;
-    return -1;
-}
-
 int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_got, int timeout_ms) {
     (void)ant_mask; (void)out; (void)len; (void)out_got; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_capture_iq_timed(uint32_t ant_mask, void *out, size_t len, size_t *out_got,
-                               s2_iq_capture_meta *out_meta, int timeout_ms) {
-    (void)ant_mask; (void)out; (void)len; (void)out_got; (void)out_meta; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out, int timeout_ms) {
-    (void)mode; (void)len_bytes; (void)out; (void)timeout_ms;
     return -1;
 }
 
@@ -1612,11 +1451,6 @@ int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
     return -1;
 }
 
-int s2_bridge_timers(uint32_t out[10], int timeout_ms) {
-    (void)out; (void)timeout_ms;
-    return -1;
-}
-
 int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
     (void)out; (void)timeout_ms;
     return -1;
@@ -1624,19 +1458,6 @@ int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {
 
 int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms) {
     (void)iq_ci16; (void)n_samples; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
-                     uint32_t n_samples, uint32_t target_dwt, uint32_t watchdog_ms,
-                     s2_tx_arm_res *out, int timeout_ms) {
-    (void)flags; (void)gain_idx; (void)ant_mask; (void)n_samples;
-    (void)target_dwt; (void)watchdog_ms; (void)out; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms) {
-    (void)out; (void)timeout_ms;
     return -1;
 }
 
@@ -1702,17 +1523,7 @@ int s2_bridge_sched_start(uint32_t anchor_tx, uint32_t anchor_frac, uint32_t fir
     return -1;
 }
 
-int s2_bridge_sched_anchor(uint32_t anchor_tx, uint32_t anchor_frac, s2_sched_tlm *out, int timeout_ms) {
-    (void)anchor_tx; (void)anchor_frac; (void)out; (void)timeout_ms;
-    return -1;
-}
-
 int s2_bridge_sched_stop(s2_sched_tlm *out, int timeout_ms) {
-    (void)out; (void)timeout_ms;
-    return -1;
-}
-
-int s2_bridge_sched_status(s2_sched_tlm *out, int timeout_ms) {
     (void)out; (void)timeout_ms;
     return -1;
 }
