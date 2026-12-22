@@ -75,6 +75,9 @@ A burst has a preamble and 27 symbols: 1 reference, 2 BPSK header, 2 blocks of 1
 The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`). A block has 1 (MCS -1), 2 (MCS 0),
 4 (MCS 3, 5) or 8 (MCS 6) code words. Two sequences lie on top of them, the same at every rate and in every burst:
 
+- **Symbol 0** is a fixed +/-1 pattern on every other tone (216). It belongs to the pair: beacons of an unlinked air unit
+  have another one. The receiver learns it from the first burst whose data are right and settles every later burst's sign
+  with it (coherence ~0.99; another pattern gives < 0.2).
 - **Tone signs**, `x^11 + x^9 + 1` along the carriers (DC counted), one carrier later with each data symbol. They turn the
   sign of both bits of a tone; the in-phase one is inverted on even symbols. 16-QAM's amplitude bits have none.
 - **Data scrambler**, `x^15 + x + 1` over the block's data bits in order. Relative to the parity bits, the data bits are

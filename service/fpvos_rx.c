@@ -41,6 +41,7 @@
 #define FPVOS_GATE_MISSES     12u    /* consecutive misses that hand back to the energy detector */
 #define FPVOS_BASE_CODED      (12 * AR8030_WIDE_DATA_TONES) /* code bits in a base-rate block: 2 words */
 #define FPVOS_BURST_SYMS      32
+#define FPVOS_SYM0_MATCH      0.5    /* coherence: ~0.99 for the right symbol, < 0.2 for another */
 #define FPVOS_JOBS            6u     /* bursts in flight (one filling, the rest being demodulated) */
 #define FPVOS_MAX_WORKERS     3
 #define FPVOS_RAW_RUN         200u   /* raw slots in a row after which the DSP is taken to be gone */
@@ -98,7 +99,11 @@ typedef struct {
     ar8030_cf   *bins;      /* [FPVOS_BURST_SYMS * 512] */
     ar8030_cf   *S_tmp, *S_best, *S_eq, *Y_eq, *Y_l1;
 
+    ar8030_cf    sym0[2][AR8030_TONES_5M]; /* fpvos_rx's when the burst was cut out */
+    int          sym0_ok[2];
+
     /* out */
+    int          settled;   /* the sign is known from symbol 0 */
     int          detected, locked, used_alt;
     int          avail, dsoff, best_o, full;
     float        eps, pcoh;
@@ -116,6 +121,7 @@ typedef struct {
     int          done;
 } burst_job;
 
+enum { SYM0_WIDE = 0, SYM0_BASE }; /* the base rate is received one carrier off the faster ones */
 enum { JOB_NONE = 0, JOB_BASE, JOB_WIDE, JOB_PARTIAL };
 
 struct fpvos_rx {
@@ -133,7 +139,8 @@ struct fpvos_rx {
     /* Optional external layouts (loaded if assets_dir provided) */
     ar8030_base_layout    l1;
     int                   l1_ok;
-    float                 l1_ref_median;
+    ar8030_cf             sym0[2][AR8030_TONES_5M]; /* symbol 0 as learnt, by SYM0_*: it settles a burst's sign */
+    int                   sym0_ok[2];
     ar8030_wide_layout    wide[FPVOS_WIDE_RATE_COUNT];
     int                   wide_ok[FPVOS_WIDE_RATE_COUNT];
     ar8030_ldpc_map       ldpc_map[FPVOS_LDPC_SETS];
@@ -462,20 +469,6 @@ static int ldpc_set_load(fpvos_rx *rx, size_t r, const char *path) {
     return 0;
 }
 
-static float compute_ref_median(const ar8030_cf ref[AR8030_TONES_5M]) {
-    float mag[AR8030_TONES_5M];
-    for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
-        mag[i] = sqrtf(ref[i].re * ref[i].re + ref[i].im * ref[i].im);
-    }
-    for (int i = 1; i < (int)AR8030_TONES_5M; i++) {
-        float v = mag[i];
-        int k = i - 1;
-        while (k >= 0 && mag[k] > v) { mag[k + 1] = mag[k]; k--; }
-        mag[k + 1] = v;
-    }
-    return 0.5f * (mag[AR8030_TONES_5M / 2u - 1u] + mag[AR8030_TONES_5M / 2u]);
-}
-
 /* Per-symbol fourth-power common phase + linear tilt tracker for the first `n_sym` MCS 0 base-rate
  * data symbols. A symbol that was never received (all zeros) keeps the turn of the one before.
  * The fourth power cannot tell quarter turns apart, and the phase can jump in a burst's last symbols (seen with our own
@@ -666,13 +659,13 @@ static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt)
     return whole;
 }
 
-static void decode_l1_tracked(fpvos_rx *rx, const burst_job *job, int sign_known,
+static void decode_l1_tracked(fpvos_rx *rx, const burst_job *job,
                               int *beacon_ok_out, int *mac_cnt_out) {
     const ar8030_cf *z = job->Z_l1, *all = job->all_l1;
     const int turned = job->turned;
 
     for (int h = 0; h < 2; h++) {
-        if (rx->ldpc_ok[FPVOS_LDPC_BASE] && sign_known) {
+        if (rx->ldpc_ok[FPVOS_LDPC_BASE]) {
             rx->stats.coded_blocks[job->rate]++;
             if (take_block(rx, job, h, mac_cnt_out)) {
                 rx->stats.beacons_ok++;
@@ -702,7 +695,7 @@ static void decode_l1_tracked(fpvos_rx *rx, const burst_job *job, int sign_known
         if (bad > FPVOS_BAD_TONE_LIMIT) continue;
 
         uint8_t bits[AR8030_BASE_BLOCK_BITS / 8];
-        int n_flips = sign_known ? 1 : 2;
+        int n_flips = job->settled ? 1 : 2;
         uint8_t best_pay[AR8030_BASE_PAYLOAD];
         size_t best_plen = 0u;
         int best_verified = 0;
@@ -928,21 +921,40 @@ static int cp_search(burst_job *job, int lo, int hi, int n_syms, float *eps, dou
     return best;
 }
 
-/* Turn the equalised symbols by 180 degrees if they disagree with the known reference symbol 0. */
-static void settle_sign(const fpvos_rx *rx, ar8030_cf *y, int shift) {
-    double match = 0.0;
+static void turn_over(ar8030_cf *y, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        y[i].re = -y[i].re;
+        y[i].im = -y[i].im;
+    }
+}
+
+/* Turn the equalised symbols by 180 degrees if symbol 0 disagrees with the one learnt. Returns 0 if it says nothing:
+ * none is learnt yet, the air unit is another one (the symbol belongs to the pair), or it is missing here. */
+static int settle_sign(const burst_job *job, int kind, ar8030_cf *y) {
+    if (!job->sym0_ok[kind]) return 0;
+    const ar8030_cf *ref = job->sym0[kind];
+    double match = 0.0, e_ref = 1e-20, e_y = 1e-20;
     for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
-        ar8030_cf ref = rx->l1.reference[i];
-        int ti = shift ? shift_tone_idx((uint16_t)i, shift) : i;
-        if (ti >= 0 && ref.re * ref.re + ref.im * ref.im > rx->l1_ref_median * rx->l1_ref_median)
-            match += (double)(ref.re * y[ti].re + ref.im * y[ti].im);
+        match += (double)(ref[i].re * y[i].re + ref[i].im * y[i].im);
+        e_ref += (double)(ref[i].re * ref[i].re + ref[i].im * ref[i].im);
+        e_y += (double)(y[i].re * y[i].re + y[i].im * y[i].im);
     }
-    if (match < 0.0) {
-        for (size_t i = 0u; i < (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M; i++) {
-            y[i].re = -y[i].re;
-            y[i].im = -y[i].im;
-        }
+    if (match * match < FPVOS_SYM0_MATCH * FPVOS_SYM0_MATCH * e_ref * e_y) return 0;
+    if (match < 0.0) turn_over(y, (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M);
+    return 1;
+}
+
+/* A burst whose data were right shows what symbol 0 looks like. */
+static void learn_sym0(fpvos_rx *rx, const burst_job *job, int kind, const ar8030_cf *y) {
+    double e = 0.0;
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) e += (double)(y[i].re * y[i].re + y[i].im * y[i].im);
+    if (e < 0.5 * (double)AR8030_TONES_5M) return; /* missing: half the tones at twice the power are the rule */
+    const float w = job->settled ? 0.125f : 1.0f;
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+        rx->sym0[kind][i].re += w * (y[i].re - rx->sym0[kind][i].re);
+        rx->sym0[kind][i].im += w * (y[i].im - rx->sym0[kind][i].im);
     }
+    rx->sym0_ok[kind] = 1;
 }
 
 /* Samples the DSP has resampled: take the last turn, find the peak. */
@@ -1083,7 +1095,6 @@ retry_nco:
     const float noise[AR8030_MAX_ANT] = { ar8030_guard_noise_5m(bins, n_sym), 0, 0, 0 };
     const ar8030_cf *s_arr[AR8030_MAX_ANT] = { job->S_eq, NULL, NULL, NULL };
     float sure[AR8030_TONES_5M];
-    const int sign_known = rx->l1_ok && rx->l1_ref_median > 0.0f;
 
     /* The two header symbols name a faster rate; everything else is the base rate. */
     int sel = -1, win_sign = 1;
@@ -1100,15 +1111,15 @@ retry_nco:
         }
         ar8030_tones_from_bins_5m(bins, n_sym, best_kcfo - 1, job->S_eq);
         ar8030_mrc_equalize_5m(s_arr, noise, 1, job->Y_eq, sure);
-        if (sign_known) settle_sign(rx, job->Y_eq, +1);
-        sel = ar8030_select_wide_layout(cand, n_cand, job->Y_eq + AR8030_TONES_5M, sign_known, &win_sign);
+        job->settled = settle_sign(job, SYM0_WIDE, job->Y_eq);
+        sel = ar8030_select_wide_layout(cand, n_cand, job->Y_eq + AR8030_TONES_5M, job->settled, &win_sign);
     }
     if (rx->l1_ok) {
         float sure_l1[AR8030_TONES_5M];
         const ar8030_cf *l1_arr[AR8030_MAX_ANT] = { gated ? job->S_best : job->S_eq, NULL, NULL, NULL };
         if (!gated) ar8030_tones_from_bins_5m(bins, n_sym, best_kcfo, job->S_eq);
         ar8030_mrc_equalize_5m(l1_arr, noise, 1, job->Y_l1, sure_l1);
-        if (sign_known) settle_sign(rx, job->Y_l1, 0);
+        const int settled = settle_sign(job, SYM0_BASE, job->Y_l1);
         /* The rate is only 12 header bits: a noisy base-rate burst can look like a faster one, but
          * 1600 tones settle it. */
         int n_try = (sel >= 0) ? 4 : (int)AR8030_DL_DATA_SYMBOLS;
@@ -1121,7 +1132,15 @@ retry_nco:
             if (n_try == (int)AR8030_DL_DATA_SYMBOLS) {
                 job->kind = JOB_BASE;
                 job->turned = differ > tested / 2;
-                if (rx->ldpc_ok[FPVOS_LDPC_BASE] && sign_known) base_correct(rx, job, sure_l1);
+                job->settled = settled;
+                if (rx->ldpc_ok[FPVOS_LDPC_BASE]) {
+                    base_correct(rx, job, sure_l1);
+                    if (!settled && job->broken[0] && job->broken[1]) { /* the other way round? */
+                        turn_over(job->all_l1, (size_t)AR8030_DL_DATA_SYMBOLS * AR8030_TONES_5M);
+                        turn_over(job->Y_l1, AR8030_TONES_5M);
+                        base_correct(rx, job, sure_l1);
+                    }
+                }
                 return;
             }
             n_try = (int)AR8030_DL_DATA_SYMBOLS;
@@ -1129,12 +1148,7 @@ retry_nco:
         }
     }
     if (sel < 0) return;
-    if (win_sign < 0) {
-        for (size_t i = 0u; i < (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M; i++) {
-            job->Y_eq[i].re = -job->Y_eq[i].re;
-            job->Y_eq[i].im = -job->Y_eq[i].im;
-        }
-    }
+    if (win_sign < 0) turn_over(job->Y_eq, (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M);
     job->kind = JOB_WIDE;
     job->rate = cand_idx[sel];
     const ar8030_wide_layout *w = &rx->wide[job->rate];
@@ -1180,9 +1194,11 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
     if (job->kind == JOB_WIDE) {
         burst_mcs = rx->wide[job->rate].mcs;
         decode_wide_burst(rx, job, &mac_cnt);
+        if (mac_cnt > 0) learn_sym0(rx, job, SYM0_WIDE, job->Y_eq);
     } else if (job->kind == JOB_BASE) {
         burst_mcs = 0;
-        decode_l1_tracked(rx, job, rx->l1_ok && rx->l1_ref_median > 0.0f, &beacon_ok, &mac_cnt);
+        decode_l1_tracked(rx, job, &beacon_ok, &mac_cnt);
+        if (beacon_ok || mac_cnt > 0) learn_sym0(rx, job, SYM0_BASE, job->Y_l1);
     } else if (job->kind == JOB_PARTIAL) {
         ar8030_cf eq_ds[AR8030_DL_DATA_SYMBOLS][AR8030_TONES_5M];
         int have_ds[AR8030_DL_DATA_SYMBOLS] = { 0 };
@@ -1237,6 +1253,8 @@ static void burst_prepare(fpvos_rx *rx, burst_job *job, int gated) {
     job->nco_hz  = rx->nco_hz;
     job->kcfo    = rx->last_kcfo;
     job->resampled = rx->resampled;
+    memcpy(job->sym0, rx->sym0, sizeof job->sym0);
+    memcpy(job->sym0_ok, rx->sym0_ok, sizeof job->sym0_ok);
     job->try_alt = !gated && !rx->resampled && !rx->cfg.offset_override && !rx->cfg.mode_2m5 &&
                    !rx->nco_fallback_tried && rx->stats.bursts_locked == 0u;
 }
@@ -1492,7 +1510,6 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
         snprintf(path, sizeof path, "%s/wifi.layout", cfg->assets_dir);
         if (ar8030_base_layout_load(&rx->l1, path) == 0) {
             rx->l1_ok = 1;
-            rx->l1_ref_median = compute_ref_median(rx->l1.reference);
             lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos, "wifi.layout");
         }
         for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
