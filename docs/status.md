@@ -1,9 +1,9 @@
-# Status (2026-12-22)
+# Status (2026-12-23)
 
 The goggles pair with a BETAFPV P1 AIO running fpvOS kestrel-air and link to it, and the link holds. The air unit steps
-its rate up to MCS 6 (3192 kbps), and its video shows live on the panel at 40..50 pictures/s from 3..4 s after the start.
-In three runs of 20 s, 1,103 of 1,114, 1,026 of 1,103 and 1,086 of 1,141 pictures were
-complete; the losses are nearly all in the first ~3 s. Tested with one air unit, on CH 15 (5839 MHz), on the bench.
+its rate up to MCS 6 (3192 kbps), and its video shows live on the panel: the first picture within the first second, about
+60 pictures/s from 3 s on. In the last two runs of 20 s, 1,143 of 1,154 and 1,111 of 1,114 pictures were complete, and
+none of the first 300 was damaged. Tested with one air unit, on CH 15 (5839 MHz), on the bench.
 
 How it works: [architecture.md](architecture.md).
 
@@ -49,6 +49,9 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 - **DSP image.** The L1C must stop sending to the stock DSP before the swap, or it stops the radio within 2 ms
   (`0x232:0x24df`). The M7 compares a few words of every block and copies it itself if they differ or the DSP is late.
   A block the DSP misses arrives raw and is resampled on the ARM.
+- **Phase jumps at the end of a burst.** The last 1..2 symbols of a base-rate burst can be turned by about 90 degrees
+  (seen with our own transmitter coming on soon after; the cause is not proven). The fourth-power phase tracker cannot
+  see quarter turns, so the pilots settle it. This was the cause of nearly all failed blocks at MCS 0 and -1.
 - **Damaged pictures** keep the hardware decoder busy for ~50 ms each, and it leaves their plane sizes at zero. A
   picture dropped because of that damages the next ones: one run showed only every third picture for 13 s. So when the
   decoder falls behind, `join` empties its queue, asks for a keyframe and goes on with that (1.5 s at most).
@@ -60,20 +63,19 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 | ring against RXDFE banks, one 14 s run each, before resampling on the DSP | bursts missed 0.1 % / 5.0 %, replies sent 98.6 % / 93.7 %, slice records intact 91 % / 86 %, pictures complete 85 % / 74 % |
 | resampling on the DSP, one 34 s run | no receive overflow, 1 of 6,197 bursts missed; about half of the first 250 pictures damaged, 7 of the ~1,800 after them |
 | all rates corrected, packets checked by CRC and number, three 20 s runs | pictures complete 1,103 of 1,114, 1,026 of 1,103, 1,086 of 1,141; slice records lost in the first 150 pictures 9, 79, 92 (before: 273 with error correction from MCS 3 up only, 55 with MCS 0 added and the gain held, one run each) |
+| the same with the quarter turn of each base-rate symbol taken from the pilots, two 20 s runs | pictures complete 1,143 of 1,154 and 1,111 of 1,114; slice records lost in the first 150 pictures 0 and 0; failed base-rate blocks 2 of 1,236 and 0 of 1,228 |
 
 ## Open items, in order
 
-1. **Failed blocks at MCS 0 and -1.** 0.5 % in one run, 5..9 % in two others, while MCS 6 lost none at the same level,
-   so it is not noise. They cause most of the losses in the first seconds.
-2. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (577 in 12 s) and never
+1. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (577 in 12 s) and never
    learns which one is missing. With the sequence numbers known, the reply could say so.
-3. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
-4. The pairing run's new policy (handshake once) is not tried live yet.
-5. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
-6. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
-7. Generate the training symbols from an identity instead of a recording.
-8. Move more of the demodulator into our DSP image, the FFT next.
-9. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
+2. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
+3. The pairing run's new policy (handshake once) is not tried live yet.
+4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
+5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
+6. Generate the training symbols from an identity instead of a recording.
+7. Move more of the demodulator into our DSP image, the FFT next.
+8. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
 
 ## Bench rules
 
