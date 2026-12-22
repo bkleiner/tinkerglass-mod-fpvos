@@ -34,6 +34,13 @@ static inline void ar8030_fast_sincos(float a, float *s, float *c) {
     *c = ((q + 1) & 2) ? -cc : cc;
 }
 
+/* The same for |a| up to about half a radian (error < 2e-6). */
+static inline void ar8030_small_sincos(float a, float *s, float *c) {
+    float a2 = a * a;
+    *s = a * (1.0f + a2 * (-1.0f / 6 + a2 * (1.0f / 120)));
+    *c = 1.0f + a2 * (-0.5f + a2 * (1.0f / 24 + a2 * (-1.0f / 720)));
+}
+
 /* atan2(y, x); 0 for the origin. */
 static inline float ar8030_fast_atan2(float y, float x) {
     float ax = fabsf(x), ay = fabsf(y);

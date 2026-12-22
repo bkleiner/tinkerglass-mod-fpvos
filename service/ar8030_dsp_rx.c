@@ -766,14 +766,15 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
             dr[j] = nr;
         }
 
-        /* 2 iterations of decision-directed phase, tilt, and amplitude refinement. */
+        /* 2 iterations of decision-directed phase, tilt, and amplitude refinement. What is left after the pilots is a
+         * small angle: its sine, times the distance from the origin, does for the angle itself. */
         for (int it = 0; it < 2; it++) {
-            float a[AR8030_WIDE_DATA_TONES], wt[AR8030_WIDE_DATA_TONES];
+            float wa[AR8030_WIDE_DATA_TONES], wt[AR8030_WIDE_DATA_TONES];
             for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
                 float rr = qam_level(dr[j], four, inner, border);
                 float ri = qam_level(di[j], four, inner, border);
                 wt[j] = rr * rr + ri * ri;
-                a[j] = ar8030_fast_atan2(di[j] * rr - dr[j] * ri, dr[j] * rr + di[j] * ri);
+                wa[j] = di[j] * rr - dr[j] * ri;
             }
             float sw = 0.0f, sx = 0.0f, sa = 0.0f, sxx = 0.0f, sxa = 0.0f;
             {
@@ -781,9 +782,9 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
                 for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
                     sw += wt[j];
                     sx += wt[j] * x[j];
-                    sa += wt[j] * a[j];
+                    sa += wa[j];
                     sxx += wt[j] * x[j] * x[j];
-                    sxa += wt[j] * x[j] * a[j];
+                    sxa += x[j] * wa[j];
                 }
             }
             float denom = sw * sxx - sx * sx;
@@ -795,7 +796,7 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
                 AR8030_FP_REASSOC
                 for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
                     float c, sn;
-                    ar8030_fast_sincos(-(shift + tilt * x[j]), &sn, &c);
+                    ar8030_small_sincos(-(shift + tilt * x[j]), &sn, &c);
                     float nr = dr[j] * c - di[j] * sn;
                     float ni = dr[j] * sn + di[j] * c;
                     dr[j] = nr;
