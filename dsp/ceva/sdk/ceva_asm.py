@@ -1454,6 +1454,12 @@ def bundle_vliw(ops: list[list[int]], pc: int) -> list[int]:
                 raise ValueError(
                     f"VLIW conflict: SC.adds cannot share 0x{tail:04x} extension tail"
                 )
+            # A VB operand vi8 and up has its bit 3 in the tail (0x3808). Beside LS1.vlddw the load takes the tail and VB reads
+            # vi0..vi3 instead (Goggles 3, 2026-12-23: vadd16 vo3,vi9 || LS1.vlddw added vi1).
+            if ((op0 & 0xFFF8) == 0xA760 or (op0 & 0xFFF8) == 0xA7F0) and tail == 0x3808 and any(
+                (x[0] & 0xBFFF) in (0xBFE4, 0xBFE5, 0xBFE6) for x in mains
+            ):
+                raise ValueError("VLIW conflict: VB with vb >= 8 cannot share its 0x3808 tail with LS1.vlddw (reads vb - 8)")
             # LS1.vlddw (0xA76x / 0xA7Fx) reads 38xx bits [7:5] as g-reg + lane offset
             if ((op0 & 0xFFF8) == 0xA760 or (op0 & 0xFFF8) == 0xA7F0) and is_38 and (tail & 0x00E0):
                 raise ValueError(

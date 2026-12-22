@@ -54,6 +54,9 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      halving is moved to the front.
      With a table that says so it goes on to soft values (up to 109,600 packets; `ar8030_slot_soft()` in C, bit for bit): channel
      from the header symbols, equalising, the pilots' phase. The build's check sends a weak and a clipping burst through it.
+   - Not in the image yet: error correction (`dsp/ceva/ldpc_kernel.py`; run it to check it against the C decoder's arithmetic).
+     Two code words at once, 14,000 packets a pass at rate 1/2 and 15,600 at rate 3/4. Timed on the goggles with a test image:
+     21.6 and 23.2 us, so ~11 us a word and pass; checking two words takes 1 us.
 3. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 11,216 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
