@@ -64,10 +64,9 @@ int ar8030_ldpc_syndrome(const uint8_t bits[AR8030_LDPC_N],
             if (sh >= 0) xor_rot_u8(sum, bits + c * AR8030_LDPC_Z, sh);
         }
         for (int i = 0; i < AR8030_LDPC_Z; i++) {
-            uint8_t exp = target ? (uint8_t)(target[r * AR8030_LDPC_Z + i] & 1u) : 0u;
-            if (out_sum) out_sum[r * AR8030_LDPC_Z + i] = sum[i];
-            if (sum[i] != exp) failing++;
+            failing += sum[i] ^ (target ? (target[r * AR8030_LDPC_Z + i] & 1u) : 0u);
         }
+        if (out_sum) memcpy(out_sum + r * AR8030_LDPC_Z, sum, sizeof sum);
     }
     return failing;
 }
@@ -120,7 +119,7 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
     int16_t llr[AR8030_LDPC_N];
     uint8_t init_hard[AR8030_LDPC_N];
     for (int i = 0; i < AR8030_LDPC_N; i++) {
-        llr[i] = llr_in[i];
+        llr[i] = clamp_i16(llr_in[i], -8000, 8000);
         init_hard[i] = (uint8_t)(llr_in[i] < 0 ? 1u : 0u);
     }
 
@@ -165,16 +164,16 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
             for (int j = 0; j < deg; j++) {
                 rot_take_i16(llr + col_idx[r][j], col_sh[r][j], in[j]);
                 for (int i = 0; i < AR8030_LDPC_Z; i++) {
-                    int16_t t = clamp_i16((int)in[j][i] - (int)said[r][j][i], -4000, 4000);
+                    /* 16 bits hold it all: |llr| <= 8000 after the first pass, |said| <= 3000 */
+                    int16_t t = (int16_t)(in[j][i] - said[r][j][i]);
+                    t = t < -4000 ? (int16_t)-4000 : t;
+                    t = t > 4000 ? (int16_t)4000 : t;
                     in[j][i] = t;
                     int16_t a = (int16_t)(t < 0 ? -t : t);
-                    if (a < least[i]) {
-                        next[i] = least[i];
-                        least[i] = a;
-                    } else if (a < next[i]) {
-                        next[i] = a;
-                    }
-                    if (t < 0) odd[i] = (int16_t)(odd[i] ^ -1);
+                    int16_t up = a > least[i] ? a : least[i];
+                    next[i] = up < next[i] ? up : next[i];
+                    least[i] = a < least[i] ? a : least[i];
+                    odd[i] = (int16_t)(odd[i] ^ (t >> 15));
                 }
             }
 
@@ -185,10 +184,10 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
                     int16_t a = (int16_t)(t < 0 ? -t : t);
                     int16_t m = (a == least[i]) ? next[i] : least[i];
                     m = (int16_t)(m - (m >> 2)); /* 0.75 normalized min-sum */
-                    int16_t neg = (int16_t)(odd[i] ^ (t < 0 ? -1 : 0));
+                    int16_t neg = (int16_t)(odd[i] ^ (t >> 15));
                     int16_t msg = (int16_t)((m ^ neg) - neg);
                     said[r][j][i] = msg;
-                    out[i] = clamp_i16((int)t + (int)msg, -8000, 8000);
+                    out[i] = (int16_t)(t + msg); /* within +/- 7000 */
                 }
                 rot_give_i16(out, col_sh[r][j], llr + col_idx[r][j]);
             }
