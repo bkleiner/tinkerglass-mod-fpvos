@@ -36,7 +36,8 @@ from the bodies alone, and an air unit with another identity ignores those. Anot
 
 Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware),
 `FPVOS_DDC=0` (resample on the ARM), `FPVOS_BINS=0` (the DSP resamples, the FFT stays on the ARM), `FPVOS_SOFT=0` (the DSP
-stops after the FFT).
+stops after the FFT), `FPVOS_WORDS=0` (the DSP stops at soft values). The status line's `words=A+B` counts the code words
+that came out right on the DSP and on the ARM.
 
 `--mcs=3` (or -1, 0, 5, 6) keeps the air unit at one rate, `--mcs=auto` follows the failed blocks, `--mcs=auto:3` with a
 maximum. Without it the air unit goes to MCS 6, because the recording asks for it. **Not tried on the goggles yet**, nor
@@ -84,6 +85,8 @@ keeps the first slots from there; the DSP then goes on as before.
 | FFT on the DSP, three runs of 14..20 s and one without for comparison | every burst received (2,383, 3,451, 2,374), DSP jobs avg 158 us, max 250 us, none late. Program 133 % of a core against 173 %, whole system 70 % against 74 %. Two of the three lost 7 and 8 slice records in the first 250 pictures, the third and the comparison none; every block received was right, so the cause is open |
 | soft values from the DSP, two runs of 20 s and one with `FPVOS_SOFT=0` | program 94 and 98 % of a core against 158 %, whole system 57 and 58 % against 72 %. In the last run every burst received (3,424), MCS 6 blocks failed 0 of 5,078, pictures decoded 1,087 of 1,087. DSP jobs avg 171 us, max 246 us, none late |
 | the same on recordings | same video as with the equaliser on the ARM on 7 of 7, also with every burst undone and done over on the ARM (4 of 5; the fifth is weak). With noise added the two are equal but at MCS 6's limit, where the DSP's loses slightly more (36 against 42 packets) |
+| error correction on the DSP, 15 s each with and without (`FPVOS_WORDS=0`) | program 57.6 % of a core against 77.5 %; 28,320 code words right on the DSP, 56 on the ARM; no decoder error in either. DSP jobs avg 198 us, none late; the longest, in a run with a bad signal, 619 us |
+| its demapping on the ARM, recordings with noise added | failed MCS 6 blocks 181 -> 58 of 212, 48 -> 30 of 66, 19 -> 3 of 156, 6 -> 0 of 194; without noise the same video |
 | where the time goes (`simpleperf`, live, before) | error correction 23 %, demapping 17 %, USB receive thread 21 % (nearly all in the kernel), FFT 6 % |
 
 ## Open items, in order
@@ -95,8 +98,8 @@ keeps the first slots from there; the DSP then goes on as before.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. Move the last part of the receive chain, error correction, into our DSP image. Then only decoded packets cross the USB.
-   Until then a slot still takes a whole 32 KB transfer, also when it is empty.
+7. Send soft values only when the DSP could not correct a block: a slot still takes a whole 32 KB transfer, also when it is
+   empty. Then the base rates' error correction, still on the ARM.
 8. Bring `join` into the menu entry, and send the other commands to the air unit. The OSD shows over live video.
    Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
    decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
@@ -106,6 +109,10 @@ keeps the first slots from there; the DSP then goes on as before.
    (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
    is fixed: a burst's sign hung on leakage, and noise could flip it.
 10. Find out why one start heard no air unit. `join` now prints what it received.
+11. In one start the radio never took over a reply's READY, and the link hung after five replies. `join` now says it again
+    after 30 ms and prints so (tried by dropping one in 150: every one recovered). Why it was lost is open.
+12. DJI's bitrate element shows 0.0 Mbps while `join` sends it about 2,000 kbps. The OSD itself is fine. `fpvos.so` and
+    `fpvos_view` must be of the same build, or the OSD stays away without a message.
 
 ## Bench rules
 

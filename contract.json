@@ -102,6 +102,7 @@
     "dsp_dmem_axi": 1912602624,
     "dsp_image_boot_base": 1933197312,
     "dsp_image_base": 1932067072,
+    "dsp_maps_base": 1932198144,
     "dsp_magic": 1146507334,
     "rfc_spi_base": 1375766528,
     "l1c_rx_gain_word": 1898364968,

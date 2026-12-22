@@ -152,6 +152,8 @@ int s2_bridge_dsp_job(uint32_t mode, uint32_t len_bytes, s2_dsp_job_result *out,
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
 int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len);
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms);
+/* The code words' tables for our DSP image (fpvos_rx_maps()). Returns where it finds them, 0 on error. */
+uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words);
 void s2_dsp_image_report(void);
 int s2_bridge_timers(uint32_t out[10], int timeout_ms);
 int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms);
@@ -175,6 +177,7 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 #define S2_FIQ_BINS_OFF      (64u + S2_FIQ_BINS_BYTES) /* 3 words: symbol 0's window (samples, signed), first symbol |
                                                         * count << 8 | burst << 16, the table's tag */
 #define S2_FIQ_SOFT_BYTES    26176u      /* payload of a slot with soft values: FPVOS_SOFT_ROWS + up to 11 rows */
+#define S2_FIQ_SOFT_END      27648u      /* the slot up to there: the corrected bits follow (FPVOS_WORDS_AT) */
 #define S2_FIQ_SOFT_OFF      (64u + S2_FIQ_SOFT_BYTES) /* the same 3 words */
 #define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */
 #define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */

@@ -14,12 +14,15 @@
 #define FPVOS_BINS_TURN     562   /* the DSP's table: one word a sample, for a window starting anywhere in the cycle of 35 */
 
 /* What the host tells the DSP, in words: the samples' turns, symbol 0's signs, the header symbols' turns by the window's place
- * in the cycle of 35, and whether to go on to soft values. The bursts' period follows, for the bridge. */
+ * in the cycle of 35, where in SHARERAM the code words' tables are (ar8030_words_table(), rate after rate) and which rate to
+ * expect (0: do not correct). For the bridge: whether to go on to soft values, and the bursts' period. */
 #define FPVOS_TAB_SYM0      576
 #define FPVOS_TAB_LEAD      1008  /* [3][35] */
-#define FPVOS_TAB_SOFT      1113
-#define FPVOS_TAB_PERIOD    1114
-#define FPVOS_TAB_WORDS     1115
+#define FPVOS_TAB_MAPS      1113
+#define FPVOS_TAB_RATE      1114
+#define FPVOS_TAB_SOFT      1115
+#define FPVOS_TAB_PERIOD    1116
+#define FPVOS_TAB_WORDS     1117
 
 /* A soft slot's payload: for each symbol its pilots' sum (2 words) and that as used (one more), the channel, the three header
  * symbols, then a row of tones a symbol; all complex int16. */
@@ -27,6 +30,15 @@
 #define FPVOS_SOFT_HEAD     256   /* bytes */
 #define FPVOS_SOFT_ROW      1728
 #define FPVOS_SOFT_ROWS     (FPVOS_SOFT_HEAD + 4 * FPVOS_SOFT_ROW)
+
+/* Behind them in the slot: half a burst's data bits, corrected, if the block has its last symbol. Words: the rate (0: nothing
+ * here), which half, how many pairs of code words; from 4 on each pair's failing checks (the later word's << 16), from 8 on
+ * the passes it took. Then ar8030_words_bits(). */
+#define FPVOS_WORDS_AT      26240 /* in the payload */
+#define FPVOS_WORDS_HEAD    64
+#define FPVOS_WORDS_BYTES   (FPVOS_WORDS_HEAD + 20 * 64)
+#define FPVOS_WORDS_RATES   3     /* MCS 3, 5 and 6: 1, 2, 3 */
+#define FPVOS_MAPS_WORDS    (8 * 1152)
 
 typedef struct {
     uint32_t on, run, hist;       /* ordered; the DSP makes bins; it has the block before */

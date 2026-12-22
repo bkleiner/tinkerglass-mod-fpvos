@@ -465,6 +465,22 @@ static void test_soft_words(int four, int half) {
     ar8030_soft_words(&tab, half, (const ar8030_ci16 (*)[N])z, by, twice, h, llr);
     for (int w = 0; w < words; w++) for (int i = 0; i < L; i++) assert(abs(llr[w][i]) <= AR8030_SOFT_LIMIT);
 
+    /* The data bits' way back from the DSP: each vector of 16 lanes shifts its row's words and sets their highest bits */
+    for (int rate = 0; rate < 2; rate++) {
+        const int n = L - ar8030_ldpc_checks((ar8030_ldpc_rate)rate), rows = rate ? 7 : 5, pairs = rate ? 2 : words / 2;
+        static uint16_t packed[4 * 7][32];
+        static uint8_t back[8 * L];
+        memset(packed, 0, sizeof packed);
+        for (int i = 0; i < pairs * n; i++) {
+            for (int half2 = 0; half2 < 2; half2++) {
+                uint16_t *v = &packed[i / n * rows + i % n / 16 % rows][2 * (i % 16) + half2];
+                *v = (uint16_t)(*v >> 1 | sent[i / n + half2 * pairs][i % n] << 15);
+            }
+        }
+        ar8030_words_bits((const uint8_t *)packed, rate, pairs, back);
+        for (int i = 0; i < 2 * pairs * n; i++) assert(back[i] == sent[i / n][i % n]);
+    }
+
     map[3] ^= 1;                            /* a map without the property is refused */
     assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, four) == -1);
 }

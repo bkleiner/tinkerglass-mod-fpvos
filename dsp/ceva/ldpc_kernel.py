@@ -67,7 +67,9 @@ class Sched:
     """Straight-line vector code: operations on values, put into packets by the longest way to the end, registers given on the way.
     One VB operation a packet, and two loads or a store and a load; a second operand from vi8 on takes
     an extension word that nothing else can stand beside. Loads and stores through one pointer keep their order."""
-    LAT = {"vxor": 2, "ld": 1}
+    LAT = {"vxor": 2, "ld": 1, "mul": 5}
+    SHIFT = {"vshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d), "lshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d, logical=True),
+             "lshift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d, logical=True)}
 
     def __init__(self, regs: list[str]) -> None:
         self.regs, self.ops, self.extra, self.end = regs, [], {}, None
@@ -85,8 +87,12 @@ class Sched:
     def alu(self, op: str, x, y) -> int:
         return self._op(op, x, y)
 
-    def shr(self, x: int, vc: int) -> int:
-        return self._op("vshiftw", x, vc)
+    def shr(self, x: int, vc: int, how: str = "vshiftw") -> int:
+        return self._op(how, x, vc)
+
+    def mul(self, x: int, by: str) -> int:
+        """x times the conjugate of a constant in vi0..vi11."""
+        return self._op("mul", x, by)
 
     def scalar(self, unit: str, enc, after=(), before_end: int = 0) -> int:
         """An encoder (given the LS unit, if it is a load) for "ls", "sc" or "m"; `after`: (operation, packets between)."""
@@ -100,7 +106,7 @@ class Sched:
         """`seed` shuffles the order a little, `keep` registers are not for loads: search() finds the best pair."""
         ops, n = list(self.ops), len(self.ops)
         rnd = random.Random(seed)
-        val = lambda i: [x for x in (ops[i][1][:1] if ops[i][0] in ("st", "vshiftw") else () if ops[i][0] in ("ld", "scalar") else ops[i][1])
+        val = lambda i: [x for x in (ops[i][1][:1] if ops[i][0] == "st" or ops[i][0] in self.SHIFT else () if ops[i][0] in ("ld", "scalar") else ops[i][1])
                          if isinstance(x, int)]
         users = [[] for _ in range(n)]
         for i in range(n):
@@ -146,17 +152,17 @@ class Sched:
                     continue
                 if k == "ld" and loads + store >= 2 or k == "st" and (store or loads >= 2) or k not in ("ld", "st") and vb:
                     continue
-                num = [ca.resolve_vreg(reg[x] if isinstance(x, int) else x) for x in args if not (k in ("ld", "st", "vshiftw") and x is not args[0])] \
+                num = [ca.resolve_vreg(reg[x] if isinstance(x, int) else x) for x in args if not ((k in ("ld", "st") or k in self.SHIFT) and x is not args[0])] \
                     if k != "ld" else []
-                if k in ("vadd16", "vand", "vxor") and num[1] >= 8 > num[0]:
+                if k in ("vadd16", "vadd32", "vand", "vxor") and num[1] >= 8 > num[0]:
                     ops[i] = (k, args[::-1], out)
                     num.reverse()
-                long = k in ("vadd16", "vsub16", "vand", "vxor") and num[1] >= 8
+                long = k in ("vadd16", "vadd32", "vsub16", "vand", "vxor") and num[1] >= 8 or k == "mul"
                 if long and pkt or wide and k in ("st", "ld"):
                     continue
                 if out:
                     # Loads must leave room for what is under way: the last registers are for the arithmetic
-                    can = [r for r, f in free.items() if f <= t and (k != "ld" or not r.startswith("vo"))]
+                    can = [r for r, f in free.items() if f <= t and (k not in ("ld", "mul") or not r.startswith("vo"))]
                     if len([r for r, f in free.items() if f <= t]) <= (keep if k == "ld" else 0) or not can:
                         continue
                     stored = any(ops[u][0] == "st" for u in users[i])
@@ -184,8 +190,10 @@ class Sched:
                     unit += 1
                 elif k == "st":
                     enc.append(ca.enc_vstdw(reg[args[0]], args[1], mode="s0"))
-                elif k == "vshiftw":
-                    enc.append(ca.enc_vb_vshiftw(reg[args[0]], args[1], reg[i]))
+                elif k in self.SHIFT:
+                    enc.append(self.SHIFT[k](reg[args[0]], args[1], reg[i]))
+                elif k == "mul":
+                    enc.append(ca.enc_va_vmpyxp_conj(reg[args[0]], args[1], reg[i]))
                 else:
                     enc.append(ca.enc_vb_alu(k, name(args[0]), name(args[1]), reg[i]))
             packets.append(enc)
@@ -432,7 +440,7 @@ def search(kernel, tries: int) -> tuple[int, int, int]:
     """(packets, seed, keep) of the shortest."""
     best = (1 << 30, 0, 0)
     for seed in range(tries):
-        for keep in (3, 4, 5, 6):
+        for keep in range(3, 10):
             try:
                 best = min(best, (kernel(ca.CevaAsm(0x10000), seed, keep), seed, keep))
             except NoRegister:

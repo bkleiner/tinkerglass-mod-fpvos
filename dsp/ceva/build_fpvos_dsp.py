@@ -19,20 +19,25 @@ import math
 from pathlib import Path
 import random
 import struct
+import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(HERE / "sdk"))
+sys.path[:0] = [str(HERE), str(HERE / "sdk")]
 
 import ceva_asm as ca  # noqa: E402
 import ceva_sim  # noqa: E402
 import dsp_container  # noqa: E402
 import dsp_kernels as kern  # noqa: E402
+import ldpc_kernel as ldpc  # noqa: E402
+import words_kernel  # noqa: E402
+from words_kernel import fill, load, pointer, store  # noqa: E402
 
 K = {k: int(str(v), 0) for k, v in json.loads((ROOT / "contract.json").read_text())["s2dsp"].items()
-     if k in ("dsp_image_boot_base", "dsp_image_base", "dsp_magic")}
+     if k in ("dsp_image_boot_base", "dsp_image_base", "dsp_maps_base", "dsp_magic")}
 BOOT_BASE, STAGE_BASE, MAGIC = K["dsp_image_boot_base"], K["dsp_image_base"], K["dsp_magic"]
 
 PMEM_BASE, ENTRY = 0x2C0, 0x2D0
@@ -63,9 +68,9 @@ OUT_BYTES = PIECE * 10 // 96 * PHASES * 4
 # host writes it). TURN has one entry a sample, from the first window's place in the resampler's cycle of 35 on.
 SYMBOL, BINS_MAX = 544, 11
 TAB = 0x1E000                   # the host's table (include/fpvos_bins_sched.h, FPVOS_TAB_*)
-TAB_WORDS = 1113
+TAB_WORDS = 1115
 TURN = TAB                      # 35 + 512 + 15 words
-TAB_SYM0, TAB_LEAD = TAB + 576 * 4, TAB + 1008 * 4
+TAB_SYM0, TAB_LEAD, TAB_MAPS, TAB_RATE = (TAB + 4 * i for i in (576, 1008, 1113, 1114))
 TIME = 0x2000                   # samples in time order, TIME_HIST of the block before ahead of them
 TIME_HIST = 576
 BINS = 0x9000
@@ -89,11 +94,20 @@ SMOOTH = (10922, 10191, 8192, 5461, 2731, 732)
 # The SDK's 512 halves only from its third stage on, and noise at full scale wraps there. One halving moved from the
 # second pass (its last radix-4 stage is the /2 one, under the /4 label the SDK calls) to the first.
 FFT512 = dataclasses.replace(next(sp for sp in kern.FFT_SPECS if sp.n == 512), s1=(False, True, True, False, True))
-FFT_TABLES = kern.build_fft_tables(specs=(FFT512,))
+FFT_TABLES = kern.build_fft_tables(base_dmem=0x15780, specs=(FFT512,))
 
-DMEM_USE = [(0x100, 0x190), (CHAN, CHAN + ROW), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+# Error correction, of half a burst as soon as it is there (words_kernel.py): its rows are kept from block to block
+KEEP, INFO, HALF_ROWS = 0x16B00, 0x200, 0x264    # ..., how many of them there are
+WORDS = words_kernel.Where(keep=KEEP, info=INFO, chan=CHAN, consts=0x8100, cells=0x280, big=0x29000, more=IQ + RING_BLOCK // 2)
+WORDS_AT, WORDS_BYTES = 26240, 64 + 20 * 64      # where the result goes in the payload: FPVOS_WORDS_*
+WORDS_BUDGET = 20               # passes, for a job to end in time
+COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
+assert SOFT + SOFT_ROWS + BINS_MAX * ROW + 64 <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
+
+DMEM_USE = [(0x100, 0x190), (INFO, HALF_ROWS + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+            (WORDS.signs, WORDS.signs + len(WORDS.blob)),
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
-            (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)),
+            (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
             (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 128), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
             (X8 - HIST * 4, X8 + RING_BLOCK // 2), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
             (0x7D000, 0x7F000)]     # the last: the transpose's scratch and the stack
@@ -159,7 +173,7 @@ def pilot_blob() -> bytes:
 
 
 def coef_blob() -> bytes:
-    return b"".join(struct.pack("<2h", *c) * LANES for row in TAPS_Q15 for c in row)
+    return b"".join(struct.pack("<2h", *c) for row in TAPS_Q15 for c in row)
 
 
 def emit_sub_times8(a: ca.CevaAsm, label: str, src: int, dst: int, nbytes: int) -> None:
@@ -445,31 +459,6 @@ def times_rows(a: ca.CevaAsm, label: str, by: int | None) -> None:
         if i == 2:
             a.label(f"{label}_end")
         a.vstdw(f"vi{6 + i}", 2, mode="s0")
-    a.nop(2)
-
-
-def load(a: ca.CevaAsm, cell: int, reg: int) -> None:
-    a.mov32_r(cell, 4)
-    a.nop(2)
-    a.ldw(4, reg)
-    a.nop(4)
-
-
-def store(a: ca.CevaAsm, reg: int, cell: int) -> None:
-    a.mov32_r(cell, 4)
-    a.nop(5)
-    a.stw(reg, 4)
-    a.nop(2)
-
-
-def fill(a: ca.CevaAsm, reg: int, v: str) -> None:
-    """All of vector v = the word in a scalar register."""
-    if reg:
-        a.mov_a_to_a(0, reg)
-    a.nop(5)
-    a.vmova_a0_vc0()
-    a.nop(3)
-    a.vfill(0, v)
     a.nop(2)
 
 
@@ -810,7 +799,10 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.stw(5, 1, post_inc=True)
     a.shift(4, -4, 4)
     a.shift(5, -4, 5)
+    a.mov32_d(0, 14)
     a.nop(5)
+    a.mov_a_to_a(12, 4)                 # a12, a13: as it is, a14: how often it is doubled
+    a.mov_a_to_a(13, 5)
     a.shift(4, -31, 6)
     a.shift(5, -31, 7)
     a.nop(5)
@@ -825,6 +817,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
         a.nop(5)
         a.shift(8, -31, 8)
         a.nop(5)
+        a.sub(14, 8, 14)
         for d in (4, 5, 6):
             a.mov_a_to_a(9 + d - 4, d)
         a.nop(5)
@@ -849,6 +842,70 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.mov_d_to_r(2, 2)
     a.nop(4)
     product("row_out", TONES, None, None)
+
+    # Kept for the error correction: row k - 3, or k - 15 in the burst's other half
+    load(a, MB_K, 2)
+    a.nop(1)
+    a.sub_imm(2, 15, 3)
+    a.mov32_d(12, 5)
+    a.nop(5)
+    a.shift(3, -31, 4)                  # all ones in the first half
+    a.nop(5)
+    a.band(4, 5)
+    a.add_imm(4, 1, 6)
+    a.nop(5)
+    a.add(3, 5, 5)
+    store(a, 6, WORDS.half)
+    a.mov32_d(0xFFFF, 7)
+    a.shift(13, 16, 13)
+    a.nop(5)
+    a.band(7, 12)
+    a.nop(5)
+    a.bor(13, 12)
+    a.mov_a_to_a(9, 14)                 # (pointer() needs a14)
+    pointer(a, 0, INFO, 5, 8)
+    a.nop(2)
+    a.stw(12, 0, post_inc=True)
+    a.nop(2)
+    a.stw(9, 0)
+    a.vxor("vi3", "vi3", "vi3")
+    load(a, ROW_AT, 2)
+    pointer(a, 2, KEEP, 5, ROW)
+    a.mov_d_to_r(0, 2)
+    a.nop(4)
+    rows_at(a, "keep", 1, copy)
+    load(a, HALF_ROWS, 2)
+    a.mov32_d(0, 6)
+    a.nop(5)
+    a.sub(6, 5, 6)
+    a.nop(5)
+    a.shift(6, -31, 6)
+    a.nop(5)
+    a.band(6, 2)
+    a.nop(5)
+    a.add_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, HALF_ROWS)
+    a.sub_imm(2, 12, 2)
+    a.nop(5)
+    a.cmp_eq_zero(2, pr=0)
+    load(a, TAB_RATE, 2)
+    load(a, TAB_MAPS, 3)
+    a.br("half_done", cc="pr0")
+    a.nop(4)
+    a.br("symbol_done")
+    a.nop(4)
+    a.label("half_done")
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("symbol_done", cc="pr0")
+    a.nop(4)
+    store(a, 2, WORDS.rate)
+    store(a, 3, WORDS.maps)
+    a.mov32_d(WORDS_BUDGET, 2)
+    a.nop(5)
+    store(a, 2, WORDS.budget)
+    words_kernel.emit_words(a, WORDS, "dma_in")
 
     a.label("symbol_done")
     for cell, step in ((ROW_AT, ROW), (INFO_AT, 12), (MB_K, 1)):
@@ -881,6 +938,23 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.vlbf(1, "vps0")
     a.vlbf(3, "vmsn0")
     a.nop(3)
+    a.mov32_r(COEF_ONCE, 0)
+    a.mov32_r(COEF, 1)
+    a.mov32_r(64, "s0")
+    a.mov32_d(PHASES * TAPS - 1, 2)
+    a.nop(8)
+    a.mov_lci0(2)
+    a.nop(3)
+    a.bkrep("coef_end")
+    a.ldw(0, 0, post_inc=True)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.nop(3)
+    a.vfill(0, "vi0")
+    a.nop(2)
+    a.label("coef_end")
+    a.vstdw("vi0", 1, mode="s0")
+    a.nop(2)
     a.mov32_r(MB_OP, 0)
     a.mov32_r(MB_JOBS, 1)
     a.mov32_r(MB_MAGIC, 2)
@@ -1016,7 +1090,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.stw(3, 5)
     a.stw(1, 6)
     a.nop(2)
-    for cell, at in ((ROW_AT, SOFT + SOFT_ROWS), (INFO_AT, SOFT)):
+    for cell, at in ((ROW_AT, SOFT + SOFT_ROWS), (INFO_AT, SOFT), (WORDS.result, 0)):
         a.mov32_d(at, 2)
         store(a, 2, cell)
 
@@ -1094,6 +1168,14 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(3)
     a.br("only_bins", cc="pr0")
     a.nop(4)
+    a.mov32_d(WORDS.result, 0)
+    load_arg(a, 1, 1)
+    a.mov32_d(WORDS_AT, 2)
+    a.nop(5)
+    a.add(1, 2, 1)
+    a.mov32_d(WORDS_BYTES, 2)
+    a.nop(3)
+    dma(a, "dma_out")
     load(a, UP, 1)
     store(a, 1, SOFT + 33 * 4)
     load(a, ROW_AT, 2)                  # behind the last row, for the bridge: the job is done
@@ -1158,12 +1240,13 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     kern.emit_sub_twiddle_mul(a)
     kern.emit_sub_r4_stage0_v2(a, True, "sub_r4_stage0_v2_div2")
     kern.emit_sub_r4_stage2_v2(a, False, "sub_r4_stage2_v2_div4")     # /2: see FFT512
+    words_kernel.emit_subs(a, WORDS)
     code, words = a.finalize(align_bytes=32)
     assert len(code) < 0x3F000
     # PMEM in pieces of 4 KiB, as the stock loader does
     parts = [(1, PMEM_BASE + o, code[o:o + 4096]) for o in range(0, len(code), 4096)]
     return boot, dsp_container.pack_container(
-        parts + [(2, COEF, coef_blob()), (2, PILOTS, pilot_blob()), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
+        parts + [(2, COEF_ONCE, coef_blob()), (2, PILOTS, pilot_blob()), (2, WORDS.signs, WORDS.blob), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
 
 
 class Sim(ceva_sim.CevaSim):
@@ -1182,7 +1265,12 @@ class Sim(ceva_sim.CevaSim):
         return n
 
 
-def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes) -> None:
+# size in the ring, the shift that gives, the rate (0: no code words)
+SOFT_CASES = ((5.0, 3, 0), (60.0, -1, 0), (12.0, 1, 1), (12.0, 1, 2), (12.0, 1, 3))
+
+
+def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes, part: int) -> None:
+    """Part 0: loading, samples and bins; the others: a burst's soft values each, SOFT_CASES. Different processes can do them."""
     b = ceva_sim.CevaSim(boot_words, base_addr=BOOT_BASE, strict_timing=True, cpm_regs={0x10: 0, 0x24: 0})
     b.load_bytes(STAGE_BASE, image)
     try:
@@ -1196,7 +1284,7 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes)
     for sec in dsp_container.parse_container(image)[0]:
         if sec.sec_type == 2:
             s.load_bytes(sec.dst_addr, sec.payload)
-    s.run(start_addr=ENTRY, stop_at={idle}, max_packets=500)
+    s.run(start_addr=ENTRY, stop_at={idle}, max_packets=50000)
     assert s.read_u32(MB_MAGIC) == MAGIC and s.read_u32(MB_OP) == 0
 
     def job(op: int, *args: int) -> int:
@@ -1206,12 +1294,15 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes)
         p0, jobs = s.pkt, s.read_u32(MB_JOBS)
         nxt = s._exec_packet((idle - PMEM_BASE) // 2, idle)
         s.pkt += 1
-        s.run(start_addr=PMEM_BASE + 2 * nxt, stop_at={idle}, max_packets=s.pkt + 200_000)
+        s.run(start_addr=PMEM_BASE + 2 * nxt, stop_at={idle}, max_packets=s.pkt + 600_000)
         assert s.read_u32(MB_OP) == 0 and s.read_u32(MB_JOBS) == jobs + 1
         return s.pkt - p0
 
     rnd = random.Random(1)
     src, d0, d1 = 0x732F0000 + 2 * RING_BLOCK, 0x732C0040, 0x732D0000
+    if part:
+        verify_soft(s, job, src, d1, *SOFT_CASES[part - 1])
+        return
 
     def block() -> list[tuple[int, int]]:   # 12-bit samples, full scale in places
         iq = [(rnd.choice((2047, -2048)), rnd.choice((2047, -2048))) if k % 1000 < 40 else
@@ -1254,8 +1345,6 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes)
     print(f"resample: {n} packets without the DMA")
     s.write_u32(MB_SOFT, 0)
     verify_bins(s, job, block, resampled, iq2, src, d1)
-    verify_soft(s, job, src, d1, 5.0, 3)
-    verify_soft(s, job, src, d1, 60.0, -1)
 
 
 def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> None:
@@ -1293,10 +1382,10 @@ def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> No
             print(f"bins: no symbol, {n} packets without the DMA")
 
 
-def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int) -> None:
+def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: int = 0) -> None:
     """`size`: a tone's in the ring; the strong burst clips there, as a real one does. Three
     blocks with a burst: the DSP's rows against the same integer steps from the DSP's own bins. The tones lie on four points, so
-    they must also come out as sent."""
+    they must also come out as sent. With a rate, the tones carry code words, whose data bits must come out."""
     s16 = lambda v: v - 0x10000 if v & 0x8000 else v
     wrap = lambda v: s16(v & 0xFFFF)
     pair = lambda v: (s16(v & 0xFFFF), s16(v >> 16 & 0xFFFF))
@@ -1336,17 +1425,34 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int) -> Non
     for sym in range(24):
         for t, sg in PILOT_TONES[sym]:
             sent[sym + 3][t] = sg
+    coded, right = [], []
+    if rate:
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = words_kernel.c_code(tmp)
+        code, _, pairs, at = words_kernel.RATES[rate]
+        encode = words_kernel.encoder(ldpc.base_matrices()[code])
+        places, idx = words_kernel.made_up_table(lib, rnd, rate)
+        for i, v in enumerate(idx):
+            s.write_u32(K["dsp_maps_base"] + 4 * (at + i), v)
+        for half in (0, 1):
+            words, points = words_kernel.coded_half(lib, rnd, rate, half, places, encode)
+            coded.append(words)
+            for i, row in enumerate(points):
+                for t, v in row.items():
+                    sent[3 + 12 * half + i][t] = v
+    s.write_u32(TAB_RATE, rate)
+    s.write_u32(TAB_MAPS, K["dsp_maps_base"])
     chan = [0.8 * cmath.exp(1j * (0.7 + t / 90)) * (1 + 0.3 * math.cos(t / 60)) for t in range(n)]
     start, blocks = 700, 3
-    fs, rate = 15.36e6, 5.6e6
+    fs, fs2 = 15.36e6, 5.6e6
     freq = [(t - 216 if t < 216 else t - 215) + eps for t in range(n)]
     total = blocks * RING_BLOCK // 8
     iq = [0j] * total
     for sym in range(27):
-        t0 = (start + sym * 544) / rate - (DELAY / fs)
-        lo, hi = math.ceil(t0 * fs), math.ceil((t0 + 544 / rate) * fs)
-        step = [cmath.exp(2j * math.pi * f * rate / 512 / fs) for f in freq]
-        cur = [chan[t] * sent[sym][t] * cmath.exp(2j * math.pi * freq[t] * rate / 512 * (lo / fs - t0 - 32 / rate)) for t in range(n)]
+        t0 = (start + sym * 544) / fs2 - (DELAY / fs)
+        lo, hi = math.ceil(t0 * fs), math.ceil((t0 + 544 / fs2) * fs)
+        step = [cmath.exp(2j * math.pi * f * fs2 / 512 / fs) for f in freq]
+        cur = [chan[t] * sent[sym][t] * cmath.exp(2j * math.pi * freq[t] * fs2 / 512 * (lo / fs - t0 - 32 / fs2)) for t in range(n)]
         for m in range(lo, min(hi, total)):
             iq[m] += sum(cur) * size * cmath.exp(-2j * math.pi * m / 32)
             cur = [c * d for c, d in zip(cur, step)]
@@ -1416,11 +1522,22 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int) -> Non
             k += 1
         if count:
             assert s.read_u32(dst + 33 * 4) == state["up"] & 0xFFFFFFFF
+        head = [s.read_u32(dst + WORDS_AT + 4 * i) for i in range(16)]
+        if count and head[0]:
+            assert head[0] == rate and head[1] == len(right) and head[2] == pairs and not any(head[4:8]), head
+            size = words_kernel.OUT_VECS[code] * 16
+            for p in range(pairs):
+                got = words_kernel.unpack([s.read_u32(dst + WORDS_AT + 64 + 4 * (p * size + i)) for i in range(size)], code)
+                for i in (0, 1):
+                    assert got[i] == [coded[head[1]][p + i * pairs] >> j & 1 for j in range(len(got[i]))], (head[1], p, i)
+            right.append(head[8:8 + pairs])
         first += count * SYMBOL - 5600
         assert not count or s.read_u32(dst + SOFT_ROWS + count * ROW + 60) == state["up"] & 0xFFFFFFFF
     assert k == 27 and state["up"] == shift, state["up"]
-    print(f"soft values, shifted by {shift}: up to {packets} packets without the DMA, bit-exact, {wrong} of {27 * n} tones wrong")
-    assert wrong == 0
+    print(f"soft values, shifted by {shift}: up to {packets} packets without the DMA, bit-exact, {wrong} of {27 * n} tones wrong"
+          + (f"; rate {rate}: both halves' bits right, passes {right}" if rate else ""))
+    assert len(right) == (2 if rate else 0)
+    assert wrong <= (5 if rate else 0)
 
 
 def fft(x: list[complex]) -> list[complex]:
@@ -1434,9 +1551,15 @@ def fft(x: list[complex]) -> list[complex]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--part", type=int, help="only this part of the check")
     args = ap.parse_args()
     boot, image, a, words, boot_words = build()
-    verify(a, words, boot_words, image)
+    if args.part is not None:
+        verify(a, words, boot_words, image, args.part)
+        return 0
+    parts = [subprocess.Popen([sys.executable, __file__, "--part", str(i)]) for i in range(len(SOFT_CASES) + 1)]
+    if any([p.wait() for p in parts]):
+        return 1
     rc = 0
     for name, data in (("fpvos_dsp_boot.bin", boot), ("fpvos_dsp.bin", image)):
         p = ROOT / "assets" / name

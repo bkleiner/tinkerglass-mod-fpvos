@@ -79,6 +79,7 @@ typedef struct {
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
     uint64_t coded_blocks[5], coded_bad[5]; /* at MCS 3, 5, 6, 0 and -1: all, and those not verified by the error correction */
+    uint64_t words_dsp, words_arm; /* faster rates' code words from soft values that came out right: on the DSP, here */
     uint64_t bursts_clipped; /* locked bursts that hit the converter's limit: another antenna or less gain */
     uint64_t bursts_missing;  /* due while locked, but the radio did not deliver enough of the slot */
     uint64_t beacons_ok;
@@ -128,6 +129,10 @@ typedef struct {
 } fpvos_rx_order;
 enum { FPVOS_RX_SAMPLES = 0, FPVOS_RX_BINS, FPVOS_RX_SOFT }; /* how far the DSP may go; the last needs symbol 0 to be known */
 void fpvos_rx_use_bins(fpvos_rx *rx, int how);
+/* With soft values the DSP can also correct the faster rates' code words. It needs their tables, for the host to put where the
+ * DSP finds them (s2_bridge_dsp_maps()); -1 if a rate's is missing. `at`: that address, 0: it is not to. */
+int  fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]);
+void fpvos_rx_use_maps(fpvos_rx *rx, uint32_t at);
 int  fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o);
 const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);
 /* Unwrap a linear baseband tick close to now (+-0.5 s) into the rhythm tracker's 64-bit time line,

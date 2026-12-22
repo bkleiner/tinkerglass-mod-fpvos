@@ -670,7 +670,7 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
 #define SOFT_BYTES          26176u      /* the same for soft values (S2_FIQ_SOFT_OFF) */
-#define DSP_JOB_MAX         249600u     /* 400 us at 624 MHz */
+#define DSP_JOB_MAX         561600u     /* 900 us at 624 MHz: half a burst's correction takes the longest; the ring waits */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                 g_dsp_c44b, g_dsp_at_bb, g_dsp_t0, g_dsp_tries;

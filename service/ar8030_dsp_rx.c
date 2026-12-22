@@ -614,7 +614,7 @@ int ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, int 
 void ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
                        const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]) {
     enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, Z = AR8030_LDPC_Z, PERIOD = 2047 };
-    static int16_t v[4][S][N];
+    int16_t v[4][S][N];
     uint8_t seq[PERIOD] = { 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0 };  /* ar8030_tone_signs() */
     for (int i = 11; i < PERIOD; i++) seq[i] = seq[i - 11] ^ seq[i - 2];
 
@@ -631,17 +631,17 @@ void ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*
     for (int s = 0; s < S; s++) {
         const int n = up - twice[s];
         const uint32_t q = up < 0 ? size[s] >> -up : size[s] << up;
-        const int32_t f = (int32_t)(q >> 9) * less >> 15;
+        const int32_t f = (int32_t)(q >> 9) * less >> 15, limit = (int32_t)(q >> 9) * AR8030_SOFT_LIMIT >> 15;
         for (int t = 0; t < N; t++) {
             const int m = -(int)!seq[(t + (t >= N / 2) + PERIOD - s - half * S) % PERIOD];
             const int x[2] = { n < 0 ? z[s][t].i >> -n : (int16_t)(z[s][t].i << n), n < 0 ? z[s][t].q >> -n : (int16_t)(z[s][t].q << n) };
             const int border = power[t] * f >> 15;
             for (int a = 0; a < 2; a++) {
                 const int mm = (a == 0 && s % 2 == 0 ? ~m : m) ^ (x[a] < 0 ? -1 : 0);
-                int amount = x[a] < 0 ? -x[a] : x[a];
-                if (amount > AR8030_SOFT_LIMIT) amount = AR8030_SOFT_LIMIT;   /* interference must not outvote the others */
+                const int all = x[a] < 0 ? -x[a] : x[a], over = all - border;
+                const int amount = all < limit ? all : limit;   /* interference must not outvote the others */
                 v[a][s][t] = (int16_t)((amount ^ mm) - mm);
-                v[2 + a][s][t] = (int16_t)(amount - border);
+                v[2 + a][s][t] = (int16_t)(over < limit ? over : limit);
             }
         }
     }
@@ -655,6 +655,22 @@ void ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*
             const int plane = at / (S * N), s = at / N % S, t = at % N, sg = to < data ? -1 : 1;
             llr[p][to] = (int16_t)(sg * v[plane][s][t]);
             llr[p + w->pairs][to] = (int16_t)(sg * v[plane][(s + S / 2) % S][t]);
+        }
+    }
+}
+
+void ar8030_words_bits(const uint8_t *packed, int rate, int pairs, uint8_t *data) {
+    /* 16 vectors' signs in one, a row of them each: the vectors went to these in turn, the last ones have the highest bits */
+    const int bits = AR8030_LDPC_N - ar8030_ldpc_checks((ar8030_ldpc_rate)rate), from = bits / 16, to = (from + 15) / 16;
+    for (int p = 0; p < pairs; p++, packed += to * 64) {
+        uint16_t in[7 * 32];
+        memcpy(in, packed, (size_t)to * 64u);
+        for (int q = 0; q < from; q++) {
+            const int row = q % to, bit = 16 - (from - row + to - 1) / to + q / to;
+            for (int i = 0; i < 16; i++) {
+                data[p * bits + q * 16 + i] = (uint8_t)(in[row * 32 + 2 * i] >> bit & 1);
+                data[(p + pairs) * bits + q * 16 + i] = (uint8_t)(in[row * 32 + 2 * i + 1] >> bit & 1);
+            }
         }
     }
 }

@@ -13,12 +13,14 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
   stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
   our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna,
                       mixes and resamples 15.36 -> 5.6 MS/s; once linked, also cuts out
-                      the burst's symbols, transforms (FFT) and equalises them
+                      the burst's symbols, transforms (FFT) and equalises them, and corrects
+                      the errors at MCS 3, 5 and 6 (LDPC)
   AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
-  fpvos_rx.c          burst timing, bits from the soft values, LDPC (3 worker threads);
-                      FFT and equalizer until the DSP does them
+  fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); LDPC
+                      at the base rates and where the DSP fails; all of the
+                      demodulation until the DSP does it
   fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
@@ -55,6 +57,16 @@ place in the pattern.
 The air unit has two symbols 0, one while it idles and one for a link: the same tones, unrelated signs. The receiver
 learns them from bursts it has decoded. When the signs were the wrong ones, it takes the DSP's factors out again
 (`soft_undo()`), demodulates the burst itself, learns the new signs and sends the DSP a new table.
+
+**Corrected bits from the DSP.** At MCS 3, 5 and 6 the DSP also corrects a block as soon as its 12 symbols are there
+(`words_kernel.py`; `ar8030_soft_words()` is the first part in C, bit for bit). It needs to know which soft value belongs
+where in a code word. Word `w` and word `w + words/2` use the same tones and bits, six symbols apart, so one table serves
+such a pair and the decoder works on both at once. The tables come from the interleavers in the assets, so the host writes
+them to the radio's RAM at start (`fpvos_rx_maps()`) and tells the DSP the rate of the last burst with the table of turns.
+A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
+
+The result, with the failing checks of each code word, follows the soft values in the slot. The ARM corrects only words
+the DSP did not get right, or all of them when the rate has just changed. The soft values are still sent every time.
 
 ### OSD
 

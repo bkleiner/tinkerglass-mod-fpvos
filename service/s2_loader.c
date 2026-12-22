@@ -8,6 +8,7 @@
  */
 #define _DEFAULT_SOURCE
 #include "s2_loader.h"
+#include "fpvos_bins_sched.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -961,7 +962,7 @@ static int write_shm_all(uint32_t addr, const uint8_t *p, size_t len) {
 }
 
 int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len) {
-    if (!boot || !image || boot_len == 0u || boot_len > 0x1000u || image_len == 0u || image_len > 0x30000u) return -1;
+    if (!boot || !image || boot_len == 0u || boot_len > 0x1000u || image_len == 0u || image_len > (size_t)(TG_S2DSP_DSP_MAPS_BASE - TG_S2DSP_DSP_IMAGE_BASE)) return -1;
     if (write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, boot, boot_len) != 0 ||
         write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BASE, image, image_len) != 0) return -1;
     uint32_t w[16], got = 0u;
@@ -969,6 +970,12 @@ int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *ima
         got == sizeof w) return 0;
     fprintf(stderr, "s2_loader: DSP image: no answer to the arm command\n");
     return -1;
+}
+
+uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words) {
+    const uint32_t at = (uint32_t)TG_S2DSP_DSP_MAPS_BASE;
+    if (!maps || words > FPVOS_MAPS_WORDS) return 0u;
+    return write_shm_all(at, (const uint8_t *)maps, words * 4u) == 0 ? at : 0u;
 }
 
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
@@ -1587,6 +1594,11 @@ int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *ima
     return -1;
 }
 
+uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words) {
+    (void)maps; (void)words;
+    return 0u;
+}
+
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
     (void)out; (void)timeout_ms;
     return -1;
@@ -1723,6 +1735,6 @@ void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_S
         memcpy(dst, src, S2_FIQ_SLOT_BYTES);
         return;
     }
-    memcpy(dst, src, (n == S2_FIQ_SOFT_BYTES ? S2_FIQ_SOFT_OFF : S2_FIQ_BINS_OFF) + 12u);
+    memcpy(dst, src, n == S2_FIQ_SOFT_BYTES ? S2_FIQ_SOFT_END : S2_FIQ_BINS_OFF + 12u);
     memcpy(dst + S2_FIQ_TLM_OFF, src + S2_FIQ_TLM_OFF, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
 }

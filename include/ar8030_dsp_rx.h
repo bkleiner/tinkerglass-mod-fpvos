@@ -132,10 +132,13 @@ void   ar8030_soft_table(float eps, const int8_t sym0[AR8030_TONES_5M], uint32_t
 void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const ar8030_ci16 *bins,
                         int k, int count, int place, uint8_t *out);
 
-/* From half a burst's soft values to its code words, for the rates above the base rate: exactly what our DSP image does.
+/* From half a burst's soft values to its code words, for the rates above the base rate: exactly what our DSP image does
+ * (dsp/ceva/words_kernel.py).
  * Words come in pairs with the same tones, six symbols apart, and the tones' roles repeat after six symbols: one table
  * (ar8030_words_table()) serves both words of a pair and both halves of a burst. */
-#define AR8030_SOFT_LIMIT 256 /* an outer point of the strongest symbol has 160..320 */
+#ifndef AR8030_SOFT_LIMIT
+#define AR8030_SOFT_LIMIT 340 /* a symbol's outer point, on this scale where the strongest one's is 170..341 */
+#endif
 enum { AR8030_HALF_SYMS = 12, AR8030_PAIRS_MAX = 4, AR8030_PAIR_IDX = AR8030_LDPC_N / 2 };
 typedef struct {
     int      pairs, four;   /* four: 16-QAM, else QPSK */
@@ -150,6 +153,8 @@ int    ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, i
  * llr: [word][bit], > 0: a 0. */
 void   ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
                          const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]);
+/* The data bits as the DSP packs them (behind FPVOS_WORDS_HEAD): 2 * pairs words one after the other, a byte a bit. */
+void   ar8030_words_bits(const uint8_t *packed, int rate, int pairs, uint8_t *data);
 /* A burst's delay (samples, > 0: it is late) and leftover carrier offset (tones) by its pilots. */
 void   ar8030_pilot_drift_5m(const ar8030_cf *tones, int n_sym, const uint16_t *pilots, const int8_t *signs, int tone_shift,
                              int ds_off, float *delay, float *eps);
