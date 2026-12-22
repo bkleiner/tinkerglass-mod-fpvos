@@ -48,13 +48,24 @@ int ar8030_ldpc_checks(ar8030_ldpc_rate rate) {
     return k_code[rate].rows * AR8030_LDPC_Z;
 }
 
-int ar8030_ldpc_check_bits(ar8030_ldpc_rate rate, int check, uint16_t bits[AR8030_LDPC_MAX_DEGREE]) {
-    const int8_t *row = k_code[rate].base[check / AR8030_LDPC_Z];
-    int n = 0;
-    for (int c = 0; c < AR8030_LDPC_COLS; c++) {
-        if (row[c] >= 0) bits[n++] = (uint16_t)(c * AR8030_LDPC_Z + (check % AR8030_LDPC_Z + row[c]) % AR8030_LDPC_Z);
+void ar8030_tone_signs(const uint16_t *tones, size_t per_symbol, uint8_t *in_phase, uint8_t *quadrature) {
+    enum { PERIOD = 2047 };
+    uint8_t seq[PERIOD] = { 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0 };
+    for (int i = 11; i < PERIOD; i++) seq[i] = seq[i - 11] ^ seq[i - 2];
+    for (size_t s = 0; s < AR8030_DL_DATA_SYMBOLS; s++) {
+        for (size_t j = s * per_symbol; j < (s + 1u) * per_symbol; j++) {
+            const size_t carrier = tones[j] + (size_t)(tones[j] >= AR8030_TONES_5M / 2u);
+            quadrature[j] = seq[(carrier + PERIOD - s) % PERIOD];
+            in_phase[j] = quadrature[j] ^ (uint8_t)(s % 2u == 0u);
+        }
     }
-    return n;
+}
+
+void ar8030_data_scrambler(uint8_t *bits, size_t n) {
+    static const uint8_t k_start[15] = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1 };
+    for (size_t i = 0; i < n; i++) {
+        bits[i] = i < 15u ? k_start[i] : bits[i - 15u] ^ bits[i - 14u];
+    }
 }
 
 static inline void rot_take_i16(const int16_t *in, int shift, int16_t *out) {

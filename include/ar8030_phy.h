@@ -61,8 +61,13 @@ extern "C" {
 /* The code words' rate: MCS 3 and 6 use 1/2, MCS 5 uses 3/4 (802.16e's matrix B, 1728 data bits, 576 checks). */
 typedef enum { AR8030_LDPC_R12 = 0, AR8030_LDPC_R34 } ar8030_ldpc_rate;
 int ar8030_ldpc_checks(ar8030_ldpc_rate rate);
-/* The bits (at most AR8030_LDPC_MAX_DEGREE) that check `check` adds up; returns how many. */
-int ar8030_ldpc_check_bits(ar8030_ldpc_rate rate, int check, uint16_t bits[AR8030_LDPC_MAX_DEGREE]);
+
+/* What lies on top of the code words on air. Both sequences are the same at every rate, in every burst.
+ * Signs: x^11 + x^9 + 1 along the carriers (DC counted), one carrier later with each of the 24 data symbols. It turns
+ * both bits' signs; the in-phase one is inverted on even symbols. `tones` lists each symbol's carriers (0..431).
+ * Data: x^15 + x + 1 over the block's data bits in order. */
+void ar8030_tone_signs(const uint16_t *tones, size_t per_symbol, uint8_t *in_phase, uint8_t *quadrature);
+void ar8030_data_scrambler(uint8_t *bits, size_t n);
 int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDPC_N], const uint8_t *target, uint8_t *out_sum);
 int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out);

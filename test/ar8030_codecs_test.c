@@ -331,7 +331,24 @@ static void test_ldpc_rate_34(void) {
     }
 }
 
+/* Both sequences on top of the code words, against values computed apart from the code */
+static void test_scrambling(void) {
+    static uint16_t tones[24 * 384];
+    static uint8_t in_phase[24 * 384], quadrature[24 * 384], data[9216];
+    for (int i = 0; i < 24 * 384; i++) tones[i] = (uint16_t)(i % 384 + 24); /* passes DC: 215 -> 216 */
+    ar8030_tone_signs(tones, 384, in_phase, quadrature);
+    static const int k_at[8] = { 0, 1, 190, 191, 192, 193, 384 + 192, 23 * 384 + 383 };
+    static const uint8_t k_in[8] = { 0, 1, 0, 1, 1, 1, 0, 0 }, k_quad[8] = { 1, 0, 1, 0, 0, 0, 0, 0 };
+    for (int i = 0; i < 8; i++) assert(in_phase[k_at[i]] == k_in[i] && quadrature[k_at[i]] == k_quad[i]);
+    ar8030_data_scrambler(data, sizeof data);
+    unsigned ones = 0u, last = 0u;
+    for (size_t i = 0; i < sizeof data; i++) ones += data[i];
+    for (size_t i = sizeof data - 16u; i < sizeof data; i++) last = last << 1 | data[i];
+    assert(ones == 4621u && last == 0xe298u); /* no new start at 4608 */
+}
+
 int main(void) {
+    test_scrambling();
     test_ldpc_rate_34();
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();

@@ -58,7 +58,6 @@ typedef struct {
     double             offset_hz;       /* custom RX NCO shift in Hz */
     const char        *assets_dir;      /* optional dir with wifi.layout / wide layouts */
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
-    const char        *learned_dir;     /* optional: keeps what error correction learned (wifi*.checks) between runs */
     FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
     fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
@@ -75,11 +74,13 @@ typedef struct {
     uint64_t bursts_detected;
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
-    uint64_t coded_blocks[4], coded_bad[4]; /* at MCS 3, 5, 6 and the base rate: all, and those not verified by the error correction */
+    uint64_t coded_blocks[5], coded_bad[5]; /* at MCS 3, 5, 6, 0 and -1: all, and those not verified by the error correction */
     uint64_t bursts_clipped; /* locked bursts that hit the converter's limit: another antenna or less gain */
     uint64_t bursts_missing;  /* due while locked, but the radio did not deliver enough of the slot */
     uint64_t beacons_ok;
     uint64_t mac_pkts;
+    uint64_t mac_missing, mac_late, mac_resent; /* by sequence number: skipped (also with every burst received and no
+                                                   video missing), came after a newer one, came again */
     uint64_t video_bytes;
     uint64_t video_frames;
     uint64_t osd_screens;
