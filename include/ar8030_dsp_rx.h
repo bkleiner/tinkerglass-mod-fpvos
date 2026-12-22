@@ -120,7 +120,17 @@ void   ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar80
 void   ar8030_slot_turn(const ar8030_slot_ddc *d, float eps, uint32_t turn[FPVOS_BINS_TURN]);
 /* The DSP's job, for tests: `packed` is ar8030_slot_ddc_run()'s block, `time` keeps FPVOS_BINS_HIST samples ahead of it. */
 void   ar8030_slot_bins(const uint32_t turn[FPVOS_BINS_TURN], ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT],
-                        const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, ar8030_ci16 *bins);
+                        const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, int soft, ar8030_ci16 *bins);
+/* The same job goes on to soft values if tab[FPVOS_TAB_SOFT] says so (`soft`: the windows then begin at the symbols, not in
+ * their prefixes, and eps takes the tones to their places). ar8030_soft_table() fills in the rest of the table: `sym0` is +-1
+ * or 0 for each tone. The DSP's arithmetic to the bit; st lasts from symbol to symbol, out: FPVOS_SOFT_ROWS + rows. */
+typedef struct {
+    ar8030_ci16 head[3][AR8030_TONES_5M], h[AR8030_TONES_5M];
+    int         up;
+} ar8030_soft_state;
+void   ar8030_soft_table(float eps, const int8_t sym0[AR8030_TONES_5M], uint32_t tab[FPVOS_TAB_WORDS]);
+void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const ar8030_ci16 *bins,
+                        int k, int count, int place, uint8_t *out);
 /* A burst's delay (samples, > 0: it is late) and leftover carrier offset (tones) by its pilots. */
 void   ar8030_pilot_drift_5m(const ar8030_cf *tones, int n_sym, const uint16_t *pilots, const int8_t *signs, int tone_shift,
                              int ds_off, float *delay, float *eps);

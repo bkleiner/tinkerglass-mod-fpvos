@@ -52,6 +52,8 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      Job 3 goes on to the 512-point FFTs of the symbols whose windows end in the block (63,000..91,600 packets, up to 250 us;
      `ar8030_slot_bins()` in C). Its error is -58 dB. The SDK's own 512-point scaling wraps on noise at full scale, so one
      halving is moved to the front.
+     With a table that says so it goes on to soft values (up to 109,600 packets; `ar8030_slot_soft()` in C, bit for bit): channel
+     from the header symbols, equalising, the pilots' phase. The build's check sends a weak and a clipping burst through it.
 3. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 11,216 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).

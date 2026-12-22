@@ -38,6 +38,8 @@ BOOT_BASE, STAGE_BASE, MAGIC = K["dsp_image_boot_base"], K["dsp_image_base"], K[
 PMEM_BASE, ENTRY = 0x2C0, 0x2D0
 # Mailbox in DMEM
 MB_MAGIC, MB_OP, MB_A0, MB_JOBS, MB_DC = 0x100, 0x104, 0x108, 0x11C, 0x120  # a0..a4 follow each other
+MB_SOFT, MB_K = 0x124, 0x128    # op_bins: 64 to go on to soft values, else 0; the first window's symbol in the burst
+UP, ROW_AT, INFO_AT = 0x12C, 0x130, 0x134   # the burst's shift; where the next row and its pilots' sum go
 FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
 OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
 OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
@@ -60,21 +62,39 @@ OUT_BYTES = PIECE * 10 // 96 * PHASES * 4
 # The symbols' transforms: 512 bins each, 1/32 of the plain sum, of samples turned by TURN (its conjugate is stored; the
 # host writes it). TURN has one entry a sample, from the first window's place in the resampler's cycle of 35 on.
 SYMBOL, BINS_MAX = 544, 11
-TURN = 0x1000                   # 35 + 512 + 15 words
+TAB = 0x1E000                   # the host's table (include/fpvos_bins_sched.h, FPVOS_TAB_*)
+TAB_WORDS = 1113
+TURN = TAB                      # 35 + 512 + 15 words
+TAB_SYM0, TAB_LEAD = TAB + 576 * 4, TAB + 1008 * 4
 TIME = 0x2000                   # samples in time order, TIME_HIST of the block before ahead of them
 TIME_HIST = 576
 BINS = 0x9000
 TURNED = 0x1D000                # one window
-SUMS = 0x1D800
+SUMS = 0x1D800                  # (soft values: the window's first vector goes here, behind its last)
+
+# Soft values; service/ar8030_dsp_rx.c, ar8030_slot_soft() is the same in C, bit for bit. Kept from block to block: the three
+# header symbols and the channel they give. A row is the 432 used tones.
+ROW, ROW_VECS = 1728, 27
+CHAN = 0x1000
+PILOTS = 0x1700                 # 24 symbols x 24: the tone's place in a row in bytes << 16 | its sign
+HEAD, HEAD_STEP = 0xE800, 0x700
+# In RAW, which is free once the samples are out of it
+TONES = 0x20000                 # the symbol at work, and 8 words more
+SUM = 0x20840                   # with room for 5 words on both sides
+CHAN0 = 0x21000
+SOFT = 0x22000                  # as it goes out: FPVOS_SOFT_*
+SOFT_HEAD = 256
+SOFT_ROWS = SOFT_HEAD + 4 * ROW
+SMOOTH = (10922, 10191, 8192, 5461, 2731, 732)
 # The SDK's 512 halves only from its third stage on, and noise at full scale wraps there. One halving moved from the
 # second pass (its last radix-4 stage is the /2 one, under the /4 label the SDK calls) to the first.
 FFT512 = dataclasses.replace(next(sp for sp in kern.FFT_SPECS if sp.n == 512), s1=(False, True, True, False, True))
 FFT_TABLES = kern.build_fft_tables(specs=(FFT512,))
 
-DMEM_USE = [(0x100, 0x190), (TURN, TURN + 562 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
-            (BINS, BINS + BINS_MAX * 2048), (OUT, OUT + OUT_BYTES),
+DMEM_USE = [(0x100, 0x190), (CHAN, CHAN + ROW), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+            (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)),
-            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 128), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
+            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 128), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
             (X8 - HIST * 4, X8 + RING_BLOCK // 2), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
             (0x7D000, 0x7F000)]     # the last: the transpose's scratch and the stack
 assert all(a[1] <= b[0] for a, b in zip(DMEM_USE, DMEM_USE[1:]))
@@ -109,6 +129,33 @@ def filter_taps() -> tuple[list[int], list[list[tuple[int, int]]]]:
 
 
 FIRST, TAPS_Q15 = filter_taps()
+
+
+def pilots() -> list[list[tuple[int, int]]]:
+    """ar8030_gen_pilots_5m(): each data symbol's (tone, sign)."""
+    seq = [0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 0]
+    for n in range(11, 2047):
+        seq.append(seq[n - 2] ^ seq[n - 3] ^ seq[n - 10] ^ seq[n - 11])
+    out = []
+    for sym in range(24):
+        j = sym + 2
+        p = j // 2
+        if j % 2 == 0:
+            phi, parity = 1903 + 1364 * p // 3, int(p % 3 != 2)
+        else:
+            phi, parity = 1903 + 1364 * (p - 1) // 3 - (p % 3 == 1), int(p % 3 == 2)
+        near = [t for t in range(-216, 217) if t and t % 9 == (8 + 3 * p) % 9]
+        out.append([(t + 216 if t < 0 else t + 215, 1 if seq[(phi + 144 + m) % 2047] else -1)
+                    for m, t in enumerate(near) if t % 2 == parity][:24])
+        assert len(out[-1]) == 24
+    return out
+
+
+PILOT_TONES = pilots()
+
+
+def pilot_blob() -> bytes:
+    return b"".join(struct.pack("<hH", sg, t * 4) for row in PILOT_TONES for t, sg in row)
 
 
 def coef_blob() -> bytes:
@@ -348,6 +395,471 @@ def emit_sub_turn(a: ca.CevaAsm, label: str) -> None:
     a.nop(2)
 
 
+def rows(a: ca.CevaAsm, label: str, src: list[int], dst: int | None, body, n: int = ROW_VECS) -> None:
+    """For each vector of a row: load vi0 (and vi1) from r0 (and r1), run body, store vi2 at r2. None: r2 is set."""
+    for i, at in enumerate(src):
+        a.mov32_r(at, i)
+    if dst is not None:
+        a.mov32_r(dst, 2)
+    rows_at(a, label, len(src), body, n)
+
+
+def rows_at(a: ca.CevaAsm, label: str, n_src: int, body, n: int = ROW_VECS, store: bool = True) -> None:
+    a.mov32_r(64, "s0")
+    a.mov32_d(n - 1, 1)
+    a.nop(7)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_end")
+    for i in range(n_src):
+        a.vlddw(i, f"vi{i}", mode="s0")
+    a.nop(2)
+    body()
+    a.label(f"{label}_end")
+    if store:
+        a.vstdw("vi2", 2, mode="s0")
+    else:
+        a.nop(1)
+    a.nop(2)
+
+
+def times_rows(a: ca.CevaAsm, label: str, by: int | None) -> None:
+    """A row from r0 times the conjugates of the row at `by`, or of vi9 in every place, to r2. Three vectors a pass."""
+    if by is not None:
+        a.mov32_r(by, 1)
+    a.mov32_r(64, "s0")
+    a.mov32_d(ROW_VECS // 3 - 1, 1)
+    a.nop(7)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_end")
+    for i in range(3):
+        if by is None:
+            a.vlddw(0, f"vi{i}", mode="s0")
+        else:
+            a.pkt(ca.enc_vlddw(0, f"vi{i}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{3 + i}", mode="s0", unit=1))
+    for i in range(3):
+        a.vmpyxp_conj(f"vi{i}", "vi9" if by is None else f"vi{3 + i}", f"vi{6 + i}")
+    a.nop(2)
+    for i in range(3):
+        if i == 2:
+            a.label(f"{label}_end")
+        a.vstdw(f"vi{6 + i}", 2, mode="s0")
+    a.nop(2)
+
+
+def load(a: ca.CevaAsm, cell: int, reg: int) -> None:
+    a.mov32_r(cell, 4)
+    a.nop(2)
+    a.ldw(4, reg)
+    a.nop(4)
+
+
+def store(a: ca.CevaAsm, reg: int, cell: int) -> None:
+    a.mov32_r(cell, 4)
+    a.nop(5)
+    a.stw(reg, 4)
+    a.nop(2)
+
+
+def fill(a: ca.CevaAsm, reg: int, v: str) -> None:
+    """All of vector v = the word in a scalar register."""
+    if reg:
+        a.mov_a_to_a(0, reg)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.nop(3)
+    a.vfill(0, v)
+    a.nop(2)
+
+
+def emit_smooth(a: ca.CevaAsm, label: str, dst: int) -> None:
+    """dst = SUM over 11 tones, mirrored at the ends."""
+    n = ROW // 4
+    for i in range(1, 6):
+        for to, of in ((-i, i), (n - 1 + i, n - 1 - i)):
+            load(a, SUM + 4 * of, 2)
+            store(a, 2, SUM + 4 * to)
+
+    def first() -> None:
+        a.vmpyxp_conj("vi0", "vi3", "vi2")
+        a.nop(4)
+
+    def more() -> None:
+        a.vadd16("vi0", "vi1", "vi4")
+        a.vlddw(3, "vi5", mode="s0")
+        a.nop(1)
+        a.vmpyxp_conj("vi4", "vi3", "vi6")
+        a.nop(4)
+        a.vadd16("vi5", "vi6", "vi2")
+        a.nop(2)
+
+    for i, w in enumerate(SMOOTH):
+        a.mov32_d(w, 0)
+        fill(a, 0, "vi3")
+        if i:
+            a.mov32_r(dst, 3)
+            rows(a, f"{label}_{i}", [SUM - 4 * i, SUM + 4 * i], dst, more)
+        else:
+            rows(a, f"{label}_{i}", [SUM], dst, first)
+
+
+def emit_soft_symbol(a: ca.CevaAsm) -> None:
+    """The symbol transformed last (its bins at FFT_OUT, its place in the cycle of 35 in a4) to a row of soft values, or into
+    the channel. MB_K, ROW_AT and INFO_AT go on by one."""
+    def copy() -> None:
+        a.vxor("vi3", "vi0", "vi2")
+        a.nop(2)
+
+    def up() -> None:
+        a.vshiftw("vi0", 0, "vi2", logical=True)
+        a.nop(3)
+
+    # The used tones, -216..-1 and 1..216, side by side, shifted up; symbol 0 first as it is
+    load(a, MB_K, 2)
+    load(a, UP, 0)
+    a.sub_imm(2, 1, 3)
+    a.shift(0, -31, 4)
+    a.nop(5)
+    a.shift(3, -31, 3)                  # all ones for symbol 0, or if it is to go down
+    a.nop(5)
+    a.bor(4, 3)
+    a.nop(5)
+    a.band(0, 3)
+    a.nop(5)
+    a.sub(0, 3, 0)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    for part, (first, at) in enumerate(((512 - 216, 0), (1, 216))):
+        load(a, FFT_OUT, 2)
+        a.mov32_d(first * 4, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        a.mov_d_to_r(0, 2)
+        a.mov32_r(TONES + at * 4, 2)
+        a.nop(3)
+        a.mov32_r(64, "s0")
+        a.mov32_d(6, 1)
+        a.nop(7)
+        a.mov_lci0(1)
+        a.nop(3)
+        a.bkrep(f"tones{part}_end")
+        a.vlddw(0, "vi0", mode="s0")
+        a.vlddw(0, "vi1", mode="s0")
+        a.vshiftw("vi0", 0, "vi2", logical=True)
+        a.vshiftw("vi1", 0, "vi3", logical=True)
+        a.nop(2)
+        a.vstdw("vi2", 2, mode="s0")
+        a.label(f"tones{part}_end")
+        a.vstdw("vi3", 2, mode="s0")
+        a.nop(2)
+    load(a, MB_K, 2)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("peak", cc="pr0")
+    a.nop(2)
+    a.label("maybe_down")
+    load(a, UP, 0)
+    a.shift(0, -31, 3)
+    a.nop(5)
+    a.cmp_eq_zero(3, pr=0)
+    a.nop(3)
+    a.br("scaled", cc="pr0")
+    a.nop(4)
+    a.vmova_a0_vc0()
+    a.nop(3)
+
+    def down() -> None:
+        a.vshiftw("vi0", 0, "vi2")
+        a.nop(3)
+
+    rows(a, "down", [TONES], TONES, down)
+    a.br("scaled")
+    a.nop(4)
+
+    # Symbol 0: its highest bit goes to bit 12
+    a.label("peak")
+    a.vmovi(-15, 1)
+    a.vxor("vi4", "vi4", "vi4")
+    a.nop(2)
+
+    def seen() -> None:
+        a.vshiftw("vi0", 1, "vi1")
+        a.nop(3)
+        a.vxor("vi0", "vi1", "vi1")
+        a.nop(2)
+        a.vand("vi4", "vi1", "vi5")
+        a.vxor("vi4", "vi1", "vi4")
+        a.nop(2)
+        a.vxor("vi4", "vi5", "vi4")
+        a.nop(2)
+
+    a.mov32_r(TONES, 0)
+    a.nop(3)
+    rows_at(a, "seen", 1, seen, store=False)
+    a.mov32_r(SUMS, 1)
+    a.nop(3)
+    a.vstdw("vi4", 1)
+    a.nop(2)
+    a.mov32_r(SUMS, 1)
+    a.mov32_d(0, 4)
+    a.nop(5)
+    for _ in range(16):
+        a.ldw(1, 2, post_inc=True)
+        a.nop(4)
+        a.bor(2, 4)
+        a.nop(4)
+    a.shift(4, -16, 5, logical=True)
+    a.mov32_d(0xFFFF, 6)
+    a.nop(5)
+    a.bor(5, 4)
+    a.nop(5)
+    a.band(6, 4)
+    a.mov32_d(4096, 6)
+    a.mov32_d(0, 7)
+    a.nop(5)
+    for _ in range(6):
+        a.sub(4, 6, 5)
+        a.nop(5)
+        a.shift(5, -31, 5)              # all ones: not there yet
+        a.nop(5)
+        a.sub(7, 5, 7)
+        a.band(4, 5)
+        a.nop(5)
+        a.add(4, 5, 4)
+        a.nop(5)
+    a.mov32_d(8191, 5)                  # more than that: down
+    a.mov32_d(16383, 6)
+    a.nop(5)
+    a.sub(5, 4, 5)
+    a.sub(6, 4, 6)
+    a.nop(5)
+    a.shift(5, -31, 5)
+    a.shift(6, -31, 6)
+    a.nop(5)
+    a.add(7, 5, 7)
+    a.nop(5)
+    a.add(7, 6, 7)
+    a.nop(5)
+    store(a, 7, UP)
+    a.shift(7, -31, 3)
+    a.nop(5)
+    a.cmp_eq_zero(3, pr=0)
+    a.nop(3)
+    a.br("up", cc="pr0")
+    a.nop(2)
+    a.br("maybe_down")
+    a.nop(4)
+    a.label("up")
+    load(a, UP, 0)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.nop(3)
+    rows(a, "scale", [TONES], TONES, up)
+    a.label("scaled")
+    load(a, MB_K, 2)
+    a.sub_imm(2, 3, 3)
+    a.nop(5)
+    a.shift(3, -31, 3)
+    a.nop(5)
+    a.cmp_eq_zero(3, pr=0)
+    a.nop(3)
+    a.br("data", cc="pr0")
+    a.nop(4)
+
+    # Header: into step with symbol 0's window; symbol 0 also times its own signs
+    def product(label: str, src: int, by: int | None, dst: int | None) -> None:
+        a.mov32_r(src, 0)
+        if dst is not None:
+            a.mov32_r(dst, 2)
+        times_rows(a, label, by)
+
+    a.mov32_d(35, 3)
+    load(a, MB_A0 + 16, 4)
+    a.mov32_d(TAB_LEAD, 5)
+    a.nop(5)
+    a.mpy(2, False, 3, False, 6)
+    a.nop(6)
+    a.add(4, 6, 4)
+    a.nop(5)
+    a.shift(4, 2, 4)
+    a.nop(5)
+    a.add(4, 5, 4)
+    a.nop(5)
+    a.mov_d_to_r(4, 4)
+    a.nop(4)
+    a.ldw(4, 0)
+    a.nop(4)
+    fill(a, 0, "vi9")
+    load(a, MB_K, 2)
+    a.mov32_d(HEAD_STEP, 3)
+    a.mov32_d(HEAD, 5)
+    a.nop(6)
+    a.mpy(2, False, 3, False, 6)
+    a.nop(6)
+    a.add(5, 6, 5)
+    a.nop(5)
+    a.mov_d_to_r(2, 5)
+    a.nop(4)
+    product("lead", TONES, None, None)
+    load(a, MB_K, 2)
+    a.cmp_eq_zero(2, pr=0)
+    a.cmp_eq_imm4(2, 2, pr=1)
+    a.nop(3)
+    a.br("head0", cc="pr0")
+    a.nop(2)
+    a.br("head2", cc="pr1")
+    a.nop(2)
+    a.br("symbol_done")
+    a.nop(4)
+    a.label("head0")
+    product("signs", HEAD, TAB_SYM0, HEAD)
+    a.br("symbol_done")
+    a.nop(4)
+
+    # The channel by symbol 0 tells the other two's signs, then all three together give it again
+    a.label("head2")
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    rows(a, "sum0", [HEAD], SUM, copy)
+    emit_smooth(a, "chan0", CHAN0)
+    a.vmovi(16, 0)
+    a.vmovi(-31, 1)
+    a.nop(3)
+
+    def add_signed() -> None:
+        a.vlddw(3, "vi4", mode="s0")
+        a.vmpyxp_conj("vi0", "vi1", "vi5")
+        a.nop(4)
+        a.vshift("vi5", 0, "vi5")
+        a.nop(3)
+        a.vshift("vi5", 1, "vi5")
+        a.nop(3)
+        a.vxor("vi0", "vi5", "vi6")
+        a.nop(2)
+        a.vsub16("vi6", "vi5", "vi6")
+        a.nop(2)
+        a.vadd16("vi4", "vi6", "vi2")
+        a.nop(2)
+
+    for sym in (1, 2):
+        a.mov32_r(SUM, 3)
+        rows(a, f"sum{sym}", [HEAD + sym * HEAD_STEP, CHAN0], SUM, add_signed)
+    emit_smooth(a, "chan", CHAN)
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    rows(a, "chan_out", [CHAN], SOFT + SOFT_HEAD, copy)
+    for sym in range(3):
+        product(f"head_out{sym}", HEAD + sym * HEAD_STEP, CHAN, SOFT + SOFT_HEAD + (sym + 1) * ROW)
+    a.br("symbol_done")
+    a.nop(4)
+
+    # Data: times the channel's conjugate, then times that of the pilots' sum
+    a.label("data")
+    product("by_chan", TONES, CHAN, TONES)
+    load(a, MB_K, 2)
+    a.mov32_d(24 * 4, 3)
+    a.mov32_d(PILOTS - 3 * 24 * 4, 5)
+    a.nop(6)
+    a.mpy(2, False, 3, False, 6)
+    a.nop(6)
+    a.add(5, 6, 5)
+    a.nop(5)
+    a.mov_d_to_r(0, 5)
+    a.mov32_d(TONES, 7)
+    for d in (2, 3, 4, 5):
+        a.mov32_d(0, d)
+    a.mov32_d(5, 1)
+    a.nop(7)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep("pilots_end")
+    for d in (8, 9, 10, 11):
+        a.ldw(0, d, post_inc=True)
+    a.nop(4)
+    for d in (8, 9, 10, 11):
+        a.shift(d, -16, d + 4, logical=True)
+    a.nop(5)
+    for d in (12, 13, 14, 15):
+        a.add(7, d, d)
+    a.nop(5)
+    for i in range(4):
+        a.mov_d_to_r(4 + i, 12 + i)
+    a.nop(4)
+    for i in range(4):
+        a.ldw(4 + i, 12 + i)
+    a.nop(4)
+    for i in range(4):                  # two pairs of sums by turns: a sum is ready after 5
+        if i == 2:
+            a.nop(3)
+        if i == 3:
+            a.label("pilots_end")
+        re, im = ((4, 5), (2, 3))[i % 2]
+        a.pkt(ca.enc_mac(12 + i, False, 8 + i, False, re, unit=0), ca.enc_mac(12 + i, True, 8 + i, False, im, unit=1))
+    a.nop(6)
+    a.add(4, 2, 4)
+    a.add(5, 3, 5)
+    a.nop(5)
+    load(a, INFO_AT, 2)
+    a.nop(5)
+    a.mov_d_to_r(1, 2)
+    a.nop(5)
+    a.stw(4, 1, post_inc=True)
+    a.nop(2)
+    a.stw(5, 1, post_inc=True)
+    a.shift(4, -4, 4)
+    a.shift(5, -4, 5)
+    a.nop(5)
+    a.shift(4, -31, 6)
+    a.shift(5, -31, 7)
+    a.nop(5)
+    a.bxor(4, 6)
+    a.bxor(5, 7)
+    a.nop(5)
+    a.bor(7, 6)                         # a6: the bits either has
+    a.mov32_d(8192, 7)
+    a.nop(5)
+    for _ in range(6):
+        a.sub(6, 7, 8)
+        a.nop(5)
+        a.shift(8, -31, 8)
+        a.nop(5)
+        for d in (4, 5, 6):
+            a.mov_a_to_a(9 + d - 4, d)
+        a.nop(5)
+        for d in (9, 10, 11):
+            a.band(8, d)
+        a.nop(5)
+        for d in (4, 5, 6):
+            a.add(d, 9 + d - 4, d)
+        a.nop(5)
+    a.mov32_d(0xFFFF, 7)
+    a.shift(5, 16, 5)
+    a.nop(5)
+    a.band(7, 4)
+    a.nop(5)
+    a.bor(5, 4)
+    a.nop(5)
+    a.stw(4, 1)
+    a.nop(2)
+    fill(a, 4, "vi9")
+    load(a, ROW_AT, 2)
+    a.nop(5)
+    a.mov_d_to_r(2, 2)
+    a.nop(4)
+    product("row_out", TONES, None, None)
+
+    a.label("symbol_done")
+    for cell, step in ((ROW_AT, ROW), (INFO_AT, 12), (MB_K, 1)):
+        load(a, cell, 2)
+        a.mov32_d(step, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        store(a, 2, cell)
+
+
 def load_arg(a: ca.CevaAsm, i: int, areg: int) -> None:
     a.mov32_r(MB_A0 + 4 * i, 4)
     a.nop(2)
@@ -504,6 +1016,9 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.stw(3, 5)
     a.stw(1, 6)
     a.nop(2)
+    for cell, at in ((ROW_AT, SOFT + SOFT_ROWS), (INFO_AT, SOFT)):
+        a.mov32_d(at, 2)
+        store(a, 2, cell)
 
     a.label("bins_loop")                # a4 = the window's place in the cycle, kept in the mailbox
     a.mov32_r(FFT_IN, 4)
@@ -516,12 +1031,27 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(5)
     a.add(1, 2, 1)
     dma(a, "turn")
-    a.mov32_r(FFT_ARG, 4)
+    # For soft values the transform begins at the symbol, 16 samples on: those before it are the same as its last
+    a.mov32_r(TURNED, 0)
+    a.mov32_r(TURNED + 2048, 1)
+    a.nop(3)
+    a.vlddw(0, "vi0")
+    a.nop(2)
+    a.vstdw("vi0", 1)
+    load(a, MB_SOFT, 1)
     a.mov32_d(TURNED, 0)
     a.nop(5)
-    a.stw(0, 4)
-    a.nop(2)
+    a.add(0, 1, 0)
+    a.nop(5)
+    store(a, 0, FFT_ARG)
     kern.emit_fourstep_fft_body(a, FFT512, FFT_TABLES, FFT_ARG, FFT_OUT, 0)
+    load(a, MB_SOFT, 1)
+    a.cmp_eq_zero(1, pr=0)
+    a.nop(3)
+    a.br("bins_next", cc="pr0")
+    a.nop(4)
+    emit_soft_symbol(a)
+    a.label("bins_next")
     # on to the next symbol
     a.mov32_r(FFT_IN, 4)
     a.mov32_r(FFT_OUT, 5)
@@ -559,6 +1089,36 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.br("bins_loop")
     a.nop(4)
     a.label("bins_out")
+    load(a, MB_SOFT, 1)
+    a.cmp_eq_zero(1, pr=0)
+    a.nop(3)
+    a.br("only_bins", cc="pr0")
+    a.nop(4)
+    load(a, UP, 1)
+    store(a, 1, SOFT + 33 * 4)
+    load(a, ROW_AT, 2)                  # behind the last row, for the bridge: the job is done
+    a.mov32_d(60, 3)
+    a.nop(5)
+    a.add(2, 3, 2)
+    a.nop(5)
+    a.mov_d_to_r(5, 2)
+    a.nop(5)
+    a.stw(1, 5)
+    a.nop(2)
+    a.mov32_d(SOFT, 0)
+    load_arg(a, 3, 2)
+    a.mov32_d(ROW, 3)
+    a.mov32_d(SOFT_ROWS + 64, 4)
+    a.nop(6)
+    a.mpy(2, False, 3, False, 5)
+    a.nop(6)
+    a.add(4, 5, 2)
+    load_arg(a, 1, 1)
+    a.nop(5)
+    dma(a, "dma_out")
+    a.br("done")
+    a.nop(4)
+    a.label("only_bins")
     a.mov32_d(BINS, 0)
     load_arg(a, 1, 1)
     load_arg(a, 3, 2)
@@ -603,7 +1163,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     # PMEM in pieces of 4 KiB, as the stock loader does
     parts = [(1, PMEM_BASE + o, code[o:o + 4096]) for o in range(0, len(code), 4096)]
     return boot, dsp_container.pack_container(
-        parts + [(2, COEF, coef_blob()), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
+        parts + [(2, COEF, coef_blob()), (2, PILOTS, pilot_blob()), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
 
 
 class Sim(ceva_sim.CevaSim):
@@ -692,7 +1252,10 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes)
             at += 4
     assert at == OUT_BYTES and s.read_u32(d1 + at) == got[(d1 + at - d1) // 4 + N0 // 4]
     print(f"resample: {n} packets without the DMA")
+    s.write_u32(MB_SOFT, 0)
     verify_bins(s, job, block, resampled, iq2, src, d1)
+    verify_soft(s, job, src, d1, 5.0, 3)
+    verify_soft(s, job, src, d1, 60.0, -1)
 
 
 def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> None:
@@ -728,6 +1291,136 @@ def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> No
             assert noise < signal * 1e-5
         else:
             print(f"bins: no symbol, {n} packets without the DMA")
+
+
+def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int) -> None:
+    """`size`: a tone's in the ring; the strong burst clips there, as a real one does. Three
+    blocks with a burst: the DSP's rows against the same integer steps from the DSP's own bins. The tones lie on four points, so
+    they must also come out as sent."""
+    s16 = lambda v: v - 0x10000 if v & 0x8000 else v
+    wrap = lambda v: s16(v & 0xFFFF)
+    pair = lambda v: (s16(v & 0xFFFF), s16(v >> 16 & 0xFFFF))
+    mulc = lambda a, b: (wrap((a[0] * b[0] + a[1] * b[1]) >> 15), wrap((a[1] * b[0] - a[0] * b[1]) >> 15))
+    word = lambda i, q: i & 0xFFFF | (q & 0xFFFF) << 16
+    n = ROW // 4
+    rnd = random.Random(3)
+
+    def smooth(x: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        out = []
+        for t in range(n):
+            i, q = mulc(x[t], (SMOOTH[0], 0))
+            for d in range(1, 6):
+                lo, hi = x[abs(t - d)], x[t + d if t + d < n else 2 * n - 2 - t - d]
+                p = mulc((wrap(lo[0] + hi[0]), wrap(lo[1] + hi[1])), (SMOOTH[d], 0))
+                i, q = wrap(i + p[0]), wrap(q + p[1])
+            out.append((i, q))
+        return out
+
+    # The host's table: no carrier offset but one tone; the mixer's last turn
+    eps = -1.0
+    sym0 = [rnd.choice((1, -1)) if t % 2 else 0 for t in range(n)]
+    for k in range(562):
+        t = cmath.exp(2j * math.pi * ((FIRST[k % 35] + TAPS - 1) / 32 - eps * k / 512))
+        s.write_u32(TURN + 4 * k, word(round(32767 * t.real), round(-32767 * t.imag)))
+    for t, v in enumerate(sym0):
+        s.write_u32(TAB_SYM0 + 4 * t, word(32767 * v, 0))
+    lead = [[cmath.exp(-2j * math.pi * eps * (544 * sym - r) / 512) for r in range(35)] for sym in range(3)]
+    for sym in range(3):
+        for r in range(35):
+            v = lead[sym][r]
+            s.write_u32(TAB_LEAD + 4 * (35 * sym + r), word(round(16384 * v.real), round(-16384 * v.imag)))
+
+    # The burst as the ring has it: a plain sum over the tones, 480 kHz below the middle
+    sent = [[(sym0[t] * math.sqrt(2) if sym == 0 else rnd.choice((1, -1))) if sym < 3 else
+             complex(rnd.choice((1, -1)), rnd.choice((1, -1))) / math.sqrt(2) for t in range(n)] for sym in range(27)]
+    for sym in range(24):
+        for t, sg in PILOT_TONES[sym]:
+            sent[sym + 3][t] = sg
+    chan = [0.8 * cmath.exp(1j * (0.7 + t / 90)) * (1 + 0.3 * math.cos(t / 60)) for t in range(n)]
+    start, blocks = 700, 3
+    fs, rate = 15.36e6, 5.6e6
+    freq = [(t - 216 if t < 216 else t - 215) + eps for t in range(n)]
+    total = blocks * RING_BLOCK // 8
+    iq = [0j] * total
+    for sym in range(27):
+        t0 = (start + sym * 544) / rate - (DELAY / fs)
+        lo, hi = math.ceil(t0 * fs), math.ceil((t0 + 544 / rate) * fs)
+        step = [cmath.exp(2j * math.pi * f * rate / 512 / fs) for f in freq]
+        cur = [chan[t] * sent[sym][t] * cmath.exp(2j * math.pi * freq[t] * rate / 512 * (lo / fs - t0 - 32 / rate)) for t in range(n)]
+        for m in range(lo, min(hi, total)):
+            iq[m] += sum(cur) * size * cmath.exp(-2j * math.pi * m / 32)
+            cur = [c * d for c, d in zip(cur, step)]
+
+    state = {"head": [None] * 3}
+    k = packets = 0
+    first, wrong = start + 16, 0
+    for b in range(blocks):
+        for m in range(RING_BLOCK // 8):
+            v = iq[b * RING_BLOCK // 8 + m]
+            s.write_u32(src + 8 * m, word(max(-2048, min(2047, round(v.real))), max(-2048, min(2047, round(v.imag)))))
+        count = 0
+        while k + count < 27 and count < BINS_MAX and first + count * SYMBOL + 512 <= 5600:
+            count += 1
+        place = first % 35
+        s.write_u32(MB_SOFT, 64)
+        s.write_u32(MB_K, k)
+        packets = max(packets, job(OP_BINS, src, dst, first & 0xFFFFFFFF, count, place))
+        rd = lambda at, m: [pair(s.read_u32(at + 4 * i)) for i in range(m)]
+        for m in range(count):
+            r = (place + m * SYMBOL) % 35
+            bins = rd(BINS + m * 2048, 512)
+            x = [bins[512 - 216 + t] if t < 216 else bins[t - 215] for t in range(n)]
+            if k == 0:
+                seen = 0
+                for i, q in x:
+                    seen |= (i ^ i >> 15) | (q ^ q >> 15)
+                state["up"] = -2 if seen >= 16384 else -1 if seen >= 8192 else 0
+                while state["up"] < 6 and seen < 4096:
+                    seen, state["up"] = 2 * seen, state["up"] + 1
+            u = state["up"]
+            x = [(i >> -u, q >> -u) if u < 0 else (wrap(i << u), wrap(q << u)) for i, q in x]
+            if k < 3:
+                by = pair(s.read_u32(TAB_LEAD + 4 * (35 * k + r)))
+                x = [mulc(v, by) for v in x]
+                if k == 0:
+                    x = [mulc(v, pair(s.read_u32(TAB_SYM0 + 4 * t))) for t, v in enumerate(x)]
+                state["head"][k] = x
+                if k == 2:
+                    h, tot = smooth(state["head"][0]), list(state["head"][0])
+                    for sym in (1, 2):
+                        for t, v in enumerate(state["head"][sym]):
+                            sg = -1 if mulc(v, h[t])[0] < 0 else 1
+                            tot[t] = (wrap(tot[t][0] + sg * v[0]), wrap(tot[t][1] + sg * v[1]))
+                    state["h"] = smooth(tot)
+                    assert rd(dst + SOFT_HEAD, n) == state["h"], "channel differs"
+                    for sym in range(3):
+                        got = rd(dst + SOFT_HEAD + (sym + 1) * ROW, n)
+                        assert got == [mulc(v, w) for v, w in zip(state["head"][sym], state["h"])], f"header {sym} differs"
+                        wrong += sum((got[t][0] > 0) != (sent[sym][t] * (sym0[t] if sym == 0 else 1) > 0)
+                                     for t in range(n) if sent[sym][t])
+            else:
+                y = [mulc(v, w) for v, w in zip(x, state["h"])]
+                c = [sum(y[t][part] * sg for t, sg in PILOT_TONES[k - 3]) for part in (0, 1)]
+                re, im = c[0] >> 4, c[1] >> 4
+                seen = (re ^ re >> 31) | (im ^ im >> 31)
+                for _ in range(6):
+                    if seen < 8192:
+                        re, im, seen = 2 * re, 2 * im, 2 * seen
+                have = [s.read_u32(dst + 12 * m + 4 * i) for i in range(3)]
+                assert have == [c[0] & 0xFFFFFFFF, c[1] & 0xFFFFFFFF, word(re, im)], f"symbol {k}: pilots differ"
+                got = rd(dst + SOFT_ROWS + m * ROW, n)
+                assert got == [mulc(v, (re, im)) for v in y], f"symbol {k}: row differs"
+                for t in range(n):
+                    if isinstance(sent[k][t], complex):
+                        wrong += (got[t][0] > 0) != (sent[k][t].real > 0) or (got[t][1] > 0) != (sent[k][t].imag > 0)
+            k += 1
+        if count:
+            assert s.read_u32(dst + 33 * 4) == state["up"] & 0xFFFFFFFF
+        first += count * SYMBOL - 5600
+        assert not count or s.read_u32(dst + SOFT_ROWS + count * ROW + 60) == state["up"] & 0xFFFFFFFF
+    assert k == 27 and state["up"] == shift, state["up"]
+    print(f"soft values, shifted by {shift}: up to {packets} packets without the DMA, bit-exact, {wrong} of {27 * n} tones wrong")
+    assert wrong == 0
 
 
 def fft(x: list[complex]) -> list[complex]:

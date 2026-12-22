@@ -174,6 +174,8 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 #define S2_FIQ_BINS_BYTES    22528u      /* payload of a slot with symbols our DSP image has transformed: up to 11 x 512 bins */
 #define S2_FIQ_BINS_OFF      (64u + S2_FIQ_BINS_BYTES) /* 3 words: symbol 0's window (samples, signed), first symbol |
                                                         * count << 8 | burst << 16, the table's tag */
+#define S2_FIQ_SOFT_BYTES    26176u      /* payload of a slot with soft values: FPVOS_SOFT_ROWS + up to 11 rows */
+#define S2_FIQ_SOFT_OFF      (64u + S2_FIQ_SOFT_BYTES) /* the same 3 words */
 #define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */
 #define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */
 
@@ -302,7 +304,7 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_DUPLEX_OP_HB      3u /* keep the L1C heartbeat watchdog fed (send >= every 50 ms) */
 #define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
 #define S2_DUPLEX_OP_RXGAIN  6u /* a0 = antenna (0/1), a1 = 2 dB steps below the gain the stock L1C had set at first */
-#define S2_DUPLEX_OP_TURN    7u /* a0 = tag, a1 = len: the DSP's table (FPVOS_BINS_TURN words), then the bursts' period in
+#define S2_DUPLEX_OP_TURN    7u /* a0 = tag, a1 = len: the DSP's table (FPVOS_TAB_*), then the bursts' period in
                                  * 1/256 samples at 5.6 MS/s */
 #define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (1/256 samples, signed); a0 = 0: samples */
 #define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */

@@ -45,6 +45,13 @@ static uint32_t rd_le32(const uint8_t *p) {
          | ((uint32_t)p[3] << 24);
 }
 
+/* What our DSP image has worked on fits one USB transfer. */
+static int slot_is_short(const uint8_t *slot) {
+    uint32_t n;
+    memcpy(&n, slot + 28u, 4u);
+    return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES || n == S2_FIQ_SOFT_BYTES;
+}
+
 int s2_dsp_record_build(uint32_t type, uint32_t dst_addr,
                         const uint8_t *payload, size_t payload_len,
                         uint8_t *out, size_t out_cap) {
@@ -1148,13 +1155,6 @@ int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                        stop, out_frames, timeout_ms);
 }
 
-/* What our DSP image has worked on fits one USB transfer. */
-static int slot_is_short(const uint8_t *slot) {
-    uint32_t n;
-    memcpy(&n, slot + 28u, 4u);
-    return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES;
-}
-
 static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                        s2_fiq_slot_cb cb, void *ctx,
                        s2_duplex_pull_cb pull, void *pull_ctx,
@@ -1719,10 +1719,10 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_SLOT_BYTES]) {
     uint32_t n;
     memcpy(&n, src + 28u, 4u);
-    if (n != S2_FIQ_DDC_BYTES && n != S2_FIQ_BINS_BYTES) {
+    if (!slot_is_short(src)) {
         memcpy(dst, src, S2_FIQ_SLOT_BYTES);
         return;
     }
-    memcpy(dst, src, S2_FIQ_BINS_OFF + 12u);
+    memcpy(dst, src, (n == S2_FIQ_SOFT_BYTES ? S2_FIQ_SOFT_OFF : S2_FIQ_BINS_OFF) + 12u);
     memcpy(dst + S2_FIQ_TLM_OFF, src + S2_FIQ_TLM_OFF, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
 }

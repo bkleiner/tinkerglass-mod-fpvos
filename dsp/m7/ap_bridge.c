@@ -469,7 +469,7 @@ static void sched_tlm(volatile uint32_t *out) {
 static uint32_t g_dx_addr, g_dx_left, g_dx_sink; /* sink: 1 = nowhere, 2 = the DSP's table */
 static fpvos_bins_sched g_bins;     /* which symbols are in which block */
 static fpvos_bins_step  g_bins_step;
-static uint32_t         g_bins_tag;
+static uint32_t         g_bins_tag, g_bins_soft;
 static int32_t          g_bins_period;
 static uint32_t g_dx_hold, g_dx_hold_addr, g_dx_hold_len;
 static uint32_t g_dx_nb_fallback;
@@ -666,10 +666,11 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_OP_RING_BLOCK   1u
 #define DSP_OP_RESAMPLE     2u          /* a0 = block, a1 = where the 5,600 samples go */
 #define DSP_OP_BINS         3u          /* and a2 = first window, a3 = symbols, a4 = its place in the cycle of 35 */
-#define DSP_TURN            0x1000u     /* in DMEM: op 3's table */
+#define DSP_TAB             0x1e000u    /* in DMEM: op 3's table, FPVOS_TAB_* */
 #define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
-#define DSP_JOB_MAX         187200u     /* 300 us at 624 MHz */
+#define SOFT_BYTES          26176u      /* the same for soft values (S2_FIQ_SOFT_OFF) */
+#define DSP_JOB_MAX         249600u     /* 400 us at 624 MHz */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                 g_dsp_c44b, g_dsp_at_bb, g_dsp_t0, g_dsp_tries;
@@ -731,6 +732,8 @@ static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t d
         DSP_DMEM(DSP_MB + 0x10u) = (uint32_t)g_bins_step.first;
         DSP_DMEM(DSP_MB + 0x14u) = g_bins_step.count;
         DSP_DMEM(DSP_MB + 0x18u) = g_bins_step.place;
+        DSP_DMEM(DSP_MB + 0x24u) = g_bins_soft ? 64u : 0u;
+        DSP_DMEM(DSP_MB + 0x28u) = g_bins_step.k;
     }
     __asm__ volatile("dsb sy" ::: "memory");
     DSP_DMEM(DSP_MB + 0x04u) = ddc ? ddc : DSP_OP_RING_BLOCK;
@@ -747,7 +750,9 @@ static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc, uint32_t len
     g_dsp_ticks += dt >> 3;
     if (dt > g_dsp_max) g_dsp_max = dt;
     if (ddc) {
-        if (!len || (REG32(dst0) != DSP_UNTOUCHED && REG32(dst0 + len - 4u) != DSP_UNTOUCHED)) return 1u;
+        /* (soft values: only the last word is always written) */
+        uint32_t soft = ddc == DSP_OP_BINS && g_bins_soft;
+        if (!len || ((soft || REG32(dst0) != DSP_UNTOUCHED) && REG32(dst0 + len - 4u) != DSP_UNTOUCHED)) return 1u;
         g_dsp_bad++;
         return 0u;
     }
@@ -787,7 +792,8 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
     uint32_t len = 0u;
     if (ddc) {
         ddc = fpvos_bins_next(&g_bins, g_rr_seq, &g_bins_step) ? DSP_OP_BINS : DSP_OP_RESAMPLE;
-        len = ddc == DSP_OP_BINS ? g_bins_step.count * 2048u : DDC_BYTES;
+        len = ddc != DSP_OP_BINS ? DDC_BYTES : !g_bins_step.count ? 0u :
+              g_bins_soft ? FPVOS_SOFT_ROWS + g_bins_step.count * FPVOS_SOFT_ROW + 64u : g_bins_step.count * 2048u;
     }
     uint32_t by_dsp = dsp_start(src, b0 + 64u, b1, ddc, len);
     h[0] = h[2] = g_rr_seq;
@@ -815,8 +821,8 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
         if (ddc) {
             h[7] = DDC_BYTES;
             if (ddc == DSP_OP_BINS) {
-                h[7] = BINS_BYTES;
-                volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(b0 + 64u + BINS_BYTES);
+                h[7] = g_bins_soft ? SOFT_BYTES : BINS_BYTES;
+                volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(b0 + 64u + h[7]);
                 w[0] = (uint32_t)g_bins_step.pos;
                 w[1] = g_bins_step.k | g_bins_step.count << 8 | g_bins_step.burst << 16;
                 w[2] = g_bins_tag;
@@ -852,10 +858,11 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 dcache_clean_range(g_dx_addr, (uint32_t)n);
                 g_dx_addr += (uint32_t)n;
             }
-            if (g_dx_sink == 2u) { /* the DSP's table, and the period behind it */
+            if (g_dx_sink == 2u) { /* the DSP's table, then what is for the bridge */
                 const uint32_t *v = (const uint32_t *)g_tx;
                 for (uint32_t i = 0u; i < (uint32_t)n / 4u; i++, g_dx_addr += 4u) {
-                    if (g_dx_addr < DSP_TURN + 4u * FPVOS_BINS_TURN) DSP_DMEM(g_dx_addr) = v[i];
+                    if (g_dx_addr < DSP_TAB + 4u * FPVOS_TAB_SOFT) DSP_DMEM(g_dx_addr) = v[i];
+                    else if (g_dx_addr == DSP_TAB + 4u * FPVOS_TAB_SOFT) g_bins_soft = v[i];
                     else g_bins_period = (int32_t)v[i];
                 }
                 __asm__ volatile("dsb sy" ::: "memory");
@@ -889,9 +896,9 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 g_rxg_down = h->a1;
                 rxgain_apply();
             }
-        } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * (FPVOS_BINS_TURN + 1u) && g_dsp_state == DSP_RUNS) {
+        } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * FPVOS_TAB_WORDS && g_dsp_state == DSP_RUNS) {
             g_bins_tag = h->a0;
-            g_dx_addr = DSP_TURN;
+            g_dx_addr = DSP_TAB;
             g_dx_left = h->a1;
             g_dx_sink = 2u;
         } else if (h->cmd == DUPLEX_OP_BINS) {

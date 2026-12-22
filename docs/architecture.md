@@ -13,12 +13,12 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
   stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
   our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna,
                       mixes and resamples 15.36 -> 5.6 MS/s; once linked, also cuts out
-                      the burst's symbols and transforms them (FFT)
+                      the burst's symbols, transforms (FFT) and equalises them
   AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
-  fpvos_rx.c          burst timing, equalizer, demapping, LDPC (3 worker threads); FFT
-                      until the DSP does it
+  fpvos_rx.c          burst timing, bits from the soft values, LDPC (3 worker threads);
+                      FFT and equalizer until the DSP does them
   fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
@@ -43,6 +43,18 @@ end in each 1 ms block (`fpvos_bins_sched.h`) and has the DSP transform just tho
 bins instead of 5,600 samples. Without samples there are no cyclic prefixes to compare, so the pilots tell how late a
 burst was and what is left of the carrier offset (`ar8030_pilot_drift_5m()`), and the next order follows them. When bursts
 stop coming the receiver orders samples again.
+
+**Soft values from the DSP.** Once symbol 0's signs are known too, the DSP goes on (`ar8030_slot_soft()` is its arithmetic
+in C). Symbol 0 gives a first channel, that tells the signs of the two header symbols, and all three, smoothed over 11
+tones, give the channel used for the burst. A data symbol is multiplied by its conjugate, then by that of the pilots' sum.
+There is no division: the products are already the right soft values up to one factor a burst, and a symbol that fades
+counts less by itself. The DSP knows no rates. It sends I and Q of all 432 tones, and the ARM picks the bits: at the faster
+rates I and Q are a bit each (16-QAM: another by their size), at the base rate a bit is on I or on Q alone, by the tone's
+place in the pattern.
+
+The air unit has two symbols 0, one while it idles and one for a link: the same tones, unrelated signs. The receiver
+learns them from bursts it has decoded. When the signs were the wrong ones, it takes the DSP's factors out again
+(`soft_undo()`), demodulates the burst itself, learns the new signs and sends the DSP a new table.
 
 ### Transmit path
 

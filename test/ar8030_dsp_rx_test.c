@@ -314,7 +314,7 @@ static void test_slot_bins(void) {
             packed[k].q = (int16_t)((int)((rng >> 4) & 0x3fffu) - 8192);
         }
         const int first = slot ? -300 : 0, count = slot ? 10 : 0, place = ((first % 35) + 35) % 35;
-        ar8030_slot_bins(turn, keep, packed, first, count, place, bins);
+        ar8030_slot_bins(turn, keep, packed, first, count, place, 0, bins);
         for (int k = 0; k < AR8030_SLOT_OUT; k++) { /* time order, turned, scale 1 */
             const ar8030_ci16 v = packed[k / 560 * 560 + k % 35 * 16 + k / 35 % 16];
             const float r = d.rot_re[k % 35] / 8.0f, i = d.rot_im[k % 35] / 8.0f;
@@ -334,6 +334,66 @@ static void test_slot_bins(void) {
         }
     }
     assert(sig > 0.0 && err < sig * 1e-3); /* what is left is the block's mean, taken off by the DSP */
+}
+
+/* A burst's symbols as bins, over a channel that turns and tilts and fades away, to soft values: every tone right. */
+static void test_slot_soft(double size, int up) {
+    enum { N = AR8030_TONES_5M };
+    static uint32_t tab[FPVOS_TAB_WORDS];
+    static ar8030_ci16 bins[11 * 512];
+    static uint8_t out[FPVOS_SOFT_ROWS + 11 * FPVOS_SOFT_ROW] __attribute__((aligned(8)));
+    static ar8030_soft_state st;
+    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    int8_t signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS], sym0[N], sent[11][N][2];
+    const float eps = -1.3f;
+    uint32_t rng = 9u;
+    ar8030_gen_pilots_5m(pilots, signs, NULL);
+    for (int t = 0; t < N; t++) sym0[t] = (int8_t)(t % 2 ? ((rng = rng * 1664525u + 1013904223u) >> 31 ? 1 : -1) : 0);
+    ar8030_soft_table(eps, sym0, tab);
+    assert(tab[FPVOS_TAB_SOFT] == 1u);
+    int place = 7;
+    for (int k = 0, count = 5; k < 27; k += count, count = 11) {
+        for (int n = 0; n < count; n++) {
+            const int s = k + n, r = (place + n * 544) % 35;
+            const double turn = 2.0 * M_PI * ((double)eps + 0.002) * (s * 544 - r) / 512.0, fade = 1.0 - 0.02 * s;
+            for (int t = 0; t < N; t++) {
+                double re, im = 0.0;
+                rng = rng * 1664525u + 1013904223u;
+                sent[n][t][0] = rng >> 31 ? 1 : -1;
+                sent[n][t][1] = (int8_t)((rng >> 30) & 1u ? 1 : -1);
+                for (int j = 0; s >= 3 && j < AR8030_WIDE_PILOTS; j++) {
+                    if (pilots[(s - 3) * AR8030_WIDE_PILOTS + j] == t) sent[n][t][0] = signs[(s - 3) * AR8030_WIDE_PILOTS + j], sent[n][t][1] = 0;
+                }
+                if (s == 0) re = 1.414 * sym0[t];
+                else if (s < 3 || !sent[n][t][1]) re = sent[n][t][0];
+                else re = 0.707 * sent[n][t][0], im = 0.707 * sent[n][t][1];
+                const double a = turn + 0.6 + 0.01 * t, g = size * fade * (1.0 + 0.4 * cos(t / 70.0));
+                ar8030_ci16 *b = &bins[n * 512 + (t < N / 2 ? 512 - N / 2 + t : t - N / 2 + 1)];
+                b->i = (int16_t)lround(g * (re * cos(a) - im * sin(a)));
+                b->q = (int16_t)lround(g * (re * sin(a) + im * cos(a)));
+            }
+        }
+        ar8030_slot_soft(&st, tab, bins, k, count, place, out);
+        for (int n = 0; n < count; n++) {
+            const int s = k + n;
+            if (s < 3) continue;
+            const ar8030_ci16 *z = (const ar8030_ci16 *)(const void *)(out + FPVOS_SOFT_ROWS + n * FPVOS_SOFT_ROW);
+            for (int t = 0; t < N; t++) {
+                assert((z[t].i > 0) == (sent[n][t][0] > 0));
+                if (sent[n][t][1]) assert((z[t].q > 0) == (sent[n][t][1] > 0));
+                else assert(abs(z[t].q) * 8 < abs(z[t].i));
+            }
+        }
+        if (k == 0) {
+            const ar8030_ci16 *z = (const ar8030_ci16 *)(const void *)(out + FPVOS_SOFT_HEAD + FPVOS_SOFT_ROW);
+            for (int t = 0; t < 3 * N; t++) {
+                if (t < N) assert(sym0[t] ? z[t].i > 0 : z[t].i <= 0 && z[t].i > -3);
+                else assert((z[t].i > 0) == (sent[t / N][t % N][0] > 0));
+            }
+        }
+        place = (place + count * 544) % 35;
+    }
+    assert(st.up == up);
 }
 
 static void test_nco_and_2m5_resampler(void) {
@@ -1121,6 +1181,9 @@ int main(void) {
     test_slot_resampler();
     test_bins_schedule();
     test_slot_bins();
+    test_slot_soft(500.0, 3); /* symbol 0 peaks at 990 */
+    test_slot_soft(60.0, 6);
+    test_slot_soft(9000.0, -2);
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();
     test_demod_wide_qpsk_and_16qam();

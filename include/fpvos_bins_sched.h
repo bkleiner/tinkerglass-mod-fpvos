@@ -13,6 +13,21 @@
 #define FPVOS_BINS_MAX      11    /* of a block */
 #define FPVOS_BINS_TURN     562   /* the DSP's table: one word a sample, for a window starting anywhere in the cycle of 35 */
 
+/* What the host tells the DSP, in words: the samples' turns, symbol 0's signs, the header symbols' turns by the window's place
+ * in the cycle of 35, and whether to go on to soft values. The bursts' period follows, for the bridge. */
+#define FPVOS_TAB_SYM0      576
+#define FPVOS_TAB_LEAD      1008  /* [3][35] */
+#define FPVOS_TAB_SOFT      1113
+#define FPVOS_TAB_PERIOD    1114
+#define FPVOS_TAB_WORDS     1115
+
+/* A soft slot's payload: for each symbol its pilots' sum (2 words) and that as used (one more), the channel, the three header
+ * symbols, then a row of tones a symbol; all complex int16. */
+#define FPVOS_SOFT_UP       33    /* word: how far the burst was shifted up (< 0: down) */
+#define FPVOS_SOFT_HEAD     256   /* bytes */
+#define FPVOS_SOFT_ROW      1728
+#define FPVOS_SOFT_ROWS     (FPVOS_SOFT_HEAD + 4 * FPVOS_SOFT_ROW)
+
 typedef struct {
     uint32_t on, run, hist;       /* ordered; the DSP makes bins; it has the block before */
     uint32_t seq;                 /* last block */
