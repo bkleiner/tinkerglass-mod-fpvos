@@ -1,7 +1,7 @@
 /*
  * ar8030_tx.h — Sparrow2 122.88 MHz TDD rhythm tracker & direct uplink TX synthesizer.
  *
- * Implements Stage A host/DSP primitives from docs/sparrow2-tx-plan.md:
+ * Host and DSP primitives (see docs/architecture.md):
  *   1. Multi-burst OLS rhythm tracker regressing (t_0, T_cycle) against Sparrow2's
  *      122.88 MHz hardware tick clock (with 32-bit wrap unwrapping, missed-burst
  *      bridging, outlier rejection, and deterministic RFC pre-slot / UL TX timing).

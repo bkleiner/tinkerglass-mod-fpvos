@@ -6,21 +6,21 @@ the **DJI Goggles 3 (`zv902`, firmware `01.00.1600`)** to receive
 digital FPV links directly on the goggles' **Sparrow2 (C5) CEVA-XC DSP**.
 
 > [!WARNING]
-> **Early alpha / bring-up.** The mod scaffold, Open8030 MAC codec, and host
-> unit tests build and pack today, while the volatile Sparrow2 DSP baseband
-> receiver and video scanout pipeline are under active development. See
-> [docs/architecture.md](docs/architecture.md) for the milestone roadmap.
+> **Early alpha / bring-up.** On the bench the goggles pair and link with one air unit
+> (BETAFPV P1) and show its live video, still with damaged pictures in the first seconds.
+> This needs assets that are not in this repository, and the menu entry only receives.
+> See [docs/status.md](docs/status.md).
 
 ## Architecture at a glance
 
 ```text
 fpvOS / AR8030 air unit (5 GHz OFDM)
    ))) Sparrow2 RF front-end (4x RX, L1C tuner)
-     ──► Sparrow2 CEVA-XC DSP (volatile RAM payload: sync, FFT, eq, FEC/FCH)
+     ──► Sparrow2 CEVA-XC DSP (volatile RAM image: block fetch, resampling)
        ──► Sparrow2 AP/CP M7 bridge ──USB bulk──► fpvos_view (Goggles 3 Linux)
-                                                    ├── Open8030 MAC / link FSM
-                                                    ├── VC8000D H.264/HEVC → VIDEO0
-                                                    └── MSP-DisplayPort / HUD → overlay
+                                                    ├── FFT, equalizer, LDPC, Open8030 MAC
+                                                    ├── uplink replies → Sparrow2 TX
+                                                    └── VC8000D HEVC → video plane
 ```
 
 ## Developing locally
@@ -55,7 +55,8 @@ ln -s /path/to/tinkerglass-mod-fpvos mods-external/fpvos
 
 ## Documentation
 
-- [Architecture & bring-up roadmap](docs/architecture.md)
+- [Architecture and air interface](docs/architecture.md)
+- [Status, how to run it, open items](docs/status.md)
 - [Sparrow2 DSP & M7 staging notes](dsp/README.md)
 - [Agent & contributor rules](AGENTS.md)
 

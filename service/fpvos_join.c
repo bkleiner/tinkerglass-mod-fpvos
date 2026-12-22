@@ -1111,7 +1111,7 @@ int cmd_join(int argc, char **argv) {
         else au_thr_ok = pthread_create(&au_thr, NULL, join_au_worker, c) == 0;
         c->rx = fpvos_rx_create(&rcfg);
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
-         * docs/sparrow2-tx-plan.md), which the 5 MHz receiver never locks to. Probe for them
+         * docs/architecture.md), which the 5 MHz receiver never locks to. Probe for them
          * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */
         fpvos_rx_config bcfg;
         memset(&bcfg, 0, sizeof bcfg);

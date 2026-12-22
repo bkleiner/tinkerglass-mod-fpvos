@@ -27,7 +27,7 @@
 | `service/` | Out-of-process `fpvos_view` binary (radio loader, Open8030 MAC, video/HUD) |
 | `dsp/` | Sparrow2 CEVA-XC DSP & Cortex-M7 bridge sources / assembler tooling |
 | `test/` | Host C unit tests (`cc -std=c11 -Wall -Wextra -Werror`) |
-| `docs/` | Architecture, PHY findings, and bench validation notes |
+| `docs/` | `architecture.md` (how it works, air interface) and `status.md` (state, how to run it, open items) |
 
 ## Verification before committing
 

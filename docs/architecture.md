@@ -1,140 +1,106 @@
-# Architecture & Bring-Up Roadmap
+# Architecture
 
-## Goal
+fpvos receives **fpvOS / Open8030** air units (Artosyn AR8030: Caddx Ascent, BETAFPV P1) directly on the DJI Goggles 3
+(`zv902`, fw `01.00.1600`). The goggles' own Sparrow2 radio receives and transmits, and the goggles' Linux SoC decodes
+and shows the video. There is no external receiver, and nothing is written to `/system`, `/vendor` or the radio's flash.
 
-Receive **fpvOS / Open8030** digital FPV air units (Caddx Ascent Lite/Lite+,
-BETAFPV P1 Air, Artosyn AR8030-based VTXs) directly on the **DJI Goggles 3
-(`zv902`)** by running the physical-layer baseband processing on the goggles'
-**Sparrow2 (C5) CEVA-XC DSP** and decoding the resulting video/OSD stream on
-the goggles' Linux SoC (VC8000D hardware decoder + `core.display`).
+What works today, how to run it and what is open: [status.md](status.md).
 
-No external VRX, no USB Wi-Fi dongle, no HDMI adapter, and no persistent
-modification to `/system`, `/vendor`, or Sparrow2 flash.
-
-## System split
+## What runs where
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ Sparrow2 (C5) Modem SoC (volatile RAM load per session)                     │
-│                                                                             │
-│  4x 5 GHz RFIC + RXDFE (15.36 MS/s)                                         │
-│     │                                                                       │
-│     ▼                                                                       │
-│  CEVA-XC DSP (PMEM/DMEM @ 0x73200000, 512-bit VPU)                          │
-│   ├── Burst power detector (5.6339 ms TDD rhythm)                           │
-│   ├── Polyphase resampler: 15.36 → 5.6 MS/s (35/96) or 11.2 MS/s (35/48)    │
-│   ├── CP autocorrelation (symbol timing + fractional CFO)                   │
-│   ├── 512-pt / 1024-pt FFT × 27 symbols × 2..4 antennas                     │
-│   ├── Header channel est. + multi-antenna MRC eq + pilot phase/tilt track   │
-│   ├── IEEE 802.16e QC-LDPC (n=2304, z=96, rate 1/2) on 512-bit VPU          │
-│   └── Uplink TX: 512-pt IFFT (14 × 216 tones) + CP + 96/35 upsample         │
-│       triggered directly via TXDFE at T_rx + 3298 µs (no 802.11n spoofing)  │
-│     │                                                                       │
-│     ▼                                                                       │
-│  SHARERAM ring (0x73280000) ──► AP/CP M7 USB bulk (< 1 MB/s decoded blocks) │
-└─────────────────────────────────┬───────────────────────────────────────────┘
-                                  │ Internal USB bulk (2ca3:1020)
-┌─────────────────────────────────▼───────────────────────────────────────────┐
-│ Goggles 3 Linux SoC (E3T, ARM64 bionic)                                     │
-│                                                                             │
-│  fpvos_view (service/)                                                      │
-│   ├── S2 volatile loader (stop dji_sdrs_agent → LK stage → restore stock)   │
-│   ├── Open8030 MAC & link FSM (open8030_mac.c)                              │
-│   ├── H.265 0x80 record validator & AU framer (ar8030_stream.c) → VC8000D   │
-│   ├── FE A5 MSP-DisplayPort 53×20 OSD & AirReport (ar8030_osd.c) → overlay  │
-│   └── FE A5 CRC-32C air command builder (power/standby/width/keyframe)      │
-│                                                                             │
-│  fpvos_preload.so (preload/ in dji_glasses)                                 │
-│   └── Home status row, config watcher, UI integration                       │
-└─────────────────────────────────────────────────────────────────────────────┘
+Sparrow2 radio (volatile RAM, stock O4 restored on exit)
+  stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
+  our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna,
+                      mixes and resamples 15.36 -> 5.6 MS/s
+  AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes
+        |  internal USB bulk
+Goggles Linux SoC, fpvos_view
+  fpvos_rx.c          burst timing, FFT, equalizer, demapping, LDPC (3 worker threads)
+  fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
+  ar8030_stream.c     H.265 records -> access units
+  video_out.c         VC8000D hardware decoder -> video plane
 ```
 
-## Verified AR8030 / fpvOS Physical & Link Layer
+- `fpvos_view join` is the only command that links to an air unit. The menu entry runs `fpvos_view serve`, which only
+  receives, with the stock DSP firmware, and so cannot start an air unit's video.
+- `fpvos_preload.so` in `dji_glasses` only publishes the idle status row.
+- OSD and telemetry are parsed (`ar8030_osd.c`) but not drawn yet.
+- `ap_bridge.c`, `l1c_bridge.c` and the DSP image are described in [dsp/README.md](../dsp/README.md).
 
-Confirmed from [apoorv1in/fpvDROID](https://github.com/apoorv1in/fpvDROID),
-[gehee/Open8030](https://github.com/gehee/Open8030), and
-[gehee/fpvOS](https://github.com/gehee/fpvOS):
+### Receive path
 
-### Downlink OFDM geometry
+`join` holds the stock channel search, because the search closes the receiver for 8 ms at irregular times, ~7 % of the
+time. The hold freezes the RXDFE banks, so samples come from the radio's IQ dump ring instead. Once the rhythm is locked,
+bursts are cut out where they are due: our own uplink is stronger than the downlink and would mislead an energy detector.
 
-| Parameter | 5 MHz link | 10 MHz link |
-|---|---:|---:|
-| Base sample rate | `5.6 MS/s` | `11.2 MS/s` |
-| Resample ratio from S2 `15.36 MS/s` | `35 / 96` | `35 / 48` |
-| Subcarrier spacing | `10,937.5 Hz` (`5.6 MHz / 512`) | `10,937.5 Hz` (`11.2 MHz / 1024`) |
-| FFT / Cyclic Prefix / Symbol | `512 / 32 / 544` | `1024 / 64 / 1088` |
-| Used tones | `432` (`-216..+216`, no DC) | `866` (`-433..+432`) |
-| Symbols per burst | `27` (`0` ref, `1..2` BPSK hdr, `3..26` = 2×12 data) | `27` |
-| TDD burst cycle | `5,633.9 µs` (`~177.5 bursts/s`) | `5,633.9 µs` |
-| Modulation / payload per block | MCS 0: 260 B; MCS 3 (QPSK): 548 B; MCS 5 (QPSK): 836 B; MCS 6 (16-QAM): 1,116 B | MCS 6 (16-QAM): 2,252 B |
+### Transmit path
 
-### Error correction (FEC)
+Replies are played from precomputed IQ (`*.s2iq`), because synthesis takes ~40 ms and a cycle lasts 5.6 ms. The host
+writes them into two slots in radio RAM. The L1C hook fires one slot per cycle from the measured period and anchor
+(`fpvos_tx_sched.h`) and stops 200 ms after the host's last heartbeat. Every RFC program that switches TX on also
+switches it off.
 
-- **IEEE 802.16e (WiMAX) QC-LDPC**, rate 1/2: `n = 2304`, `z = 96`, `12 × 24`
-  base matrix (`kDegree <= 7`, `1152` parity checks).
-- Codewords per 12-symbol block: `4` (5 MHz MCS 3), `8` (5 MHz MCS 6), `16`
-  (10 MHz MCS 6).
-- **CEVA-XC VPU fit:** `z = 96` maps directly onto three 512-bit SIMD vectors
-  of `int16_t` (`3 × 32 = 96` lanes), making layered normalized min-sum
-  (`service/ar8030_ldpc.c` as golden reference) an exact vector fit.
+5.8 GHz TX on this board is TXDFE lane 2 + AFE_TX 2 + the RFIC on RFC SPI port 1. Radio registers, RFC words, assert
+codes and the TX bring-up history are in the separate Sparrow2 manual (`s2-docs`, chapters 6, 7, 13 and 19).
 
-### Uplink (ground → air) geometry & Sparrow2 advantage
+## Air interface
 
-- **Timing:** Sent **`3,298 µs`** after the air burst start within the
-  `5,633.9 µs` TDD cycle.
-- **OFDM shape:** `5.6 MS/s`, `NFFT = 512`, `CP = 32` (`L = 544`), 2 preamble/
-  header symbols + 14 data symbols × 216 tones = `3,024` bits (`800` message
-  bits + linear GF(2) parity/control bits).
-- **Sparrow2 vs Wi-Fi SDR:** `fpvDROID` has to run conjugate-gradient least
-  squares + Viterbi encoding to hide this burst inside an 802.11n packet for an
-  RTL8812BU card. On Sparrow2, the CEVA-XC DSP + TXDFE already synthesize
-  arbitrary OFDM baseband bursts directly (as stock `0xC453` does for DroneID),
-  so uplink generation is just `512`-pt IFFT + CP + `96/35` upsample locked to
-  the RX burst timestamp.
+Sources: [fpvDROID](https://github.com/apoorv1in/fpvDROID), [Open8030](https://github.com/gehee/Open8030),
+[fpvOS](https://github.com/gehee/fpvOS) and our own captures. The 5 MHz and 2.5 MHz modes were received here; the 10 MHz
+mode is not implemented.
+
+### Downlink
+
+| | 5 MHz link | 2.5 MHz pairing mode | 10 MHz link |
+|---|---:|---:|---:|
+| Sample rate | 5.6 MS/s | 2.8 MS/s | 11.2 MS/s |
+| Resampling from 15.36 MS/s | 35/96 | 35/192 | 35/48 |
+| Offset from the radio's LO (5839.5 MHz on CH 15) | -480,062.5 Hz | -240,000 Hz | |
+| FFT / cyclic prefix | 512 / 32 | 512 / 32 | 1024 / 64 |
+| Used tones | 432 | 432 | 866 |
+| Cycle | 5,633.9 us | 11,267.8 us | 5,633.9 us |
+| Burst | 2.84 ms | ~5.24 ms | |
+
+A burst has a preamble and 27 symbols: 1 reference, 2 BPSK header, 2 blocks of 12 data symbols.
+
+| MCS (5 MHz) | Modulation | Bytes per block | Error correction here |
+|---|---|---:|---|
+| -1 | same tones and pattern as MCS 0, other bit code | | cannot be decoded |
+| 0 | | 260 | none (no bit map) |
+| 3 | QPSK | 548 | rate 1/2 |
+| 5 | QPSK | 836 | rate 3/4, matrix B, interleaver of MCS 3 |
+| 6 | 16-QAM | 1,116 | rate 1/2 |
+
+The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`). Code words are scrambled, so the
+receiver learns the value each check should have (24 bursts per rate) and keeps it in `wifi*.checks`.
+
+### Uplink (5 MHz mode, slot 0)
+
+- 5.6 MS/s, N = 512, CP = 32: 80 us preamble, 2 training symbols, 14 BPSK symbols (2 header, 12 data) x 216 tones
+  (-108..-1, 1..108). 1,644 us long, starting 3,303 us after the air unit's burst onset.
+- **Preamble and training symbols differ per air unit.** Open8030 derives the PHY identity from the XOR of the air unit's
+  4 address bytes; the generator is not known yet. Data coding and scrambling matched between two units.
+- Data bits depend only on the message and an 8-bit sequence. The header also carries about 27 bits that change on every
+  reply (probably ranging); replaying them was accepted.
+- **Two phases:** a login handshake (report state 1), then connected replies (state 2). An idle air unit ignores
+  connected replies, and a state-1 reply on a live link makes it drop the link.
+
+### fpvDROID's reply bodies
+
+`bind.bin` (105 replies) and `join.bin` (960, then 830..959 in a loop) are bodies of 802.11n frames whose waveform
+contains the uplink burst. `fpvdroid_reply.c` rebuilds the 802.11n data field (20 MHz, MCS 7, short GI), keeps the
+reply's band and resamples it to the TX rate of 15.4375 MS/s. The handshake is `bind.bin` 0..21 and `join.bin` 0..36;
+the rest are connected replies. They carry another air unit's training symbols, so they do not work as they are: see the
+recipe in [status.md](status.md).
 
 ### Higher layers
 
-- **Open8030 MAC (`service/open8030_mac.c`):** `0x58` envelope + CRC-16/XMODEM,
-  AP full/compact outband control (`ar_mac_crc8_step`), 16-byte DEV uplink
-  report, port-0 `0x4a` internal commands, 7-byte PHY control messages.
-- **Video (`service/ar8030_stream.c`):** H.265 Annex-B slices wrapped in `0x80`
-  42-byte records (header byte-sum, `06 02` XOR32 payload check, `ee 29 55 9f`
-  trailer) → fed into Goggles 3 VC8000D hardware H.265 decoder → `VIDEO0`.
-- **OSD & Telemetry (`service/ar8030_osd.c`):** `FE A5` framed packets carrying
-  type 2 (Betaflight MSP v2 `cmd=182` 53×20 DisplayPort screen) and type 5 (air
-  unit temperature, TX power setting, TSSI dBm, low-power standby flag).
-- **Air Commands (`service/ar8030_osd.c`):** `FE A5` + CRC-32C frames for
-  keyframe (`0x20`), TX power (`0x22`), standby (`0x23`), link width (`0x24`:
-  4=10 MHz, 5=20 MHz), rate strategy (`0x25`), start video (`0x28`).
-
-## Milestones
-
-### Milestone 0 — Mod scaffold & reference codecs *(done)*
-- Schema 3 tinkerglass mod repo (`bkleiner/tinkerglass-mod-fpvos`) with CI.
-- Clean-room C11 implementations + host unit tests for:
-  - Open8030 MAC/control codec (`open8030_mac.c`)
-  - IEEE 802.16e `n=2304 z=96` LDPC golden decoder (`ar8030_ldpc.c`)
-  - H.265 `0x80` record checker & AU framer (`ar8030_stream.c`)
-  - `FE A5` MSP OSD, AirReport parser & CRC-32C air command encoder (`ar8030_osd.c`)
-
-### Milestone 1 — S2 volatile loader & raw I/Q verification
-- Port the volatile Sparrow2 LK loader (from `mods/analog` / OpenDJI) into
-  `service/` with guaranteed stock O4 restoration on exit/crash.
-- Verify `35/96` (`5.6 MS/s`) and `35/48` (`11.2 MS/s`) resampling and burst
-  lock on live Goggles 3 S2 I/Q captured from an fpvOS air unit (5839 MHz).
-
-### Milestone 2 — CEVA-XC DSP RX PHY (listen / spectator video on VC8000D)
-- Implement `dsp/ceva/` kernels: power gate → `35/96` polyphase FIR → CP sync
-  & CFO → 512-pt VPU FFT → 4-antenna MRC equalize → pilot track → VPU QC-LDPC.
-- Stream decoded video blocks over S2 USB bulk → `ar8030_stream.c` → VC8000D
-  hardware H.265 decode → `VIDEO0`, with `ar8030_osd.c` overlay via `core.display`.
-
-### Milestone 3 — Bidirectional S2 TXDFE uplink (standalone, no goggles/VRX)
-- Synthesize 2.5 MHz uplink replies directly on S2 DSP (`512`-pt IFFT + CP +
-  `96/35` upsample) timed to `T_rx + 3298 µs`.
-- Drive join, login, keyframe, TX power, standby, width, and rate adaptation
-  purely from the Goggles 3.
-
-### Milestone 4 — Full Goggles 3 integration
-- Select Aircraft row (`FPVOS`), quick bar, channel scan, recording, and
-  optional web panel.
+- **MAC** (`open8030_mac.c`): `0x58` envelope with CRC-16/XMODEM, 16-byte uplink report, `0x4a` internal commands.
+- **Video** (`ar8030_stream.c`): H.265 Annex B in `0x80` records with a 42-byte header, checksums and an
+  `ee 29 55 9f` trailer.
+- **OSD and telemetry** (`ar8030_osd.c`): `FE A5` packets; type 2 is a 53x20 MSP DisplayPort screen, type 5 the air
+  unit's temperature, power and standby state.
+- **Commands to the air unit** (`ar8030_osd.c`): `FE A5` + CRC-32C; keyframe `0x20`, power `0x22`, standby `0x23`,
+  width `0x24`, rate strategy `0x25`, start video `0x28`. Only the keyframe request is sent today, from a prepared
+  recording (`keyframe.s2iq`).
