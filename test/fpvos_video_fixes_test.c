@@ -677,70 +677,68 @@ static void test_multi_rate_layout_selection(void) {
 /* ===================================================================================== *
  * Test 4: Bind (60 s / early video) and rejoin (full pass + 2.5 s + 8 s / 15 s) policy
  * ===================================================================================== */
+/* Step every 50 ms from *t for `dur` us, `bps` beacons a second; stops at the first action. */
+static fpvos_join_action policy_run(fpvos_join_policy *p, uint64_t *t, uint64_t dur, uint32_t *bcn,
+                                    uint32_t bps, uint32_t aus, int pass_done) {
+    uint64_t end = *t + dur, due = *t;
+    while (*t < end) {
+        *t += 50000u;
+        if (bps && *t - due >= 1000000u / bps) {
+            due = *t;
+            ++*bcn;
+        }
+        fpvos_join_action a = fpvos_join_policy_step(p, *t, aus, *bcn, pass_done);
+        if (a != FPVOS_JOIN_ACT_NONE) return a;
+    }
+    return FPVOS_JOIN_ACT_NONE;
+}
+
 static void test_join_bind_and_rejoin_policy(void) {
     const uint64_t S = 1000000ULL;
     fpvos_join_policy p;
+    uint64_t t = 0u;
+    uint32_t bcn = 0u;
 
-    /* 4a. Bind lasts 60 s without video, then starts join. */
-    fpvos_join_policy_init(&p, 0ULL, 1);
-    assert(fpvos_join_policy_step(&p, 10ULL * S, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 30ULL * S, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 59999999ULL, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-    assert(p.in_bind == 1);
-    assert(fpvos_join_policy_step(&p, 60ULL * S, 0u, 0) == FPVOS_JOIN_ACT_START_JOIN);
-    assert(p.in_bind == 0);
-
-    /* 4b. Bind ends early as soon as video arrives. */
-    fpvos_join_policy_init(&p, 100ULL * S, 1);
-    assert(fpvos_join_policy_step(&p, 110ULL * S, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 112ULL * S, 1u, 0) == FPVOS_JOIN_ACT_START_JOIN);
-    assert(p.in_bind == 0);
-
-    /* 4c. Join never rejoins before the full 960-reply pass (~5.4 s) completes, even past 2.5 s. */
-    fpvos_join_policy_init(&p, 0ULL, 0);
-    assert(fpvos_join_policy_step(&p, 2500000ULL, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 4000000ULL, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 5300000ULL, 0u, 0) == FPVOS_JOIN_ACT_NONE);
+    /* 4a. A link that decodes to nothing (no video, no beacons) is left alone, for good. */
+    fpvos_join_policy_init(&p, t, 0);
+    assert(policy_run(&p, &t, 1u * S, &bcn, 20u, 0u, 0) == FPVOS_JOIN_ACT_NONE); /* idle, then linked */
+    assert(policy_run(&p, &t, 600u * S, &bcn, 0u, 0u, 1) == FPVOS_JOIN_ACT_NONE);
     assert(p.rejoins == 0u);
 
-    /* 4d. Full pass finishes at 5.4 s without video -> Rejoin #1; then 8 s, 8 s, 15 s, 15 s. */
-    assert(fpvos_join_policy_step(&p, 5400000ULL, 0u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 1u && p.streak == 1u);
+    /* 4b. Same for a bind run, also past its 60 s. */
+    fpvos_join_policy_init(&p, t, 1);
+    assert(policy_run(&p, &t, 600u * S, &bcn, 0u, 0u, 1) == FPVOS_JOIN_ACT_NONE);
 
-    /* 2nd pass completes at 10.8 s, still within 8 s cooldown from 5.4 s -> NONE until 13.4 s. */
-    assert(fpvos_join_policy_step(&p, 10800000ULL, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 13399999ULL, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 13400000ULL, 0u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 2u && p.streak == 2u);
+    /* 4c. Never restart in the middle of the pass, whatever the air unit sends. */
+    fpvos_join_policy_init(&p, t, 0);
+    assert(policy_run(&p, &t, 20u * S, &bcn, 20u, 0u, 0) == FPVOS_JOIN_ACT_NONE);
 
-    /* 3rd retry after another 8 s (21.4 s). */
-    assert(fpvos_join_policy_step(&p, 21399999ULL, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 21400000ULL, 0u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 3u && p.streak == 3u);
+    /* 4d. Still idle 2.5 s after the pass: again; then 8 s, 8 s, 15 s, 15 s apart. */
+    uint64_t last = t;
+    const uint64_t gap[5] = { FPVOS_JOIN_IDLE_US, 8u * S, 8u * S, 15u * S, 15u * S };
+    for (uint32_t i = 0u; i < 5u; i++) {
+        assert(policy_run(&p, &t, 30u * S, &bcn, 20u, 0u, 1) == FPVOS_JOIN_ACT_JOIN);
+        assert(t - last >= gap[i] && t - last <= gap[i] + 100000u);
+        last = t;
+        assert(p.rejoins == i + 1u && p.streak == i + 1u);
+    }
 
-    /* Now streak == 3 -> spacing widens to 15 s (not 8 s at 29.4 s; fires at 36.4 s). */
-    assert(fpvos_join_policy_step(&p, 29400000ULL, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 36399999ULL, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 36400000ULL, 0u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 4u && p.streak == 4u);
+    /* 4e. Stray beacons (1 per second) are no idle air unit. */
+    assert(policy_run(&p, &t, 60u * S, &bcn, 1u, 0u, 1) == FPVOS_JOIN_ACT_NONE);
 
-    /* Subsequent retry also 15 s (51.4 s). */
-    assert(fpvos_join_policy_step(&p, 51399999ULL, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 51400000ULL, 0u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 5u && p.streak == 5u);
-
-    /* 4e. Video arriving resets streak and enforces 2.5 s quiet window after last AU. */
-    assert(fpvos_join_policy_step(&p, 70000000ULL, 10u, 1) == FPVOS_JOIN_ACT_NONE);
+    /* 4f. Video resets the spacing; a link lost later is joined again. */
+    assert(policy_run(&p, &t, 10u * S, &bcn, 0u, 5u, 1) == FPVOS_JOIN_ACT_NONE);
     assert(p.streak == 0u);
-    assert(fpvos_join_policy_step(&p, 72499999ULL, 10u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 72500000ULL, 10u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 6u && p.streak == 1u);
-    /* Cooldown after streak reset is back to 8 s (80.5 s). */
-    assert(fpvos_join_policy_step(&p, 80499999ULL, 10u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(fpvos_join_policy_step(&p, 80500000ULL, 10u, 1) == FPVOS_JOIN_ACT_REJOIN);
-    assert(p.rejoins == 7u && p.streak == 2u);
+    assert(policy_run(&p, &t, 4u * S, &bcn, 20u, 5u, 1) == FPVOS_JOIN_ACT_JOIN);
+    assert(p.streak == 1u);
 
-    printf("fpvos_video_fixes_test: join bind (60s/early) & rejoin (pass+2.5s, 8s/15s) policy OK\n");
+    /* 4g. A bind run repeats the bind handshake during its first 60 s, the join one after. */
+    fpvos_join_policy_init(&p, t, 1);
+    assert(policy_run(&p, &t, 4u * S, &bcn, 20u, 5u, 1) == FPVOS_JOIN_ACT_BIND);
+    assert(policy_run(&p, &t, 60u * S, &bcn, 0u, 5u, 1) == FPVOS_JOIN_ACT_NONE);
+    assert(policy_run(&p, &t, 4u * S, &bcn, 20u, 5u, 1) == FPVOS_JOIN_ACT_JOIN);
+
+    printf("fpvos_video_fixes_test: join handshake once, again only while idle: policy OK\n");
 }
 
 int main(void) {

@@ -83,7 +83,14 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_RXQ_SLOTS      256u /* while locking: holds a whole lock block */
 #define JOIN_RXQ_LIVE       32u  /* while replying: bounds the decoder's lag to ~0.1 s */
 #define JOIN_RXQ_RESUME     8u   /* ... after an overflow, refill from here: long unbroken runs, whole bursts */
+#define JOIN_AUQ            6u   /* pictures waiting for the hardware decoder (0.1 s) */
+#define JOIN_RX_WORKERS     3    /* one core is not enough: MCS 6 takes about 2.2 ms per 1 ms slot */
+#define JOIN_RX_NICE        (-5) /* before the stock services, after the USB thread (-10) */
 #define JOIN_SYNTH_RING     8u
+#define JOIN_KEY_MSGS       32u      /* requests by message number: the air unit ignores one it has seen */
+#define JOIN_KEY_RUN        8u       /* keyframe requests in a row (a reply can get lost) */
+#define JOIN_KEY_EVERY_US   2000000u /* ... at most this often: a keyframe is many times a picture's size */
+#define JOIN_KEY_MIN_BYTES  2000u    /* video a second that says the rate is one we can decode */
 #define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
 #define JOIN_LOCK_FRAMES    200u
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
@@ -105,6 +112,13 @@ typedef struct {
     fpvos_rx        *rx;
     fpvos_rx        *rx_bind;       /* lock phase only: 2.5 MHz bind-mode probe on the same slots */
     fpvos_video_out *vout;
+    /* Pictures go to the hardware decoder from their own thread: it blocks for as long as the decoder is
+     * busy, about 50 ms for each damaged picture. When the queue is full the new picture is dropped. */
+    struct { uint8_t *data; size_t len, cap; uint64_t pts; } auq[JOIN_AUQ];
+    uint32_t         auq_head, auq_tail, au_drops, au_errs;
+    int              au_done;
+    pthread_mutex_t  au_mu;
+    pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
     uint8_t         *rxq;
     uint32_t         rxq_head, rxq_tail, rxq_ovf;
@@ -119,6 +133,9 @@ typedef struct {
     fpvdroid_reply_file bind_f, join_f;
     fpvdroid_reply_cache bind_c, join_c; /* precomputed S2 IQ (required for real time) */
     int              have_bind;
+    fpvdroid_reply_cache key_c;          /* optional keyframe.s2iq: JOIN_KEY_MSGS connected replies asking for a keyframe */
+    uint32_t         key_left;           /* s_mu: replies still to be replaced by it */
+    uint32_t         key_runs;           /* s_mu: requests made */
     fpvdroid_reply_cfg rcfg;
     uint32_t         top;           /* loop start reply for the join file */
     join_item        ring[JOIN_SYNTH_RING];
@@ -249,7 +266,45 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
     uint64_t now = join_now_us();
     __atomic_fetch_add(&c->video_aus, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&c->last_video_us, now, __ATOMIC_RELAXED);
-    if (c->vout) (void)fpvos_video_submit_au(c->vout, annexb, len, now);
+    if (!c->vout) return;
+    pthread_mutex_lock(&c->au_mu);
+    if (c->auq_head - c->auq_tail >= JOIN_AUQ) {
+        c->au_drops++;
+    } else {
+        uint32_t i = c->auq_head % JOIN_AUQ;
+        if (len > c->auq[i].cap) {
+            uint8_t *p = realloc(c->auq[i].data, len);
+            if (p) {
+                c->auq[i].data = p;
+                c->auq[i].cap = len;
+            }
+        }
+        if (len <= c->auq[i].cap) {
+            memcpy(c->auq[i].data, annexb, len);
+            c->auq[i].len = len;
+            c->auq[i].pts = now;
+            c->auq_head++;
+            pthread_cond_signal(&c->au_cv);
+        }
+    }
+    pthread_mutex_unlock(&c->au_mu);
+}
+
+static void *join_au_worker(void *arg) {
+    join_ctx *c = (join_ctx *)arg;
+    pthread_mutex_lock(&c->au_mu);
+    for (;;) {
+        while (c->auq_head == c->auq_tail && !c->au_done) pthread_cond_wait(&c->au_cv, &c->au_mu);
+        if (c->au_done) break;
+        uint32_t i = c->auq_tail % JOIN_AUQ; /* stays ours until auq_tail moves */
+        pthread_mutex_unlock(&c->au_mu);
+        int r = fpvos_video_submit_au(c->vout, c->auq[i].data, c->auq[i].len, c->auq[i].pts);
+        pthread_mutex_lock(&c->au_mu);
+        if (r != 0) c->au_errs++;
+        c->auq_tail++;
+    }
+    pthread_mutex_unlock(&c->au_mu);
+    return NULL;
 }
 
 static void join_on_beacon(int half, const uint8_t *payload, size_t len, void *ctx) {
@@ -271,6 +326,7 @@ static void join_on_mac(const open8030_mac_packet *pkt, void *ctx) {
 
 static void *join_rx_worker(void *arg) {
     join_ctx *c = (join_ctx *)arg;
+    (void)setpriority(PRIO_PROCESS, 0, JOIN_RX_NICE);
     for (;;) {
         pthread_mutex_lock(&c->q_mu);
         while (c->rxq_head == c->rxq_tail && !c->rx_done) pthread_cond_wait(&c->q_cv, &c->q_mu);
@@ -372,12 +428,18 @@ static void *join_synth_worker(void *arg) {
             c->r_head = c->r_tail;
         }
         join_item *it = &c->ring[c->r_head % JOIN_SYNTH_RING];
+        int key = c->key_left > 0u && phase != JOIN_PH_BIND;
+        uint32_t key_msg = (c->key_runs - 1u) % JOIN_KEY_MSGS;
+        if (key) c->key_left--;
         pthread_mutex_unlock(&c->s_mu);
 
         const fpvdroid_reply_file *f = (phase == JOIN_PH_BIND) ? &c->bind_f : &c->join_f;
         const fpvdroid_reply_cache *rc = (phase == JOIN_PH_BIND) ? &c->bind_c : &c->join_c;
         size_t n;
-        if (rc->iq) {
+        if (key) {
+            memcpy(it->iq, fpvdroid_reply_cache_get(&c->key_c, key_msg), FPVDROID_OUT_SAMPLES * sizeof *it->iq);
+            n = FPVDROID_OUT_SAMPLES;
+        } else if (rc->iq) {
             memcpy(it->iq, fpvdroid_reply_cache_get(rc, reply), FPVDROID_OUT_SAMPLES * sizeof *it->iq);
             n = FPVDROID_OUT_SAMPLES;
         } else {
@@ -391,10 +453,9 @@ static void *join_synth_worker(void *arg) {
             it->phase = phase;
             it->reply = reply;
             c->r_head++;
-            /* solo.h order: bind loops; join 0..count-1, then loop [top..count) */
-            if (phase == JOIN_PH_BIND) {
-                reply = (reply + 1u) % (uint32_t)c->bind_f.count;
-            } else if (++reply >= c->join_f.count) {
+            /* bind or join once (a handshake, then connected replies), then connected replies only:
+             * a handshake on a live link makes the air unit drop it */
+            if (++reply >= f->count) {
                 phase = JOIN_PH_LOOP;
                 reply = c->top;
             }
@@ -442,6 +503,7 @@ static void join_restart(join_ctx *c, uint32_t phase) {
     c->want_phase = phase;
     c->cur_phase = phase;
     c->cur_reply = 0u;
+    c->key_left = 0u;
     pthread_cond_broadcast(&c->s_cv);
     pthread_mutex_unlock(&c->s_mu);
 }
@@ -666,13 +728,15 @@ typedef struct {
     join_ctx          *c;
     volatile int       stop;
     uint64_t           t0;      /* run start */
-    fpvos_join_policy *policy;  /* bind -> join -> rejoin timing state */
+    fpvos_join_policy *policy;  /* when to play the handshake again */
     uint32_t           idle_s, last_dec;
+    int                clip_told;
+    uint64_t           last_vbytes, last_key;
     uint64_t           last_lk;
 } join_ctl;
 
 /* Control thread (runs while the USB thread is inside stream_duplex): keep the L1C anchor
- * on the RX rhythm, run the bind -> join -> rejoin policy, and print a 1 s status line. */
+ * on the RX rhythm, repeat the handshake if it did not take, and print a 1 s status line. */
 static void *join_ctl_worker(void *arg) {
     join_ctl *k = (join_ctl *)arg;
     join_ctx *c = k->c;
@@ -721,9 +785,11 @@ static void *join_ctl_worker(void *arg) {
         pthread_mutex_lock(&c->s_mu);
         uint32_t phase = c->cur_phase, reply = c->cur_reply;
         pthread_mutex_unlock(&c->s_mu);
-        fpvos_join_action act = fpvos_join_policy_step(k->policy, now, aus, phase == JOIN_PH_LOOP);
-        if (act == FPVOS_JOIN_ACT_START_JOIN || act == FPVOS_JOIN_ACT_REJOIN)
-            join_restart(c, JOIN_PH_JOIN);
+        fpvos_join_action act = fpvos_join_policy_step(k->policy, now, aus, c->beacons, phase == JOIN_PH_LOOP);
+        if (act != FPVOS_JOIN_ACT_NONE) {
+            printf("join: the air unit is still sending idle beacons: handshake again\n");
+            join_restart(c, act == FPVOS_JOIN_ACT_BIND ? JOIN_PH_BIND : JOIN_PH_JOIN);
+        }
 
         if (now - t_status >= 1000000u) {
             t_status = now;
@@ -759,12 +825,34 @@ static void *join_ctl_worker(void *arg) {
                        c->dump_path);
                 __atomic_store_n(&c->dump_left, 80u, __ATOMIC_RELEASE);
             }
+            uint32_t shown = 0u, verr = 0u;
+            if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
-                   st.rhythm_locked ? "LOCK" : "unlk", st.cycle_us, st.rms_us, c->rxq_ovf, k->policy->rejoins);
+                   st.rhythm_locked ? "LOCK" : "unlk", st.cycle_us, st.rms_us, c->rxq_ovf, k->policy->rejoins,
+                   (unsigned long long)st.bursts_locked, (unsigned long long)st.bursts_detected,
+                   (unsigned long long)st.bursts_missing, (unsigned long long)st.video_bytes, shown, c->au_drops, verr);
+            /* The handshake's own keyframe requests are answered at the slowest rate, which we cannot decode,
+             * and with intra refresh no other keyframe follows: ask once video arrives without a picture. */
+            uint64_t vb = st.video_bytes - k->last_vbytes;
+            k->last_vbytes = st.video_bytes;
+            if (c->key_c.iq && vb >= JOIN_KEY_MIN_BYTES && now - k->last_key >= JOIN_KEY_EVERY_US &&
+                now - __atomic_load_n(&c->last_video_us, __ATOMIC_RELAXED) >= JOIN_KEY_EVERY_US) {
+                k->last_key = now;
+                pthread_mutex_lock(&c->s_mu);
+                c->key_runs++;
+                c->key_left = JOIN_KEY_RUN;
+                pthread_mutex_unlock(&c->s_mu);
+                printf("join: video but no picture: asking for a keyframe (%u)\n", c->key_runs);
+            }
+            if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
+                k->clip_told = 1;
+                printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): try another --ant\n",
+                       (unsigned long long)st.bursts_clipped, (unsigned long long)st.bursts_locked);
+            }
             fflush(stdout);
         }
     }
@@ -833,6 +921,12 @@ int cmd_join(int argc, char **argv) {
     c->slot_bytes = FPVDROID_OUT_SAMPLES * 4u;
 
     char path[512];
+    snprintf(path, sizeof path, "%s/wifi.layout", assets);
+    if (access(path, R_OK) != 0) { /* would link, and never show a picture */
+        fprintf(stderr, "join: no %s: nothing the air unit sends could be decoded\n", path);
+        free(c);
+        return 1;
+    }
     snprintf(path, sizeof path, "%s/join.bin", assets);
     if (fpvdroid_reply_file_load(path, &c->join_f) != 0 || c->join_f.count == 0u) {
         fprintf(stderr, "join: cannot load %s (N x %u-byte reply bodies)\n", path, FPVDROID_BODY_BYTES);
@@ -867,6 +961,12 @@ int cmd_join(int argc, char **argv) {
             }
         }
     }
+    {
+        fpvdroid_reply_file keys = { .count = JOIN_KEY_MSGS };
+        snprintf(path, sizeof path, "%s/keyframe.s2iq", assets);
+        if (fpvdroid_reply_cache_open(path, &keys, &c->rcfg, &c->key_c) != 0)
+            printf("join: no %s: cannot ask for a keyframe\n", path);
+    }
     /* fpvDROID solo.h: loop top 830 for 960-reply files; scale for other lengths */
     c->top = (c->join_f.count == 960u) ? 830u : (uint32_t)((c->join_f.count * 830u) / 960u);
     if (c->top >= c->join_f.count) c->top = 0u;
@@ -878,6 +978,8 @@ int cmd_join(int argc, char **argv) {
     pthread_mutex_init(&c->s_mu, NULL);
     pthread_cond_init(&c->s_cv, NULL);
     pthread_mutex_init(&c->a_mu, NULL);
+    pthread_mutex_init(&c->au_mu, NULL);
+    pthread_cond_init(&c->au_cv, NULL);
     for (uint32_t i = 0; i < JOIN_SYNTH_RING; i++) c->ring[i].iq = calloc(FPVDROID_OUT_SAMPLES, sizeof(ar8030_ci16));
     c->pend.iq = calloc(FPVDROID_OUT_SAMPLES, sizeof(ar8030_ci16));
     c->rxq = malloc((size_t)JOIN_RXQ_SLOTS * S2_FIQ_SLOT_BYTES);
@@ -888,8 +990,8 @@ int cmd_join(int argc, char **argv) {
     uint8_t *ap_hook = mem_ok ? load_asset_file("fpvos_ap_hook.bin", 24576u, &ap_len) : NULL;
     uint8_t *l1c_hook = mem_ok ? load_asset_file("fpvos_l1c_hook.bin", 4096u, &l1c_len) : NULL;
     int loaded = 0;
-    pthread_t rx_thr, syn_thr;
-    int rx_thr_ok = 0, syn_thr_ok = 0;
+    pthread_t rx_thr, syn_thr, au_thr;
+    int rx_thr_ok = 0, syn_thr_ok = 0, au_thr_ok = 0;
 
     if (ap_hook && l1c_hook) {
         s2_load_plan plan;
@@ -908,12 +1010,15 @@ int cmd_join(int argc, char **argv) {
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
         rcfg.assets_dir = assets;
+        rcfg.workers = JOIN_RX_WORKERS;
+        rcfg.worker_nice = JOIN_RX_NICE;
         rcfg.on_au = join_on_au;
         rcfg.on_beacon = join_on_beacon;
         rcfg.on_mac = join_on_mac;
         rcfg.cb_ctx = c;
         c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
+        else au_thr_ok = pthread_create(&au_thr, NULL, join_au_worker, c) == 0;
         c->rx = fpvos_rx_create(&rcfg);
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
          * docs/sparrow2-tx-plan.md), which the 5 MHz receiver never locks to. Probe for them
@@ -1067,7 +1172,7 @@ int cmd_join(int argc, char **argv) {
         pthread_mutex_unlock(&c->q_mu);
         c->last_pkt_us = join_now_us();
 
-        join_ctl ctl = { c, 0, t_start, &policy, 0u, 0u, 0u };
+        join_ctl ctl = { .c = c, .t0 = t_start, .policy = &policy };
         pthread_t ctl_thr;
         int ctl_ok = pthread_create(&ctl_thr, NULL, join_ctl_worker, &ctl) == 0;
         (void)setpriority(PRIO_PROCESS, 0, -10);
@@ -1135,8 +1240,27 @@ int cmd_join(int argc, char **argv) {
         pthread_mutex_unlock(&c->q_mu);
         pthread_join(rx_thr, NULL);
     }
+    /* First of all the stock radio: nothing that can go wrong below may leave ours running. */
+    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
+    fprintf(stderr, "fpvos_view: stock O4 radio %s\n", s2_radio_stock(1) == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
     if (c->rx) fpvos_rx_destroy(c->rx);
-    if (c->vout) fpvos_video_close(c->vout);
+    if (au_thr_ok) {
+        pthread_mutex_lock(&c->au_mu);
+        c->au_done = 1;
+        pthread_cond_signal(&c->au_cv);
+        pthread_mutex_unlock(&c->au_mu);
+        pthread_join(au_thr, NULL);
+    }
+    if (c->vout) {
+        uint32_t dec = 0u, push = 0u, back = 0u, err = 0u;
+        fpvos_video_stats(c->vout, &dec, &push, &back, &err);
+        printf("join: pictures received=%u dropped=%u refused=%u decoded=%u shown=%u errors=%u\n",
+               c->video_aus, c->au_drops, c->au_errs, dec, push, err);
+        fpvos_video_close(c->vout);
+    }
+    for (uint32_t i = 0; i < JOIN_AUQ; i++) free(c->auq[i].data);
+    pthread_mutex_destroy(&c->au_mu);
+    pthread_cond_destroy(&c->au_cv);
     if (c->dump_f) fclose(c->dump_f);
     if (c->iqring) {
         join_ring_flush(c, "exit");
@@ -1144,13 +1268,12 @@ int cmd_join(int argc, char **argv) {
     }
     free(ap_hook);
     free(l1c_hook);
-    fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
-    (void)s2_radio_stock(1);
 
     for (uint32_t i = 0; i < JOIN_SYNTH_RING; i++) free(c->ring[i].iq);
     free(c->pend.iq);
     free(c->rxq);
     fpvdroid_reply_cache_close(&c->join_c);
+    fpvdroid_reply_cache_close(&c->key_c);
     fpvdroid_reply_cache_close(&c->bind_c);
     fpvdroid_reply_file_free(&c->join_f);
     if (c->have_bind) fpvdroid_reply_file_free(&c->bind_f);
