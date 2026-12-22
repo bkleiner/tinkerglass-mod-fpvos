@@ -24,6 +24,10 @@ extern "C" {
 
 #define AR8030_REC_HEADER_MAGIC  0x80u
 #define AR8030_REC_HEADER_LEN    42u
+#define AR8030_REC_SLICE         32u    /* which slice of the picture: */
+#define AR8030_SLICE_INDEX       0x1fu
+#define AR8030_SLICE_MORE        0x20u  /* others follow */
+#define AR8030_SLICE_LAST        0x40u
 #define AR8030_STREAM_MAX_BUF    (256u * 1024u)
 
 typedef void (*ar8030_au_cb)(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx);
@@ -37,6 +41,7 @@ typedef struct {
     uint64_t records;
     uint64_t bad_records;
     uint64_t frames_out;
+    uint64_t keys_bad;     /* keyframes not used as a start because something was missing */
 
     uint8_t *in_buf;
     size_t   in_len;
@@ -47,10 +52,6 @@ typedef struct {
     size_t   au_len;
     size_t   au_cap;
 
-    uint8_t *rec_buf;
-    size_t   rec_len;
-    size_t   rec_cap;
-
     int32_t  pic_counter;
     uint8_t  started;
     uint8_t  has_slice;
@@ -58,6 +59,10 @@ typedef struct {
     uint8_t  has_vps;
     uint8_t  stream_open;
     uint8_t  hurt;
+    uint8_t  use_records;  /* video comes in records: take nothing outside of an intact one */
+    uint8_t  skipping;
+    uint8_t  slices_n;     /* slices in this picture, 0: not known */
+    uint32_t slice_mask;   /* those received intact */
 } ar8030_video_stream;
 
 int  ar8030_stream_init(ar8030_video_stream *s, ar8030_au_cb on_au,

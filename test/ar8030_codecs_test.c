@@ -123,6 +123,16 @@ static size_t build_record(uint8_t *out, uint16_t pic, const uint8_t *pay, size_
     return 3u + 48u + pay_len + 4u;
 }
 
+/* As build_record, with the slice number and flags of an air unit that sends pictures in slices. */
+static size_t slice_record(uint8_t *out, unsigned pic, const uint8_t *pay, size_t pay_len, uint8_t slice) {
+    size_t n = build_record(out, (uint16_t)pic, pay, pay_len);
+    out[3u + AR8030_REC_SLICE] = slice;
+    unsigned sum = 0;
+    for (int i = 2; i < 42; i++) sum += out[3 + i];
+    out[3 + 1] = (uint8_t)sum;
+    return n;
+}
+
 static void test_video_stream_records_and_framing(void) {
     /* Build keyframe payload: VPS (type 32) + IDR (type 19, first slice) */
     uint8_t key_pay[64];
@@ -156,7 +166,7 @@ static void test_video_stream_records_and_framing(void) {
         size_t chunk = (off - i < 7) ? (off - i) : 7;
         ar8030_stream_push(&vs, wire + i, chunk);
     }
-    assert(vs.records == 3);
+    assert(vs.records == 4); /* taken as soon as complete; the last picture is still open */
     assert(vs.bad_records == 0);
     assert(ctx.count == 3);
     assert(ctx.keys == 1);
@@ -170,6 +180,44 @@ static void test_video_stream_records_and_framing(void) {
     ar8030_stream_push(&vs, wire, off);
     assert(vs.bad_records == 1);
     assert(ctx.damaged >= 1);
+    ar8030_stream_free(&vs);
+
+    /* Slice numbers: a picture is handed over with its last slice, and only an intact keyframe starts. */
+    uint8_t key2[32] = { 0, 0, 0, 1, 19u << 1, 1, 0x20 }, p2[32] = { 0, 0, 0, 1, 1u << 1, 1, 0x20 };
+    memset(key2 + 7, 0x77, 20);
+    memset(p2 + 7, 0x66, 20);
+    size_t at[7];
+    off = 0;
+    for (unsigned pic = 1; pic <= 3; pic++) {
+        int key = pic < 3;
+        at[pic * 2 - 2] = off;
+        off += slice_record(wire + off, pic, key ? key_pay : p_pay, key ? kp : 27, AR8030_SLICE_MORE);
+        at[pic * 2 - 1] = off;
+        off += slice_record(wire + off, pic, key ? key2 : p2, 27, AR8030_SLICE_LAST | 1u);
+    }
+    at[6] = off;
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(ctx.count == 3 && ctx.keys == 2 && ctx.damaged == 0);
+    ar8030_stream_free(&vs);
+
+    for (int lost = 0; lost < 2; lost++) { /* the first keyframe misses a slice: wait for the second */
+        memset(&ctx, 0, sizeof ctx);
+        assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+        ar8030_stream_push(&vs, wire, at[lost]);
+        ar8030_stream_push(&vs, wire + at[lost + 1], off - at[lost + 1]);
+        assert(ctx.count == 2 && ctx.keys == 1 && vs.keys_bad == 1);
+        ar8030_stream_free(&vs);
+    }
+
+    /* A record cut short by a loss: only that one is dropped. */
+    memset(&ctx, 0, sizeof ctx);
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, at[4] + 60u);
+    ar8030_stream_push(&vs, wire + at[5], off - at[5]);
+    ar8030_stream_push(&vs, wire + at[4], 0);
+    assert(vs.bad_records == 1 && vs.records == 6 && ctx.count == 2);
     ar8030_stream_free(&vs);
 }
 

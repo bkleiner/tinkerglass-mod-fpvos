@@ -79,65 +79,38 @@ static void report_damage(ar8030_video_stream *s) {
     s->hurt = 0u;
 }
 
+/* All slices of the picture arrived intact, as far as its records tell. */
+static int au_complete(const ar8030_video_stream *s) {
+    if (s->hurt) return 0;
+    if (s->slice_mask == 0u) return 1; /* the air unit does not number its slices */
+    return s->slices_n != 0u && s->slice_mask == (1u << s->slices_n) - 1u;
+}
+
 static void flush_au(ar8030_video_stream *s) {
-    if (!s->has_slice) return;
-    if (s->is_key && s->has_vps) s->stream_open = 1u;
-    if (s->stream_open && s->on_au) {
-        s->on_au(s->au_buf, s->au_len, s->is_key, s->ctx);
-        s->frames_out++;
-    }
-    s->au_len = 0u;
-    s->has_slice = 0u;
-    s->is_key = 0u;
-    s->has_vps = 0u;
-    report_damage(s);
-}
-
-static void check_pending_record(ar8030_video_stream *s) {
-    if (!s->rec_len) return;
-    s->records++;
-    if (ar8030_record_validate(s->rec_buf, s->rec_len) != 0) {
-        s->bad_records++;
-        s->hurt = 1u;
-    }
-}
-
-static void track_record(ar8030_video_stream *s, size_t at) {
-    if (is_record_header(s->in_buf + 3u, at - 3u)) {
-        check_pending_record(s);
-        s->rec_len = 0u;
-        (void)buf_append(&s->rec_buf, &s->rec_len, &s->rec_cap, s->in_buf + 3u, at - 3u);
-    } else if (s->rec_len > 0u) {
-        if (s->rec_len + at > AR8030_STREAM_MAX_BUF) {
-            s->rec_len = 0u;
-        } else {
-            (void)buf_append(&s->rec_buf, &s->rec_len, &s->rec_cap, s->in_buf, at);
+    if (s->has_slice) {
+        if (!au_complete(s)) s->hurt = 1u;
+        /* Start on an intact keyframe only: whatever it lacks would be missing from every later picture. */
+        if (s->is_key) {
+            if (s->has_vps && !s->hurt) s->stream_open = 1u;
+            else if (!s->stream_open) s->keys_bad++;
         }
+        if (s->stream_open && s->on_au) {
+            s->on_au(s->au_buf, s->au_len, s->is_key, s->ctx);
+            s->frames_out++;
+        }
+        s->au_len = 0u;
+        s->has_slice = 0u;
+        s->is_key = 0u;
+        s->has_vps = 0u;
     }
+    report_damage(s);
+    s->slice_mask = 0u;
+    s->slices_n = 0u;
 }
 
 static void handle_unit(ar8030_video_stream *s, const uint8_t *u, size_t len) {
     while (len > 0u && u[len - 1u] == 0u) len--;
-    if (len < 3u) return;
-
-    if (u[0] & 0x80u) {
-        if (u[0] == AR8030_REC_HEADER_MAGIC && len >= 14u) {
-            int32_t counter = (int32_t)((uint32_t)u[12] | ((uint32_t)u[13] << 8));
-            if (s->pic_counter >= 0) {
-                uint32_t diff = (uint32_t)(counter - s->pic_counter) & 0xffffu;
-                if (diff > 0x10000u - 64u) return; /* stale retransmission */
-                if (counter != s->pic_counter) {
-                    flush_au(s);
-                    if (diff != 1u) {
-                        s->hurt = 1u;
-                        report_damage(s);
-                    }
-                }
-            }
-            s->pic_counter = counter;
-        }
-        return;
-    }
+    if (len < 3u || (u[0] & 0x80u)) return;
 
     int type = (u[0] >> 1) & 0x3f;
     int is_slice = type < 32;
@@ -151,6 +124,49 @@ static void handle_unit(ar8030_video_stream *s, const uint8_t *u, size_t len) {
     if (is_slice) s->has_slice = 1u;
     if (type >= 16 && type <= 23) s->is_key = 1u;
     if (type == 32) s->has_vps = 1u;
+}
+
+/* A record header starts the next picture when its counter moved on. Returns 0 for a stale one. */
+static int track_picture(ar8030_video_stream *s, const uint8_t *h) {
+    int32_t counter = (int32_t)((uint32_t)h[12] | ((uint32_t)h[13] << 8));
+    if (s->pic_counter >= 0) {
+        uint32_t diff = (uint32_t)(counter - s->pic_counter) & 0xffffu;
+        if (diff > 0x10000u - 64u) return 0;
+        if (diff != 0u) {
+            flush_au(s);
+            if (diff != 1u) {
+                s->hurt = 1u;
+                report_damage(s);
+            }
+        }
+    }
+    s->pic_counter = counter;
+    return 1;
+}
+
+static void handle_record(ar8030_video_stream *s, const uint8_t *rec) {
+    s->records++;
+    if (!track_picture(s, rec)) return;
+
+    const uint8_t *pay = rec + AR8030_REC_HEADER_LEN + rec[31];
+    size_t len = (size_t)rec[4] | ((size_t)rec[5] << 8) | ((size_t)rec[6] << 16) | ((size_t)rec[7] << 24);
+    size_t at = find_start_code(pay, len, 0u);
+    while (at != (size_t)-1) {
+        size_t next = find_start_code(pay, len, at + 3u);
+        handle_unit(s, pay + at + 3u, (next == (size_t)-1 ? len : next) - at - 3u);
+        at = next;
+    }
+
+    /* After the payload: its first unit may just have flushed the previous picture. */
+    uint8_t sl = rec[AR8030_REC_SLICE];
+    unsigned idx = sl & AR8030_SLICE_INDEX;
+    if (sl & (AR8030_SLICE_MORE | AR8030_SLICE_LAST)) {
+        s->slice_mask |= 1u << idx;
+        if (sl & AR8030_SLICE_LAST) {
+            s->slices_n = (uint8_t)(idx + 1u);
+            if (au_complete(s)) flush_au(s); /* nothing more to wait for */
+        }
+    }
 }
 
 int ar8030_stream_init(ar8030_video_stream *s, ar8030_au_cb on_au,
@@ -168,7 +184,6 @@ void ar8030_stream_free(ar8030_video_stream *s) {
     if (!s) return;
     free(s->in_buf);
     free(s->au_buf);
-    free(s->rec_buf);
     memset(s, 0, sizeof *s);
 }
 
@@ -176,9 +191,12 @@ void ar8030_stream_reset(ar8030_video_stream *s) {
     if (!s) return;
     s->in_len = 0u;
     s->au_len = 0u;
-    s->rec_len = 0u;
     s->scan_from = 0u;
     s->pic_counter = -1;
+    s->slice_mask = 0u;
+    s->slices_n = 0u;
+    s->use_records = 0u;
+    s->skipping = 0u;
     s->started = 0u;
     s->has_slice = 0u;
     s->is_key = 0u;
@@ -191,7 +209,7 @@ void ar8030_stream_push(ar8030_video_stream *s, const uint8_t *data, size_t len)
     if (!s || !data || !len) return;
     if (buf_append(&s->in_buf, &s->in_len, &s->in_cap, data, len) < 0) return;
 
-    if (!s->started) {
+    if (!s->started || (s->in_len >= 3u && find_start_code(s->in_buf, 3u, 0u) != 0u)) {
         size_t at = find_start_code(s->in_buf, s->in_len, 0u);
         if (at == (size_t)-1) {
             if (s->in_len > 2u) {
@@ -203,29 +221,70 @@ void ar8030_stream_push(ar8030_video_stream *s, const uint8_t *data, size_t len)
         memmove(s->in_buf, s->in_buf + at, s->in_len - at);
         s->in_len -= at;
         s->started = 1u;
-        s->scan_from = 3u;
+        s->scan_from = 0u;
     }
 
     while (s->in_len > 3u) {
-        size_t skip = 3u;
-        if (s->in_buf[3] == AR8030_REC_HEADER_MAGIC) {
-            if (is_record_header(s->in_buf + 3u, s->in_len - 3u)) {
-                skip = 3u + AR8030_REC_HEADER_LEN + (size_t)s->in_buf[3u + 31u];
-            } else {
-                skip = 3u + AR8030_REC_HEADER_LEN;
+        const uint8_t *u = s->in_buf + 3u;
+        size_t ulen = s->in_len - 3u, used = 0u;
+        int rec = 0;
+        if (u[0] == AR8030_REC_HEADER_MAGIC) {
+            if (ulen < AR8030_REC_HEADER_LEN) break;
+            rec = is_record_header(u, ulen);
+        }
+        if (rec) {
+            int r = ar8030_record_validate(u, ulen);
+            if (r == 0) {
+                handle_record(s, u);
+                s->use_records = 1u;
+                s->skipping = 0u;
+                used = 3u + AR8030_REC_HEADER_LEN + u[31] + 4u
+                     + ((size_t)u[4] | ((size_t)u[5] << 8) | ((size_t)u[6] << 16) | ((size_t)u[7] << 24));
             }
         }
-        size_t start = s->scan_from > skip ? s->scan_from : skip;
-        size_t at = find_start_code(s->in_buf, s->in_len, start);
-        if (at == (size_t)-1) {
-            s->scan_from = s->in_len > 2u ? s->in_len - 2u : 0u;
-            break;
+        if (!used) {
+            /* A plain unit ends at the next start code. A record that is not complete (yet) ends at the
+             * next record: when that one is here, the rest of this one is lost. */
+            size_t from = rec ? 3u + AR8030_REC_HEADER_LEN : 3u;
+            size_t at = s->scan_from > from ? s->scan_from : from;
+            for (;; at++) {
+                at = find_start_code(s->in_buf, s->in_len, at);
+                if (at == (size_t)-1 || !rec) break;
+                if (s->in_len - at < 3u + AR8030_REC_HEADER_LEN) {
+                    if (s->in_len - at > 3u && s->in_buf[at + 3u] != AR8030_REC_HEADER_MAGIC) continue;
+                    s->scan_from = at; /* cannot tell yet */
+                    at = (size_t)-1;
+                    rec = 2;
+                    break;
+                }
+                if (is_record_header(s->in_buf + at + 3u, s->in_len - at - 3u)) break;
+            }
+            if (at == (size_t)-1) {
+                if (rec != 2) s->scan_from = s->in_len > 2u ? s->in_len - 2u : 0u;
+                break;
+            }
+            if (rec) {
+                s->records++;
+                s->bad_records++;
+                if (track_picture(s, u)) s->hurt = 1u;
+            } else if (u[0] == AR8030_REC_HEADER_MAGIC) {
+                s->hurt = 1u; /* a damaged header: what follows cannot be placed */
+                s->skipping = 1u;
+            } else if (!s->use_records && !s->skipping) {
+                handle_unit(s, u, at - 3u);
+            }
+            used = at;
         }
-        track_record(s, at);
-        handle_unit(s, s->in_buf + 3u, at - 3u);
-        memmove(s->in_buf, s->in_buf + at, s->in_len - at);
-        s->in_len -= at;
-        s->scan_from = 3u;
+        s->in_len -= used;
+        memmove(s->in_buf, s->in_buf + used, s->in_len);
+        s->scan_from = 0u;
+        if (s->in_len >= 3u && find_start_code(s->in_buf, 3u, 0u) != 0u) {
+            size_t at = find_start_code(s->in_buf, s->in_len, 0u);
+            size_t drop = at != (size_t)-1 ? at : s->in_len - 2u;
+            s->in_len -= drop;
+            memmove(s->in_buf, s->in_buf + drop, s->in_len);
+            if (at == (size_t)-1) break;
+        }
     }
 
     if (s->in_len > AR8030_STREAM_MAX_BUF) ar8030_stream_reset(s);
