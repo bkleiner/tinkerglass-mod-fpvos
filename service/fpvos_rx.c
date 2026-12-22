@@ -30,6 +30,7 @@
 #define FPVOS_BAD_TONE_LIMIT  40     /* max doubtful/mismatched tones per 5 MHz block */
 #define FPVOS_RECENT_CAP      64u    /* recent block ring for duplicate/resend skip */
 #define FPVOS_LDPC_LEARN_BLKS 24u    /* blocks per half before LDPC syndrome target is trusted */
+#define FPVOS_LDPC_KEPT       12     /* votes a kept target starts with: soon outvoted if it is wrong */
 #define FPVOS_LDPC_HOPELESS   230    /* failing checks above which a codeword is pure noise */
 
 /* Once the rhythm is locked, bursts are cut out where they are due instead of by their energy: while we
@@ -372,6 +373,51 @@ static void ldpc_learn(fpvos_rx *rx, const burst_job *job, int blk) {
     }
     if (st->seen[blk] < FPVOS_LDPC_LEARN_BLKS) st->seen[blk]++;
     pthread_mutex_unlock(&rx->ldpc_mu);
+}
+
+/* The targets were the same in every session with an air unit, but learning them takes the first 24 bursts of a
+ * rate, just when the first keyframe comes. File: magic, then one byte (0/1) a check. */
+static const char k_checks_magic[8] = { 'F', 'P', 'V', 'C', 'H', 'K', '0', '1' };
+
+static void ldpc_checks_path(const fpvos_rx *rx, size_t r, const char *ext, char *path, size_t cap) {
+    snprintf(path, cap, "%s/wifi%d.checks%s", rx->cfg.learned_dir, k_wide_mcs[r], ext);
+}
+
+static void ldpc_checks_load(fpvos_rx *rx, size_t r) {
+    const size_t n = 2u * (size_t)rx->ldpc_map[r].words * AR8030_LDPC_CHECKS;
+    char path[512], magic[sizeof k_checks_magic];
+    ldpc_checks_path(rx, r, "", path, sizeof path);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    int8_t *v = malloc(n + 1u);
+    int ok = v && fread(magic, 1, sizeof magic, f) == sizeof magic &&
+             memcmp(magic, k_checks_magic, sizeof magic) == 0 && fread(v, 1, n + 1u, f) == n;
+    for (size_t i = 0u; ok && i < n; i++) ok = v[i] == 0 || v[i] == 1;
+    if (ok) {
+        for (size_t i = 0u; i < n; i++) rx->ldpc_st[r].votes[i] = v[i] ? FPVOS_LDPC_KEPT : -FPVOS_LDPC_KEPT;
+        rx->ldpc_st[r].seen[0] = rx->ldpc_st[r].seen[1] = FPVOS_LDPC_LEARN_BLKS;
+        fprintf(stderr, "fpvos_rx: error correction for MCS %d ready from the start\n", k_wide_mcs[r]);
+    }
+    free(v);
+    fclose(f);
+}
+
+/* Keep the targets once nearly every check is settled well beyond what a kept one starts with. */
+static void ldpc_checks_save(const fpvos_rx *rx, size_t r) {
+    const size_t n = 2u * (size_t)rx->ldpc_map[r].words * AR8030_LDPC_CHECKS;
+    const int8_t *votes = rx->ldpc_st[r].votes;
+    size_t sure = 0u;
+    for (size_t i = 0u; i < n; i++) sure += votes[i] >= 2 * FPVOS_LDPC_KEPT || votes[i] <= -2 * FPVOS_LDPC_KEPT;
+    if (sure < n - n / 100u) return;
+    char path[512], tmp[512];
+    ldpc_checks_path(rx, r, "", path, sizeof path);
+    ldpc_checks_path(rx, r, ".new", tmp, sizeof tmp);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    int ok = fwrite(k_checks_magic, 1, sizeof k_checks_magic, f) == sizeof k_checks_magic;
+    for (size_t i = 0u; ok && i < n; i++) ok = fputc(votes[i] > 0, f) != EOF;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, path) != 0) (void)remove(tmp);
 }
 
 static float compute_ref_median(const ar8030_cf ref[AR8030_TONES_5M]) {
@@ -1255,6 +1301,7 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
                     rx->ldpc_st[r].votes = calloc(n_votes, sizeof(int8_t));
                     if (rx->ldpc_st[r].votes) {
                         rx->ldpc_ok[r] = 1;
+                        if (cfg->learned_dir) ldpc_checks_load(rx, r);
                         lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos,
                                                  "%swifi%d.ldpc", lpos ? ", " : "", mcs);
                     } else {
@@ -1297,6 +1344,7 @@ void fpvos_rx_destroy(fpvos_rx *rx) {
     if (rx->l1_ok) ar8030_base_layout_free(&rx->l1);
     for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
         if (rx->wide_ok[r]) ar8030_wide_layout_free(&rx->wide[r]);
+        if (rx->ldpc_ok[r] && rx->cfg.learned_dir) ldpc_checks_save(rx, r);
         if (rx->ldpc_ok[r]) ar8030_ldpc_map_free(&rx->ldpc_map[r]);
         free(rx->ldpc_st[r].votes);
     }

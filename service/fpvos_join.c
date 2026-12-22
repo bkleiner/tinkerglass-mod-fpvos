@@ -92,8 +92,8 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_SYNTH_RING     8u
 #define JOIN_KEY_MSGS       32u      /* requests by message number: the air unit ignores one it has seen */
 #define JOIN_KEY_RUN        8u       /* keyframe requests in a row (a reply can get lost) */
-#define JOIN_KEY_EVERY_US   2000000u /* ... at most this often: a keyframe is many times a picture's size */
-#define JOIN_KEY_MIN_BYTES  2000u    /* video a second that says the rate is one we can decode */
+#define JOIN_KEY_EVERY_US   500000u  /* ... at most this often. A keyframe takes only ~2 KB */
+#define JOIN_KEY_MIN_BYTES  1000u    /* video in that time that says the rate is one we can decode */
 #define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
 #define JOIN_LOCK_FRAMES    200u
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
@@ -843,6 +843,27 @@ static void *join_ctl_worker(void *arg) {
             k->t_gain = now;
         }
 
+        /* The handshake's own keyframe requests are answered at the slowest rate, which we cannot decode, and with
+         * intra refresh no other keyframe follows: ask while video arrives without a picture. */
+        if (c->key_c.iq && now - k->last_key >= JOIN_KEY_EVERY_US) {
+            fpvos_rx_stats ks;
+            pthread_mutex_lock(&c->rx_mu);
+            fpvos_rx_get_stats(c->rx, &ks);
+            pthread_mutex_unlock(&c->rx_mu);
+            uint64_t vb = ks.video_bytes - k->last_vbytes;
+            k->last_vbytes = ks.video_bytes;
+            k->last_key = now;
+            /* a picture may have come since `now` was read */
+            if (vb >= JOIN_KEY_MIN_BYTES &&
+                (int64_t)(now - __atomic_load_n(&c->last_video_us, __ATOMIC_RELAXED)) >= (int64_t)JOIN_KEY_EVERY_US) {
+                pthread_mutex_lock(&c->s_mu);
+                c->key_runs++;
+                c->key_left = JOIN_KEY_RUN;
+                pthread_mutex_unlock(&c->s_mu);
+                printf("join: video but no picture: asking for a keyframe (%u)\n", c->key_runs);
+            }
+        }
+
         if (now - t_status >= 1000000u) {
             t_status = now;
             fpvos_rx_stats st;
@@ -888,19 +909,6 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.bursts_locked, (unsigned long long)st.bursts_detected,
                    (unsigned long long)st.bursts_missing, (unsigned long long)st.video_bytes, shown, c->au_drops, verr,
                    k->peak, 2 * k->gain.down, c->gain_tlm);
-            /* The handshake's own keyframe requests are answered at the slowest rate, which we cannot decode,
-             * and with intra refresh no other keyframe follows: ask once video arrives without a picture. */
-            uint64_t vb = st.video_bytes - k->last_vbytes;
-            k->last_vbytes = st.video_bytes;
-            if (c->key_c.iq && vb >= JOIN_KEY_MIN_BYTES && now - k->last_key >= JOIN_KEY_EVERY_US &&
-                now - __atomic_load_n(&c->last_video_us, __ATOMIC_RELAXED) >= JOIN_KEY_EVERY_US) {
-                k->last_key = now;
-                pthread_mutex_lock(&c->s_mu);
-                c->key_runs++;
-                c->key_left = JOIN_KEY_RUN;
-                pthread_mutex_unlock(&c->s_mu);
-                printf("join: video but no picture: asking for a keyframe (%u)\n", c->key_runs);
-            }
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
                 printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): %s\n",
@@ -1064,6 +1072,7 @@ int cmd_join(int argc, char **argv) {
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
         rcfg.assets_dir = assets;
+        rcfg.learned_dir = assets;
         rcfg.workers = JOIN_RX_WORKERS;
         rcfg.worker_nice = JOIN_RX_NICE;
         rcfg.on_au = join_on_au;

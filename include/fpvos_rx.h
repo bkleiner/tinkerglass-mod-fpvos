@@ -58,6 +58,7 @@ typedef struct {
     double             offset_hz;       /* custom RX NCO shift in Hz */
     const char        *assets_dir;      /* optional dir with wifi.layout / wide layouts */
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
+    const char        *learned_dir;     /* optional: keeps what error correction learned (wifi*.checks) between runs */
     FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
     fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
