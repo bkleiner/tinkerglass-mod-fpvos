@@ -19,6 +19,7 @@
 #include "fpvos_tx_sched.h"
 #include "ar8030_tx.h"
 #include "fpvos_ground.h"
+#include "fpvos_latency.h"
 #include "fpvos_link.h"
 #include "fpvos_reply_loop.h"
 #include "fpvos_rate.h"
@@ -88,6 +89,9 @@ typedef struct {
     uint32_t         auq_head, auq_tail, au_drops, au_errs;
     int              au_done;
     uint64_t         au_wait_key;   /* waiting for that keyframe since (0: not waiting) */
+    fpvos_latency    lat;           /* under au_mu */
+    uint32_t         auq_most;      /* under au_mu: pictures waiting for the decoder at most, since the last status line */
+    uint32_t         rxq_most;      /* under q_mu: the same of slots (1 ms each) waiting for the receiver */
     int              gain_req;   /* under a_mu: send gain_down */
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
@@ -257,6 +261,9 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
             c->auq[i].len = len;
             c->auq[i].pts = now;
             c->auq_head++;
+            if (c->auq_head - c->auq_tail > c->auq_most) c->auq_most = c->auq_head - c->auq_tail;
+            const ar8030_air_times *t = fpvos_rx_air_times(c->rx);
+            if (t) fpvos_lat_arrived(&c->lat, now, t->capture_us, t->sent_us, now);
             pthread_cond_signal(&c->au_cv);
         }
     }
@@ -278,6 +285,43 @@ static void *join_au_worker(void *arg) {
     }
     pthread_mutex_unlock(&c->au_mu);
     return NULL;
+}
+
+static void join_print_latency(const char *what, const fpvos_lat_stats *s, unsigned percent) {
+    static const char *const name[FPVOS_LAT_STAGES] = { "air", "radio", "decoder", "panel", "= at least" };
+    printf("join: latency %s, ms, median/%u%%/worst:", what, percent);
+    for (int k = 0; k < FPVOS_LAT_STAGES; k++)
+        printf(" %s %.1f/%.1f/%.1f", name[k], fpvos_lat_ms(s, k, 50u), fpvos_lat_ms(s, k, percent), s->worst[k] / 1e3);
+    printf(" (%u pictures)", s->n);
+}
+
+/* Takes the pictures shown since the last call. */
+static void join_latency_take(join_ctx *c) {
+    uint64_t pts;
+    uint32_t dec, panel;
+    while (fpvos_video_timing(c->vout, &pts, &dec, &panel)) {
+        pthread_mutex_lock(&c->au_mu);
+        (void)fpvos_lat_shown(&c->lat, pts, dec, panel);
+        pthread_mutex_unlock(&c->au_mu);
+    }
+}
+
+static void join_latency_status(join_ctx *c) {
+    static fpvos_lat_stats s; /* large; the control thread alone comes here */
+    join_latency_take(c);
+    pthread_mutex_lock(&c->q_mu);
+    const uint32_t slots = c->rxq_most;
+    c->rxq_most = 0u;
+    pthread_mutex_unlock(&c->q_mu);
+    pthread_mutex_lock(&c->au_mu);
+    const uint32_t pics = c->auq_most;
+    c->auq_most = 0u;
+    s = c->lat.last;
+    fpvos_lat_clear(&c->lat.last);
+    pthread_mutex_unlock(&c->au_mu);
+    if (!s.n) return;
+    join_print_latency("now", &s, 90u);
+    printf(", queued at most: %u ms of radio, %u pictures\n", slots, pics);
 }
 
 static void join_on_beacon(int half, const uint8_t *payload, size_t len, void *ctx) {
@@ -400,6 +444,7 @@ static void join_enqueue(join_ctx *c, const uint8_t *slot) {
         s2_fiq_slot_copy(c->rxq + (size_t)(c->rxq_head % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES, slot);
         c->rxq_ns[c->rxq_head % JOIN_RXQ_SLOTS] = fpvos_rx_host_ns();
         c->rxq_head++;
+        if (fill + 1u > c->rxq_most) c->rxq_most = fill + 1u;
         pthread_cond_signal(&c->q_cv);
     }
     pthread_mutex_unlock(&c->q_mu);
@@ -1394,6 +1439,7 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.slots_bins, (unsigned long long)st.slots_words, (unsigned long long)st.slots_ok,
                    c->track & ~S2_FIQ_TRACK_REPLIES, c->track & S2_FIQ_TRACK_REPLIES ? "+replies" : "",
                    kbps, quality, c->rate.requests, k->falls);
+            join_latency_status(c);
             if (st.slots_wide) {
                 uint32_t h[16];
                 memcpy(h, c->burst_head, sizeof h);
@@ -2103,6 +2149,11 @@ int cmd_join(int argc, char **argv) {
         fpvos_video_stats(c->vout, &dec, &push, &back, &err);
         printf("join: pictures received=%u dropped=%u refused=%u decoded=%u shown=%u errors=%u\n",
                c->video_aus, c->au_drops, c->au_errs, dec, push, err);
+        join_latency_take(c);
+        if (c->lat.run.n) {
+            join_print_latency("of the run", &c->lat.run, 99u);
+            printf("\n");
+        }
         fpvos_video_close(c->vout);
     }
     fpvos_osd_link_close(&c->osd);

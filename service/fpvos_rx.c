@@ -1992,6 +1992,10 @@ const ar8030_osd_parser *fpvos_rx_osd(const fpvos_rx *rx) {
     return rx ? &rx->osd : NULL;
 }
 
+const ar8030_air_times *fpvos_rx_air_times(const fpvos_rx *rx) {
+    return rx && rx->vstream_ok && rx->vstream.air.known ? &rx->vstream.air : NULL;
+}
+
 void fpvos_rx_pack_slot(uint8_t slot_out[S2_FIQ_SLOT_BYTES],
                         uint32_t seq, uint32_t bb28, uint32_t ant,
                         const ar8030_ci16 samples[S2_FIQ_PAYLOAD_BYTES / 4u]) {

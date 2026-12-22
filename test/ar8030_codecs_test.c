@@ -173,6 +173,22 @@ static void test_video_stream_records_and_framing(void) {
     assert(ctx.damaged == 0);
     ar8030_stream_free(&vs);
 
+    /* The air unit's times: only with its tag and feature bit, and in on_au they are that picture's */
+    assert(!vs.air.known);
+    uint8_t *h4 = wire + off - (27u + 3u + 48u + 4u) + 3u;
+    assert(h4[0] == 0x80u);
+    h4[AR8030_REC_TAG] = 'K';
+    h4[AR8030_REC_FEATURES] = AR8030_FEATURE_TIMES;
+    memcpy(h4 + AR8030_REC_PTS, "\x40\x42\x0f\0\1\0\0\0", 8);
+    memcpy(h4 + AR8030_REC_T_ENCODED, "\x78\x05\x2c\x01", 4); /* 14 ms, 3 ms */
+    unsigned sum4 = 0u;
+    for (unsigned i = 2u; i < AR8030_REC_HEADER_LEN; i++) sum4 += h4[i];
+    h4[1] = (uint8_t)sum4;
+    assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
+    ar8030_stream_push(&vs, wire, off);
+    assert(vs.records == 4 && vs.air.known && vs.air.capture_us == 0x1000f4240ull && vs.air.sent_us == 17000u);
+    ar8030_stream_free(&vs);
+
     /* Flip one byte inside record 2 payload -> must be flagged as bad_record */
     wire[r1 + 3 + 48 + 10] ^= 0x01u;
     memset(&ctx, 0, sizeof ctx);

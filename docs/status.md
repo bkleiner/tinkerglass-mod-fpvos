@@ -100,6 +100,12 @@ elements:
 `osd-test` shows both elements without the radio: 1 Mbps, one more every ten seconds, and signal bars that fall by 5 % a second.
 As the signal gets low, DJI's warning glows at the bottom edge, orange and then red. Stock again after it ends.
 
+**Latency.** Once a second, and for the whole run at the end, `join` prints a `join: latency` line: `air` (capture until
+the last slice is given to the air unit's radio, by its own account), `radio` (until the picture is complete here),
+`decoder` and `panel` (until the display takes it; its rows follow from top to bottom). `radio` counts from the fastest
+picture of the last 5..10 s, which is taken to have needed just its burst, so it and the sum are lower bounds
+(`fpvos_latency.h`). At the start `video_out` prints the panel's refresh rate. **Not run on the goggles yet.**
+
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and
 keeps the first slots from there; the DSP then goes on as before. It needs `--no-seek`: while the modem searches by itself, the

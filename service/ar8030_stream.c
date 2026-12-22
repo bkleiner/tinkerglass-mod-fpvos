@@ -145,9 +145,20 @@ static int track_picture(ar8030_video_stream *s, const uint8_t *h) {
     return 1;
 }
 
+static unsigned le16(const uint8_t *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+
+/* The last slice's times stay. Call it once the picture before is out. */
+static void take_times(ar8030_video_stream *s, const uint8_t *h) {
+    s->air.known = h[AR8030_REC_TAG] == 'K' && (h[AR8030_REC_FEATURES] & AR8030_FEATURE_TIMES);
+    s->air.capture_us = 0u;
+    for (int i = 7; i >= 0; i--) s->air.capture_us = (s->air.capture_us << 8) | h[AR8030_REC_PTS + (unsigned)i];
+    s->air.sent_us = 10u * (le16(h + AR8030_REC_T_ENCODED) + le16(h + AR8030_REC_T_QUEUED));
+}
+
 static void handle_record(ar8030_video_stream *s, const uint8_t *rec) {
     s->records++;
     if (!track_picture(s, rec)) return;
+    take_times(s, rec);
 
     const uint8_t *pay = rec + AR8030_REC_HEADER_LEN + rec[31];
     size_t len = (size_t)rec[4] | ((size_t)rec[5] << 8) | ((size_t)rec[6] << 16) | ((size_t)rec[7] << 24);

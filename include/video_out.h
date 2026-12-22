@@ -44,6 +44,10 @@ void fpvos_video_close(fpvos_video_out *v);
 void fpvos_video_stats(const fpvos_video_out *v, uint32_t *decoded,
                        uint32_t *pushed, uint32_t *reclaimed, uint32_t *errors);
 
+/* One picture that reached the panel since the last call, oldest first: its pts_us, which must be CLOCK_MONOTONIC then,
+ * the time from that until the decoder gave it back, and from there until the display took it. Returns 0 if there is none. */
+int fpvos_video_timing(fpvos_video_out *v, uint64_t *pts_us, uint32_t *decoder_us, uint32_t *panel_us);
+
 #ifdef __cplusplus
 }
 #endif

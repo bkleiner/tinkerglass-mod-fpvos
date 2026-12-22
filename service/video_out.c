@@ -56,6 +56,7 @@
 #define N_STRM_BUFS   8
 #define N_FRAME_BUFS  12
 #define STRM_BUF_SZ   (1u << 20)
+#define N_TIMINGS     128 /* two seconds of pictures */
 
 #define U32(p, o) (*(uint32_t *)((uint8_t *)(p) + (o)))
 #define U64(p, o) (*(uint64_t *)((uint8_t *)(p) + (o)))
@@ -116,6 +117,7 @@ static struct {
     int (*reg_pop_cb)(void *disp, int8_t plane, disp_pop_cb cb, void *user);
     int (*push_frame)(void *disp, int8_t plane, void *fb);
     int (*blending_set)(void *disp, int8_t plane, void *cfg);
+    int (*timing_get)(void *disp, void *timing); /* may be missing */
 } H;
 
 static hal_dev_t g_hal_devs[4];
@@ -139,10 +141,18 @@ struct fpvos_video_out {
     pthread_t ret_thread;
     int ret_started;
 
-    struct { void *fb; uint32_t seq; } held[32];
+    struct { void *fb; uint32_t seq; uint64_t pts, full_us; } held[32];
+    struct { uint64_t pts; uint32_t decoder_us, panel_us; } timing[N_TIMINGS]; /* under mu */
+    uint32_t timing_head, timing_tail;
     atomic_int stop;
     atomic_uint decoded, pushed, reclaimed, errors;
 };
+
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
 
 static int align_up(int v, int a) { return (v + a - 1) & ~(a - 1); }
 
@@ -180,6 +190,8 @@ static int hal_load_once(void) {
     SYM(hh, push_frame,    "duss_hal_display_push_frame");
     SYM(hh, blending_set,  "duss_hal_display_plane_blending_set");
 #undef SYM
+    void *tg_ = dlsym(hh, "duss_hal_display_timing_detail_get");
+    memcpy(&H.timing_get, &tg_, sizeof tg_);
 
     void *av = dlsym(vc, "duss_hal_attach_vdec");
     void *dv = dlsym(vc, "duss_hal_detach_vdec");
@@ -291,10 +303,25 @@ static void *return_worker(void *arg) {
     return NULL;
 }
 
+/* Under mu, at `now`: the display gives picture `seq` back because it has taken the next one. (If it skipped that one for
+ * a still newer one, this counts the skipped one. At 60 pictures a second on a panel of 100 Hz it hardly happens.) */
+static void note_shown(fpvos_video_out *v, uint32_t seq, uint64_t now) {
+    for (int i = 0; i < 32; i++) {
+        if (!v->held[i].fb || v->held[i].seq != seq + 1u) continue;
+        if (v->timing_head - v->timing_tail >= N_TIMINGS) return;
+        const uint32_t k = v->timing_head++ % N_TIMINGS;
+        v->timing[k].pts = v->held[i].pts;
+        v->timing[k].decoder_us = (uint32_t)(v->held[i].full_us - v->held[i].pts);
+        v->timing[k].panel_us = (uint32_t)(now - v->held[i].full_us);
+        return;
+    }
+}
+
 static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user) {
     (void)inst; (void)plane;
     fpvos_video_out *v = user;
     if (!fb) return 0;
+    const uint64_t now = mono_us();
 
     void *rel[32];
     int nrel = 0;
@@ -305,6 +332,7 @@ static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user) {
     }
     if (me >= 0) {
         uint32_t seq = v->held[me].seq;
+        note_shown(v, seq, now);
         /* Per-VOP FIFO: reclaim older frames dropped by display without a callback. */
         for (int i = 0; i < 32; i++) {
             if (!v->held[i].fb) continue;
@@ -338,6 +366,7 @@ static int cb_frame_start(void *user, void *desc) {
 
 static int cb_frame_full(void *user, void *desc) {
     fpvos_video_out *v = user;
+    const uint64_t now = mono_us();
     const int whole = U32(desc, FRM_VALID_A) != 0 && U32(desc, FRM_VALID_B) != 0;
     if ((!whole && U64(desc, FRM_PTS) == 0) || atomic_load(&v->stop)) { /* an empty buffer coming back */
         queue_frame_return(v, desc);
@@ -361,6 +390,8 @@ static int cb_frame_full(void *user, void *desc) {
     if (slot >= 0) {
         v->held[slot].fb = desc;
         v->held[slot].seq = seq;
+        v->held[slot].pts = U64(desc, FRM_PTS);
+        v->held[slot].full_us = now;
     }
     pthread_mutex_unlock(&v->mu);
 
@@ -381,6 +412,14 @@ static int cb_error(void *user, int code) {
     (void)code;
     atomic_fetch_add(&v->errors, 1);
     return 0;
+}
+
+/* Pixels in a row and rows, both with blanking, at a clock in kHz (tinkerglass mods/analog/view/screen.c) */
+static void print_panel(fpvos_video_out *v) {
+    uint32_t w[64] = { 0 };
+    if (!H.timing_get || H.timing_get(v->disp, w) != 0 || !w[4] || !w[9]) return;
+    printf("video_out: panel at %.2f Hz: %u kHz, %u x %u, a picture takes %.2f ms from the first row to the last\n",
+           w[0] * 1e3 / ((double)w[4] * w[9]), w[0], w[4], w[9], (double)w[6] * w[4] / w[0]);
 }
 
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui) {
@@ -429,6 +468,8 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
         fprintf(stderr, "video_out: VIDEO0 blending/callback setup failed\n");
         goto fail;
     }
+
+    print_panel(v);
 
     if (H.device_open("/dev/ion0", &zero, &v->ion) != 0 ||
         H.device_start(v->ion, &zero) != 0) {
@@ -578,4 +619,18 @@ void fpvos_video_stats(const fpvos_video_out *v, uint32_t *decoded,
     if (pushed) *pushed = atomic_load(&v->pushed);
     if (reclaimed) *reclaimed = atomic_load(&v->reclaimed);
     if (errors) *errors = atomic_load(&v->errors);
+}
+
+int fpvos_video_timing(fpvos_video_out *v, uint64_t *pts_us, uint32_t *decoder_us, uint32_t *panel_us) {
+    if (!v) return 0;
+    pthread_mutex_lock(&v->mu);
+    const int have = v->timing_tail != v->timing_head;
+    if (have) {
+        const uint32_t k = v->timing_tail++ % N_TIMINGS;
+        *pts_us = v->timing[k].pts;
+        *decoder_us = v->timing[k].decoder_us;
+        *panel_us = v->timing[k].panel_us;
+    }
+    pthread_mutex_unlock(&v->mu);
+    return have;
 }
