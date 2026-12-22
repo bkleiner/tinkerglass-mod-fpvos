@@ -535,7 +535,9 @@ void fpvos_video_close(fpvos_video_out *v) {
     if (v->disp_dev) (void)H.device_close(v->disp_dev);
     gui_hide_end(v->hide_fd);
     /* Note: VC8000D close/stop is avoided in-process if active (same as pcdisplay);
-     * process exit reclaims ION/vdec handles cleanly. */
+     * process exit reclaims ION/vdec handles cleanly. Its threads therefore still call back into
+     * `v` until then: once a decoder was opened, `v` and its locks must stay. */
+    if (v->vdec) return;
     pthread_cond_destroy(&v->ret_cv);
     pthread_cond_destroy(&v->strm_cv);
     pthread_mutex_destroy(&v->mu);
