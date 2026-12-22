@@ -2,7 +2,8 @@
 
 **The uplink works.** The goggles (zv902, fw 01.00.1600) paired with a BETAFPV P1 AIO running fpvOS kestrel-air and
 linked to it, and the link holds. The air unit steps its rate up to MCS 6 (3192 kbps) and its video decodes on the
-goggles: first pictures while linked on 2026-12-22, after ~10 s and with damage. **Open: steady, clean video.**
+goggles and shows on the panel, live, since 2026-12-22: ~40..50 pictures/s from ~4 s after the start, with damage.
+**Open: clean video.**
 
 ## What was wrong
 
@@ -56,6 +57,12 @@ Start the bind at least 8 s after the air unit's `pairing: start`.
   pattern as MCS 0, other bit code), and with intra refresh no other keyframe follows. `join` sends its own request
   (ground command `0x20`) once video arrives without a picture, from the optional asset `keyframe.s2iq`: 32 connected
   replies with different message numbers (the air unit ignores a number it has seen).
+- **USB read late.** The chip holds ~4 ms. The reader now runs in real time with 16 ms of buffers: no slot lost in a
+  500-slot recording (92 of 692 before).
+- **Damaged keyframes.** Only intact slice records are used, and the picture starts on a complete keyframe, or on the
+  next one with parameter sets after a damaged one.
+- **Hidden pictures.** The decoder leaves the plane sizes of a damaged picture at zero; they were taken for empty
+  buffers and never shown.
 - **Damaged pictures** keep the hardware decoder busy for ~50 ms each; they are queued on a thread of their own.
 
 The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons:
@@ -63,9 +70,11 @@ it sent none while linked (600 slots) and about 0.3 a slot when idle.
 
 ## Open items, in order
 
-1. Steady video: slots still dropped at MCS 6, and the first picture takes ~10 s.
-2. Every ~11..100 ms a slot comes about 8 ms late: 10..15 % of the airtime is missing before it reaches the goggles'
-   CPU. Suspected: the stock search state machine's 6 ms cutouts.
+1. Clean video. In the best 14 s run about 70 % of the slice records arrived intact, 5 % of the slots were dropped for
+   lack of CPU and 6 % of the bursts were missing. Bursts that arrive whole decode almost without errors (99 of 101
+   records in the cleanest recording), and lost ones are never sent again.
+2. Every ~11..100 ms a slot comes about 8 ms late, before it reaches the goggles' CPU. Suspected: the stock search
+   state machine's 6 ms cutouts.
 3. The bind run's new policy (handshake once) is not tried live yet.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
