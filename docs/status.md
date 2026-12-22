@@ -62,11 +62,12 @@ from the bodies alone, and an air unit with another identity ignores those. Anot
 Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware).
 
 `join` chooses the air unit's rate by the failed blocks. For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
--1, 0, 5, 6) keeps one rate; `--mcs=6` is what the recording alone did. **Not tried on the goggles yet**,
-nor is the video rate and signal strength in DJI's own OSD elements. To check there:
+-1, 0, 5, 6) keeps one rate; `--mcs=6` is what the recording alone did. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
+each; the air unit went there and stayed. Still to check there, with the video rate and signal strength in DJI's own OSD
+elements:
 
-1. `--mcs=0`, `3`, `6`: the status line counts blocks only at that rate, and `ask=` stops rising. The recording only goes
-   up; that the air unit also goes down on request is from the protocol, not seen yet.
+1. `--mcs=3`, and that the air unit also goes down on request. The recording only goes up; down is from the protocol, not
+   seen yet.
 2. Without `--mcs=`, from close to far and back: `join: rate:` lines, no hunting.
 3. `osd-test`: DJI's bitrate shows 1.0 Mbps and rises by 0.1 a second, the signal bars fall by 5 % a second. Whether
    55 % and less brings up a DJI warning. Both are gone or stock again after it ends.
@@ -117,32 +118,40 @@ keeps the first slots from there; the DSP then goes on as before.
 
 ## Open items, in order
 
-1. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (3 a second) and never
+1. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
+   It counts for more now that a session starts from the menu.
+2. Once in some 190 starts the bridge on the radio stopped answering after 3 blocks, about where our DSP image is started.
+   The stock radio came back and the next start was fine. The ring reader could then retry without limit, which would look
+   like this; it is limited now and the 31 starts since were fine, too few to tell. Cause open.
+3. Losing the signal and finding it again: untried live since the bridge follows the bursts. With it the session's open
+   cases above, first the air unit off and on again.
+4. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (3 a second) and never
    learns which one is missing. With the sequence numbers known, the reply could say so.
-2. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
-3. The pairing run's new policy (handshake once) is not tried live yet.
-4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
-5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
-6. Generate the training symbols from an identity instead of a recording.
-7. The start in the modem too: finding the rhythm and learning symbol 0's signs are still the ARM's, from samples and symbols.
-   Untried live since the bridge follows the bursts: losing the signal and finding it again.
-8. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the radio
-   anew. Send the other commands to the air unit. The OSD shows over live video.
-   Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
-   decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
-   another run with it the air unit dropped the link after 6 s and came back 4 s later. The INAV font is untried.
-9. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
-   the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet
-   (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
-   is fixed: a burst's sign hung on leakage, and noise could flip it.
-10. Find out why one start heard no air unit. `join` now prints what it received.
-11. In one start the radio never took over a reply's READY, and the link hung after five replies. `join` now says it again
+5. Combining the antennas: in work. Today `join` listens to one fixed antenna. It needs recordings of a weak link, too.
+6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
+   and symbols.
+7. Remove what only the stock DSP firmware's path needs, and the probe image (`fpvos_dsp_phy.s`, `fpvos_dsp_probe.*`,
+   `ceva_sim_test.py`).
+8. The pairing run's new policy (handshake once) is not tried live yet.
+9. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
+10. Late replies: about 5 % in earlier runs, 1 of 4,432 in the last one of 25 s. Confirm in longer runs. Some stock RFC
+    programs may still overlap a reply (`stock_mid`).
+11. Generate the training symbols from an identity instead of a recording.
+12. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the
+    radio anew. Send the other commands to the air unit. The OSD shows over live video.
+    Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
+    decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
+    another run with it the air unit dropped the link after 6 s and came back 4 s later. The INAV font is untried.
+13. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
+    the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet
+    (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
+    is fixed: a burst's sign hung on leakage, and noise could flip it.
+14. Find out why one start heard no air unit. `join` now prints what it received.
+15. In one start the radio never took over a reply's READY, and the link hung after five replies. `join` now says it again
     after 30 ms and prints so (tried by dropping one in 150: every one recovered). Why it was lost is open.
-12. DJI's bitrate element showed 0.0 Mbps in several runs while `join` sent it about 2,000 kbps, and the right value in the
+16. DJI's bitrate element showed 0.0 Mbps in several runs while `join` sent it about 2,000 kbps, and the right value in the
     latest. Why is open. `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
-13. Once in some 190 starts the bridge on the radio stopped answering after 3 blocks, about where our DSP image is started.
-    The stock radio came back and the next start was fine. The ring reader could then retry without limit, which would look
-    like this; it is limited now and the 31 starts since were fine, too few to tell. Cause open.
+17. A setting for the rate in the menu (`--mcs=` exists).
 
 ## Bench rules
 
