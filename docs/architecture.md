@@ -59,7 +59,7 @@ learns them from bursts it has decoded. When the signs were the wrong ones, it t
 ### OSD
 
 DJI's own DisplayPort overlay draws it, so tinkerglass's `osd_fonts` and the goggles' FC type setting apply. Seen on
-the goggles with `osd-test`; not yet with an air unit and over video.
+the goggles over live video, with a Betaflight font.
 
 - `fpvos_view join` sends every screen as a datagram to `run/fpvos/osd.sock` (`fpvos_osd_link.c`), at most once a second
   while nothing changes.

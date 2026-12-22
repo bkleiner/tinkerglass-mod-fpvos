@@ -87,7 +87,10 @@ keeps the first slots from there; the DSP then goes on as before.
 6. Generate the training symbols from an identity instead of a recording.
 7. Move the last part of the receive chain, error correction, into our DSP image. Then only decoded packets cross the USB.
    Until then a slot still takes a whole 32 KB transfer, also when it is empty.
-8. Bring `join` into the menu entry, try the OSD with an air unit (`osd-test` works), and send the other commands to the air unit.
+8. Bring `join` into the menu entry, and send the other commands to the air unit. The OSD shows over live video.
+   Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
+   decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
+   another run with it the air unit dropped the link after 6 s and came back 4 s later. The INAV font is untried.
 9. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
    the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet
    (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
