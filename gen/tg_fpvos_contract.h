@@ -3,8 +3,13 @@
 #define TG_FPVOS_CONTRACT_H
 
 #define TG_FPVOS_LOG_FILE "fpvos.log"
-#define TG_FPVOS_STATE_FILE "fpvos.state"
-#define TG_FPVOS_PAIR_FILE "fpvos.pair"
+#define TG_FPVOS_LOCK_FILE "view.lock"
+#define TG_FPVOS_RADIO_FILE "radio"
+#define TG_FPVOS_FLYING_FILE "flying"
+#define TG_FPVOS_LEAVE_FILE "leave"
+#define TG_FPVOS_CONF_FILE "fpvos.conf"
+#define TG_FPVOS_ANALOG_LOCK "service.lock"
+#define TG_FPVOS_OPEN_OFDM_LOCK "open_ofdm/view.lock"
 #define TG_FPVOS_LOG_MAX_BYTES 262144
 #define TG_FPVOS_OPEN8030_MAC_MAGIC 88
 #define TG_FPVOS_OPEN8030_CMD_MAGIC 74

@@ -10,6 +10,9 @@
  *                               all others pass: overheating, the goggles' battery …
  *   bitrate, downlink signal    stay, and get our link's values the way an O4 link's arrive
  *   sleep, screensaver          are put off, as with a connected aircraft
+ *   REC sign                    shows while the goggles record (record.c); the card of an aircraft is hidden
+ *
+ * All of that for as long as a session runs or the OSD is on.
  *
  * After mods/analog/stock_ui.c of tinkerglass, which found all of this. The functions exported here are found before
  * those of libew_gls.so; each calls the stock one (or another mod's).
@@ -20,8 +23,10 @@
 #define _GNU_SOURCE
 #endif
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #include "osd.h"
 #include "tg_fpvos_contract.h"
@@ -34,6 +39,7 @@
 static const tg_display_api *g_display;
 static int g_ready;                     /* feed thread */
 static int g_on, g_pending, g_settled = 1, g_layout, g_link; /* atomic */
+static int g_feed, g_session;           /* atomic: the OSD is on; a session runs. g_on is either */
 static void *g_root;                    /* atomic: the UI's root group */
 
 static struct {
@@ -57,6 +63,22 @@ static struct {
     void (*debug_visible)(void *, void *);      /* the UI's own decision about the bitrate */
     void *bitrate, *signal;
 } L;
+
+/* The aircraft's state. Optional too. */
+static struct {
+    int (*connected)(void *), (*motors)(void *);
+    void *status, *status_class;
+} A;
+/* The recorder's sign. Optional too. */
+static struct {
+    void *record, *indicators, *card, *literals;
+    void *(*load_str)(const void *);
+    void (*flicker)(void *, void *, unsigned char);
+} R;
+static int g_rec;                       /* UI thread: the REC sign is ours */
+
+static int g_flying, g_watching;        /* atomic */
+static pthread_mutex_t g_start_mu = PTHREAD_MUTEX_INITIALIZER; /* the feed and the guard thread start us */
 
 static int is_on(void) { return __atomic_load_n(&g_on, __ATOMIC_ACQUIRE); }
 
@@ -83,6 +105,12 @@ EXPORT void DuNotificationViewToast_PopUpWithNotification(void *self, void *note
     REAL(void, "DuNotificationViewToast_PopUpWithNotification", void *, void *);
     if (is_on() && is_note(note, 8, 12)) note = NULL; /* "Connection failed. Try to link …" */
     if (real) real(self, note);
+}
+
+/* Without an aircraft the UI hides its REC sign again and again */
+EXPORT void DuOSDRecordIndicators_hideBothRec(void *self) {
+    REAL(void, "DuOSDRecordIndicators_hideBothRec", void *);
+    if (real && !g_rec) real(self);
 }
 
 /* ---- UI thread ---- */
@@ -142,6 +170,23 @@ static void hide(void *v, int on) {
     else if (!on && !now && g_gone[i].saved) set(v, g_gone[i].saved);
 }
 
+#define REC_OF_GOGGLES 0x5e0            /* the sign's text, after __vmt_DuOSDRecStateGroup */
+static void recorder(void *osd, int on) {
+    void *signs = child(child(osd, R.record), R.indicators);
+    if (!signs || !R.flicker) return;
+    void *card = NULL;                  /* the second card shown is the aircraft's */
+    for (int i = 0, k = 0, n = U.count(signs); i < n; i++) {
+        void *v = U.at(signs, i);
+        if (vmt_of(v) == R.card && k++) card = v;
+    }
+    if (card) hide(card, on);
+    const int rec = on && record_runs();
+    if (rec == g_rec) return;
+    g_rec = rec;
+    if (rec) R.flicker(signs, R.load_str((char *)R.literals + REC_OF_GOGGLES), 0);
+    else DuOSDRecordIndicators_hideBothRec(signs);
+}
+
 static void hide_all(void *root, void *osd, int on) {
     void *const groups[] = { osd, child(root, U.oa_layer) };
     for (int i = 0; i < g_ngone; i++) g_gone[i].seen = 0;
@@ -150,6 +195,7 @@ static void hide_all(void *root, void *osd, int on) {
             void *v = U.at(groups[g], i);
             hide(v, on && !is_link(osd, v));
         }
+    recorder(osd, on);
     if (!on) g_ngone = 0;
     for (int i = 0; i < g_ngone;) /* a view the UI took away may be freed: forget it */
         if (g_gone[i].seen) i++;
@@ -194,18 +240,56 @@ static void apply(void *arg) {
     __atomic_store_n(&g_pending, 0, __ATOMIC_RELEASE);
 }
 
+static void watch(void *arg) {
+    static int64_t until;
+    (void)arg;
+    void *root = __atomic_load_n(&g_root, __ATOMIC_RELAXED);
+    void *s = root && child(root, U.osd) ? U.auto_object(A.status, A.status_class) : NULL;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const int64_t now = (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    if (s && (A.connected(s) & 0xff)) until = (A.motors(s) & 0xff) ? now + 10000 : 0;
+    __atomic_store_n(&g_flying, now < until, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_watching, 0, __ATOMIC_RELEASE);
+}
+
+/* ---- guard thread ---- */
+
+int stock_osd_flying(void) { return __atomic_load_n(&g_flying, __ATOMIC_RELAXED); }
+
+void stock_osd_watch(void) {
+    if (!A.motors || __atomic_exchange_n(&g_watching, 1, __ATOMIC_ACQ_REL)) return;
+    if (g_display->ui_post(watch, NULL) < 0) __atomic_store_n(&g_watching, 0, __ATOMIC_RELEASE);
+}
+
 /* ---- feed thread ---- */
 
 int stock_osd_settled(void) { return __atomic_load_n(&g_settled, __ATOMIC_RELAXED); }
 int stock_osd_layout(void) { return __atomic_load_n(&g_layout, __ATOMIC_RELAXED); }
 
-void stock_osd_set(int on) {
+int stock_osd_in_session(void) { return __atomic_load_n(&g_session, __ATOMIC_RELAXED); }
+
+static void update(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; /* the feed and the guard thread */
+    pthread_mutex_lock(&mu);
+    const int on = __atomic_load_n(&g_feed, __ATOMIC_RELAXED) || stock_osd_in_session();
     if (on != is_on()) {
         __atomic_store_n(&g_settled, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&g_on, on, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&mu);
     if ((!on && stock_osd_settled()) || __atomic_exchange_n(&g_pending, 1, __ATOMIC_ACQ_REL)) return;
     if (g_display->ui_post(apply, NULL) < 0) __atomic_store_n(&g_pending, 0, __ATOMIC_RELEASE);
+}
+
+void stock_osd_set(int on) {
+    __atomic_store_n(&g_feed, on, __ATOMIC_RELAXED);
+    update();
+}
+
+void stock_osd_session(int on) {
+    __atomic_store_n(&g_session, on, __ATOMIC_RELAXED);
+    if (g_ready) update();
 }
 
 void stock_osd_link(int kbps, int quality) {
@@ -215,7 +299,7 @@ void stock_osd_link(int kbps, int quality) {
     __atomic_store_n(&g_link, 1, __ATOMIC_RELAXED);
 }
 
-int stock_osd_start(const tg_host *host) {
+static int start(const tg_host *host) {
     if (g_ready) return 0;
     int ok = 1;
 #define S(f, n) (ok &= (*(void **)&(f) = dlsym(RTLD_DEFAULT, n)) != NULL)
@@ -241,9 +325,25 @@ int stock_osd_start(const tg_host *host) {
         S(L.push_kbps, "DeviceVTDebugBitRate_Push");
         if (!ok) L.push_kbps = NULL;
         ok = 1;
+        S(A.status, "DuOSDgCommonStatus"); S(A.status_class, "__vmt_DuOSDCommonStatus");
+        S(A.connected, "DuOSDCommonStatus_OnGetIsUavConnectedProp"); S(A.motors, "DuOSDCommonStatus_OnGetIsMotorUpProp");
+        if (!ok) A.motors = NULL;
+        ok = 1;
+        S(R.record, "__vmt_DuOSDRecordAndCapture"); S(R.indicators, "__vmt_DuOSDRecordIndicators");
+        S(R.card, "__vmt_DuOSDSDStateGroup"); S(R.literals, "__vmt_DuOSDRecStateGroup"); S(R.load_str, "EwLoadString");
+        S(R.flicker, "DuOSDRecordIndicators_flickerTopRec");
+        if (!ok) R.flicker = NULL;
+        ok = 1;
     }
 #undef S
     g_display = host->service_get(TG_SERVICE_DISPLAY, 2);
     g_ready = ok && g_display;
     return g_ready ? 0 : -1;
+}
+
+int stock_osd_start(const tg_host *host) {
+    pthread_mutex_lock(&g_start_mu);
+    const int r = start(host);
+    pthread_mutex_unlock(&g_start_mu);
+    return r;
 }

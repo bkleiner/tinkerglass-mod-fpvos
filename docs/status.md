@@ -10,6 +10,31 @@ How it works: [architecture.md](architecture.md).
 
 ## Running it
 
+From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and pairing. BACK or
+another aircraft ends it. It needs the assets below in `/data/tinkerglass/data/fpvos` (`join.bin.s2iq` alone is 98 MB,
+`/data` has 488 MB; links to another place on the goggles do) and a paired air unit; pairing also needs `bind.bin` and
+`bind.bin.s2iq`.
+
+Tried on the goggles with the P1 on 2026-12-23, CH 15, next to Analog 0.7.0:
+
+- Start from the row: video 6 to 7 s after the press. 1,202 of 1,202 pictures in one session, 1,874 of 1,874 in another.
+- BACK, and the row of the aircraft DJI's UI has: DJI's firmware is back about 3 s later. BACK in the channel list closes
+  only the list. ANALOG chosen during a session ends it and does not start Analog.
+- `kill -9` of the child: video again after about 6 s. Of the supervisor, or of both: DJI's firmware is back after about 3 s.
+- DJI's menus open over the picture, without the O4 parts, and the row has the tick.
+
+Not tried yet:
+
+1. Air unit off and on again while the picture shows: how long until the next one (the radio is loaded anew).
+2. BACK while it waits for the air unit.
+3. With an armed O4 aircraft, and with Analog on: it is refused, and Home says why.
+4. Another aircraft than the one DJI's UI has: DJI asks and switches after the session ended.
+5. Pair from the list: `join` was made to pair and stop, here it goes on until the link is lost. Is that enough?
+6. Record: the REC sign, a file on the card, and that it is closed when the session ends.
+7. Open at power-on: once after switching on, not after a restart of the UI. The row next to OPENOFDM.
+
+On the bench:
+
 ```sh
 fpvos_view join --assets=DIR --bind --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=20  # pair
 fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=16  # link
@@ -101,7 +126,8 @@ keeps the first slots from there; the DSP then goes on as before.
 6. Generate the training symbols from an identity instead of a recording.
 7. The start in the modem too: finding the rhythm and learning symbol 0's signs are still the ARM's, from samples and symbols.
    Untried live since the bridge follows the bursts: losing the signal and finding it again.
-8. Bring `join` into the menu entry, and send the other commands to the air unit. The OSD shows over live video.
+8. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the radio
+   anew. Send the other commands to the air unit. The OSD shows over live video.
    Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
    decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
    another run with it the air unit dropped the link after 6 s and came back 4 s later. The INAV font is untried.

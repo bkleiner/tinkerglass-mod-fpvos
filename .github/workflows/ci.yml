@@ -12,6 +12,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: tinkerglass-org/tinkerglass
+          ref: eb2565f912d19e5fab2853eb9e11d4b196644c86
+          path: tinkerglass
       - name: Run host C unit tests
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude \
@@ -47,6 +52,15 @@ jobs:
           /tmp/fpvos_osd_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rate_test.c -o /tmp/fpvos_rate_test
           /tmp/fpvos_rate_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Itinkerglass/device/sdk \
+            service/fpvos_session.c service/s2_loader.c test/fpvos_session_test.c -lm -lpthread -o /tmp/fpvos_session_test
+          /tmp/fpvos_session_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Itinkerglass/device/sdk \
+            service/fpvos_session.c test/fpvos_supervisor_test.c -o /tmp/fpvos_supervisor_test
+          timeout 60 /tmp/fpvos_supervisor_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Ipreload -Itinkerglass/device/sdk \
+            test/fpvos_aircraft_test.c -o /tmp/fpvos_aircraft_test
+          /tmp/fpvos_aircraft_test
   build:
     if: github.ref_type != 'tag'
     uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86

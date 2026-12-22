@@ -21,10 +21,13 @@ extern "C" {
 #define FPVOS_CODEC_H264 0
 #define FPVOS_CODEC_HEVC 1
 
+enum { FPVOS_GUI_HIDE = 1, FPVOS_GUI_HIDE_BACK = 2 };
+
 typedef struct fpvos_video_out fpvos_video_out;
 
 /* Open VC8000D hardware decoder + VIDEO0 display plane (VOP0) and acquire the
  * core.display gui_hide lease so the picture is visible beneath the UI.
+ * hide_gui: 0 no lease, or one of these. With _BACK the UI does not get the BACK button either, also while it shows.
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui);
 

@@ -24,6 +24,7 @@
 #include "fpvos_osd_link.h"
 #include "fpvos_rx.h"
 #include "fpvos_rx_gain.h"
+#include "fpvos_session.h"
 #include "fpvos_view_internal.h"
 #include "open8030_dev.h"
 #include "open8030_mac.h"
@@ -102,6 +103,9 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_KEY_MIN_BYTES  1000u    /* video in that time that says the rate is one we can decode */
 #define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
 #define JOIN_LOCK_FRAMES    200u
+#define JOIN_LOCK_TRIES     25      /* 5 s */
+#define JOIN_LOCK_TRIES_SESSION 150 /* 30 s, then the radio is loaded anew: some starts hear nothing */
+#define JOIN_LEVEL_US       5000000u /* the status is on flash: new signal bars at most this often */
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
 #define JOIN_ANCHOR_LEAD_US 30000.0
 #define JOIN_STUCK_US       30000u  /* five cycles */
@@ -203,6 +207,11 @@ typedef struct {
     uint64_t         heard_us;
     int              free_run;      /* DRYRUN only: no air unit, synthetic nominal-cycle anchor */
     uint32_t         secs;          /* --seconds: stop the run (via g_stop) after this long */
+    int              session;       /* --session: run by fpvos_session.c, which wants to know why it ended */
+    int              end;           /* FPVOS_END_* */
+    uint8_t          channel;
+    int              level;         /* signal bars in the status, and since when */
+    uint64_t         level_us;
 } join_ctx;
 
 static uint64_t join_now_us(void) {
@@ -850,6 +859,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_tx = (uint8_t)strtoul(a + 9, NULL, 16);
             fe->fem_bank1_rx = 0x4bu;
         }
+        else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--free-run")) { /* handled by cmd_join */ }
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
@@ -875,6 +885,12 @@ typedef struct {
     uint64_t           last_lk;
     uint64_t           last_osd, osd_bytes, osd_blocks, osd_bad; /* at the last values for DJI's OSD */
 } join_ctl;
+
+static void join_status(join_ctx *c, const char *tone, const char *detail, const char *shortv, int level) {
+    char name[48];
+    snprintf(name, sizeof name, "CH %u  \xc2\xb7  %u MHz", c->channel, open8030_channel_freq_khz(c->channel) / 1000u);
+    if (c->session) fpvos_session_status(tone, name, detail, shortv, level);
+}
 
 /* Control thread (runs while the USB thread is inside stream_duplex): keep the L1C anchor
  * on the RX rhythm, repeat the handshake if it did not take, and print a 1 s status line. */
@@ -1048,6 +1064,7 @@ static void *join_ctl_worker(void *arg) {
             } else if (c->live_tx && !c->free_run && now - c->heard_us > JOIN_LOST_US) {
                 printf("join: air unit lost for %u s, stopping TX\n", (unsigned)(JOIN_LOST_US / 1000000u));
                 fflush(stdout);
+                c->end = FPVOS_END_LOST;
                 g_stop = 1;
                 break;
             }
@@ -1076,7 +1093,19 @@ static void *join_ctl_worker(void *arg) {
             k->osd_bytes = st.video_bytes;
             k->osd_blocks = blocks;
             k->osd_bad = bad;
-            fpvos_video_show_ui(c->vout, fpvos_osd_link_tick(&c->osd, kbps, quality));
+            /* a session shows DJI's UI all the time, without its O4 parts (preload/stock_osd.c): its menus work */
+            const int osd = fpvos_osd_link_tick(&c->osd, kbps, quality);
+            fpvos_video_show_ui(c->vout, osd || c->session);
+            if (c->session) {
+                const int level = (quality + 24) / 25;
+                if (level != c->level && now - c->level_us >= JOIN_LEVEL_US) {
+                    c->level = level;
+                    c->level_us = now;
+                }
+                if (aus) join_status(c, "green", "Video", "Video", c->level);
+                else join_status(c, "amber", "Linking", "Linking", -1);
+                fpvos_session_log_cap();
+            }
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
@@ -1141,6 +1170,9 @@ int cmd_join(int argc, char **argv) {
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
     c->secs = secs;
     c->live_tx = live;
+    c->session = argc > 2 && !strcmp(argv[2], "--session");
+    c->channel = ch;
+    c->end = FPVOS_END_STOPPED;
     c->dump_path = getenv("FPVOS_JOIN_DUMP");
     c->ring_path = getenv("FPVOS_JOIN_RING");
     if (c->ring_path) {
@@ -1183,14 +1215,16 @@ int cmd_join(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/wifi.layout", assets);
     if (access(path, R_OK) != 0) { /* would link, and never show a picture */
         fprintf(stderr, "join: no %s: nothing the air unit sends could be decoded\n", path);
+        const int files = c->session;
         free(c);
-        return 1;
+        return files ? FPVOS_END_FILES : 1;
     }
     snprintf(path, sizeof path, "%s/join.bin", assets);
     if (fpvdroid_reply_file_load(path, &c->join_f) != 0 || c->join_f.count == 0u) {
         fprintf(stderr, "join: cannot load %s (N x %u-byte reply bodies)\n", path, FPVDROID_BODY_BYTES);
+        const int files = c->session;
         free(c);
-        return 1;
+        return files ? FPVOS_END_FILES : 1;
     }
     if (bind) {
         snprintf(path, sizeof path, "%s/bind.bin", assets);
@@ -1212,6 +1246,12 @@ int cmd_join(int argc, char **argv) {
             char cp[600];
             snprintf(cp, sizeof cp, "%s/%s.s2iq", assets, names[k]);
             if (fpvdroid_reply_cache_open(cp, fs[k], &c->rcfg, cs[k]) == 0) continue;
+            if (c->session) { /* what join would build does not suit this air unit, and would replace what does */
+                fprintf(stderr, "join: %s does not match the replies or the settings\n", cp);
+                fpvdroid_reply_file_free(&c->join_f);
+                free(c);
+                return FPVOS_END_FILES;
+            }
             printf("join: building %s (%zu replies, 4 threads)...\n", cp, fs[k]->count);
             fflush(stdout);
             if (fpvdroid_reply_cache_build(cp, fs[k], &c->rcfg, 4) != 0 ||
@@ -1265,12 +1305,13 @@ int cmd_join(int argc, char **argv) {
         plan.l1c_hook = l1c_hook;
         plan.l1c_hook_len = l1c_len;
         plan.widen_5g_band = 1;
-        loaded = (s2_radio_load_volatile(&plan, &g_stop) == 0);
+        loaded = (fpvos_radio_load(&plan, &g_stop) == 0);
     }
+    int tuned = 0;
     uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
     s2_rx_stats rst;
     memset(&rst, 0, sizeof rst);
-    if (loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0) {
+    if ((tuned = loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0)) {
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
         const int own_dsp = fpvos_dsp_image_load() == 0;
@@ -1283,13 +1324,14 @@ int cmd_join(int argc, char **argv) {
         rcfg.on_mac = join_on_mac;
         rcfg.on_osd = join_on_osd;
         rcfg.cb_ctx = c;
-        c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
+        c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, c->session ? FPVOS_GUI_HIDE_BACK : FPVOS_GUI_HIDE);
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
         else au_thr_ok = pthread_create(&au_thr, NULL, join_au_worker, c) == 0;
-        c->rx = fpvos_rx_create(&rcfg);
+        if (c->session && !c->vout) c->end = FPVOS_END_SCREEN;
+        c->rx = c->end == FPVOS_END_STOPPED ? fpvos_rx_create(&rcfg) : NULL;
         static uint32_t maps[FPVOS_MAPS_WORDS];
-        if (own_dsp && fpvos_rx_maps(c->rx, maps) == 0) fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
-        else if (own_dsp) fprintf(stderr, "join: receive tables missing or incomplete: the DSP stops at the symbols, the rest runs here\n");
+        if (c->rx && own_dsp && fpvos_rx_maps(c->rx, maps) == 0) fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
+        else if (c->rx && own_dsp) fprintf(stderr, "join: receive tables missing or incomplete: the DSP stops at the symbols, the rest runs here\n");
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
          * docs/architecture.md), which the 5 MHz receiver never locks to. Probe for them
          * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */
@@ -1305,8 +1347,13 @@ int cmd_join(int argc, char **argv) {
     fpvos_rx_stats bst;
     memset(&bst, 0, sizeof bst);
     uint32_t lock_slots = 0u;
+    const int lock_tries = c->session ? JOIN_LOCK_TRIES_SESSION : JOIN_LOCK_TRIES;
+    if (c->session && tuned) {
+        fpvos_video_show_ui(c->vout, 1);
+        join_status(c, "amber", "Waiting for the air unit", "Waiting", -1);
+    }
     int lock_err = 0;
-    for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < 25; tries++) {
+    for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < lock_tries; tries++) {
         uint32_t got = 0u;
         lock_err = s2_bridge_stream_fiq_cb(ant | stream_f, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000);
         lock_slots += got;
@@ -1526,6 +1573,9 @@ int cmd_join(int argc, char **argv) {
         }
         rc = stream_ok || g_stop ? 0 : 1;
     }
+    if (c->end == FPVOS_END_STOPPED && !g_stop)
+        c->end = !tuned ? FPVOS_END_RADIO : bind_mode ? FPVOS_END_PAIRING : lock_err || !rx_thr_ok ? FPVOS_END_STREAM
+               : !locked ? FPVOS_END_NO_AIR_UNIT : FPVOS_END_STREAM;
 
     if (syn_thr_ok) {
         pthread_mutex_lock(&c->s_mu);
@@ -1543,7 +1593,7 @@ int cmd_join(int argc, char **argv) {
     }
     /* First of all the stock radio: nothing that can go wrong below may leave ours running. */
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
-    fprintf(stderr, "fpvos_view: stock O4 radio %s\n", s2_radio_stock(1) == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
+    fprintf(stderr, "fpvos_view: stock O4 radio %s\n", fpvos_radio_stock() == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
     if (c->rx) fpvos_rx_destroy(c->rx);
     if (au_thr_ok) {
         pthread_mutex_lock(&c->au_mu);
@@ -1585,6 +1635,7 @@ int cmd_join(int argc, char **argv) {
     pthread_mutex_destroy(&c->s_mu);
     pthread_cond_destroy(&c->s_cv);
     pthread_mutex_destroy(&c->a_mu);
+    if (c->session) rc = c->end;
     free(c);
     return rc;
 }

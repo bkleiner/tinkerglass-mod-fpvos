@@ -24,12 +24,19 @@
     "core.display": "^1.0.0"
   },
   "capabilities": [
-    "loads a volatile fpvOS/Open8030 receiver image into the Sparrow2 radio's RAM while active and restores DJI's stock firmware on exit",
+    "restarts the goggles' O4 radio with an fpvOS/Open8030 program in its RAM while a session runs, and with DJI's firmware afterwards, also after a crash",
+    "transmits on 5.8 GHz while a session runs: the replies the air unit needs to send its video",
+    "does not start while an O4 aircraft is armed, or while Analog or OpenOFDM has the radio",
+    "adds an FPVOS row to the stock Select Aircraft menu; choosing another aircraft there ends the session",
+    "takes the BACK button over its picture to end the session",
+    "records what the goggles show with their own recorder during a session, by the Record button",
+    "answers DJI's repeated question for the last O4 background clip from memory during a session, which saves CPU",
+    "shows the air unit's OSD, bitrate and signal in DJI's own OSD, and hides what that shows of an O4 link, and its connection messages, during a session",
+    "keeps the goggles awake during a session",
     "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
-    "adds an fpvOS page and settings to the tinkerglass console and a live status row on Home"
+    "adds an fpvOS page with a channel list, pairing and settings to the tinkerglass console and a live status row on Home"
   ],
   "assets": [
-    "assets/fpvos_dsp_probe.bin",
     "assets/fpvos_dsp_boot.bin",
     "assets/fpvos_dsp.bin"
   ],
@@ -37,7 +44,11 @@
     "preload": {
       "src": [
         "preload/fpvos_preload.c",
+        "preload/aircraft.c",
+        "preload/clip_poll.c",
+        "preload/guard.c",
         "preload/osd_feed.c",
+        "preload/record.c",
         "preload/stock_osd.c"
       ],
       "include": [
@@ -46,6 +57,18 @@
       ]
     },
     "bins": {
+      "channels": {
+        "src": [
+          "channels.c"
+        ],
+        "include": [
+          "include",
+          "gen"
+        ],
+        "use": [
+          "ui"
+        ]
+      },
       "fpvos_view": {
         "cflags": ["-O3", "-mcpu=cortex-a55"],
         "src": [
@@ -63,6 +86,7 @@
           "service/fpvdroid_reply.c",
           "service/fpvos_cmd_txcal.c",
           "service/fpvos_join.c",
+          "service/fpvos_session.c",
           "service/fpvos_osd_link.c"
         ],
         "include": [
@@ -89,56 +113,20 @@
     }
   },
   "config": {
-    "channel": {
-      "type": "int",
-      "label": "Channel index",
-      "default": 15,
-      "min": 0,
-      "max": 41,
-      "step": 1,
-      "live": true,
-      "help": "Index into the fpvOS 5 GHz channel table (default 15 = 5839 MHz)."
-    },
-    "bandwidth": {
-      "type": "enum",
-      "label": "Bandwidth",
-      "default": "10 MHz",
-      "options": [
-        "5 MHz",
-        "10 MHz",
-        "20 MHz"
-      ],
-      "live": true,
-      "help": "Downlink channel bandwidth for the Sparrow2 DSP receiver."
-    },
-    "link_profile": {
-      "type": "enum",
-      "label": "Link profile",
-      "default": "Balanced",
-      "options": [
-        "Low Latency",
-        "Balanced",
-        "Quality"
-      ],
-      "live": true,
-      "help": "Open8030 MCS adaptation profile matching fpvOS ground presets."
-    },
-    "debug_iq_capture": {
+    "at_start": {
       "type": "bool",
-      "label": "Debug raw I/Q capture",
+      "label": "Open at power-on",
       "default": false,
-      "help": "Stream raw Sparrow2 RXDFE I/Q blocks instead of demodulating, for PHY bring-up."
+      "live": true,
+      "help": "Links to the air unit on the last channel by itself, once after the goggles are switched on. This transmits. Not while Analog or OpenOFDM has the radio."
     }
   },
   "menu": [
     {
       "label": "fpvOS",
-      "subtitle": "Start fpvOS receiver on the Sparrow2 DSP",
-      "run": "fpvos_view",
-      "args": [
-        "serve"
-      ],
-      "page_label": "Start fpvOS",
+      "subtitle": "Channel list, pairing",
+      "run": "channels",
+      "page_label": "Channels",
       "priority": 210
     }
   ],
@@ -146,7 +134,7 @@
     "order": 26,
     "glyph": "picture",
     "idle": "Off",
-    "hint": "Open Mods > fpvOS to start",
+    "hint": "In Select Aircraft, pick FPVOS",
     "card": true,
     "footer": "fpvOS",
     "pills": [

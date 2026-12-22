@@ -8,7 +8,7 @@ digital FPV links directly on the goggles' **Sparrow2 (C5) CEVA-XC DSP**.
 > [!WARNING]
 > **Early alpha / bring-up.** On the bench the goggles pair and link with one air unit
 > (BETAFPV P1) and show its live video.
-> This needs assets that are not in this repository, and the menu entry only receives.
+> This needs assets that are not in this repository, made for that air unit.
 > See [docs/status.md](docs/status.md).
 
 ## Architecture at a glance

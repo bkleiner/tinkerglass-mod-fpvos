@@ -16,4 +16,28 @@ int  stock_osd_layout(void);
 /* The link in DJI's own bitrate and signal elements, from any thread; they are shown from the first call on. */
 void stock_osd_link(int kbps, int quality);
 
+/* Look for an armed O4 aircraft (after start; about twice a second), and whether there was one: connected with its motors
+ * on, or it was when its link went less than 10 s ago. Always 0 when this UI does not tell. */
+void stock_osd_watch(void);
+int  stock_osd_flying(void);
+
+/* The same for a whole session, with an OSD or without (guard thread, every round), and whether one runs (any thread). */
+void stock_osd_session(int on);
+int  stock_osd_in_session(void);
+
+/* record.c: the goggles' recorder during a session. step(): every round */
+void record_start(const tg_host *host);
+int  record_runs(void);
+void record_step(int on);
+
+/* clip_poll.c: DJI's question for the last background clip, answered from memory during a session */
+void clip_poll_start(const tg_host *host);
+
+/* aircraft.c: the FPVOS row in Select Aircraft. open_last(): asks for a session on the last channel, 0 or -1 */
+void aircraft_start(const tg_host *host);
+int  aircraft_open_last(void);
+
+/* guard.c */
+void guard_start(const tg_host *host);
+
 #endif

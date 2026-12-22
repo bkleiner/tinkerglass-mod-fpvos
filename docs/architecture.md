@@ -25,11 +25,37 @@ Goggles Linux SoC, fpvos_view
   video_out.c         VC8000D hardware decoder -> video plane
 ```
 
-- `fpvos_view join` is the only command that links to an air unit. The menu entry runs `fpvos_view serve`, which only
-  receives, with the stock DSP firmware, and so cannot start an air unit's video.
-- `fpvos.so` in `dji_glasses` publishes the idle status row and shows the OSD (below). Telemetry is parsed
+- `channels.c` is the channel list, opened from the menu. It runs `fpvos_view session`, which runs `fpvos_view join`, the
+  part that links to an air unit (below).
+- `fpvos.so` in `dji_glasses` adds the FPVOS row to Select Aircraft, fits DJI's UI to a session, shows the OSD and looks
+  after the radio when a session cannot (below). Telemetry is parsed
   (`ar8030_osd.c`) but not shown yet.
 - `ap_bridge.c`, `l1c_bridge.c` and the DSP image are described in [dsp/README.md](../dsp/README.md).
+
+### Session
+
+`fpvos_session.c` is a supervisor with `join --session` as its child. Two processes, because the hardware decoder cannot
+be closed within one, and a crash of the receiver must not leave our firmware on the radio.
+
+- **Lock.** `run/fpvos/view.lock` is held by the supervisor and, inherited, by the child. So it is free only when neither
+  runs. The bench commands that use the radio take it too. None of them starts while Analog or OpenOFDM holds its own
+  lock, or while `run/fpvos/flying` says that an O4 aircraft is armed. Analog and OpenOFDM do not look at our lock.
+- **Air unit away.** `join` ends after 5 s without a burst, or 30 s without a first one, and is started again, which
+  loads the radio anew. After 4 failures of the radio in a row, or crashes, the session gives up.
+- **Start and stop.** The FPVOS row (`aircraft.c`) starts the last channel, or opens the channel list while a session runs;
+  it has the tick meanwhile.
+  Choosing another aircraft writes `run/fpvos/leave`, on which the supervisor ends the session; so does the list before
+  it starts another channel. Another mod's row is held back then, because that mod would take the radio before it is
+  back: it has to be chosen again. The channel is kept in `fpvos.conf` in the data directory.
+- **Pairing.** `session --pair` answers with the bind replies until the air unit was linked and lost, then with the usual
+  ones.
+- **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). The lease
+  claims BACK: it ends the session unless a menu is open. While the radio loads there is no lease yet, and BACK is DJI's.
+- **Recording.** The Record button leads to the goggles' own recorder (`record.c`), which ends with the session.
+- **Recovery.** `run/fpvos/radio` holds the boot id from before the radio is loaded until DJI's firmware is back. The
+  supervisor restores the radio after a child that crashed. If the supervisor is killed, the child gets SIGTERM; if both
+  are, `guard.c` in the preload finds the file without the lock and runs `fpvos_view stock`, up to three times.
+- **Status and log.** Home's row is `run/fpvos/status`. The log is `run/fpvos/fpvos.log`, emptied at 256 KB.
 
 ### Receive path
 

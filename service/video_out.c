@@ -122,6 +122,7 @@ static hal_dev_t g_hal_devs[4];
 
 struct fpvos_video_out {
     int hide_fd;
+    int back;           /* the lease claims the BACK button */
     int ui_shown;       /* the lease lets the UI show over the picture */
     void *disp_dev, *disp, *ion, *vdec;
     int8_t plane;
@@ -206,7 +207,14 @@ static int hal_load_once(void) {
     return 0;
 }
 
-static int gui_hide_begin(void) {
+static void lease_line(char *out, size_t cap, int alpha, int back) {
+    /* always the same length: core.display may read it at any time */
+    int n = snprintf(out, cap, "%d alpha=%03d", (int)getpid(), alpha);
+    if (back && n > 0 && (size_t)n < cap) n += snprintf(out + n, cap - (size_t)n, " keys=%d", TG_KEY_BACK_CODE);
+    if (n > 0 && (size_t)n < cap - 1u) memcpy(out + n, "\n", 2);
+}
+
+static int gui_hide_begin(int back) {
     const char *run_root = getenv("TG_RUN_ROOT");
     if (!run_root || !*run_root) run_root = TG_PATH_RUN;
     char hide_path[256], ack_path[256];
@@ -220,8 +228,8 @@ static int gui_hide_begin(void) {
         return -1;
     }
     char msg[64];
-    int n = snprintf(msg, sizeof msg, "pid=%d\nalpha=000\n", (int)getpid());
-    if (ftruncate(fd, 0) == 0 && n > 0) (void)write(fd, msg, (size_t)n);
+    lease_line(msg, sizeof msg, 0, back);
+    if (ftruncate(fd, 0) == 0) (void)write(fd, msg, strlen(msg));
 
     for (int i = 0; i < 50; i++) {
         if (access(ack_path, F_OK) == 0) return fd;
@@ -235,8 +243,8 @@ static int gui_hide_begin(void) {
 void fpvos_video_show_ui(fpvos_video_out *v, int show) {
     if (!v || v->hide_fd < 0 || v->ui_shown == !!show) return;
     char msg[64];
-    /* the same length as gui_hide_begin's: core.display may read it at any time */
-    int n = snprintf(msg, sizeof msg, "pid=%d\nalpha=%03d\n", (int)getpid(), show ? 255 : 0);
+    lease_line(msg, sizeof msg, show ? 255 : 0, v->back);
+    const ssize_t n = (ssize_t)strlen(msg);
     if (pwrite(v->hide_fd, msg, (size_t)n, 0) == n) v->ui_shown = !!show;
 }
 
@@ -390,7 +398,8 @@ fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui
     atomic_init(&v->stop, 0);
 
     if (hide_gui) {
-        v->hide_fd = gui_hide_begin();
+        v->back = hide_gui == FPVOS_GUI_HIDE_BACK;
+        v->hide_fd = gui_hide_begin(v->back);
         if (v->hide_fd < 0) {
             fprintf(stderr, "video_out: core.display gui_hide lease unavailable\n");
             goto fail;

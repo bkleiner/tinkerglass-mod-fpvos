@@ -23,8 +23,9 @@
 | `mod.json` | Schema 3 tinkerglass manifest (`zv902` fw `1.0.1600`, `sdk: ^1.0.0`) |
 | `contract.json` | Mod-local constants → `gen/tg_fpvos_contract.h` |
 | `include/` | Shared C headers (`open8030_mac.h`, DSP/USB wire structs) |
-| `preload/` | `dji_glasses` preload library (`fpvos_preload.c`) |
-| `service/` | Out-of-process `fpvos_view` binary (radio loader, Open8030 MAC, video/HUD) |
+| `channels.c` | The channel list (`tg_ui`) |
+| `preload/` | `dji_glasses` preload library: Select Aircraft row, DJI UI, OSD, recorder, radio guard (`fpvos_preload.c`) |
+| `service/` | Out-of-process `fpvos_view` binary (session supervisor, radio loader, Open8030 MAC, video/HUD) |
 | `dsp/` | Sparrow2 CEVA-XC DSP & Cortex-M7 bridge sources / assembler tooling |
 | `test/` | Host C unit tests (`cc -std=c11 -Wall -Wextra -Werror`) |
 | `docs/` | `architecture.md` (how it works, air interface) and `status.md` (state, how to run it, open items) |

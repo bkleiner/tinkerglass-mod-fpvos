@@ -39,6 +39,7 @@
 #include "ar8030_tx.h"
 #include "fpvdroid_reply.h"
 #include "fpvos_rx.h"
+#include "fpvos_session.h"
 #include "fpvos_view_internal.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
@@ -514,7 +515,7 @@ int cmd_tx_cal(int argc, char **argv) {
     int n_meas = 0;
 
     if (!wave || !cap.buf) goto done;
-    if (s2_radio_load_volatile(&plan, (const volatile int *)&g_stop) != 0) goto done;
+    if (fpvos_radio_load(&plan, (const volatile int *)&g_stop) != 0) goto done;
 
     s2_rx_stats st;
     memset(&st, 0, sizeof st);
@@ -806,7 +807,7 @@ unlock:
     if (rx) fpvos_rx_destroy(rx);
 restore:
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
-    (void)s2_radio_stock(1);
+    (void)fpvos_radio_stock();
     fprintf(stderr, "fpvos_view: stock O4 radio restored\n");
 done:
     free(wave);

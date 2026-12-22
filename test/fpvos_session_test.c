@@ -1,0 +1,127 @@
+/*
+ * fpvos_session_test.c — when a session starts its receiver again, and who gets the radio.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#undef NDEBUG
+#include <assert.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+#include "fpvos_session.h"
+#include "fpvos_view_internal.h"
+#include "tg_fpvos_contract.h"
+
+volatile sig_atomic_t g_stop;
+static char g_root[] = "/tmp/fpvos_session_XXXXXX";
+const char *fpvos_run_root(void) { return g_root; }
+
+static void path_of(char *out, size_t cap, const char *name) { snprintf(out, cap, "%s/%s", g_root, name); }
+
+/* fpvos_radio_claim() in a process of its own: the lock lives as long as that. NULL: claimed */
+static const char *claim(void) {
+    static char why[80];
+    int p[2];
+    assert(pipe(p) == 0);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        const char *w = "";
+        const int r = fpvos_radio_claim(&w);
+        if (r != 0) (void)!write(p[1], w, strlen(w));
+        _exit(r != 0);
+    }
+    close(p[1]);
+    const ssize_t n = read(p[0], why, sizeof why - 1);
+    close(p[0]);
+    why[n > 0 ? n : 0] = 0;
+    int st;
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st));
+    return WEXITSTATUS(st) ? why : NULL;
+}
+
+static void policy(void) {
+    fpvos_session_policy p = { 0 };
+    assert(!fpvos_session_again(&p, FPVOS_END_STOPPED, 1000));
+    assert(!fpvos_session_again(&p, FPVOS_END_FILES, 1000));
+    assert(!fpvos_session_again(&p, FPVOS_END_SCREEN, 1000));
+    for (int i = 0; i < 100; i++) { /* an air unit that is away is waited for */
+        assert(fpvos_session_again(&p, FPVOS_END_NO_AIR_UNIT, 30000));
+        assert(fpvos_session_again(&p, FPVOS_END_LOST, 9000));
+        assert(fpvos_session_again(&p, FPVOS_END_PAIRING, 9000));
+    }
+    for (int i = 1; i < FPVOS_SESSION_FAILS; i++) assert(fpvos_session_again(&p, i & 1 ? FPVOS_END_RADIO : -SIGSEGV, 5000));
+    assert(!fpvos_session_again(&p, FPVOS_END_STREAM, 5000));
+    for (int i = 0; i < 100; i++) assert(fpvos_session_again(&p, -SIGSEGV, FPVOS_SESSION_STEADY_MS));
+}
+
+static void radio(void) {
+    char f[200];
+    assert(mkdtemp(g_root));
+    assert(!claim());
+    assert(!claim()); /* free again when its process is gone */
+
+    path_of(f, sizeof f, "fpvos/" TG_FPVOS_LOCK_FILE);
+    const int a = open(f, O_RDWR);
+    assert(a >= 0 && !fpvos_lock_held(f) && flock(a, LOCK_EX | LOCK_NB) == 0 && fpvos_lock_held(f));
+    assert(!strcmp(claim(), "fpvOS already runs"));
+    close(a);
+
+    path_of(f, sizeof f, "open_ofdm");
+    assert(mkdir(f, 0755) == 0);
+    path_of(f, sizeof f, TG_FPVOS_OPEN_OFDM_LOCK);
+    const int b = open(f, O_RDWR | O_CREAT, 0644);
+    assert(b >= 0 && !claim());
+    assert(flock(b, LOCK_EX | LOCK_NB) == 0);
+    assert(!strcmp(claim(), "OpenOFDM has the radio"));
+    close(b);
+
+    path_of(f, sizeof f, "fpvos/" TG_FPVOS_FLYING_FILE);
+    const int c = open(f, O_RDWR | O_CREAT, 0644);
+    assert(c >= 0);
+    close(c);
+    assert(!strcmp(claim(), "An O4 aircraft is armed"));
+    unlink(f);
+    assert(!claim());
+
+    /* the lock outlives the process that took it as long as a child of it runs */
+    int up[2], down[2];
+    assert(pipe(up) == 0 && pipe(down) == 0);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        const char *w;
+        if (fpvos_radio_claim(&w) != 0) _exit(1);
+        if (fork() == 0) {
+            char x;
+            close(down[1]);
+            (void)!write(up[1], "x", 1);
+            (void)!read(down[0], &x, 1);
+            _exit(0);
+        }
+        _exit(0);
+    }
+    char x;
+    int st;
+    close(down[0]);
+    assert(read(up[0], &x, 1) == 1 && waitpid(pid, &st, 0) == pid && WEXITSTATUS(st) == 0);
+    assert(!strcmp(claim(), "fpvOS already runs"));
+    close(down[1]);
+    for (int i = 0; i < 100 && claim(); i++) usleep(10000);
+    assert(!claim());
+}
+
+int main(void) {
+    policy();
+    radio();
+    char cmd[80];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_root);
+    assert(system(cmd) == 0);
+    printf("fpvos_session_test: OK\n");
+    return 0;
+}
