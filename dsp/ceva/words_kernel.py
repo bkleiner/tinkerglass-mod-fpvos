@@ -7,7 +7,9 @@ part in C, bit for bit; ldpc_kernel.py is the decoder.
            and for 16-QAM how much larger than the border each is
   cells    the same by plane (I, Q, their sizes), symbol and tone. A word holds a value and the one six symbols on, which is the
            same bit of the pair's other code word
+  axis     is there more on I than on Q? Then it is a base rate, whatever the header seemed to say (soft_rate() in C)
   gather   a pair's 2304 cells in the decoder's order, one a packet
+  halves   if it may be a base rate: are the two halves of the tones alike? Then it is MCS -1, and they are added
   decode   check, and passes until all is right or the limit is reached
   pack     the data bits' signs, 16 vectors to one: the host puts them in order (FPVOS_WORDS_* in include/fpvos_bins_sched.h)
 
@@ -33,12 +35,17 @@ import ldpc_kernel as ldpc  # noqa: E402
 ROW, ROW_VECS, TONES, HALF, SYMS = 1728, 27, 432, 216, 12
 PAIR_WORDS = 1152               # a pair's table: 32 places in 16 words
 LIMIT = int(re.search(r"#define AR8030_SOFT_LIMIT (\d+)", (ROOT / "include" / "ar8030_dsp_rx.h").read_text()).group(1))
-# rate: code, 16-QAM, pairs, where its table begins (words); the host counts them the same way
-RATES = {1: ("r12", False, 2, 0), 2: ("r34", False, 2, 2 * PAIR_WORDS), 3: ("r12", True, 4, 4 * PAIR_WORDS)}
+# rate: code, bits a tone, pairs, where its table begins (words); the host counts them the same way. The base rates' tables come
+# together: MCS 0's pair, and the lower and the upper tones of MCS -1's only word
+RATES = {1: ("r12", 2, 2, 0), 2: ("r34", 2, 2, 2 * PAIR_WORDS), 3: ("r12", 4, 4, 4 * PAIR_WORDS),
+         4: ("r12", 1, 1, 8 * PAIR_WORDS), 5: ("r12", 1, 1, 8 * PAIR_WORDS)}
+BASE, SLOW, BASE_TABLES = 4, 5, 3
+MAPS_WORDS = 11 * PAIR_WORDS
 DATA_COLS = {"r12": 12, "r34": 18}
 OUT_VECS = {"r12": 5, "r34": 7}     # packed bits of a pair
-PASSES = 6
-HOPELESS = {"r12": 440, "r34": 260} # so many checks fail at first: noise, or another rate
+PASSES = {1: 6, 2: 6, 3: 6, 4: 12, 5: 12}
+HOPELESS = {1: 440, 2: 260, 3: 440, 4: 500, 5: 500} # so many checks fail at first: noise, or another rate
+AXES = 9                        # vectors to a sum in 16 bits
 
 
 class Where:
@@ -47,7 +54,7 @@ class Where:
     def __init__(self, keep: int, info: int, chan: int, consts: int, cells: int, big: int, more: int) -> None:
         self.keep, self.info, self.chan, self.signs = keep, info, chan, consts
         self.half, self.rate, self.budget, self.maps = cells, cells + 4, cells + 8, cells + 12     # what the caller sets
-        self.left, self.up, self.pair, self.tries, self.fails, self.sym = (cells + 16 + 4 * i for i in range(6))
+        self.left, self.up, self.pair, self.tries, self.fails, self.sym, self.most, self.hopeless, self.sure = (cells + 16 + 4 * i for i in range(9))
         self.sizes, self.factors, self.limits, self.sums = (cells + 64 * i for i in (1, 2, 3, 4))
         self.cells_end = cells + 64 * 5
         self.planes = big                               # 4 planes of 12 rows
@@ -61,6 +68,8 @@ class Where:
         self.points = more                              # 12 rows of values, 12 of sizes
         self.place = ldpc.Place(more, more + 24 * ldpc.COL)
         self.more_end = max(more + 2 * SYMS * ROW, self.place.end)
+        self.upper = self.place.said + 128              # MCS -1's other copy, before the decoder needs the room
+        assert self.upper + 9216 + 64 <= self.place.first
         self.blob, self.tables = sign_blob(), {}
         for code, base in ldpc.base_matrices().items():
             self.tables[code] = consts + len(self.blob)
@@ -213,12 +222,41 @@ def kernel_columns(a: ca.CevaAsm, *how: int, end: str | None = None, data: bool 
     return s.run(a, *how)
 
 
+def kernel_axes(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
+    """r0: values; r1: the sums of the sizes of 9 vectors, both halves by themselves. vc1 = -15."""
+    s = ldpc.Sched(free())
+    s.end = end
+    sums = []
+    for _ in range(AXES):
+        x = s.ld(0)
+        g = s.shr(x, 1)
+        sums.append(s.alu("vsub16", s.alu("vxor", x, g), g))
+    while len(sums) > 1:
+        sums.append(s.alu("vadd16", sums.pop(0), sums.pop(0)))
+    s.st(sums[0], 1)
+    return s.run(a, *how)
+
+
+def kernel_halves(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
+    """r0, r1: MCS -1's bits from the lower and the upper tones, in the low halves; r2: their sums, in both halves; r3: their sums
+    (low) and differences (high). vc1 = 16; vi6 = low halves."""
+    s = ldpc.Sched(free("vi6"))
+    s.end = end
+    for _ in range(3):
+        x, y = s.ld(0), s.ld(1)
+        both = s.alu("vadd16", x, y)
+        low = s.alu("vand", both, "vi6")
+        s.st(s.alu("vxor", low, s.shr(both, 1, "lshift")), 2)
+        s.st(s.alu("vxor", low, s.shr(s.alu("vsub16", x, y), 1, "lshift")), 3)
+    return s.run(a, *how)
+
+
 HOW = {"left4": (9, 4), "right4": (9, 4), "left2": (0, 3), "right2": (0, 3), "cells": (70, 8), "unpack": (0, 3), "data": (0, 3),
-       "parity": (0, 3)}        # search()'s: 55, 55, 37, 37, 39, 28, 16, 13 packets
+       "parity": (0, 3), "axes": (0, 5), "halves": (2, 8)}   # search()'s: 55, 55, 37, 37, 39, 28, 16, 13, 42, 24 packets
 KERNELS = {"left4": (kernel_points, dict(left=True, four=True)), "right4": (kernel_points, dict(left=False, four=True)),
            "left2": (kernel_points, dict(left=True, four=False)), "right2": (kernel_points, dict(left=False, four=False)),
            "cells": (kernel_cells, {}), "unpack": (kernel_unpack, {}),
-           "data": (kernel_columns, dict(data=True)), "parity": (kernel_columns, dict(data=False))}
+           "axes": (kernel_axes, {}), "halves": (kernel_halves, {}), "data": (kernel_columns, dict(data=True)), "parity": (kernel_columns, dict(data=False))}
 
 
 def kernel(a: ca.CevaAsm, name: str, n: int, label: str) -> None:
@@ -232,10 +270,10 @@ def kernel(a: ca.CevaAsm, name: str, n: int, label: str) -> None:
 GATHER_LAG = 14                 # cells the first ones come after
 
 
-def emit_gather(a: ca.CevaAsm, label: str, w: Where, n: int) -> None:
-    """The n words at the addresses in w.addr to w.raw. A packet each: a load, half a load of two addresses, half a store of two."""
+def emit_gather(a: ca.CevaAsm, label: str, w: Where, n: int, to: int) -> None:
+    """The n words at the addresses in w.addr to `to`. A packet each: a load, half a load of two addresses, half a store of two."""
     a.mov32_r(w.addr, 4)
-    a.mov32_r(w.raw - 4 * GATHER_LAG, 5)
+    a.mov32_r(to - 4 * GATHER_LAG, 5)
     for k in range(4):
         a.mov32_r(w.planes, k)
     for k in range(16):
@@ -258,6 +296,71 @@ def emit_gather(a: ca.CevaAsm, label: str, w: Where, n: int) -> None:
         if t == 7:
             a.label(label)
         a.pkt(*ops)
+    a.nop(2)
+
+
+def emit_fetch(a: ca.CevaAsm, label: str, w: Where, to: int) -> None:
+    """The 2304 cells named by the table at r0 to `to`."""
+    fill_const(a, 0x3FFFC, "vi6")
+    fill_const(a, w.planes, "vi7")
+    a.vmovi(2, 1)
+    a.vmovi(-14, 2)
+    a.mov32_r(w.addr, 1)
+    a.mov32_r(w.addr + 9216, 2)
+    a.mov32_r(64, "s0")
+    a.nop(5)
+    a.vstdw("vi7", 2, mode="s0")        # gather() reads on a little
+    a.vstdw("vi7", 2, mode="s0")
+    kernel(a, "unpack", PAIR_WORDS // 16 // 4, f"{label}_unpack")
+    emit_gather(a, f"{label}_gather", w, 2304, to)
+    a.nop(6)
+
+
+def emit_axes(a: ca.CevaAsm, label: str, w: Where) -> None:
+    """r0: values, a1: a ninth of their vectors, less one. a0, a1: the sums of the low halves' and the high halves' sizes."""
+    a.label(label)
+    a.mov32_r(w.place.llr, 3)
+    a.mov32_r(w.place.llr, 1)
+    a.mov32_r(w.place.llr, 2)
+    a.mov32_r(64, "s0")
+    a.vmovi(-15, 1)
+    a.nop(5)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_nine")
+    kernel_axes(a, *HOW["axes"], end=f"{label}_nine")
+    a.nop(2)
+    fill_const(a, 0xFFFF, "vi6")
+    a.vmovi(-16, 1)
+    a.vxor("vo0", "vo0", "vo0")
+    a.vxor("vo1", "vo1", "vo1")
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_wide")
+    a.vlddw(2, "vi0", mode="s0")
+    a.nop(1)
+    a.vand("vi0", "vi6", "vi1")
+    a.vshift("vi0", 1, "vi2", logical=True)
+    a.nop(2)
+    a.vadd32("vo0", "vi1", "vo0")
+    a.vadd32("vo1", "vi2", "vo1")
+    a.label(f"{label}_wide")
+    a.nop(1)
+    a.nop(2)
+    a.vstdw("vo0", 3, mode="s0")
+    a.vstdw("vo1", 3, mode="s0")
+    a.nop(2)
+    a.mov32_r(w.place.llr, 3)
+    a.mov32_d(0, 0)
+    a.mov32_d(0, 1)
+    a.nop(5)
+    for i in range(32):
+        a.ldw(3, 2, post_inc=True)
+        a.nop(4)
+        a.add(i // 16, 2, i // 16)
+        a.nop(4)
+    a.nop(1)
+    a.ret()
     a.nop(2)
 
 
@@ -528,30 +631,113 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
         kernel(a, "cells", 6 * ROW_VECS // 3, lab(f"cells{part}"))
     a.label(lab("planes_done"))
 
-    # ---- the rate's table
-    load(a, w.rate, 3)
-    a.nop(1)
-    for rate in RATES:
-        a.cmp_eq_imm4(3, rate, pr=rate)
-    a.nop(3)
-    for rate in RATES:
-        a.br(lab(f"map{rate}"), cc=f"pr{rate}")
-        a.nop(4)
-    jump(a, lab("done"))
-    for rate, (_, _, pairs, at) in RATES.items():
-        a.label(lab(f"map{rate}"))
+    # ---- a base rate? What is on I but for the pilots, against what is on Q
+    a.mov32_r(w.points, 0)
+    a.mov32_d(SYMS * ROW_VECS // AXES - 1, 1)
+    a.nop(5)
+    a.call_label("words_axes")
+    a.nop(2)
+    a.mov32_r(w.limits, 0)              # (negative, in both halves)
+    a.mov32_d(0, 5)
+    a.nop(5)
+    for _ in range(SYMS):
+        a.ldw(0, 2, post_inc=True)
+        a.nop(5)
+        a.shift(2, -16, 2)
+        a.nop(5)
+        a.add(5, 2, 5)
+        a.nop(5)
+    a.shift(5, 4, 6)                    # 24 pilots a symbol
+    a.shift(5, 3, 7)
+    a.nop(5)
+    a.add(0, 6, 0)
+    a.nop(5)
+    a.add(0, 7, 0)
+    a.nop(5)
+    a.sub(1, 0, 6)                      # a6 = off - on
+    a.shift(1, 4, 7)
+    a.shift(0, 4, 5)
+    a.nop(5)
+    a.add(7, 1, 7)
+    a.nop(5)
+    a.sub(7, 5, 7)                      # a7 = 17 off - 16 on
+    a.nop(5)
+    store(a, 7, w.sure)
+    if_negative(a, 6, lab("base"), 8)
+    jump(a, lab("named"))
+
+    # Its tables. MCS -1? Its single word, from both halves of the tones, goes on as a pair
+    def tables(at: int, n: int) -> None:
         load(a, w.maps, 0)
         a.mov32_d(4 * at, 1)
-        a.mov32_d(pairs, 4)
-        a.nop(5)
+        a.nop(6)
         a.add(0, 1, 0)
         a.nop(5)
-        store(a, 4, w.left)
         a.mov32_d(w.map, 1)
-        a.mov32_d(pairs * PAIR_WORDS * 4, 2)
+        a.mov32_d(4 * n, 2)
         a.nop(4)
         a.call_label(dma_in)
         a.nop(2)
+
+    def begin(rate: int) -> None:
+        for v, cell in ((rate, w.rate), (RATES[rate][2], w.left), (PASSES[rate], w.most), (HOPELESS[rate], w.hopeless)):
+            a.mov32_d(v, 4)
+            a.nop(5)
+            store(a, 4, cell)
+
+    a.label(lab("base"))
+    tables(RATES[BASE][3], BASE_TABLES * PAIR_WORDS)
+    for name, i, to in (("lower", 1, w.raw), ("upper", 2, w.upper)):
+        a.mov32_r(w.map + 4 * PAIR_WORDS * i, 0)
+        a.nop(2)
+        emit_fetch(a, lab(name), w, to)
+    fill_const(a, 0xFFFF, "vi6")
+    a.vmovi(16, 1)
+    for r, at in enumerate((w.raw, w.upper, w.raw, w.upper)):
+        a.mov32_r(at, r)
+    a.mov32_r(64, "s0")
+    a.nop(5)
+    kernel(a, "halves", 144 // 3, lab("halves"))
+    a.nop(2)
+    a.mov32_r(w.upper, 0)
+    a.mov32_d(144 // AXES - 1, 1)
+    a.nop(5)
+    a.call_label("words_axes")
+    a.nop(2)
+    a.shift(0, 2, 0)                    # 4 times the sums against 5 times the differences
+    a.shift(1, 2, 2)
+    a.nop(5)
+    a.add(1, 2, 1)
+    a.nop(5)
+    a.sub(1, 0, 6)
+    a.nop(5)
+    if_negative(a, 6, lab("slow"), 8)
+    load(a, w.sure, 7)
+    a.nop(1)
+    if_negative(a, 7, lab("one"), 8)
+    jump(a, lab("named"))
+    a.label(lab("slow"))
+    begin(SLOW)
+    jump(a, lab("mapped"))
+    a.label(lab("one"))
+    begin(BASE)
+    jump(a, lab("mapped"))
+    a.label(lab("named"))
+
+    # ---- the rate's table
+    load(a, w.rate, 3)
+    a.nop(1)
+    for rate in range(1, BASE):
+        a.cmp_eq_imm4(3, rate, pr=rate)
+    a.nop(3)
+    for rate in range(1, BASE):
+        a.br(lab(f"map{rate}"), cc=f"pr{rate}")
+        a.nop(4)
+    jump(a, lab("done"))
+    for rate in range(1, BASE):
+        a.label(lab(f"map{rate}"))
+        begin(rate)
+        tables(RATES[rate][3], RATES[rate][2] * PAIR_WORDS)
         jump(a, lab("mapped"))
     a.label(lab("mapped"))
     load(a, w.half, 3)
@@ -577,24 +763,18 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
         a.vstdw("vi0" if k % 3 == 2 else "vi1", 1, mode="s0")
     a.nop(2)
 
-    # ---- pair after pair
+    # ---- pair after pair. MCS -1's bits are there already
+    load(a, w.rate, 3)
+    a.sub_imm(3, SLOW, 3)
+    a.nop(5)
+    if_zero(a, 3, lab("fetched"))
     a.label(lab("pair"))
     load(a, w.pair, 2)
     a.nop(1)
     pointer(a, 0, w.map, 2, 4 * PAIR_WORDS)
-    fill_const(a, 0x3FFFC, "vi6")
-    fill_const(a, w.planes, "vi7")
-    a.vmovi(2, 1)
-    a.vmovi(-14, 2)
-    a.mov32_r(w.addr, 1)
-    a.mov32_r(w.addr + 9216, 2)
+    emit_fetch(a, lab("pair"), w, w.raw)
+    a.label(lab("fetched"))
     a.mov32_r(64, "s0")
-    a.nop(5)
-    a.vstdw("vi7", 2, mode="s0")        # gather() reads on a little
-    a.vstdw("vi7", 2, mode="s0")
-    kernel(a, "unpack", PAIR_WORDS // 16 // 4, lab("unpack"))
-    emit_gather(a, lab("gather"), w, 2304)
-    a.nop(6)
     a.vxor("vi7", "vi7", "vi7")
     a.mov32_r(w.raw, 0)
     a.mov32_r(w.place.llr, 1)
@@ -638,15 +818,17 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
         load(a, w.tries, 3)
         a.nop(1)
         if_zero(a, 3, at("first"))
-        a.sub_imm(3, PASSES, 4)
+        load(a, w.most, 4)
+        a.nop(1)
+        a.sub(3, 4, 4)
         a.nop(5)
         if_zero(a, 4, at("decoded"))
         jump(a, at("more"))
         a.label(at("first"))            # both hopeless, or nothing said yet
         load(a, w.fails, 5)
         a.mov32_d(0xFFFF, 6)
-        a.mov32_d(HOPELESS[code], 7)
-        a.nop(5)
+        load(a, w.hopeless, 7)
+        a.nop(1)
         a.band(5, 6)
         a.shift(5, -16, 5, logical=True)
         a.nop(5)
@@ -739,12 +921,13 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
 def emit_subs(a: ca.CevaAsm, w: Where) -> None:
     for code, base in ldpc.base_matrices().items():
         ldpc.emit_check(a, f"words_{code}_check", base, w.place)
+    emit_axes(a, "words_axes", w)
     ldpc.emit_pass(a, "words_pass", w.place)
 
 
 # ---- the check
 class Tab(ctypes.Structure):
-    _fields_ = [("pairs", ctypes.c_int), ("four", ctypes.c_int), ("rate", ctypes.c_int), ("idx", ctypes.c_uint32 * (4 * PAIR_WORDS))]
+    _fields_ = [("pairs", ctypes.c_int), ("bits", ctypes.c_int), ("rate", ctypes.c_int), ("twice", ctypes.c_int), ("idx", ctypes.c_uint32 * (4 * PAIR_WORDS))]
 
 
 def c_code(tmp: str) -> ctypes.CDLL:
@@ -781,31 +964,47 @@ def unpack(words: list[int], code: str) -> list[list[int]]:
     return out
 
 
-CASES = ((0, 2500, 0.12), (1, 700, 0.10), (1, 12000, 0.03), (0, 2500, 3.0))      # half, the pilots' sum up to, noise
+# half, the pilots' sum up to, noise. The last one is hopeless, or for the base rates as weak as they can take
+CASES = ((0, 2500, 0.12), (1, 700, 0.10), (1, 12000, 0.03), (0, 2500, 3.0))
+WEAK = {4: 0.75, 5: 1.1}
+FLAT = {(3, 0.10): 0.86}        # Q weaker than I: it could be a base rate at first, but is not
 
 
-def made_up_table(lib: ctypes.CDLL, rnd: random.Random, rate: int):
-    """An interleaver with what the real ones have in common: the bits' places, and the table for the DSP."""
-    code, four, pairs, _ = RATES[rate]
+def made_up_places(rnd: random.Random, rate: int) -> list[int]:
+    """An interleaver with what the real ones have in common: the bits' places."""
+    _, bits, pairs, _ = RATES[rate]
+    if rate == SLOW:
+        return rnd.sample(range(2304), 2304)
     n = 2 * pairs * 2304
     first = list(range(n // 2))
     rnd.shuffle(first)
     first = [v + rnd.randrange(2) * n // 2 for v in first]
-    places = (ctypes.c_uint16 * n)(*first, *[(v + n // 2) % n for v in first])
-    tab = Tab()
-    assert lib.ar8030_words_table(ctypes.byref(tab), places, 2 * pairs, {"r12": 0, "r34": 1}[code], int(four)) == 0
-    return places, tab.idx[:pairs * PAIR_WORDS]
+    return first + [(v + n // 2) % n for v in first]
+
+
+def made_up_table(lib: ctypes.CDLL, rnd: random.Random, rate: int):
+    """The bits' places, and the table for the DSP (at the base rates: both rates')."""
+    out, idx = None, []
+    for r in (BASE, SLOW) if rate >= BASE else (rate,):
+        code, bits, pairs, _ = RATES[r]
+        places, tab = made_up_places(rnd, r), Tab()
+        assert lib.ar8030_words_table(ctypes.byref(tab), (ctypes.c_uint16 * len(places))(*places), len(places) // 2304, {"r12": 0, "r34": 1}[code], bits) == 0
+        assert tab.pairs == pairs and tab.twice == (r == SLOW)
+        idx += tab.idx[:(pairs + tab.twice) * PAIR_WORDS]
+        out = places if r == rate else out
+    return out, idx
 
 
 def coded_half(lib: ctypes.CDLL, rnd: random.Random, rate: int, half: int, places, encode):
     """Random code words, and the points of their 12 symbols (tone: complex, of mean power 1)."""
-    code, four, pairs, _ = RATES[rate]
-    k, bits, level = DATA_COLS[code] * 96, 4 if four else 2, {}
-    sent = [encode(rnd.getrandbits(k)) for _ in range(2 * pairs)]
-    for v in range(2 * pairs):
+    code, bits, pairs, _ = RATES[rate]
+    k, level = DATA_COLS[code] * 96, {}
+    sent = [encode(rnd.getrandbits(k)) for _ in range(1 if rate == SLOW else 2 * pairs)]
+    used = 384 * bits // (2 if rate == SLOW else 1)
+    for v in range(len(sent)):
         for i in range(2304):
             at = places[v * 2304 + i]
-            level[at // (384 * bits), at % (384 * bits) // bits, at % bits] = (sent[v] >> i & 1) ^ (i < k)
+            level[at // used, at % used // bits, at % bits] = (sent[v] >> i & 1) ^ (i < k)
     data = (ctypes.c_uint16 * (24 * 384))()
     lib.ar8030_gen_pilots_5m((ctypes.c_uint16 * (24 * 24))(), (ctypes.c_int8 * (24 * 24))(), data)
     signs = (ctypes.c_uint8 * (24 * 384))(), (ctypes.c_uint8 * (24 * 384))()
@@ -815,21 +1014,21 @@ def coded_half(lib: ctypes.CDLL, rnd: random.Random, rate: int, half: int, place
         row = {}
         for j in range(384):
             at, v = (half * SYMS + s) * 384 + j, []
-            for part in (0, 1):
-                size = (0.1 if level[s, j, part * 2 + 1] else 0.9) ** 0.5 if four else 0.5 ** 0.5
-                v.append(size if level[s, j, part * bits // 2] != signs[part][at] else -size)
+            for part in range(min(bits, 2)):
+                size = (0.1 if level[s, j, part * 2 + 1] else 0.9) ** 0.5 if bits == 4 else bits ** -0.5
+                v.append(size if level[s, j % (used // bits), part * bits // 2] != signs[part][at] else -size)
             row[data[at]] = complex(*v)
         points.append(row)
-    return sent, points
+    return sent * (2 if rate == SLOW else 1), points
 
 
 def example(lib: ctypes.CDLL, rnd: random.Random, w: Where, rate: int, half: int, up: int, noise: float, encode):
     """Random code words as soft values, with noise and a few hits. Returns what is in memory (address: words), the C code's soft
     bits and the words sent."""
-    code, four, pairs, _ = RATES[rate]
+    code, bits, pairs, _ = RATES[rate]
     h = [(3000 + 5 * t, 1000 - 3 * t) for t in range(TONES)]
     places, idx = made_up_table(lib, rnd, rate)
-    tab = Tab(pairs, int(four), {"r12": 0, "r34": 1}[code], (ctypes.c_uint32 * (4 * PAIR_WORDS))(*idx))
+    tab = Tab(pairs, bits, {"r12": 0, "r34": 1}[code], rate == SLOW, (ctypes.c_uint32 * (4 * PAIR_WORDS))(*idx[PAIR_WORDS if rate == SLOW else 0:]))
     sent, points = coded_half(lib, rnd, rate, half, places, encode)
     info = []                                   # the pilots' sum, how often it is doubled
     for _ in range(SYMS):
@@ -838,11 +1037,11 @@ def example(lib: ctypes.CDLL, rnd: random.Random, w: Where, rate: int, half: int
             tw += 1
         info.append((re_, im, tw))
     mean = sum((i * i + q * q) / 32768 for i, q in h) / TONES
-    z = [[[rnd.randrange(-9000, 9000), rnd.randrange(-9000, 9000)] for _ in range(TONES)] for _ in range(SYMS)]
+    z = [[[rnd.randrange(-3000, 3000), rnd.randrange(-3000, 3000)] for _ in range(TONES)] for _ in range(SYMS)]
     for s, (re_, im, tw) in enumerate(info):
         for t, v in points[s].items():
             one = (re_ * re_ + im * im) * 2 ** tw * 16 / 24 / 32768 * (h[t][0] ** 2 + h[t][1] ** 2) / 32768 / mean
-            for part, x in enumerate((v.real, v.imag)):
+            for part, x in enumerate((v.real, v.imag * FLAT.get((rate, noise), 1.0))):
                 x = x * one + rnd.gauss(0, noise * one) + (20000 if rnd.random() < 0.004 else 0)
                 z[s][t][part] = max(-32768, min(32767, round(x)))
     word = lambda i, q: i & 0xFFFF | (q & 0xFFFF) << 16
@@ -851,7 +1050,7 @@ def example(lib: ctypes.CDLL, rnd: random.Random, w: Where, rate: int, half: int
     lib.ar8030_soft_words(ctypes.byref(tab), half, flat([p for row in z for p in row]), flat([(r << t, i << t) for r, i, t in info]),
                           (ctypes.c_int * SYMS)(*[t for _, _, t in info]), flat(h), llr)
     mem = {w.keep: [word(*p) for row in z for p in row], w.info: [v for r, i, t in info for v in (word(r, i), t)], w.chan: [word(*p) for p in h],
-           w.map: idx, w.half: [half, rate, 24, 0]}         # (as if the DMA had been)
+           w.map: idx, w.half: [half, 3 if rate >= BASE else rate, 24, 0]}   # (as if the DMA had been; the header names no base rate)
     return mem, llr, sent
 
 
@@ -881,6 +1080,7 @@ def verify(rates: list[int]) -> None:
     encode = {c: encoder(b) for c, b in bases.items()}
     for rate, (code, _, pairs, _) in ((r, RATES[r]) for r in rates):
         for half, up, noise in CASES:
+            noise = min(noise, WEAK.get(rate, noise))
             mem, llr, sent = example(lib, rnd, w, rate, half, up, noise, encode[code])
             sim = ceva_sim.CevaSim(words, base_addr=0x1000, strict_timing=True)
             sim.load_bytes(w.signs, w.blob)
@@ -898,6 +1098,7 @@ def verify(rates: list[int]) -> None:
                         assert got == llr[p][j] & 0xFFFF | (llr[p + pairs][j] & 0xFFFF) << 16, (rate, half, p, c, i)
                 sim.run(start_addr=first, stop_at={after}, max_packets=10 ** 6)
                 before, here = sim.pkt, after
+            assert (taken[0] > 33000) == (rate >= BASE or (rate, noise) in FLAT), "the base rates' tables"
             sim.run(start_addr=here, stop_at={a.labels["stop"]}, max_packets=10 ** 6)
             head = [sim.read_u32(w.result + 4 * i) for i in range(16)]
             assert head[:3] == [rate, half, pairs], head

@@ -1337,7 +1337,7 @@ class Sim(ceva_sim.CevaSim):
 
 
 # size in the ring, the shift that gives, the rate (0: no code words)
-SOFT_CASES = ((5.0, 3, 0), (60.0, -1, 0), (12.0, 1, 1), (12.0, 1, 2), (12.0, 1, 3))
+SOFT_CASES = ((5.0, 3, 0), (60.0, -1, 0), (12.0, 1, 1), (12.0, 1, 2), (12.0, 1, 3), (12.0, 1, 4), (12.0, 1, 5))
 
 
 def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes, part: int) -> None:
@@ -1505,10 +1505,11 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
         places, idx = words_kernel.made_up_table(lib, rnd, rate)
         for i, v in enumerate(idx):
             s.write_u32(K["dsp_maps_base"] + 4 * (at + i), v)
+        named = min(rate, 3)        # what the header is nearest to at a base rate
         for i, at in enumerate(rnd.sample(range(2 * n), MARKS)):   # any two rates differ in 4 to 8 of them, one mark is wrong
             signs = (0, 0b110, 0b101, 0b011)[i % 4] ^ (7 if i % 3 else 0)
             s.write_u32(TAB_MARKS + 4 * i, at * 4 | signs << 16)
-            sent[1 + at // n][at % n] = -1 if (signs >> (rate - 1) & 1) ^ (i == 5) else 1
+            sent[1 + at // n][at % n] = -1 if (signs >> (named - 1) & 1) ^ (i == 5) else 1
         for half in (0, 1):
             words, points = words_kernel.coded_half(lib, rnd, rate, half, places, encode)
             coded.append(words)
@@ -1592,7 +1593,7 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
                 assert got == [mulc(v, (re, im)) for v in y], f"symbol {k}: row differs"
                 for t in range(n):
                     if isinstance(sent[k][t], complex):
-                        wrong += (got[t][0] > 0) != (sent[k][t].real > 0) or (got[t][1] > 0) != (sent[k][t].imag > 0)
+                        wrong += (got[t][0] > 0) != (sent[k][t].real > 0) or bool(sent[k][t].imag) and (got[t][1] > 0) != (sent[k][t].imag > 0)
             k += 1
         if count:
             assert s.read_u32(dst + 33 * 4) == state["up"] & 0xFFFFFFFF

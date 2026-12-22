@@ -128,7 +128,7 @@ typedef struct {
 } fpvos_rx_order;
 enum { FPVOS_RX_SAMPLES = 0, FPVOS_RX_BINS, FPVOS_RX_SOFT }; /* how far the DSP may go; the last needs symbol 0 to be known */
 void fpvos_rx_use_bins(fpvos_rx *rx, int how);
-/* FPVOS_RX_SOFT: the DSP also corrects the faster rates' code words, and nothing here does it for it. It needs their tables,
+/* FPVOS_RX_SOFT: the DSP also corrects the code words, and nothing here does it for it. It needs their tables,
  * for the host to put where the DSP finds them (s2_bridge_dsp_maps()); -1 if a rate's is missing. `at`: that address; without
  * it (0) the DSP stops at the symbols, as with FPVOS_RX_BINS. */
 int  fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]);

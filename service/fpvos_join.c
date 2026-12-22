@@ -1284,6 +1284,7 @@ int cmd_join(int argc, char **argv) {
         c->rx = fpvos_rx_create(&rcfg);
         static uint32_t maps[FPVOS_MAPS_WORDS];
         if (own_dsp && fpvos_rx_maps(c->rx, maps) == 0) fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
+        else if (own_dsp) fprintf(stderr, "join: receive tables missing or incomplete: the DSP stops at the symbols, the rest runs here\n");
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
          * docs/architecture.md), which the 5 MHz receiver never locks to. Probe for them
          * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */

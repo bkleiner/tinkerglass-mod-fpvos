@@ -174,7 +174,7 @@ struct fpvos_rx {
     ar8030_ldpc_map       ldpc_map[FPVOS_LDPC_SETS];
     int                   ldpc_ok[FPVOS_LDPC_SETS];
     uint8_t              *ldpc_flip[FPVOS_LDPC_SETS]; /* [2 blocks][the map's bits]: is it received inverted? */
-    ar8030_words_tab     *words_tab[FPVOS_WIDE_RATE_COUNT]; /* for soft values from the DSP */
+    ar8030_words_tab     *words_tab[FPVOS_LDPC_SETS]; /* for the DSP; NULL: the map does not allow it */
     uint32_t              maps_at;        /* where the DSP finds them, 0: they are not there */
     uint8_t               scrambler[FPVOS_DATA_MAX];
 
@@ -525,9 +525,13 @@ static int ldpc_set_load(fpvos_rx *rx, size_t r, const char *path) {
         if (per_tone == 4u && bit % 2u) continue; /* 16-QAM's amplitude bits have no sign */
         if (tone < FPVOS_BASE_CODED) flip[i] ^= rx->signs[bit > 0u][blk * FPVOS_BASE_CODED + tone];
     }
-    if (r < FPVOS_WIDE_RATE_COUNT) {
-        ar8030_words_tab *w = rx->words_tab[r] = malloc(sizeof *w);
-        if (!w || ar8030_words_table(w, map->map, map->words, k_ldpc_code[r], per_tone == 4u) != 0) return -1;
+    ar8030_words_tab *w = malloc(sizeof *w);
+    if (!w) return -1;
+    if (ar8030_words_table(w, map->map, map->words, k_ldpc_code[r], (int)per_tone) == 0) {
+        rx->words_tab[r] = w;
+    } else {
+        fprintf(stderr, "fpvos_rx: %s has gaps or another layout: MCS %d cannot be corrected on the DSP\n", path, k_ldpc_mcs[r]);
+        free(w);
     }
     rx->ldpc_ok[r] = 1;
     return 0;
@@ -1071,55 +1075,7 @@ static void learn_signs(fpvos_rx *rx, const burst_job *job) {
     rx->sym0_known = 1;
 }
 
-/* A base rate burst's soft values, taken from the DSP's tones: in the pilots' frame each bit is on I or on Q alone, by its
- * pattern. Weaker symbols count less.
- * `tilt`: take out what the pilots show of a slope over the carriers. */
-static void base_soft(const fpvos_rx *rx, burst_job *job, int tilt) {
-    enum { N = AR8030_TONES_5M, D = AR8030_WIDE_DATA_TONES, P = AR8030_WIDE_PILOTS, S = AR8030_DL_DATA_SYMBOLS };
-    const ar8030_ci16 (*z)[N] = (const ar8030_ci16 (*)[N])(const void *)job->bins;
-    const uint16_t *data = rx->u_data;
-    float size[S], usual[S], slope = 0.0f;
-    for (int s = 0; s < S; s++) {
-        const ar8030_cf c = job->soft_c[s + 3];
-        float v = c.re * c.re + c.im * c.im;
-        int k = s;
-        size[s] = v;
-        for (; k > 0 && usual[k - 1] > v; k--) usual[k] = usual[k - 1];
-        usual[k] = v;
-    }
-    for (int s = 0; s < S; s++) {
-        const int blk = s / (S / 2), row = s % (S / 2);
-        const ar8030_ci16 by = job->soft_by[s + 3], *x = z[s + 3];
-        /* An outer point of a tone of mean strength, in the DSP's units */
-        const float one = sqrtf(size[s] * (float)(by.i * by.i + by.q * by.q)) / (32768.0f * (float)P);
-        const float weight = size[s] < usual[S / 2] ? size[s] / usual[S / 2] : 1.0f;
-        const float unit = 32.0f * 3.16227766f, scale = one > 0.0f ? unit * weight / one : 0.0f;
-        float re[D], im[D];
-        if (tilt && one > 0.0f) {
-            float num = 0.0f, den = 0.0f;
-            for (int j = s * P; j < (s + 1) * P; j++) {
-                const float at = (float)ar8030_tone_5m(rx->u_pilots[j]);
-                num += at * (float)(x[rx->u_pilots[j]].q * rx->u_signs[j]);
-                den += at * at;
-            }
-            slope += 0.4f * (num / (den * one) - slope);
-        }
-        for (int j = 0; j < D; j++) {
-            re[j] = (float)x[data[s * D + j]].i * scale;
-            im[j] = (float)x[data[s * D + j]].q * scale;
-        }
-        for (int j = 0; tilt && j < D; j++) {
-            const float a = slope * (float)ar8030_tone_5m(data[s * D + j]), r = re[j] + im[j] * a;
-            im[j] -= re[j] * a;
-            re[j] = r;
-        }
-        float *x1 = job->soft_x[blk] + row * D;
-        const int8_t *copy = rx->base_copy[blk] + row * D;
-        for (int j = 0; j < D; j++) x1[j] = 0.45f * (copy[j] > 0 ? im[j] : copy[j] < 0 ? re[j] : 0.0f);
-    }
-}
-
-/* A faster rate's blocks, as the DSP has corrected them: its soft values need no second try here. */
+/* The blocks as the DSP has corrected them: there is no second try here. It finds the rate for each half. */
 static void words_take(const fpvos_rx *rx, burst_job *job) {
     const ar8030_words_tab *tab = rx->words_tab[job->rate];
     for (int blk = 0; blk < 2; blk++) {
@@ -1219,34 +1175,15 @@ static int soft_demod(const fpvos_rx *rx, burst_job *job) {
     if (job->soft_got != (1u << AR8030_DL_SYMBOLS) - 1u && __builtin_popcount(job->soft_got) < (int)AR8030_DL_SYMBOLS * 3 / 4) return 1;
     job->full = 1;
 
-    /* The rate: at the base rate the tones lie on one axis each, else the two header symbols name it */
-    long on = 1, off = 1;
-    for (int b = 0; b < 2; b++) {
-        for (int j = 0; j < FPVOS_BASE_CODED; j++) {
-            const int copy = rx->base_copy[b][j], s = b * (S / 2) + j / AR8030_WIDE_DATA_TONES;
-            if (!copy) continue;
-            const ar8030_ci16 v = z[s + 3][rx->u_data[b * FPVOS_BASE_CODED + j]];
-            on += abs(copy > 0 ? v.q : v.i);
-            off += abs(copy > 0 ? v.i : v.q);
-        }
-    }
+    const uint32_t *half[2] = { &job->dsp_words[0].rate, &job->dsp_words[1].rate };
+    if (!*half[0] && !*half[1]) return 1; /* neither came */
+    /* Should they differ, one of them was all noise */
+    const int blk = !*half[0] || (*half[1] && *half[0] != *half[1] && (job->dsp_words[0].failing[0] & 0xffffu) > (job->dsp_words[1].failing[0] & 0xffffu));
     job->settled = 1;
     job->turned = 0;
-    if (on > 2 * off) {
-        job->kind = JOB_BASE;
-    } else {
-        const uint32_t rate = job->dsp_words[0].rate ? job->dsp_words[0].rate : job->dsp_words[1].rate;
-        if (!rate) return 1; /* neither half came */
-        job->kind = JOB_WIDE;
-        job->rate = rate - 1u;
-        words_take(rx, job);
-        return 1;
-    }
-    for (int tilt = 0; tilt < 2; tilt++) {
-        base_soft(rx, job, tilt);
-        base_words(rx, job, job->soft_x);
-        if (job->broken[0] + job->broken[1] == 0) break;
-    }
+    job->rate = *half[blk] - 1u;
+    job->kind = job->rate < FPVOS_WIDE_RATE_COUNT ? JOB_WIDE : JOB_BASE;
+    words_take(rx, job);
     return 1;
 }
 
@@ -1849,7 +1786,7 @@ static void bins_manage(fpvos_rx *rx, uint32_t seq, int64_t start) {
     }
     if (rx->cfo_n < FPVOS_BINS_CFO_BURSTS || rx->bins_open) return;
     const uint32_t t = rx->turn_tag & 3u;
-    const int soft = rx->bins_wanted == FPVOS_RX_SOFT && rx->maps_at && rx->sym0_known && rx->l1_ok && rx->ldpc_ok[FPVOS_LDPC_BASE];
+    const int soft = rx->bins_wanted == FPVOS_RX_SOFT && rx->maps_at && rx->sym0_known;
     if (!rx->bins_ordered || soft != rx->turn_soft[t] || (soft && rx->sym0_ver != rx->turn_ver[t]) ||
         fabs(rx->cfo - (double)rx->turn_eps[t] - rx->turn_kcfo[t]) > FPVOS_BINS_CFO_TOL) {
         const uint32_t n = ++rx->turn_tag & 3u;
@@ -1891,10 +1828,11 @@ int fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]) {
     size_t n = 0u;
     uint32_t marks[FPVOS_MARKS];
     if (!rx || rate_marks(rx, marks) != 0) return -1;
-    for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
-        const size_t words = (size_t)rx->wide[r].bits_per_tone * AR8030_PAIR_IDX;
-        if (!rx->ldpc_ok[r] || n + words > FPVOS_MAPS_WORDS) return -1;
-        memcpy(out + n, rx->words_tab[r]->idx, words * 4u);
+    for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) {
+        const ar8030_words_tab *w = rx->words_tab[r];
+        const size_t words = w ? (size_t)(w->pairs + w->twice) * AR8030_PAIR_IDX : 0u;
+        if (!rx->ldpc_ok[r] || !w || n + words > FPVOS_MAPS_WORDS) return -1;
+        memcpy(out + n, w->idx, words * 4u);
         n += words;
     }
     return n == FPVOS_MAPS_WORDS ? 0 : -1;
@@ -2093,7 +2031,7 @@ void fpvos_rx_destroy(fpvos_rx *rx) {
     for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) {
         ar8030_ldpc_map_free(&rx->ldpc_map[r]);
         free(rx->ldpc_flip[r]);
-        if (r < FPVOS_WIDE_RATE_COUNT) free(rx->words_tab[r]);
+        free(rx->words_tab[r]);
     }
     if (rx->vstream_ok) ar8030_stream_free(&rx->vstream);
     free(rx->recent_data);

@@ -14,12 +14,12 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
   our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna,
                       mixes and resamples 15.36 -> 5.6 MS/s; once linked, also cuts out
                       the burst's symbols, transforms (FFT) and equalises them, and corrects
-                      the errors at MCS 3, 5 and 6 (LDPC)
+                      the errors (LDPC) at every rate
   AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
-  fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); LDPC
-                      at the base rates; all of the demodulation until the DSP does it
+  fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); all of
+                      the demodulation and correction until the DSP does it
   fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
@@ -50,17 +50,17 @@ in C). Symbol 0 gives a first channel, that tells the signs of the two header sy
 tones, give the channel used for the burst. A data symbol is multiplied by its conjugate, then by that of the pilots' sum.
 There is no division: the products are already the right soft values up to one factor a burst, and a symbol that fades
 counts less by itself. The DSP sends I and Q of all 432 tones, whatever the rate, and the bits are picked from them: at the faster
-rates I and Q are a bit each (16-QAM: another by their size), at the base rate a bit is on I or on Q alone, by the tone's
-place in the pattern.
+rates I and Q are a bit each (16-QAM: another by their size), at the base rates a tone has a single bit, on I.
 
 The air unit has two symbols 0, one while it idles and one for a link: the same tones, unrelated signs. The receiver
 learns them from bursts it has decoded. When the signs were the wrong ones, it takes the DSP's factors out again
 (`soft_undo()`), demodulates the burst itself, learns the new signs and sends the DSP a new table.
 
-**Corrected bits from the DSP.** At MCS 3, 5 and 6 the DSP also corrects a block as soon as its 12 symbols are there
+**Corrected bits from the DSP.** The DSP also corrects a block as soon as its 12 symbols are there
 (`words_kernel.py`; `ar8030_slot_words()` is the step in C). It needs to know which soft value belongs
 where in a code word. Word `w` and word `w + words/2` use the same tones and bits, six symbols apart, so one table serves
-such a pair and the decoder works on both at once. The tables come from the interleavers in the assets, so the host writes
+such a pair and the decoder works on both at once. MCS -1 has one word a block, each bit on two tones: the DSP adds the two
+and decodes the word as both halves of a pair. The tables come from the interleavers in the assets, so the host writes
 them to the radio's RAM at start (`fpvos_rx_maps()`).
 A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
 
@@ -68,9 +68,17 @@ The DSP reads the rate from each burst's header: 12 of its bits differ between t
 soft values with each rate's signs and takes the largest sum (`rate_marks()`, sent with the table of turns). With noise
 added it never chose wrongly while any data still got through. So a change of rate costs no block.
 
+The base rates differ from MCS 6 in only 2 of those bits, and from each other in 2 more, too few for the weak signals they
+are for. So the DSP looks at all tones of the block instead (`soft_rate()`), each time and whatever the header says:
+
+- What is on I, less the pilots' share, against what is on Q. At the faster rates it is at most 1.03 times as much, in noise
+  as in recordings; at MCS 0 at least 1.08 times down to an SNR of -3 dB. Over 17/16 is MCS 0.
+- If there is more on I at all, the sum of the tones' two halves against their difference: 1.9 times at MCS -1 at -5 dB,
+  else at most 1.1 times. Over 5/4 is MCS -1.
+
 The result, with the failing checks of each code word, follows the soft values in the slot. The ARM does not try again: a
-word the DSP did not get right is lost. At the base rates the ARM still corrects, from the soft values, which are therefore
-sent every time. Both are to go: the modem does all of the correction, and USB carries only bytes.
+word the DSP did not get right is lost. The soft values are still sent every time, for the burst's timing and for the case
+that symbol 0 was another one. They are to go: USB is to carry only bytes.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
 for a reply's data takes up to 2.7 ms, so it has to count back over blocks it did not see. When it cannot tell the time it

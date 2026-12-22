@@ -397,7 +397,8 @@ static void test_slot_soft(double size, int up) {
 }
 
 /* Half a burst of points, some of them hit by interference, back to its code words' bits. */
-static void test_soft_words(int four, int half) {
+static void test_soft_words(int bits, int half) {
+    const int four = bits == 4;
     enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, D = AR8030_WIDE_DATA_TONES, L = AR8030_LDPC_N };
     static uint16_t pilots[24 * AR8030_WIDE_PILOTS], data[24 * D], map[8 * L];
     static int8_t signs[24 * AR8030_WIDE_PILOTS];
@@ -407,7 +408,7 @@ static void test_soft_words(int four, int half) {
     static ar8030_words_tab tab;
     ar8030_gen_pilots_5m(pilots, signs, data);
     ar8030_tone_signs(data, D, in_phase, quadrature);
-    const int bits = four ? 4 : 2, words = S * D * bits / L, all = words * L;
+    const int words = S * D * bits / L, all = words * L;
     for (int i = 0; i < all / 2; i++) {     /* the first half of the words has either of two places six symbols apart */
         const int j = (int)(xorshift32() % (uint32_t)(i + 1));
         map[i] = map[j];
@@ -417,7 +418,7 @@ static void test_soft_words(int four, int half) {
         map[i] = (uint16_t)(map[i] + (int)(xorshift32() >> 31) * all / 2);
         map[i + all / 2] = (uint16_t)((map[i] + all / 2) % all);
     }
-    assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, four) == 0 && tab.pairs == words / 2);
+    assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, bits) == 0 && !tab.twice && tab.pairs == words / 2);
 
     ar8030_ci16 by[S];
     int twice[S];
@@ -437,7 +438,7 @@ static void test_soft_words(int four, int half) {
             const int bit = sent[w][i] = (uint8_t)(xorshift32() >> 31), air = bit ^ (i < k);
             /* An outer point is |by| * a pilot's size: that is |by| * 16 / 24, not doubled, scaled by the tone's power */
             const double pilot = hypot(by[s].i, by[s].q) / (1 << twice[s]) * 16.0 / 24.0;
-            const double outer = (four ? 3.0 / sqrt(10.0) : sqrt(0.5)) * pilot * hypot(by[s].i, by[s].q) / 32768.0
+            const double outer = (four ? 3.0 / sqrt(10.0) : sqrt(1.0 / bits)) * pilot * hypot(by[s].i, by[s].q) / 32768.0
                                * (h[t].i * h[t].i + h[t].q * h[t].q) / 32768.0 / mean;
             int16_t *x = q ? &z[s][t].q : &z[s][t].i;
             if (!four || !(b & 1)) {
@@ -482,7 +483,80 @@ static void test_soft_words(int four, int half) {
     }
 
     map[3] ^= 1;                            /* a map without the property is refused */
-    assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, four) == -1);
+    assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, bits) == -1);
+}
+
+/* The base rates: found by what is on I and by the tones' halves, whatever the header names, also in noise; then corrected.
+ * And a faster rate stays what the header names. */
+static void test_slot_words_base(int mcs, double noise) {
+    enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, D = AR8030_WIDE_DATA_TONES, P = AR8030_WIDE_PILOTS, L = AR8030_LDPC_N, PAIR = AR8030_PAIR_IDX };
+    static uint16_t pilots[24 * P], data[24 * D], map[2][2 * L];
+    static int8_t signs[24 * P];
+    static uint8_t in_phase[24 * D], quadrature[24 * D], word[2][L], got[2 * L];
+    static uint32_t tab[FPVOS_TAB_WORDS], maps[FPVOS_MAPS_WORDS];
+    static uint8_t out[FPVOS_WORDS_AT + FPVOS_WORDS_BYTES];
+    static ar8030_words_tab w;
+    static ar8030_soft_state st;
+    ar8030_gen_pilots_5m(pilots, signs, data);
+    ar8030_tone_signs(data, D, in_phase, quadrature);
+    tab[FPVOS_TAB_MAPS] = 1u;
+    for (int slow = 0; slow < 2; slow++) {
+        for (int i = 0; i < L; i++) {
+            const int j = (int)(xorshift32() % (uint32_t)(i + 1));
+            map[slow][i] = map[slow][j];
+            map[slow][j] = (uint16_t)i;
+        }
+        for (int i = 0; i < L; i++) map[slow][i + L] = (uint16_t)((map[slow][i] + L) % (2 * L));
+        assert(ar8030_words_table(&w, map[slow], slow ? 1 : 2, AR8030_LDPC_R12, 1) == 0 && w.pairs == 1 && w.twice == slow);
+        memcpy(maps + (8 + slow) * PAIR, w.idx, (size_t)(1 + slow) * PAIR * 4u);
+    }
+    memset(&st, 0, sizeof st);
+    st.rate = 3;
+    for (int t = 0; t < N; t++) st.h[t] = (ar8030_ci16){ 4000, 0 };
+    const int half = 1, words = mcs < 0 ? 1 : 2, used = D * words / 2;
+    const double size = 2500.0 * 2500.0 / 32768.0 * 16.0 / 24.0;
+    for (int v = 0; v < 2; v++) {
+        uint8_t info[L / 2];
+        for (int i = 0; i < L / 2; i++) info[i] = (uint8_t)(xorshift32() >> 31);
+        ar8030_ldpc_encode_word(info, word[v]);
+    }
+    int sent[S][D];
+    for (int v = 0; v < words; v++) for (int i = 0; i < L; i++) sent[map[mcs < 0][v * L + i] / used][map[mcs < 0][v * L + i] % used] = word[v][i] ^ (i < L / 2);
+    for (int k = 15, n; k < 27; k += n) {
+        n = k == 15 ? 11 : 1;
+        for (int m = 0; m < n; m++) {
+            const int s = k + m - 3, row = s - half * S;
+            ar8030_ci16 z[N];
+            const ar8030_ci16 by = { 2500 * 4, 0 }; /* doubled until it is over 8191 */
+            const int32_t c[2] = { 2500 * 16, 0 };
+            double x[N][2] = { { 0.0 } };
+            for (int j = 0; j < P; j++) x[pilots[s * P + j]][0] = 1.0;
+            for (int j = 0; j < D; j++) {
+                const int at = s * D + j;
+                if (mcs > 0) x[data[at]][0] = xorshift32() >> 31 ? sqrt(0.5) : -sqrt(0.5), x[data[at]][1] = xorshift32() >> 31 ? sqrt(0.5) : -sqrt(0.5);
+                else x[data[at]][0] = sent[row][j % used] != in_phase[at] ? 1.0 : -1.0;
+            }
+            for (int t = 0; t < N; t++) {
+                double g[2];
+                for (int a = 0; a < 2; a++) {
+                    g[a] = -6.0;
+                    for (int i = 0; i < 12; i++) g[a] += xorshift32() / 4294967296.0;
+                }
+                z[t] = (ar8030_ci16){ (int16_t)lround(4.0 * size * (x[t][0] + noise * g[0])), (int16_t)lround(4.0 * size * (x[t][1] + noise * g[1])) };
+            }
+            memcpy(out + 12 * m, c, sizeof c);
+            memcpy(out + 12 * m + 8, &by, sizeof by);
+            memcpy(out + FPVOS_SOFT_ROWS + m * FPVOS_SOFT_ROW, z, sizeof z);
+        }
+        ar8030_slot_words(&st, tab, maps, k, n, out);
+    }
+    uint32_t head[5];
+    memcpy(head, out + FPVOS_WORDS_AT, sizeof head);
+    assert(head[0] == (mcs > 0 ? 3u : mcs ? 5u : 4u) && head[1] == (uint32_t)half && head[2] == (mcs > 0 ? 4u : 1u));
+    if (mcs > 0) return;
+    assert(head[4] == 0u);
+    ar8030_words_bits(out + FPVOS_WORDS_AT + FPVOS_WORDS_HEAD, AR8030_LDPC_R12, 1, got);
+    for (int i = 0; i < L; i++) assert(got[i] == word[mcs < 0 ? 0 : i / (L / 2)][i % (L / 2)]);
 }
 
 static void test_nco_and_2m5_resampler(void) {
@@ -1269,7 +1343,7 @@ static void test_slot_words_rate(void) {
     static uint8_t out[FPVOS_WORDS_AT + FPVOS_WORDS_BYTES];
     static ar8030_soft_state st;
     for (int m = 0; m < FPVOS_MARKS; m++) tab[FPVOS_TAB_MARKS + m] = (uint32_t)(4 * (71 * m + 5)) | (uint32_t)neg[m] << 16;
-    for (int rate = 1; rate <= FPVOS_WORDS_RATES; rate++) {
+    for (int rate = 1; rate <= FPVOS_WORDS_WIDE; rate++) {
         for (int wrong = -1; wrong < FPVOS_MARKS; wrong++) {
             memset(out, 0, sizeof out);
             for (int m = 0; m < FPVOS_MARKS; m++) {
@@ -1298,7 +1372,13 @@ int main(void) {
     test_slot_soft(500.0, 3); /* symbol 0 peaks at 990 */
     test_slot_soft(60.0, 6);
     test_slot_soft(9000.0, -2);
-    for (int k = 0; k < 4; k++) test_soft_words(k & 1, k >> 1);
+    for (int k = 0; k < 6; k++) test_soft_words(1 << k / 2, k & 1);
+    test_slot_words_base(0, 0.1);
+    test_slot_words_base(0, 0.75);   /* SNR -0.5 dB */
+    test_slot_words_base(-1, 0.1);
+    test_slot_words_base(-1, 1.05);  /* -3.4 dB */
+    test_slot_words_base(3, 0.03);
+    test_slot_words_base(3, 1.0);
     test_slot_words_rate();
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();

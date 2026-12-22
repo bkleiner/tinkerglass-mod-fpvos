@@ -39,8 +39,9 @@
 #define FPVOS_WORDS_AT      26240 /* in the payload */
 #define FPVOS_WORDS_HEAD    64
 #define FPVOS_WORDS_BYTES   (FPVOS_WORDS_HEAD + 20 * 64)
-#define FPVOS_WORDS_RATES   3     /* MCS 3, 5 and 6: 1, 2, 3 */
-#define FPVOS_MAPS_WORDS    (8 * 1152)
+#define FPVOS_WORDS_WIDE    3     /* MCS 3, 5 and 6: 1, 2, 3, which the header tells apart */
+#define FPVOS_WORDS_RATES   5     /* MCS 0: 4, MCS -1: 5 */
+#define FPVOS_MAPS_WORDS    (11 * 1152) /* 2 for MCS 3, 2 for 5, 4 for 6, 1 for 0, 2 for -1 */
 
 typedef struct {
     uint32_t on, run, hist;       /* ordered; the DSP makes bins; it has the block before */

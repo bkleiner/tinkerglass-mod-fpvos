@@ -143,20 +143,22 @@ void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORD
 #endif
 enum { AR8030_HALF_SYMS = 12, AR8030_PAIRS_MAX = 4, AR8030_PAIR_IDX = AR8030_LDPC_N / 2 };
 typedef struct {
-    int      pairs, four;   /* four: 16-QAM, else QPSK */
+    int      pairs, bits;   /* bits a tone: 4 (16-QAM), 2, or at the base rates 1, which is on I */
     int      rate;          /* ar8030_ldpc_rate */
+    int      twice;         /* MCS -1: a single word, each bit on two tones. idx holds a table for either; the pair is that word twice */
     /* A pair's bits, as the decoder's columns are turned to begin with: 32 of them take 16 words, the later 16 in the high
      * halves. Each is a place in the four planes (I, Q, their sizes) x 12 symbols x 432 tones. */
     uint32_t idx[AR8030_PAIRS_MAX * AR8030_PAIR_IDX];
 } ar8030_words_tab;
 /* Returns -1 if the map does not have those properties. */
-int    ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, int rate, int four);
+int    ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, int rate, int bits);
 /* `half`: 0 or 1, `z`: 12 rows of soft values, `by`: what each was multiplied by, `twice`: how often that had been doubled, `h`: the channel.
  * llr: [word][bit], > 0: a 0. */
 void   ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
                          const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]);
 /* What the DSP does behind ar8030_slot_soft(), with the same arguments and its output: find the rate, and if half a burst is
- * complete put its corrected data bits at out + FPVOS_WORDS_AT. `maps`: fpvos_rx_maps(). (No limit to a block's work here.) */
+ * complete put its corrected data bits at out + FPVOS_WORDS_AT. The header tells the faster rates apart. The base rates differ
+ * from those in too few of its tones, but their signal is on I alone, and at MCS -1 the two halves of the tones are alike. `maps`: fpvos_rx_maps(). (No limit to a block's work here.) */
 void   ar8030_slot_words(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const uint32_t maps[FPVOS_MAPS_WORDS],
                          int k, int count, uint8_t *out);
 /* The data bits as the DSP packs them (behind FPVOS_WORDS_HEAD): 2 * pairs words one after the other, a byte a bit. */

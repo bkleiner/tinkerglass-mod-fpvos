@@ -27,7 +27,7 @@ The assets directory is made at run time and **never committed**:
 |---|---|
 | `bind.bin`, `join.bin` | fpvDROID's reply bodies |
 | `bind.bin.s2iq`, `join.bin.s2iq` | the replies as IQ, made for **this** air unit (below) |
-| `wifi.layout`, `wifi3/5/6.layout`, `wifi0/3/6.ldpc`, `wifim1.ldpc` | receive tables (`wifim1`: MCS -1); `join` refuses to start without `wifi.layout` |
+| `wifi.layout`, `wifi3/5/6.layout`, `wifi0/3/6.ldpc`, `wifim1.ldpc` | receive tables (`wifim1`: MCS -1); `join` refuses to start without `wifi.layout`. With one missing, or with gaps in it (`0xffff`), the DSP stops at the symbols and the ARM does the rest; `join` says so |
 | `keyframe.s2iq` | optional: 32 connected replies that ask for a keyframe, with different message numbers |
 
 The replies combine the preamble and training symbols of a real receiver recorded with this air unit and the data symbols
@@ -86,6 +86,7 @@ keeps the first slots from there; the DSP then goes on as before.
 | its demapping on the ARM, recordings with noise added | failed MCS 6 blocks 181 -> 58 of 212, 48 -> 30 of 66, 19 -> 3 of 156, 6 -> 0 of 194; without noise the same video |
 | where the time goes (`simpleperf`, live, before) | error correction 23 %, demapping 17 %, USB receive thread 21 % (nearly all in the kernel), FFT 6 % |
 | the DSP reads the rate, no second try on the ARM, one 15 s run and ten short ones | every block of MCS 3, 5 and 6 right (0 of 3,826 failed in the long one, 821 of 821 pictures), also in the seconds in which the rate changes. On 13 recordings the same video as with the ARM's second try |
+| the base rates on the DSP too, no error correction on the ARM while linked | live 0 failed blocks after the first second in six runs: 3 held at MCS -1, 1 at MCS 0, 2 on automatic rate up to MCS 6. 794 of 794 pictures in 15 s at 54 % of a core with OSD (before: 56 %). DSP jobs at the base rates avg 187..192 us, longest 293. On 53 recordings the same as the ARM but for three weak ones: 93 failed MCS 0 blocks of 1,974 against 90; MCS -1 the same 13 of 754. Simulated, MCS -1 comes through at -3.8 dB |
 | the ring reader slept past finished blocks (found 2026-12-23, there since the ring is used) | about one start in five lost 5 to 60 % of its bursts, in steps of 6 ms and without a gap in the block numbers. It hung on how far the radio had written when the reader woke. Since the fix none of 52 |
 
 ## Open items, in order
@@ -97,8 +98,8 @@ keeps the first slots from there; the DSP then goes on as before.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. The base rates' error correction on the DSP, the last still on the ARM. Then no soft values over USB: only bytes, and
-   any second try at a block happens in the modem. A slot still takes a whole 32 KB transfer, also when it is empty.
+7. No soft values over USB: only bytes, and any second try at a block happens in the modem. The burst's timing, the carrier
+   offset and the check for another symbol 0 then have to come from the DSP as numbers. A slot still takes a whole 32 KB transfer, also when it is empty.
 8. Bring `join` into the menu entry, and send the other commands to the air unit. The OSD shows over live video.
    Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
    decoder error, none without; blocks were lost in those three runs, but whether the OSD plays a part is open. In
