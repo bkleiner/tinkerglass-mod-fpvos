@@ -10,10 +10,11 @@
  *   fpvos_view tx-cal [--live-tx] [--tx-gain=0x80] [--channel=N] [--ant-rx=0] [--shots=5]
  *                     [--latency=TICKS] [--assets=DIR] [--no-lock] [--frames=48]
  *                     [--wait=TICKS] [--burst=SAMPLES] [--gap-ms=300] [--no-txdfe]
+ *                     [--wave=FILE (raw complex int16)] [--save=PREFIX (per-shot .fiq + .txt)]
  *
  * Isolation (live stall debugging): --wait forces the leading wait (2..131070 ticks), --burst
  * shortens the TX window (multiple of 1024 samples), --no-txdfe runs the live RFIC/GPIO program
- * without a TXDFE0 submit. After every shot the L1C counters are read; when stock L1C stops
+ * without a TXDFE submit. After every shot the L1C counters are read; when stock L1C stops
  * advancing (no IPC / RFC calls) the run prints the state, stops shooting and restores stock.
  *
  * Suggested run plan: dryrun; --live-tx --no-txdfe --wait=2; --live-tx --burst=10240 --wait=2;
@@ -78,12 +79,27 @@ static int cmp_dbl(const void *a, const void *b) {
 
 static double g_txcal_tone_hz = 250e3;
 static double g_txcal_amp = 1800.0;
+static const char *g_txcal_wave = NULL; /* --wave=FILE: raw complex int16 samples to play instead */
 
 /* Test waveform: first bind.bin reply (if --assets has it), else a +g_txcal_tone_hz tone burst. */
 static size_t build_waveform(const char *assets_dir, ar8030_ci16 *out, size_t cap, double *energy_lead_us,
                              const char **what) {
     size_t n = cap < FPVDROID_OUT_SAMPLES ? cap : FPVDROID_OUT_SAMPLES;
     n &= ~(size_t)1023u;
+    if (g_txcal_wave) {
+        FILE *wf = fopen(g_txcal_wave, "rb");
+        if (wf) {
+            memset(out, 0, n * sizeof *out);
+            size_t got = fread(out, sizeof *out, n, wf);
+            fclose(wf);
+            if (got > 0u) {
+                *energy_lead_us = 0.0;
+                *what = g_txcal_wave;
+                return n;
+            }
+        }
+        fprintf(stderr, "tx-cal: cannot read --wave=%s, using the default waveform\n", g_txcal_wave);
+    }
     if (assets_dir && *assets_dir) {
         char path[512];
         snprintf(path, sizeof path, "%s/bind.bin", assets_dir);
@@ -352,11 +368,11 @@ int cmd_tx_cal(int argc, char **argv) {
     int live_tx = 0, try_lock = 1, n_shots = 5, no_txdfe = 0, gap_ms = 300;
     long force_wait = -1, burst = 0;
     int dump_prog = 0, prog_variant = 0;
-    uint8_t chain_mask = 1u, spi_port = 0u; /* G3: TXDFE0+AFE_TX0 -> RFIC0 (SPI0) + Bank1 FEM 0x57; RFIC1 (ant 2..3) unmuted RX */
-    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MAX;
+    uint8_t chain_mask = 1u, spi_port = AR8030_S2_TX_5G_SPI_PORT; /* G3: TXDFE2 + AFE_TX2 -> RFIC on SPI1 + Bank1 FEM 0x57 */
+    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant_rx = 3u, n_frames = 48u;
     int32_t latency = AR8030_S2_RFC_START_LATENCY_TICKS;
-    const char *assets_dir = NULL;
+    const char *assets_dir = NULL, *save_prefix = NULL;
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
     fe.fem_bank1_en = 1u;
@@ -369,6 +385,18 @@ int cmd_tx_cal(int argc, char **argv) {
         else if (!strcmp(argv[i], "--no-gpio")) fe.no_gpio = 1;
         else if (!strcmp(argv[i], "--afe-gpio")) fe.afe_gpio_en = 1;
         else if (!strcmp(argv[i], "--no-fem")) fe.fem_bank1_en = 0u;
+        else if (!strncmp(argv[i], "--fem2=", 7)) {
+            unsigned t2 = 0, r2 = 0;
+            if (sscanf(argv[i] + 7, "%x:%x", &t2, &r2) == 2 && t2 <= 0xffu && r2 <= 0xffu) {
+                fe.fem_bank2_en = 1u; fe.fem_bank2_tx = (uint8_t)t2; fe.fem_bank2_rx = (uint8_t)r2;
+            }
+        }
+        else if (!strcmp(argv[i], "--tx-tank")) fe.tx_bank_init = 1u;
+        else if (!strcmp(argv[i], "--tx-bank-init")) fe.tx_bank_init = 2u;
+        else if (!strcmp(argv[i], "--tx-wake")) fe.tx_wake = 1u;
+        else if (!strcmp(argv[i], "--tx-aux")) fe.tx_aux = 1u;
+        else if (!strcmp(argv[i], "--rx-off")) fe.rx_off = 1u;
+        else if (!strncmp(argv[i], "--tx-route=", 11)) fe.tx_route = (uint8_t)strtoul(argv[i] + 11, NULL, 16);
         else if (!strcmp(argv[i], "--fem-tx")) { fe.fem_bank1_en = 1; fe.fem_bank1_tx = 0x57u; fe.fem_bank1_rx = 0x4bu; }
         else if (!strncmp(argv[i], "--fem-tx=", 9)) {
             fe.fem_bank1_en = 1;
@@ -396,8 +424,9 @@ int cmd_tx_cal(int argc, char **argv) {
         }
         else if (!strncmp(argv[i], "--wait=", 7)) {
             force_wait = strtol(argv[i] + 7, NULL, 0);
-            if (force_wait < 2 || force_wait > 131070) {
-                fprintf(stderr, "tx-cal: --wait must be 2..131070 ticks\n");
+            if (force_wait < (long)AR8030_S2_RFC_WAIT_MIN || force_wait > (long)AR8030_S2_RFC_WAIT_MAX) {
+                fprintf(stderr, "tx-cal: --wait must be %u..%u ticks\n",
+                        (unsigned)AR8030_S2_RFC_WAIT_MIN, (unsigned)AR8030_S2_RFC_WAIT_MAX);
                 return 2;
             }
         } else if (!strncmp(argv[i], "--burst=", 8)) {
@@ -440,6 +469,10 @@ int cmd_tx_cal(int argc, char **argv) {
             latency = (int32_t)strtol(argv[i] + 10, NULL, 0);
         } else if (!strncmp(argv[i], "--assets=", 9)) {
             assets_dir = argv[i] + 9;
+        } else if (!strncmp(argv[i], "--wave=", 7)) {
+            g_txcal_wave = argv[i] + 7;
+        } else if (!strncmp(argv[i], "--save=", 7)) {
+            save_prefix = argv[i] + 7;
         } else if (!strncmp(argv[i], "--rffe=", 7)) {
             if (parse_rffe_opt(argv[i] + 7, &fe) != 0) {
                 fprintf(stderr, "tx-cal: bad --rffe=PORT:USID:TXHEX:RXHEX\n");
@@ -535,24 +568,25 @@ int cmd_tx_cal(int argc, char **argv) {
     }
     /* When --no-txdfe is used without an explicit --prog=gate / --prog=gate-on override,
      * convert 0x30xxxxxx TXDFE start/stop strobes into tick-identical pure waits (w & 0xffff):
-     * firing 0x3005xxxx START while TXDFE0 has 0 queued descriptors raises TXDFE0 empty-FIFO
+     * firing 0x3005xxxx START while TXDFE has 0 queued descriptors raises TXDFE empty-FIFO
      * IRQ bit 1 (0x5208001c -> fatal L1C assert file 0x400, line 0x46b). */
+    const unsigned body_lo = AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS;
     if (no_txdfe && prog_variant != 2 && prog_variant != 4 && prog_variant != 5) {
-        for (unsigned k = 4u; k + 4u < txprog.desc_count; k++) {
+        for (unsigned k = body_lo; k + 4u < txprog.desc_count; k++) {
             if ((txprog.desc_words[k] >> 24) == 0x30u) {
                 txprog.desc_words[k] &= 0xffffu;
                 if (txprog.desc_words[k] == 0u) txprog.desc_words[k] = 1u;
             }
         }
     }
-    if (prog_variant > 0 && txprog.desc_count > 8u) {
+    if (prog_variant > 0 && txprog.desc_count > body_lo + 4u) {
         uint32_t keep[AR8030_S2_RFC_MAX_DESC_WORDS];
         unsigned n = 0, last_spi = 0;
-        for (unsigned k = 4; k + 4 < txprog.desc_count; k++)
+        for (unsigned k = body_lo; k + 4u < txprog.desc_count; k++)
             if ((txprog.desc_words[k] >> 28) == 0x9u) last_spi = k;
         for (unsigned k = 0; k < txprog.desc_count; k++) {
             uint32_t w = txprog.desc_words[k];
-            int mid = (k >= 4u && k + 4u < txprog.desc_count);
+            int mid = (k >= body_lo && k + 4u < txprog.desc_count);
             int is_spi = ((w >> 28) == 0x9u);
             if (mid && prog_variant == 1 && !is_spi) continue;
             if (mid && prog_variant == 2 && is_spi) continue;
@@ -578,8 +612,8 @@ int cmd_tx_cal(int argc, char **argv) {
 
     /* DRYRUN program: stock header, the same leading wait, 2-word SPI bank-select no-op, stock tail */
     static const uint32_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
-    uint32_t noop_desc[9] = { 0x383c0028u, 0x00000027u, 1u, 1u, 0x90000000u,
-                              0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u };
+    uint32_t noop_desc[11] = { 0x383c0028u, 0x00000027u, 1u, 1u, 1u, 1u, 0x90000000u,
+                               0x0000000au, 0x10000000u, 0x00000001u, 0x00000001u };
     int async_warned = 0;
     {
         uint32_t warm_f = 0u;
@@ -616,7 +650,7 @@ int cmd_tx_cal(int argc, char **argv) {
         memset(&sres, 0, sizeof sres);
         int tx_rc;
         if (live_tx && no_txdfe) {
-            /* live RFIC/GPIO TX-on/RX-restore program, no TXDFE0 submit: isolates RFC from TXDFE */
+            /* live RFIC/GPIO TX-on/RX-restore program, no TXDFE submit: isolates RFC from TXDFE */
             tx_rc = s2_bridge_rfc_splice(tm.target_sf | TXCAL_SPLICE_ASYNC, txprog.spi_words, txprog.spi_count,
                                          txprog.desc_words, txprog.desc_count, &sres, 2000);
         } else if (live_tx) {
@@ -629,10 +663,10 @@ int cmd_tx_cal(int argc, char **argv) {
             /* DRYRUN: same timed program shape, SPI replaced by a benign bank-select no-op */
             uint32_t ww[AR8030_S2_RFC_WAIT_WORDS];
             (void)ar8030_s2_rfc_split_wait(tm.wait_ticks, ww);
-            noop_desc[AR8030_S2_RFC_WAIT_IDX] = ww[0];
-            noop_desc[AR8030_S2_RFC_WAIT_IDX + 1u] = ww[1];
+            for (unsigned i = 0u; i < AR8030_S2_RFC_WAIT_WORDS; i++)
+                noop_desc[AR8030_S2_RFC_WAIT_IDX + i] = ww[i];
             tx_rc = s2_bridge_rfc_splice(tm.target_sf | TXCAL_SPLICE_ASYNC, k_noop_spi, 2u,
-                                         noop_desc, 9u, &sres, 2000);
+                                         noop_desc, 11u, &sres, 2000);
         }
         int armed_async = (sres.status == 2u);
         if (tx_rc != 0 && !armed_async) {
@@ -665,6 +699,21 @@ int cmd_tx_cal(int argc, char **argv) {
                    s, ul_bb28 >> 20, ul_bb28 & 0xfffffu, tm.splice_sf, tm.wait_ticks, exec_sf);
         } else {
             int64_t want = (int64_t)ar8030_bb28_to_ticks(ul_bb28) + (int64_t)llround(e_lead_us * AR8030_S2_TICKS_PER_US);
+            if (save_prefix && cap.frames > 0u) { /* raw FIQ slots + the intended start (linear ticks) */
+                char sp[512];
+                snprintf(sp, sizeof sp, "%s.%d.fiq", save_prefix, s);
+                FILE *sf = fopen(sp, "wb");
+                if (sf) {
+                    (void)fwrite(cap.buf, S2_FIQ_SLOT_BYTES, cap.frames, sf);
+                    fclose(sf);
+                }
+                snprintf(sp, sizeof sp, "%s.%d.txt", save_prefix, s);
+                sf = fopen(sp, "w");
+                if (sf) {
+                    fprintf(sf, "want_ticks=%lld frames=%u\n", (long long)want, cap.frames);
+                    fclose(sf);
+                }
+            }
             double snr = 0.0, all_snr = 0.0, all_us = 0.0;
             int64_t onset = (live_tx && cap.frames > 0u && mbox[0] == 0u)
                                 ? find_onset(&cap, want - 400 * 123, want + 1200 * 123, &snr,

@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "fpvos_tx_sched.h"
 #include "ar8030_tx.h"
 #include "fpvdroid_reply.h"
 #include "fpvos_join_policy.h"
@@ -152,6 +153,9 @@ typedef struct {
     const char      *dump_path;     /* FPVOS_JOIN_DUMP: raw FIQ slots of undecodable bursts */
     FILE            *dump_f;
     uint32_t         dump_left, dump_cnt;
+    const char      *ring_path;     /* FPVOS_JOIN_RING: keep the last ring_n raw FIQ slots in RAM */
+    uint8_t         *iqring;
+    uint32_t         ring_n, ring_head, ring_on;
     uint64_t         heard_n;       /* on-rhythm burst count at the last change, and when that was */
     uint64_t         heard_us;
     int              free_run;      /* DRYRUN only: no air unit, synthetic nominal-cycle anchor */
@@ -304,6 +308,23 @@ static void join_enqueue(join_ctx *c, const uint8_t *slot) {
     pthread_mutex_unlock(&c->q_mu);
 }
 
+/* FPVOS_JOIN_RING=FILE: stop the ring once FILE.stop exists (or at exit) and write it, oldest slot first. */
+static void join_ring_flush(join_ctx *c, const char *why) {
+    if (!c->iqring || !__atomic_exchange_n(&c->ring_on, 0u, __ATOMIC_ACQ_REL)) return;
+    usleep(5000); /* let an in-flight slot copy finish */
+    uint32_t head = __atomic_load_n(&c->ring_head, __ATOMIC_ACQUIRE);
+    uint32_t n = head < c->ring_n ? head : c->ring_n;
+    FILE *f = fopen(c->ring_path, "wb");
+    if (f) {
+        for (uint32_t i = 0; i < n; i++)
+            (void)fwrite(c->iqring + (size_t)((head - n + i) % c->ring_n) * S2_FIQ_SLOT_BYTES, 1,
+                         S2_FIQ_SLOT_BYTES, f);
+        fclose(f);
+    }
+    printf("join: ring (%s): wrote %u of %u slots to %s\n", why, n, head, c->ring_path);
+    fflush(stdout);
+}
+
 static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
     join_enqueue(c, slot);
@@ -311,6 +332,11 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     c->tlm_valid = 1;
     jp_frame(slot);
     jp_tlm(&c->tlm);
+    if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE)) {
+        uint32_t h = c->ring_head;
+        memcpy(c->iqring + (size_t)(h % c->ring_n) * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
+        __atomic_store_n(&c->ring_head, h + 1u, __ATOMIC_RELEASE);
+    }
     if (__atomic_load_n(&c->dump_left, __ATOMIC_ACQUIRE) != 0u) { /* tmpfs append: ~64 KB memcpy */
         if (!c->dump_f) c->dump_f = fopen(c->dump_path, "ab");
         if (c->dump_f) (void)fwrite(slot, 1, S2_FIQ_SLOT_BYTES, c->dump_f);
@@ -501,6 +527,25 @@ static int join_predict(const join_ctx *c, uint32_t near_lin, int dir, uint32_t 
     return 0;
 }
 
+/* 5G TX chain mask for the RFC program (1 = ch0, the only lane the bridge feeds via TXDFE/AFE_TX). */
+static uint8_t g_join_chain_mask = 1u;
+static uint8_t g_join_spi_port = AR8030_S2_TX_5G_SPI_PORT; /* --spi-port: RFC SPI master of the RFIC that gets the TX-on/off bursts */
+/* TXDFE digital level overrides (-1 = builder default): w[1][27:24] shift (stock raw-IQ path: 10..12)
+ * and w[16][8:0] digital gain (stock raw-IQ path: 0xc0). */
+static int g_join_dfe_shift = -1;
+static int g_join_dfe_gain = -1;
+/* --dfe-word=IDX:HEX (bench, repeatable): replace a payload descriptor filter/output word (w[16..28] only,
+ * never the DMA address/length words). */
+static uint32_t g_join_dfe_word[13];
+static uint32_t g_join_dfe_word_set = 0u;
+
+static void join_dfe_level(uint32_t *d) {
+    for (uint32_t i = 0u; i < 13u; i++)
+        if (g_join_dfe_word_set & (1u << i)) d[16u + i] = g_join_dfe_word[i];
+    if (g_join_dfe_shift >= 0) d[1] = (d[1] & ~(0xfu << 24)) | ((uint32_t)g_join_dfe_shift << 24);
+    if (g_join_dfe_gain >= 0) d[16] = (d[16] & ~0x1ffu) | (uint32_t)g_join_dfe_gain;
+}
+
 static void join_fill_args(int argc, char **argv, int *ok, const char **assets, int *bind, uint8_t *ch,
                            uint8_t *gain, int *live, uint32_t *ant, fpvdroid_reply_cfg *rc,
                            int32_t *lat, double *ul_us, uint32_t *slots, uint32_t *secs,
@@ -549,6 +594,12 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
                 fprintf(stderr, "join: bad --rffe=PORT:USID:TXHEX:RXHEX\n");
                 *ok = 0;
             }
+        } else if (!strncmp(a, "--ant-sw=", 9)) { /* chain 0 antenna switch: RFFE port 2, USID 0x0b, reg 0x00 */
+            unsigned v = (unsigned)strtoul(a + 9, NULL, 0);
+            if (v == 1u || v == 2u || v == 4u) {
+                fe->rffe_en = 1u; fe->rffe_port = 2u; fe->rffe_usid = 0x0bu; fe->rffe_ant_sw = 1u;
+                fe->rffe_tx_mode = (uint8_t)v; fe->rffe_rx_mode = (uint8_t)v;
+            } else { fprintf(stderr, "join: --ant-sw=1|2|4\n"); *ok = 0; }
         } else if (!strncmp(a, "--tx-strobe=", 12)) {
             unsigned r0 = 0, r1 = 0;
             int n = sscanf(a + 12, "%x,%x", &r0, &r1);
@@ -562,6 +613,42 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
         } else if (!strcmp(a, "--no-gpio")) fe->no_gpio = 1u;
         else if (!strcmp(a, "--afe-gpio")) fe->afe_gpio_en = 1u;
         else if (!strcmp(a, "--no-fem")) fe->fem_bank1_en = 0u;
+        else if (!strncmp(a, "--fem2=", 7)) {
+            unsigned t2 = 0, r2 = 0;
+            if (sscanf(a + 7, "%x:%x", &t2, &r2) == 2 && t2 <= 0xffu && r2 <= 0xffu) {
+                fe->fem_bank2_en = 1u; fe->fem_bank2_tx = (uint8_t)t2; fe->fem_bank2_rx = (uint8_t)r2;
+            }
+        }
+        else if (!strncmp(a, "--spi-port=", 11)) {
+            if (!strcmp(a + 11, "0") || !strcmp(a + 11, "1")) g_join_spi_port = (uint8_t)(a[11] - '0');
+            else { fprintf(stderr, "join: --spi-port=0|1\n"); *ok = 0; }
+        }
+        else if (!strncmp(a, "--chain-mask=", 13)) {
+            unsigned long cmv = strtoul(a + 13, NULL, 0);
+            if (cmv >= 1u && cmv <= 3u) g_join_chain_mask = (uint8_t)cmv;
+            else { fprintf(stderr, "join: --chain-mask=1..3\n"); *ok = 0; }
+        }
+        else if (!strncmp(a, "--dfe-word=", 11)) {
+            unsigned wi = 0u, wv = 0u;
+            if (sscanf(a + 11, "%u:%x", &wi, &wv) == 2 && wi >= 16u && wi <= 28u) {
+                g_join_dfe_word[wi - 16u] = wv;
+                g_join_dfe_word_set |= 1u << (wi - 16u);
+            } else { fprintf(stderr, "join: --dfe-word=16..28:HEX\n"); *ok = 0; }
+        }
+        else if (!strncmp(a, "--dfe-shift=", 12) || !strncmp(a, "--dfe-gain=", 11)) {
+            int is_shift = a[6] == 's';
+            unsigned long dv = strtoul(a + (is_shift ? 12 : 11), NULL, 0);
+            if (dv > (is_shift ? 12u : 0xc0u)) { fprintf(stderr, "join: --dfe-shift=0..12 --dfe-gain=0..0xc0\n"); *ok = 0; }
+            else if (is_shift) g_join_dfe_shift = (int)dv;
+            else g_join_dfe_gain = (int)dv;
+        }
+        else if (!strcmp(a, "--tx-tank")) fe->tx_bank_init = 1u;
+        else if (!strcmp(a, "--tx-bank-init")) fe->tx_bank_init = 2u;
+        else if (!strcmp(a, "--tx-wake")) fe->tx_wake = 1u;
+        else if (!strcmp(a, "--tx-wake=full")) fe->tx_wake = 2u;
+        else if (!strcmp(a, "--tx-aux")) fe->tx_aux = 1u;
+        else if (!strcmp(a, "--rx-off")) fe->rx_off = 1u;
+        else if (!strncmp(a, "--tx-route=", 11)) fe->tx_route = (uint8_t)strtoul(a + 11, NULL, 16);
         else if (!strncmp(a, "--fem-tx=", 9)) {
             fe->fem_bank1_en = 1u;
             fe->fem_bank1_tx = (uint8_t)strtoul(a + 9, NULL, 16);
@@ -593,6 +680,11 @@ static void *join_ctl_worker(void *arg) {
     while (!k->stop && !g_stop) {
         usleep(50000);
         uint64_t now = join_now_us();
+        if (c->ring_path && c->ring_on) {
+            char stop[512];
+            snprintf(stop, sizeof stop, "%s.stop", c->ring_path);
+            if (access(stop, F_OK) == 0) join_ring_flush(c, "stop file");
+        }
         if (c->secs && now - k->t0 >= (uint64_t)c->secs * 1000000u) {
             g_stop = 1; /* --seconds elapsed: end the duplex stream now, not at the epoch boundary */
             break;
@@ -619,7 +711,7 @@ static void *join_ctl_worker(void *arg) {
                     printf("join: reply timing was %+.0f us off, corrected\n", -dd / JOIN_TICKS_PER_US);
                 pthread_mutex_lock(&c->a_mu);
                 c->anchor_tx = tx;
-                c->anchor_frac = fr;
+                c->anchor_frac = fpvos_sched_anchor_word(fr, (uint32_t)llround(cyc * 256.0));
                 c->anchor_req = 1;
                 pthread_mutex_unlock(&c->a_mu);
             }
@@ -688,7 +780,7 @@ int cmd_join(int argc, char **argv) {
     const char *assets = NULL;
     int bind = 0, live = 0, ok = 1;
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
-    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MAX;
+    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant = 0xffu, secs = 0u;
     int32_t lat = AR8030_S2_RFC_START_LATENCY_TICKS;
     uint32_t slots[2] = { S2_TX_SLOT0, S2_TX_SLOT1 };
@@ -708,6 +800,21 @@ int cmd_join(int argc, char **argv) {
     c->secs = secs;
     c->live_tx = live;
     c->dump_path = getenv("FPVOS_JOIN_DUMP");
+    c->ring_path = getenv("FPVOS_JOIN_RING");
+    if (c->ring_path) {
+        const char *rn = getenv("FPVOS_JOIN_RING_N");
+        c->ring_n = rn ? (uint32_t)atoi(rn) : 600u; /* 64 KB each: the goggles have ~120 MB free */
+        if (c->ring_n < 16u) c->ring_n = 16u;
+        if (c->ring_n > 1000u) c->ring_n = 1000u;
+        c->iqring = malloc((size_t)c->ring_n * S2_FIQ_SLOT_BYTES);
+        if (c->iqring) {
+            c->ring_on = 1u;
+            printf("join: ring: keeping the last %u FIQ slots (%u MB) for %s\n", c->ring_n,
+                   (unsigned)(((size_t)c->ring_n * S2_FIQ_SLOT_BYTES) >> 20), c->ring_path);
+        } else {
+            c->ring_path = NULL;
+        }
+    }
     g_jp_on = getenv("FPVOS_JOIN_PROF") != NULL;
     g_jp_nofill = getenv("FPVOS_JOIN_NOFILL") != NULL; /* profiling: stream + heartbeats only */
     if (c->free_run && live && (secs == 0u || secs > 3u)) {
@@ -881,9 +988,10 @@ int cmd_join(int argc, char **argv) {
         ar8030_s2_rfc_tx_prog prog;
         uint32_t td[2][AR8030_S2_TXDFE_DESC_WORDS];
         if (live) {
-            cfg_ok = ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, gain, 0x20u, sc.burst_ticks, &fe, &prog) == 0 &&
+            cfg_ok = ar8030_s2_build_rfc_tx_prog_ex(g_join_spi_port, g_join_chain_mask, gain, 0x20u, sc.burst_ticks, &fe, &prog) == 0 &&
                      ar8030_s2_build_txdfe_desc(c->slot_addr[0], FPVDROID_OUT_SAMPLES, 0x50u, td[0]) == 0 &&
                      ar8030_s2_build_txdfe_desc(c->slot_addr[1], FPVDROID_OUT_SAMPLES, 0x51u, td[1]) == 0;
+            if (cfg_ok) { join_dfe_level(td[0]); join_dfe_level(td[1]); }
             sc.flags = S2_SCHED_F_LIVE | S2_SCHED_F_WAIT;
             sc.spi_words = prog.spi_words;
             sc.spi_cnt = prog.spi_count;
@@ -942,6 +1050,9 @@ int cmd_join(int argc, char **argv) {
             uint32_t want = (uint32_t)(((int64_t)now_lin + (int64_t)(JOIN_ANCHOR_LEAD_US * JOIN_TICKS_PER_US)) % JOIN_WRAP);
             pthread_mutex_lock(&c->rx_mu);
             have_anchor = join_predict(c, want, 1, &atx, &afr) == 0;
+            const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(c->rx);
+            if (have_anchor && rt && rt->locked)
+                afr = fpvos_sched_anchor_word(afr, (uint32_t)llround(rt->cycle_ticks * 256.0));
             pthread_mutex_unlock(&c->rx_mu);
         }
         s2_sched_tlm t;
@@ -1027,6 +1138,10 @@ int cmd_join(int argc, char **argv) {
     if (c->rx) fpvos_rx_destroy(c->rx);
     if (c->vout) fpvos_video_close(c->vout);
     if (c->dump_f) fclose(c->dump_f);
+    if (c->iqring) {
+        join_ring_flush(c, "exit");
+        free(c->iqring);
+    }
     free(ap_hook);
     free(l1c_hook);
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");

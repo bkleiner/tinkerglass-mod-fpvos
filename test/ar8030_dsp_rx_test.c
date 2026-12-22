@@ -663,50 +663,59 @@ static void test_bb28_and_rfc_tx_builders(void) {
     assert(dur_tk > 200000 && dur_tk <= (int32_t)AR8030_S2_MAX_TX_BURST_TICKS);
 
     /* 3. Band-4 TX SPI & RFC slot builder safety clamps */
-    assert(ar8030_s2_tx_gain_is_safe(0x80u) == 1);
-    assert(ar8030_s2_tx_gain_is_safe(0x82u) == 1);
-    assert(ar8030_s2_tx_gain_is_safe(0x16u) == 0); /* max power MUST be rejected */
-    assert(ar8030_s2_tx_gain_is_safe(0x48u) == 0); /* mid power MUST be rejected */
-    assert(ar8030_s2_tx_gain_is_safe(0x7fu) == 0);
+    assert(ar8030_s2_tx_gain_is_safe(0x00u) == 1);
+    assert(ar8030_s2_tx_gain_is_safe(0x15u) == 1);
+    assert(ar8030_s2_tx_gain_is_safe(0x16u) == 0);
+    assert(ar8030_s2_tx_gain_is_safe(0x41u) == 0); /* PA-state-0 high-power table part MUST be rejected */
+    assert(ar8030_s2_tx_gain_is_safe(0xedu) == 0); /* table maximum */
+    assert(ar8030_s2_tx_gain_is_safe(0x80u) == 0); /* an RX gain code, not TX */
 
     uint16_t spi[32];
-    assert(ar8030_s2_build_tx_on_spi(1u, 0x16u, 0x20u, spi, 32u) == 0u);
-    size_t n_on = ar8030_s2_build_tx_on_spi(1u, 0x80u, 0x20u, spi, 32u);
-    assert(n_on == 14u && spi[0] == 0x0780u && spi[6] == 0x2580u && spi[7] == 0x240bu &&
-           spi[8] == 0x2001u && spi[9] == 0x114bu && spi[10] == 0x1006u && spi[11] == 0x2160u && spi[13] == 0x217cu);
+    assert(ar8030_s2_build_tx_on_spi(1u, 0x41u, 0x20u, spi, 32u) == 0u);
+    size_t n_on = ar8030_s2_build_tx_on_spi(1u, 0x04u, 0x20u, spi, 32u);
+    assert(n_on == 6u && spi[0] == 0x0780u && spi[1] == 0x7c00u && spi[2] == 0x1704u &&
+           spi[3] == 0x160fu && spi[4] == 0x1007u && spi[5] == 0x166bu);
+    n_on = ar8030_s2_build_tx_on_spi(3u, 0x04u, 0x20u, spi, 32u);
+    assert(n_on == 10u && spi[6] == 0x3f04u && spi[7] == 0x3e0fu && spi[8] == 0x3807u && spi[9] == 0x3e6bu);
+    for (size_t i = 0; i < n_on; i++) { /* RX chain registers are never written */
+        uint8_t r = (uint8_t)(spi[i] >> 8);
+        assert(r != 0x20u && r != 0x21u && r != 0x25u && r != 0x28u && r != 0x29u && r != 0x2du);
+    }
 
-    size_t n_rx = ar8030_s2_build_rx_restore_spi(3u, spi, 32u);
-    assert(n_rx == 10u && spi[0] == 0x0780u && spi[2] == 0x2000u && spi[3] == 0x2800u);
+    size_t n_rx = ar8030_s2_build_tx_off_spi(spi, 32u);
+    assert(n_rx == 6u && spi[0] == 0x0780u && spi[1] == 0x7c00u && spi[2] == 0x1000u &&
+           spi[3] == 0x160fu && spi[4] == 0x3800u && spi[5] == 0x3e0fu);
 
     ar8030_s2_rfc_tx_prog prog;
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x16u, 0x20u, 205824u, &prog) < 0); /* bad gain */
-    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, AR8030_S2_MAX_TX_BURST_TICKS + 1u, &prog) < 0); /* >2ms */
-    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, 205824u, &prog) == 0);
-    /* 205824 ticks = 3 * 65535 + 9219 -> default omits AFE GPIO (2 leading waits + 3 split 0xffff waits + 12 fixed = 17 words) */
-    assert(prog.spi_count == 24u && prog.desc_count == 17u);
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x00u, 0x20u, AR8030_S2_MAX_TX_BURST_TICKS + 1u, &prog) < 0); /* >2ms */
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x00u, 0x20u, 205824u, &prog) == 0);
+    /* 205824 ticks = 3 * 65535 + 9219 -> default omits AFE GPIO (4 leading waits + 3 split 0xffff waits + 12 fixed = 19 words) */
+    assert(prog.spi_count == 12u && prog.desc_count == 19u);
     assert(prog.desc_words[0] == 0x383c0028u && prog.desc_words[1] == 0x00000027u);
-    assert(AR8030_S2_RFC_WAIT_IDX == 2u);                         /* L1C contract */
-    assert(prog.desc_words[2] == 1u && prog.desc_words[3] == 1u); /* default minimum pre-slot wait */
-    assert((prog.desc_words[4] & 0xf8000000u) == 0x90000000u);    /* TX-on SPI0 cmd */
-    assert(prog.desc_words[5] == 0x38840001u);                    /* TXDFE0 direction gate TX (lane 0) */
-    assert(prog.desc_words[6] == 0x30050a8cu);                    /* TXDFE0 START strobe */
-    assert(prog.desc_words[7] == 0x0000ffffu && prog.desc_words[8] == 0x0000ffffu &&
-           prog.desc_words[9] == 0x0000ffffu);                    /* 16-bit pure waits */
-    assert(prog.desc_words[10] == (0x38840000u | 9219u));         /* remainder on the lane-0 TX gate */
-    assert(prog.desc_words[11] == 0x300401eau);                   /* TXDFE0 STOP strobe */
-    assert((prog.desc_words[12] & 0xf8000000u) == 0x90000000u);   /* unconditional RX-restore SPI0 cmd */
+    assert(AR8030_S2_RFC_WAIT_IDX == 2u && AR8030_S2_RFC_WAIT_WORDS == 4u); /* L1C contract */
+    assert(prog.desc_words[2] == 1u && prog.desc_words[3] == 1u &&
+           prog.desc_words[4] == 1u && prog.desc_words[5] == 1u); /* default minimum pre-slot wait */
+    assert((prog.desc_words[6] & 0xf8000000u) == 0x90000000u);    /* TX-on SPI0 cmd */
+    assert(prog.desc_words[7] == 0x38900001u);                    /* TXDFE2 direction gate TX (5.8 GHz lane 2) */
+    assert(prog.desc_words[8] == 0x30110a8cu);                    /* TXDFE2 START strobe */
+    assert(prog.desc_words[9] == 0x0000ffffu && prog.desc_words[10] == 0x0000ffffu &&
+           prog.desc_words[11] == 0x0000ffffu);                   /* 16-bit pure waits */
+    assert(prog.desc_words[12] == (0x38900000u | 9219u));         /* remainder on the lane-2 TX gate */
+    assert(prog.desc_words[13] == 0x301001eau);                   /* TXDFE2 STOP strobe */
+    assert((prog.desc_words[14] & 0xf8000000u) == 0x90000000u);   /* unconditional TX-off SPI0 cmd */
 
-    /* Opt-in internal AFE lane strobes target 0x3c/0x3d for TXDFE0/1 (omitted by default) */
+    /* Opt-in internal AFE lane strobes target 0x3e/0x3f for TXDFE2/3 (omitted by default) */
     {
         ar8030_s2_rfc_tx_fe_opts gfe;
         memset(&gfe, 0, sizeof gfe);
         gfe.afe_gpio_en = 1u;
         ar8030_s2_rfc_tx_prog gp;
-        assert(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x80u, 0x20u, 205824u, &gfe, &gp) == 0);
-        assert(gp.desc_count == 20u);
-        assert(gp.desc_words[5] == 0x23890001u);                  /* pin 0x3c = 1 */
-        assert(gp.desc_words[13] == 0x23880001u);                 /* pin 0x3c = 0 */
-        assert(gp.desc_words[14] == 0x238a0001u);                 /* pin 0x3d = 0 */
+        assert(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x00u, 0x20u, 205824u, &gfe, &gp) == 0);
+        assert(gp.desc_count == 22u);
+        assert(gp.desc_words[7] == 0x238d0001u);                  /* pin 0x3e = 1 */
+        assert(gp.desc_words[15] == 0x238c0001u);                 /* pin 0x3e = 0 */
+        assert(gp.desc_words[16] == 0x238e0001u);                 /* pin 0x3f = 0 */
     }
 
     /* Extended front-end opts: MIPI RFFE FEM switch + Bank-1 FEM + optional RFIC bank-0 TX strobe */
@@ -723,29 +732,31 @@ static void test_bb28_and_rfc_tx_builders(void) {
         fe.fem_bank1_tx = 0x57u;
         fe.fem_bank1_rx = 0x4bu;
         ar8030_s2_rfc_tx_prog pfe;
-        assert(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x80u, 0x20u, 204800u, &fe, &pfe) == 0);
-        assert(pfe.spi_count == 32u); /* 14 TX SPI + 10 RX SPI + 8 RFFE FIFO words */
+        assert(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x00u, 0x20u, 204800u, &fe, &pfe) == 0);
+        assert(pfe.spi_count == 20u); /* 6 TX-on SPI + 6 TX-off SPI + 8 RFFE FIFO words (strobe ignored) */
         assert(pfe.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
-        assert(pfe.desc_words[5] == ar8030_s2_rfc_rffe_cmd(1u, 2u, 24u));
-        assert(pfe.desc_words[6] == 0x29570001u);
-        assert(pfe.spi_words[11] == ((0x26u << 8) | 0x60u) &&
-               pfe.spi_words[12] == ((0x26u << 8) | 0x7du) &&
-               pfe.spi_words[13] == ((0x26u << 8) | 0x7cu));
-        assert(pfe.spi_words[24] == 0x01a00001u && pfe.spi_words[25] == 0x03u);
-        assert(pfe.spi_words[26] == 0x01a0001cu && pfe.spi_words[27] == 0x07u);
-        assert(pfe.spi_words[28] == 0x01a00001u && pfe.spi_words[29] == 0x01u);
-        assert(pfe.spi_words[30] == 0x01a0001cu && pfe.spi_words[31] == 0x07u);
+        assert(pfe.desc_words[7] == ar8030_s2_rfc_rffe_cmd(1u, 2u, 12u));
+        assert(pfe.desc_words[8] == 0x29570001u);
+        assert(pfe.spi_words[12] == 0x01a00001u && pfe.spi_words[13] == 0x03u);
+        assert(pfe.spi_words[14] == 0x01a0001cu && pfe.spi_words[15] == 0x07u);
+        assert(pfe.spi_words[16] == 0x01a00001u && pfe.spi_words[17] == 0x01u);
+        assert(pfe.spi_words[18] == 0x01a0001cu && pfe.spi_words[19] == 0x07u);
     }
 
     /* Leading wait split / patch */
-    uint32_t ww[2];
-    assert(ar8030_s2_rfc_split_wait(1u, ww) < 0);
+    uint32_t ww[AR8030_S2_RFC_WAIT_WORDS];
+    assert(ar8030_s2_rfc_split_wait(3u, ww) < 0);
     assert(ar8030_s2_rfc_split_wait(AR8030_S2_RFC_WAIT_MAX + 1u, ww) < 0);
-    assert(ar8030_s2_rfc_split_wait(2u, ww) == 0 && ww[0] == 1u && ww[1] == 1u);
-    assert(ar8030_s2_rfc_split_wait(100000u, ww) == 0 && ww[0] == 0xffffu && ww[1] == 100000u - 0xffffu);
-    assert(ar8030_s2_rfc_split_wait(AR8030_S2_RFC_WAIT_MAX, ww) == 0 && ww[0] == 0xffffu && ww[1] == 0xffffu);
+    assert(ar8030_s2_rfc_split_wait(4u, ww) == 0 &&
+           ww[0] == 1u && ww[1] == 1u && ww[2] == 1u && ww[3] == 1u);
+    assert(ar8030_s2_rfc_split_wait(100000u, ww) == 0 &&
+           ww[0] == 0xffffu && ww[1] == 100000u - 0xffffu - 2u && ww[2] == 1u && ww[3] == 1u);
+    assert(ar8030_s2_rfc_split_wait(AR8030_S2_RFC_WAIT_MAX, ww) == 0 &&
+           ww[0] == 0xffffu && ww[1] == 0xffffu && ww[2] == 0xffffu && ww[3] == 0xffffu);
     assert(ar8030_s2_rfc_set_wait(&prog, 50000u) == 0);
-    assert(prog.desc_words[2] + prog.desc_words[3] == 50000u && prog.desc_words[3] >= 1u);
+    assert(prog.desc_words[2] + prog.desc_words[3] + prog.desc_words[4] + prog.desc_words[5] == 50000u &&
+           prog.desc_words[2] >= 1u && prog.desc_words[3] >= 1u &&
+           prog.desc_words[4] >= 1u && prog.desc_words[5] >= 1u);
 
     /* fpvDROID reply window: 25,600 samples + d1 flush + 1-symbol (8,192-tick) drain tail <= 2.0 ms */
     assert(ar8030_s2_txdfe_burst_ticks(0u) == 0u);
@@ -754,9 +765,9 @@ static void test_bb28_and_rfc_tx_builders(void) {
     assert(ar8030_s2_txdfe_burst_ticks(20864u) == 23u * 8192u);
     uint32_t max_bt = ar8030_s2_txdfe_burst_ticks(AR8030_S2_TXDFE_MAX_SAMPLES);
     assert(max_bt == 27u * 8192u && max_bt <= AR8030_S2_MAX_TX_BURST_TICKS);
-    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, max_bt, &prog) == 0);
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x00u, 0x20u, max_bt, &prog) == 0);
     assert(prog.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
-    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, AR8030_S2_MAX_TX_BURST_TICKS, &prog) == 0);
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x00u, 0x20u, AR8030_S2_MAX_TX_BURST_TICKS, &prog) == 0);
     assert(prog.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
 
     /* Timing model: on_air = sf_start(splice) + latency + wait + PRE_SLOT_ADVANCE, exact for all ticks */

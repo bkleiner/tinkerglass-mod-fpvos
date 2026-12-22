@@ -30,16 +30,16 @@
 #define TG_S2DSP_RFC_START_LATENCY_TICKS 0
 #endif
 #ifndef TG_S2DSP_TXDFE_5G_WIDX_DTCM
-#define TG_S2DSP_TXDFE_5G_WIDX_DTCM 0x2000bd80
+#define TG_S2DSP_TXDFE_5G_WIDX_DTCM 0x2000bd88
 #endif
 #ifndef TG_S2DSP_TXDFE_5G_RING_DTCM
-#define TG_S2DSP_TXDFE_5G_RING_DTCM 0x2000be00
+#define TG_S2DSP_TXDFE_5G_RING_DTCM 0x2000c700
 #endif
 #ifndef TG_S2DSP_TXDFE_5G_MMIO
-#define TG_S2DSP_TXDFE_5G_MMIO      0x52081000
+#define TG_S2DSP_TXDFE_5G_MMIO      0x52087000
 #endif
 #ifndef TG_S2DSP_AFE_TX_5G_MMIO
-#define TG_S2DSP_AFE_TX_5G_MMIO     0x48059400
+#define TG_S2DSP_AFE_TX_5G_MMIO     0x48059600
 #endif
 #ifndef TG_S2DSP_TXDFE_TAIL_TICKS
 #define TG_S2DSP_TXDFE_TAIL_TICKS   8192
@@ -69,16 +69,16 @@ typedef int  (*fn_rxdfe_commit_t)(uint32_t path, void *cfg, void *desc);
 #define RXDFE_POOL_MAX          0x73270000u
 
 /* Shared SHARERAM control/telemetry (0x733f8100) + one-shot RFC cmd mailbox (0x733f8200).
- * On Goggles 3 (board 0x8cc10000), Band-4 5.8 GHz TX ch0 routes TXDFE 0 -> AFE_TX 0 -> RFIC 0 5G ch0
- * (TXDFE 2/3 feed 2.4 GHz on zv902; the O4 air unit za530 is the other way round). */
+ * On Goggles 3 (zv902, L1C board profile B), 5.8 GHz TX ch0 routes TXDFE 2 -> AFE_TX 2 -> the RFIC on
+ * SPI port 1 (stock path table 0x20000478; -91 -> -29 dBm on air versus lane 0 / port 0). */
 #define L1C_CTRL_BASE           0x733f8100u
 #define L1C_RFC_CMD_BASE        0x733f8200u
-#define L1C_TXDFE_DESC_SHM      0x733f8400u /* 144 B (36-word) TXDFE0 CFG descriptor staged by AP */
+#define L1C_TXDFE_DESC_SHM      0x733f8400u /* 144 B (36-word) TXDFE CFG descriptor staged by AP */
 #define L1C_RFC_SHADOW_BASE     0x7306d000u /* 2 x 2 KiB ping-pong shadow RFC reqs (0x7306d000/d800) */
-#define TXDFE_5G_WIDX_DTCM      ((uint32_t)TG_S2DSP_TXDFE_5G_WIDX_DTCM) /* 0x2000bd80 (lane 0) */
-#define TXDFE_5G_CFG_RING_DTCM  ((uint32_t)TG_S2DSP_TXDFE_5G_RING_DTCM) /* 0x2000be00 (8 x 144 B) */
-#define TXDFE_5G_DOORBELL_MMIO  ((uint32_t)TG_S2DSP_TXDFE_5G_MMIO + 0x64u) /* 0x52081064 */
-#define AFE_TX_5G_MMIO          ((uint32_t)TG_S2DSP_AFE_TX_5G_MMIO)      /* 0x48059400 (AFE_TX 0) */
+#define TXDFE_5G_WIDX_DTCM      ((uint32_t)TG_S2DSP_TXDFE_5G_WIDX_DTCM) /* 0x2000bd88 (lane 2) */
+#define TXDFE_5G_CFG_RING_DTCM  ((uint32_t)TG_S2DSP_TXDFE_5G_RING_DTCM) /* 0x2000c700 (8 x 144 B) */
+#define TXDFE_5G_DOORBELL_MMIO  ((uint32_t)TG_S2DSP_TXDFE_5G_MMIO + 0x64u) /* 0x52087064 */
+#define AFE_TX_5G_MMIO          ((uint32_t)TG_S2DSP_AFE_TX_5G_MMIO)      /* 0x48059600 (AFE_TX 2) */
 #define TXDFE_TAIL_TICKS        ((uint32_t)TG_S2DSP_TXDFE_TAIL_TICKS)
 #define L1C_STAT_MAGIC          0x43314c46u /* 'FL1C' */
 #define FIQ_MAGIC               0x31514946u /* 'FIQ1' */
@@ -134,7 +134,7 @@ struct fpvos_rfc_cmd {
     volatile uint32_t desc_cnt;                    /* +0x0c: 5..32 RFC descriptor words */
     volatile uint32_t status;                      /* +0x10: 1 = ok, 0xe000xxxx = error */
     volatile uint32_t exec_bb28;                   /* +0x14: live bb28 when RFC_COMMIT executed */
-    volatile uint32_t txdfe_en;                    /* +0x18: 1 = also submit 144B TXDFE0 desc @ 0x733f8400 */
+    volatile uint32_t txdfe_en;                    /* +0x18: 1 = also submit 144B TXDFE desc @ 0x733f8400 */
     volatile uint32_t txdfe_widx;                  /* +0x1c: ring slot index submitted */
     volatile uint32_t spi_words[RFC_MAX_SPI_WORDS];  /* +0x20..+0x11f */
     volatile uint32_t desc_words[RFC_MAX_DESC_WORDS];/* +0x120..+0x19f */
@@ -176,38 +176,21 @@ static void shm_ensure_init(struct fpvos_l1c_shm *st) {
     }
 }
 
-static void dcache_inv_range(uint32_t addr, uint32_t len) {
+__attribute__((noinline, minsize))
+static void dcache_op_range(uint32_t reg_addr, uint32_t addr, uint32_t len) {
     uint32_t p = addr & ~31u;
     uint32_t end = addr + len;
     dsb_sy();
     while (p < end) {
-        M7_SCB_DCIMVAC = p;
+        REG32(reg_addr) = p;
         p += 32u;
     }
     dsb_sy();
 }
 
-static void dcache_clean_range(uint32_t addr, uint32_t len) {
-    uint32_t p = addr & ~31u;
-    uint32_t end = addr + len;
-    dsb_sy();
-    while (p < end) {
-        M7_SCB_DCCMVAC = p;
-        p += 32u;
-    }
-    dsb_sy();
-}
-
-static void dcache_clean_inv_range(uint32_t addr, uint32_t len) {
-    uint32_t p = addr & ~31u;
-    uint32_t end = addr + len;
-    dsb_sy();
-    while (p < end) {
-        M7_SCB_DCCIMVAC = p;
-        p += 32u;
-    }
-    dsb_sy();
-}
+static inline void dcache_inv_range(uint32_t a, uint32_t l)       { dcache_op_range(0xe000ef5cu, a, l); }
+static inline void dcache_clean_range(uint32_t a, uint32_t l)     { dcache_op_range(0xe000ef68u, a, l); }
+static inline void dcache_clean_inv_range(uint32_t a, uint32_t l) { dcache_op_range(0xe000ef70u, a, l); }
 
 /* 8-word AXI burst copy (128 B/iter, ~0.29 ms for 61,440 B). */
 __attribute__((noinline))
@@ -231,7 +214,7 @@ static void axi_burst_copy(uint32_t dst_addr, uint32_t src_addr, uint32_t nbytes
     );
 }
 
-__attribute__((noinline, used))
+__attribute__((noinline, used, minsize))
 void fpvos_l1c_ipc_body(void *msg) {
     uint32_t *m = (uint32_t *)msg;
     uint32_t msg_id  = m[3];
@@ -324,7 +307,7 @@ void fpvos_l1c_ipc_body(void *msg) {
     STOCK_L1C_DSP_IPC_SEND(msg);
 }
 
-__attribute__((noinline))
+__attribute__((noinline, minsize))
 static void afe_tx_power(uint32_t on) {
     if (on) {
         REG32(AFE_TX_5G_MMIO + 0x10u) = 1u;
@@ -356,10 +339,10 @@ static void copy36_u32(volatile uint32_t *dst, const volatile uint32_t *src) {
     for (uint32_t i = 0u; i < 36u; i++) dst[i] = src[i];
 }
 
-/* Stage the 2-descriptor TXDFE0 pair at the live ring slots (widx & 7 = payload,
- * (widx + 1) & 7 = end-of-burst flush matching stock FUN_00017fb4), power AFE_TX0 DAC,
+/* Stage the 2-descriptor TXDFE pair at the live ring slots (widx & 7 = payload,
+ * (widx + 1) & 7 = end-of-burst flush matching stock FUN_00017fb4), power AFE_TX DAC,
  * advance widx by 2, and ring doorbell = 2 BEFORE arming the RFC TP so 0x3005xxxx never
- * races an empty TXDFE0 FIFO (0x5208001c -> assert 0x400, 0x449/0x44a). */
+ * races an empty TXDFE FIFO (0x5208001c -> assert 0x400, 0x449/0x44a). */
 __attribute__((noinline, minsize))
 static void txdfe_submit(const volatile uint32_t *src, struct fpvos_rfc_cmd *cmd) {
     afe_tx_power(1u);
@@ -424,8 +407,8 @@ static void arm_tx_hold(const uint32_t *rw, struct fpvos_rfc_cmd *cmd, uint32_t 
  * in-flight multi-subframe TX program in the other slot. Returns bb28 at commit. */
 __attribute__((noinline, minsize))
 static uint32_t commit_shadow(uint32_t *rw, const volatile uint32_t *spi, uint32_t sc,
-                              const volatile uint32_t *desc, uint32_t dc, uint32_t slot_idx) {
-    uint32_t sh_addr = L1C_RFC_SHADOW_BASE + ((slot_idx & 1u) << 11);
+                              const volatile uint32_t *desc, uint32_t dc, uint32_t slot_flags) {
+    uint32_t sh_addr = L1C_RFC_SHADOW_BASE + ((slot_flags & 1u) << 11);
     uint32_t *sh = (uint32_t *)(uintptr_t)sh_addr;
 
     sh[0] = rw[0];
@@ -434,6 +417,7 @@ static uint32_t commit_shadow(uint32_t *rw, const volatile uint32_t *spi, uint32
     for (uint32_t i = 0u; i < sc; i++) sh[(0x0cu / 4u) + i] = spi[i];
     ((uint8_t *)sh)[0x40cu] = ((const uint8_t *)rw)[0x40cu];
     for (uint32_t i = 0u; i < dc; i++) sh[(0x410u / 4u) + i] = desc[i];
+    if (slot_flags & 2u) (void)fpvos_sched_strip_fem1(&sh[0x410u / 4u], dc);
     sh[0x710u / 4u] = (rw[0x710u / 4u] & 0xffff0000u) | dc;
     for (uint32_t i = 0x714u / 4u; i <= 0x738u / 4u; i++) sh[i] = rw[i];
 
@@ -494,10 +478,7 @@ static int sched_slot(uint32_t *rw, struct fpvos_rfc_cmd *cmd, struct fpvos_sche
             req_has_margin(rw)) {
             uint32_t live = sc->flags & FPVOS_SCHED_F_LIVE;
             if (sc->flags & FPVOS_SCHED_F_WAIT) {
-                uint32_t w0, w1;
-                fpvos_sched_split(w, &w0, &w1);
-                cmd->desc_words[FPVOS_SCHED_WAIT_IDX]      = w0;
-                cmd->desc_words[FPVOS_SCHED_WAIT_IDX + 1u] = w1;
+                fpvos_sched_split(w, &cmd->desc_words[FPVOS_SCHED_WAIT_IDX]);
             }
             sl->state = live ? FPVOS_SLOT_PLAYING : FPVOS_SLOT_FREE;
             sc->last_slot = k;
@@ -507,9 +488,12 @@ static int sched_slot(uint32_t *rw, struct fpvos_rfc_cmd *cmd, struct fpvos_sche
             sc->last_bb28 = splice_commit(rw, cmd, cmd->spi_cnt, cmd->desc_cnt,
                                           live ? sc->txdfe[k] : (const volatile uint32_t *)0);
             if (live) {
-                uint32_t w_eff = (sc->flags & FPVOS_SCHED_F_WAIT)
-                                     ? w
-                                     : (cmd->desc_words[2] + cmd->desc_words[3]);
+                uint32_t w_eff = w;
+                if (!(sc->flags & FPVOS_SCHED_F_WAIT)) {
+                    w_eff = 0u;
+                    for (uint32_t i = 0u; i < FPVOS_SCHED_WAIT_WORDS; i++)
+                        w_eff += cmd->desc_words[FPVOS_SCHED_WAIT_IDX + i];
+                }
                 arm_tx_hold(rw, cmd, sc->last_bb28, w_eff, sc->burst_ticks);
             }
             fired = 1;
@@ -524,7 +508,7 @@ static int sched_slot(uint32_t *rw, struct fpvos_rfc_cmd *cmd, struct fpvos_sche
     return fired;
 }
 
-__attribute__((noinline, used))
+__attribute__((noinline, used, minsize))
 void fpvos_l1c_rfc_body(void *req) {
     struct fpvos_l1c_shm *st = L1C_SHM;
     struct fpvos_sched *sc = L1C_SCHED;
@@ -566,7 +550,21 @@ void fpvos_l1c_rfc_body(void *req) {
             uint32_t next_en = en - 1u;
             if (active && next_en < 3u) next_en = 3u;
             cmd->txdfe_en = next_en;
-            if (active && !is_idle) cmd->stock_mid++;
+            if (active && !is_idle) {
+                cmd->stock_mid++;
+                uint32_t spi_c = rw[0x08u / 4u] & 0xffffu;
+                if (desc_cnt <= RFC_MAX_DESC_WORDS && spi_c <= RFC_MAX_SPI_WORDS) {
+                    uint32_t has_fem1 = 0u;
+                    for (uint32_t i = 0u; i < desc_cnt; i++)
+                        if ((rw[(0x410u / 4u) + i] >> 24) == 0x29u) has_fem1 = 1u;
+                    if (has_fem1) {
+                        uint32_t alt = ((st->rfc_splices_ok + sc->fires) ^ 1u) & 1u;
+                        dsb_sy();
+                        (void)commit_shadow(rw, &rw[0x0cu / 4u], spi_c, &rw[0x410u / 4u], desc_cnt, alt | 2u);
+                        return;
+                    }
+                }
+            }
             dsb_sy();
             STOCK_L1C_RFC_COMMIT(req);
             return;
@@ -631,8 +629,10 @@ void fpvos_l1c_rfc_body(void *req) {
                             uint32_t n_syms = (td[1] >> 14) & 0x3ffu;
                             uint32_t b_ticks = ((n_syms + 1u) << 13) + TXDFE_TAIL_TICKS;
                             uint32_t w_lead = 0u;
-                            if ((cmd->desc_words[2] >> 16) == 0u) w_lead += cmd->desc_words[2];
-                            if ((cmd->desc_words[3] >> 16) == 0u) w_lead += cmd->desc_words[3];
+                            for (uint32_t i = 0u; i < FPVOS_SCHED_WAIT_WORDS; i++) {
+                                uint32_t ww = cmd->desc_words[FPVOS_SCHED_WAIT_IDX + i];
+                                if ((ww >> 16) == 0u) w_lead += ww;
+                            }
                             arm_tx_hold(rw, cmd, exec_bb, w_lead, b_ticks);
                         }
                         cmd->exec_bb28 = exec_bb;
@@ -653,7 +653,7 @@ void fpvos_l1c_rfc_body(void *req) {
     STOCK_L1C_RFC_COMMIT(req);
 }
 
-__attribute__((noinline, used))
+__attribute__((noinline, used, minsize))
 int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
     struct fpvos_l1c_shm *st = L1C_SHM;
     shm_ensure_init(st);
@@ -673,7 +673,7 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
     return STOCK_L1C_RXDFE_COMMIT(path, cfg, desc);
 }
 
-__attribute__((noinline, used))
+__attribute__((noinline, used, minsize))
 uint32_t fpvos_l1c_scan_lock_c(const uint8_t *r4, uint32_t busy, uint32_t sb, uint32_t sl) {
     struct fpvos_l1c_shm *st = L1C_SHM;
     shm_ensure_init(st);

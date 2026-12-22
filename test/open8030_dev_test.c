@@ -153,17 +153,17 @@ int main(void) {
     assert(n5m > 20000u && n5m <= 30720u); /* ~1.43 ms @ 15.36 MS/s, strictly <= 2.0 ms */
     ar8030_s2_rfc_tx_prog txprog;
     uint32_t n5m_bt = ar8030_s2_txdfe_burst_ticks((uint32_t)n5m);
-    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u, n5m_bt, &txprog) == 0);
-    assert(txprog.spi_count == 24u);
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u, n5m_bt, &txprog) == 0);
+    assert(txprog.spi_count == 12u);
     assert(txprog.desc_count >= 14u && txprog.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
-    assert(txprog.desc_words[AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS + 1u] == 0x38840001u); /* TXDFE0 direction gate TX */
-    assert(txprog.desc_words[AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS + 2u] == 0x30050a8cu); /* synchronized TXDFE0 START */
+    assert(txprog.desc_words[AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS + 1u] == 0x38900001u); /* TXDFE2 direction gate TX */
+    assert(txprog.desc_words[AR8030_S2_RFC_WAIT_IDX + AR8030_S2_RFC_WAIT_WORDS + 2u] == 0x30110a8cu); /* synchronized TXDFE2 START */
     uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
     assert(ar8030_s2_build_txdfe_desc(0x73100000u, (uint32_t)n5m, 0x42u, tx_desc) == 0);
     /* Verify out-of-range gain (>SAFE_MAX) and duration (>2.0 ms) are rejected by safety clamp */
     assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, AR8030_S2_TX_GAIN_SAFE_MAX + 1u, 0x20u,
                                        (uint32_t)(n5m * 8u), &txprog) != 0);
-    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, 0x80u, 0x20u,
+    assert(ar8030_s2_build_rfc_tx_prog(0u, 1u, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u,
                                        AR8030_S2_MAX_TX_BURST_TICKS + 1u, &txprog) != 0);
 
     printf("open8030_dev_test: AP<->DEV pairing, slot acquire, START_VID, KEYFRAME, timeout, persistence, UL synth (%zu smp) OK\n", n5m);

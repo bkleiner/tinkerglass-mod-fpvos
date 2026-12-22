@@ -42,7 +42,7 @@ extern "C" {
  * i.e. it must reach the air at (downlink burst start + 3298 us - FPVDROID_OUT_LEAD_US). */
 #define FPVDROID_OUT_LEAD_US    5.0
 #define FPVDROID_OUT_SAMPLES    25600u  /* 1.6583 ms = 25 x 1024: 5 us lead + 1640 us reply + ~13 us tail */
-/* Rate at which TXDFE0 really plays SHARERAM samples on Goggles 3: the AFE TX DAC runs at 247 MHz
+/* Rate at which TXDFE really plays SHARERAM samples on Goggles 3: the AFE TX DAC runs at 247 MHz
  * (26 MHz x 19 / 2), not 245.76 MHz, and our descriptor interpolates 16x without fractional
  * resampling. Measured on air: 15.36 MS/s data played 0.499 % fast (247 / 245.76 = 1.00505). */
 #define FPVDROID_TX_FS_HZ       (247.0e6 / 16.0)

@@ -2419,7 +2419,7 @@ static int cmd_bind(int argc, char **argv) {
     int n_cycles = 8;
     int mode_2m5 = 0;
     int live_tx = 0;
-    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN; /* 0x80 = ~1 mW safe bench minimum */
+    uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN; /* TX gain 0x17 code 0x00: lowest bench power */
     uint32_t ant_sel = 0xffu; /* auto (strongest non-saturated antenna) */
     const char *assets_dir = NULL;
     const char *pair_path = NULL;
@@ -2572,7 +2572,7 @@ static int cmd_bind(int argc, char **argv) {
                     if (padded_s > 22528u) padded_s = 22528u;
                     if (ul_15m && n15 > 0u && padded_s >= 1024u &&
                         s2_bridge_tx_stage(ul_15m, padded_s, 4000) == 0) {
-                        /* Build clean-room Band-4 min-gain RFC TX program + 144 B TXDFE0 DMA descriptor */
+                        /* Build clean-room Band-4 min-gain RFC TX program + 144 B TXDFE DMA descriptor */
                         uint32_t burst_ticks = ar8030_s2_txdfe_burst_ticks((uint32_t)padded_s);
                         ar8030_s2_rfc_tx_fe_opts bfe;
                         memset(&bfe, 0, sizeof bfe);
@@ -2582,7 +2582,7 @@ static int cmd_bind(int argc, char **argv) {
                         ar8030_s2_rfc_tx_prog txprog;
                         uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
                         int prog_ok = (burst_ticks > 0u &&
-                                       ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, tx_gain, 0x20u,
+                                       ar8030_s2_build_rfc_tx_prog_ex(AR8030_S2_TX_5G_SPI_PORT, 1u, tx_gain, 0x20u,
                                                                       burst_ticks, &bfe, &txprog) == 0);
                         int desc_ok = (ar8030_s2_build_txdfe_desc(S2_TX_BUF_BASE, (uint32_t)padded_s,
                                                                   0x5au, tx_desc) == 0);
@@ -3097,7 +3097,7 @@ static int cmd_tx_probe(int argc, char **argv) {
         s2_rx_stats rst;
         memset(&rst, 0, sizeof rst);
         if (s2_bridge_tune_5g(freq_mhz, 4u, &rst, 5000) == 0) {
-            uint32_t w[64];
+            uint32_t w[80];
             printf("tx-probe: tuned CH %u (%u MHz) cur_nf=0x%04x\n", ch, freq_mhz, rst.cur_nf & 0xffffu);
             fflush(stdout);
 
@@ -3124,7 +3124,22 @@ static int cmd_tx_probe(int argc, char **argv) {
             if (s2_bridge_read_shm(0x731950d0u, w, 64u, 1500) == 0)
                 dump_hex_words("G3_LANE_MAP", 0x731950d0u, w, 16u);
             if (s2_bridge_read_shm(0x73002800u + 0x354u + 4u * 0xb8u, w, 184u, 1500) == 0)
-                dump_hex_words("RF_NVRAM_B4_TX", 0x73002800u + 0x354u + 4u * 0xb8u, w, 46u);
+                dump_hex_words("RF_NVRAM_B4_RX", 0x73002800u + 0x354u + 4u * 0xb8u, w, 46u);
+            if (s2_bridge_read_shm(0x73002800u + 0x914u + 4u * 0x13cu, w, 79u * 4u, 1500) == 0)
+                dump_hex_words("RF_NVRAM_B4_TX_REAL", 0x73002800u + 0x914u + 4u * 0x13cu, w, 79u);
+            if (s2_bridge_read_shm(0x71200d78u, w, 8u, 1500) == 0) {
+                const uint16_t *h = (const uint16_t *)(const void *)w;
+                uint32_t rc0 = h[1] & 0x1fu, rc1 = h[2] & 0x1fu;
+                uint32_t r0 = rc0 + 0x26u;
+                printf("RC_CAL @ 0x20000d7a: rfic0=0x%04x (%u) rfic1=0x%04x (%u) | TX LPF(0x40): m5=0x%02x m6=0x%02x m7=0x%02x m8=0x%02x m9=0x%02x\n",
+                       h[1], rc0, h[2], rc1,
+                       (unsigned)(((r0 * 0x1e780u) >> 15) + 3u) & 0xffu,
+                       (unsigned)(((r0 * 0x0f3c0u) >> 15) + 3u) & 0xffu,
+                       (unsigned)(((r0 * 0x0a488u) >> 15) + 3u) & 0xffu,
+                       (unsigned)(((r0 * 0x079e0u) >> 15) + 3u) & 0xffu,
+                       (unsigned)(((r0 * 0x06180u) >> 15) + 3u) & 0xffu);
+                fflush(stdout);
+            }
             /* 1. TXDFE global + 5.8 GHz TX lane regs + live CFG/status rings in L1C DTCM */
             const uint32_t txdfe_5g = (uint32_t)TG_S2DSP_TXDFE_5G_MMIO;
             const uint32_t widx_5g  = (uint32_t)TG_S2DSP_TXDFE_5G_WIDX_AXI;
@@ -3148,6 +3163,17 @@ static int cmd_tx_probe(int argc, char **argv) {
             }
             if (s2_bridge_read_shm(txdfe_5g + 0x2900u, w, 64u, 1500) == 0)
                 dump_hex_words("TXDFE_5G_FIR", txdfe_5g + 0x2900u, w, 16u);
+            /* --peek=ADDR:WORDS (repeatable): read-only bridge reads, e.g. RFC GPIO banks 0x5200c810 */
+            for (int pi = 2; pi < argc; pi++) {
+                unsigned long pa = 0, pn = 0;
+                if (strncmp(argv[pi], "--peek=", 7) || sscanf(argv[pi] + 7, "%lx:%lu", &pa, &pn) != 2) continue;
+                if (pn == 0u || pn > 64u) pn = 16u;
+                uint32_t pw[64];
+                char lbl[32];
+                snprintf(lbl, sizeof lbl, "PEEK");
+                if (s2_bridge_read_shm((uint32_t)pa, pw, pn * 4u, 1500) == 0) dump_hex_words(lbl, (uint32_t)pa, pw, pn);
+                else printf("PEEK 0x%08lx: read failed\n", pa);
+            }
 
             uint32_t tx_cfg5g = 0u, tx_sts5g = 0u, rx_cfg0 = 0u;
             uint32_t rfp[32];

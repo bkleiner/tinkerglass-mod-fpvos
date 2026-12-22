@@ -521,6 +521,23 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
         goto done;
     }
 
+    /* Bench aid: FPVOS_LK_DUMP="ADDR:WORDS[,ADDR:WORDS...]" (hex addr, <= 64 words each) prints stock L1C
+     * tables through the LK console before hand-off. Read-only. */
+    for (const char *dp = getenv("FPVOS_LK_DUMP"); dp && *dp;) {
+        unsigned da = 0u, dn = 0u;
+        if (sscanf(dp, "%x:%u", &da, &dn) == 2 && da >= 0x71000000u && da < 0x71280000u && dn <= 64u) {
+            fprintf(stderr, "LKDUMP 0x%08x:", da & ~3u);
+            for (uint32_t di = 0u; di < dn; di++) {
+                uint32_t dv = 0u;
+                if (lk_read_word(tty, (da & ~3u) + di * 4u, &dv) < 0) { fprintf(stderr, " ????????"); break; }
+                fprintf(stderr, " %08x", dv);
+            }
+            fprintf(stderr, "\n");
+        }
+        dp = strchr(dp, ',');
+        if (dp) dp++;
+    }
+
     if (plan->l1c_hook && plan->l1c_hook_len > 0u) {
         uint32_t ipc_site = (uint32_t)TG_S2DSP_L1C_IPC_HOOK_SITE;
         uint32_t l1c_base = (uint32_t)TG_S2DSP_L1C_HOOK_BASE;

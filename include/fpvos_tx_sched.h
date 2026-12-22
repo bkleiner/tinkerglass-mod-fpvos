@@ -20,13 +20,14 @@
 #define FPVOS_SCHED_MAGIC       0x31535854u /* 'TXS1' */
 #define FPVOS_SCHED_TICKS_SF    122880u
 #define FPVOS_SCHED_WRAP        (1024u * 122880u) /* 125,829,120 */
-#define FPVOS_SCHED_WAIT_MIN    2u
-#define FPVOS_SCHED_WAIT_MAX    (2u * 0xffffu)
-#define FPVOS_SCHED_WAIT_IDX    2u          /* RFC desc_words[2..3] = WAIT words */
+#define FPVOS_SCHED_WAIT_WORDS  4u
+#define FPVOS_SCHED_WAIT_MIN    4u
+#define FPVOS_SCHED_WAIT_MAX    (4u * 0xffffu)
+#define FPVOS_SCHED_WAIT_IDX    2u          /* RFC desc_words[2..5] = WAIT words */
 #define FPVOS_SCHED_HB_MAX      200u        /* RFC calls (~ms) without host heartbeat -> disable */
 
-#define FPVOS_SCHED_F_LIVE      0x1u        /* submit TXDFE0 + AFE_TX0 (else: program-only DRYRUN) */
-#define FPVOS_SCHED_F_WAIT      0x2u        /* patch desc_words[2..3] with the computed wait */
+#define FPVOS_SCHED_F_LIVE      0x1u        /* submit TXDFE + AFE_TX (else: program-only DRYRUN) */
+#define FPVOS_SCHED_F_WAIT      0x2u        /* patch desc_words[2..5] with the computed wait */
 
 #define FPVOS_SLOT_FREE         0u
 #define FPVOS_SLOT_READY        1u
@@ -56,7 +57,7 @@ struct fpvos_sched {
     volatile uint32_t heartbeat;   /* +0x20 incremented by AP on every host duplex/sched packet */
     volatile uint32_t rsv0[3];     /* +0x24 */
     struct fpvos_sched_slot slot[2];       /* +0x30..+0x4f */
-    volatile uint32_t txdfe[2][36];        /* +0x50..+0x16f per-slot TXDFE0 CFG descriptor */
+    volatile uint32_t txdfe[2][36];        /* +0x50..+0x16f per-slot TXDFE CFG descriptor */
     /* L1C -> host (+0x170) */
     volatile uint32_t cur_gen;     /* +0x170 anchor_gen last adopted */
     volatile uint32_t next_tx;     /* +0x174 next cycle on-air start (linear ticks) */
@@ -112,11 +113,43 @@ static inline int fpvos_sched_decide(uint32_t w) {
     return FPVOS_SCHED_FIRE;
 }
 
-/* Two WAIT words, each 1..0xffff, summing to w (w in WAIT_MIN..WAIT_MAX). */
-static inline void fpvos_sched_split(uint32_t w, uint32_t *w0, uint32_t *w1) {
-    uint32_t a = (w > 0xffffu + 1u) ? 0xffffu : (w - 1u);
-    *w0 = a;
-    *w1 = w - a;
+/* Four WAIT words, each 1..0xffff, summing to w (w in WAIT_MIN..WAIT_MAX). */
+static inline void fpvos_sched_split(uint32_t w, volatile uint32_t *out) {
+    uint32_t rem = w;
+    for (uint32_t i = 0u; i < FPVOS_SCHED_WAIT_WORDS; i++) {
+        uint32_t left = FPVOS_SCHED_WAIT_WORDS - 1u - i;
+        uint32_t take = (rem > 0xffffu + left) ? 0xffffu : (rem - left);
+        out[i] = take;
+        rem -= take;
+    }
+}
+
+/* Replace any RFC GPIO_BANK 1 (5.8G FEM, 0x29xxxxxx) writes with tick-identical WAIT
+ * words while preserving every 0x383c0028 RXDFE start strobe and SPI burst. Returns count. */
+static inline uint32_t fpvos_sched_strip_fem1(uint32_t *desc, uint32_t dcnt) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < dcnt; i++) {
+        if ((desc[i] & 0xff000000u) == 0x29000000u) {
+            uint32_t wt = desc[i] & 0x0000ffffu;
+            desc[i] = wt ? wt : 1u;
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Anchor word 1: Q8 fraction in [7:0]; low 24 bits of the measured Q8 cycle in [31:8] (0: keep the period). */
+static inline uint32_t fpvos_sched_anchor_word(uint32_t frac, uint32_t period_q8) {
+    return (frac & 0xffu) | (period_q8 << 8);
+}
+
+/* Period carried by an anchor word: the value nearest `cur` with those low 24 bits, taken only within 0.1 %. */
+static inline uint32_t fpvos_sched_anchor_period(uint32_t cur, uint32_t word) {
+    uint32_t lo = word >> 8;
+    if (lo == 0u) return cur;
+    int32_t d = (int32_t)((lo - (cur & 0xffffffu)) << 8) / 256;
+    int32_t lim = (int32_t)(cur / 1000u);
+    return (d > lim || d < -lim) ? cur : cur + (uint32_t)d;
 }
 
 static inline void fpvos_sched_advance(uint32_t *tx, uint32_t *frac, uint32_t period_q8) {
@@ -146,11 +179,14 @@ static inline uint32_t fpvos_sched_hold(uint32_t lat_total, uint32_t w, uint32_t
 
 /* LIVE-program safety gate (AP CMD_SCHED_CTL): RFC FIFO words are either 16-bit RFIC SPI
  * words (reg<<8|val; 0x7c selects the bank) or 32-bit MIPI RFFE pairs (0x01U000RR followed by
- * an 8-bit value). Bank-5/6 SPI writes may only set 5G TX gain (0x25 / 0x2d) within the
- * min-power clamp 0x80..0x87, and the program must end with both 5G TX chains (bank 0 regs
- * 0x20/0x28) off. */
+ * an 8-bit value). Only bank 0 may be written, and only the 5G TX chain registers: gain
+ * 0x17/0x3f within the bench clamp 0x00..0x15, 0x16/0x3e in {0x0f, 0x6b, 0x7b}, enable 0x10/0x38 in
+ * {0x00, 0x07}. Anything else (RX chain registers, other banks, broadcast 0x78) is rejected,
+ * and the program must end with both 5G TX chains off. */
+#define FPVOS_SCHED_TX_GAIN_MAX 0x15u
+
 static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
-    uint32_t bank = 0u, tx_on = 0u;
+    uint32_t bank = 0u, tx_on = 0u, bcast = 0u, rx_off = 0u;
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t w = spi[i];
         if (w > 0xffffu) {
@@ -162,22 +198,56 @@ static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
         uint32_t reg = w >> 8, val = w & 0xffu;
         if (w == 0x0780u) continue; /* SPI framing header */
         if (reg == 0x7cu) { bank = val; continue; }
-        if (bank == 5u || bank == 6u) {
-            if (!((bank == 5u && reg == 0x25u) || (bank == 6u && reg == 0x2du))) return 0;
-            if (val < 0x80u || val > 0x87u) return 0;
+        if (reg == 0x78u) {                     /* broadcast only to all TX banks, or unicast */
+            if (val != 0x00u && val != 0xc3u && val != 0x3cu) return 0;
+            bcast = val;
+            continue;
         }
-        if (bank == 0u && (reg == 0x25u || reg == 0x2du)) {
-            if (val < 0x80u || val > 0x87u) return 0;
+        if (bcast == 0x3cu) {                   /* RX-bank half of the stock deep wake only */
+            if (bank != 4u || w != 0x4369u) return 0;
+            continue;
         }
-        if (bank == 0u && (reg == 0x20u || reg == 0x28u)) {
+        if (bank == 1u && bcast == 0u) {        /* common bank: exact stock deep-wake values only */
+            if (w != 0x4269u && w != 0x5d29u && w != 0x5eb9u && w != 0x471fu && w != 0x541fu && w != 0x5627u) return 0;
+            continue;
+        }
+        if (bank == 2u && bcast == 0xc3u) {     /* TX-bank wake/sleep only (s2-docs 04 idle deep wake/sleep) */
+            if (reg != 0x42u || (val != 0x68u && val != 0x69u)) return 0;
+            continue;
+        }
+        if ((bank == 3u || bank == 8u) && bcast == 0u) { /* 5G TX chain banks: exact stock 5.8 GHz values only */
+            if (w != 0x4500u && w != 0x4100u && w != 0x4269u && w != 0x4307u && w != 0x4422u &&
+                w != 0x46f3u && w != 0x470fu && w != 0x4b16u && w != 0x4064u &&
+                w != 0x7291u) return 0;
+            continue;
+        }
+        if (bank != 0u || bcast != 0u) return 0;
+        if (reg == 0x17u || reg == 0x3fu) {
+            if (val > FPVOS_SCHED_TX_GAIN_MAX) return 0;
+        } else if (reg == 0x16u || reg == 0x3eu) {
+            if (val != 0x0fu && val != 0x6bu && val != 0x7bu) return 0;
+        } else if (reg == 0x11u || reg == 0x39u) {
+            if (val != 0x0bu) return 0; /* TX output route only; never the 0x4b loopback or others */
+        } else if (reg == 0x20u || reg == 0x28u) { /* 5G RX chain off during TX, must be restored */
             uint32_t bit = (reg == 0x20u) ? 1u : 2u;
-            if (val) tx_on |= bit; else tx_on &= ~bit;
+            if (val == 0x00u) rx_off |= bit;
+            else if (val == 0x01u) rx_off &= ~bit;
+            else return 0;
+        } else if (reg == 0x21u || reg == 0x29u) { /* stock RX restore strobe */
+            if (val != 0x7du && val != 0x7cu) return 0;
+        } else if (reg == 0x10u || reg == 0x38u) {
+            uint32_t bit = (reg == 0x10u) ? 1u : 2u;
+            if (val == 0x07u) tx_on |= bit;
+            else if (val == 0x00u) tx_on &= ~bit;
+            else return 0;
+        } else {
+            return 0;
         }
     }
-    return tx_on == 0u;
+    return tx_on == 0u && rx_off == 0u && bcast == 0u && bank == 0u;
 }
 
-/* A slot's 36-word TXDFE0 descriptor must DMA exactly that slot: qword offset (words 33/34)
+/* A slot's 36-word TXDFE descriptor must DMA exactly that slot: qword offset (words 33/34)
  * relative to 0x73100000, sample count (word 35 low 18 bits) and 1024-sample symbols
  * (word 1 bits 14..23). */
 static inline int fpvos_sched_txdfe_ok(const uint32_t *d, uint32_t addr, uint32_t nsamp) {

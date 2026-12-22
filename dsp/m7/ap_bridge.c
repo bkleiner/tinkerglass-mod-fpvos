@@ -138,7 +138,7 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 #define TXDFE_WIN_MIN       0x73100000u /* TXDFE2 SHARERAM DMA bank (0x73100000..0x731ffff8) */
 #define TXDFE_WIN_END       0x731ffff8u
 #define SCHED_MAX_BURST     245760u     /* 2.000 ms @ 122.88 MHz */
-#define L1C_TXDFE_DESC_SHM  0x733f8400u /* 144 B (36-word) TXDFE0 CFG descriptor */
+#define L1C_TXDFE_DESC_SHM  0x733f8400u /* 144 B (36-word) TXDFE CFG descriptor */
 #define TX_SAFE_GAIN_MAX    3u     /* bottom 4 Band 4 entries (~1-4 mW bench clamp) */
 #define TX_WATCHDOG_MAX_MS  500u
 #define TX_FLAG_DRYRUN      0x0001u
@@ -400,7 +400,7 @@ static uint32_t sched_config(const uint32_t *p, uint32_t nwords) {
     if (period < (4000u * 123u * 256u) || period > (8000u * 123u * 256u)) return 0xe0000023u;
     if (lat > 4u * FPVOS_SCHED_TICKS_SF || burst > SCHED_MAX_BURST) return 0xe0000024u;
     const uint32_t *spi = p + 10u, *desc = spi + scnt, *td = desc + dcnt;
-    if ((flags & FPVOS_SCHED_F_WAIT) && dcnt < FPVOS_SCHED_WAIT_IDX + 2u) return 0xe0000025u;
+    if ((flags & FPVOS_SCHED_F_WAIT) && dcnt < FPVOS_SCHED_WAIT_IDX + FPVOS_SCHED_WAIT_WORDS) return 0xe0000025u;
     for (uint32_t k = 0u; k < 2u; k++) {
         uint32_t a = p[6u + k], n = p[8u + k];
         if ((a & 7u) != 0u || a < TXDFE_WIN_MIN || a + TX_BUF_MAX_BYTES > TXDFE_WIN_END) return 0xe0000026u;
@@ -441,6 +441,7 @@ static void sched_anchor(uint32_t tx, uint32_t frac) {
     struct fpvos_sched *sc = SCHED;
     sc->anchor_tx = tx % FPVOS_SCHED_WRAP;
     sc->anchor_frac = frac & 0xffu;
+    sc->period_q8 = fpvos_sched_anchor_period(sc->period_q8, frac); /* track the measured cycle */
     __asm__ volatile("dsb sy" ::: "memory");
     sc->anchor_gen++;
 }
@@ -1127,7 +1128,7 @@ static void fpvos_ap_task(void *arg) {
             break;
         }
         case CMD_RF_PROBE: {
-            /* Read-only snapshot of live 122.88 MHz timers, TXDFE0/TXDFE2 (0x52081000/7000), and RXDFE rings. */
+            /* Read-only snapshot of live 122.88 MHz timers, TXDFE/TXDFE2 (0x52081000/7000), and RXDFE rings. */
             uint32_t out[32];
             out[0]  = REG32(0x52000028u);
             out[1]  = REG32(0x5200002cu);

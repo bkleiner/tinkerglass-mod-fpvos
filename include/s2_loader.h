@@ -208,7 +208,7 @@ int s2_bridge_rfc_splice(uint32_t target_sf,
                          const uint32_t *spi_words, size_t spi_cnt,
                          const uint32_t *desc_words, size_t desc_cnt,
                          s2_rfc_splice_res *out, int timeout_ms);
-/* Same as s2_bridge_rfc_splice, plus optional synchronized 144 B (36-word) TXDFE0 CFG submission. */
+/* Same as s2_bridge_rfc_splice, plus optional synchronized 144 B (36-word) TXDFE CFG submission. */
 int s2_bridge_rfc_txdfe_splice(uint32_t target_sf,
                                const uint32_t *spi_words, size_t spi_cnt,
                                const uint32_t *desc_words, size_t desc_cnt,
@@ -228,7 +228,7 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
                          uint32_t *out_frames, int timeout_ms);
 
 /* ---- Autonomous L1C one-reply-per-cycle TX scheduler (include/fpvos_tx_sched.h) ---- */
-#define S2_SCHED_F_LIVE      0x1u /* TXDFE0 + AFE_TX0 per fire (program must pass the AP gain/RX-restore gate) */
+#define S2_SCHED_F_LIVE      0x1u /* TXDFE + AFE_TX per fire (program must pass the AP gain/RX-restore gate) */
 #define S2_SCHED_F_WAIT      0x2u /* L1C patches desc_words[2..3] with the computed wait */
 #define S2_SLOT_FREE         0u
 #define S2_SLOT_READY        1u
@@ -249,7 +249,7 @@ typedef struct {
     size_t          desc_cnt;       /* 5..32; with F_WAIT desc_words[2..3] are WAIT words */
     uint32_t        slot_addr[2];   /* S2_TX_SLOT0/1 */
     uint32_t        slot_nsamp[2];  /* multiple of 1024, <= S2_TX_MAX_SAMPLES */
-    const uint32_t *txdfe[2];       /* LIVE: 36-word TXDFE0 desc per slot (ar8030_s2_build_txdfe_desc) */
+    const uint32_t *txdfe[2];       /* LIVE: 36-word TXDFE desc per slot (ar8030_s2_build_txdfe_desc) */
 } s2_sched_cfg;
 
 typedef struct {
