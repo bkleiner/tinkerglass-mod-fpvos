@@ -43,6 +43,7 @@
     },
     "bins": {
       "fpvos_view": {
+        "cflags": ["-O3", "-mcpu=cortex-a55"],
         "src": [
           "service/fpvos_view.c",
           "service/open8030_mac.c",

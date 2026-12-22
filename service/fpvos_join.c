@@ -82,11 +82,11 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_TICKS_PER_US   122.88
 #define JOIN_WRAP           ((int64_t)AR8030_BB28_PERIOD_TICKS)
 #define JOIN_RXQ_SLOTS      256u /* while locking: holds a whole lock block */
-#define JOIN_RXQ_LIVE       32u  /* while replying: bounds the decoder's lag to ~0.1 s */
+#define JOIN_RXQ_LIVE       64u  /* while replying: bounds the decoder's lag, rides out short load peaks */
 #define JOIN_RXQ_RESUME     8u   /* ... after an overflow, refill from here: long unbroken runs, whole bursts */
 #define JOIN_AUQ            6u   /* pictures waiting for the hardware decoder (0.1 s) */
 #define JOIN_RX_WORKERS     3    /* one core is not enough: MCS 6 takes about 2.2 ms per 1 ms slot */
-#define JOIN_RX_NICE        (-5) /* before the stock services, after the USB thread (-10) */
+#define JOIN_RX_NICE        (-15) /* before the stock services, after the USB thread (-10) */
 #define JOIN_SYNTH_RING     8u
 #define JOIN_KEY_MSGS       32u      /* requests by message number: the air unit ignores one it has seen */
 #define JOIN_KEY_RUN        8u       /* keyframe requests in a row (a reply can get lost) */

@@ -39,7 +39,7 @@
 #define FPVOS_GATE_SYNC       64     /* timing search, +/- samples at 5.6 MS/s (11 us) */
 #define FPVOS_GATE_MISSES     12u    /* consecutive misses that hand back to the energy detector */
 #define FPVOS_BURST_SYMS      32
-#define FPVOS_JOBS            4u     /* bursts in flight (one filling, the rest being demodulated) */
+#define FPVOS_JOBS            6u     /* bursts in flight (one filling, the rest being demodulated) */
 #define FPVOS_MAX_WORKERS     3
 
 static const int k_wide_mcs[FPVOS_WIDE_RATE_COUNT] = { 3, 5, 6 };
