@@ -585,6 +585,80 @@ void ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS]
     }
 }
 
+int ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, int rate, int four) {
+    enum { N = AR8030_TONES_5M, D = AR8030_WIDE_DATA_TONES, Z = AR8030_LDPC_Z };
+    static uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS], data[AR8030_DL_DATA_SYMBOLS * D];
+    static int8_t signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    ar8030_gen_pilots_5m(pilots, signs, data);
+    const int bits = four ? 4 : 2, half = words / 2, all = AR8030_HALF_SYMS * D * bits;
+    if (words * AR8030_LDPC_N != all || half > AR8030_PAIRS_MAX || words % 2) return -1;
+    memset(w, 0, sizeof *w);
+    w->pairs = half;
+    w->four = four;
+    w->rate = rate;
+    int turn[AR8030_LDPC_COLS];
+    ar8030_ldpc_turns((ar8030_ldpc_rate)rate, turn);
+    for (int p = 0; p < half; p++) {
+        for (int i = 0; i < AR8030_LDPC_N; i++) {
+            const int c = i / Z, from = c * Z + (i % Z + turn[c]) % Z;
+            const int at = map[p * AR8030_LDPC_N + from], other = map[(p + half) * AR8030_LDPC_N + from];
+            if (at >= all || other != (at + all / 2) % all) return -1;
+            const int s = at / (D * bits), j = at % (D * bits) / bits, b = at % bits;
+            const uint32_t place = (uint32_t)(((four ? b >> 1 | (b & 1) << 1 : b) * AR8030_HALF_SYMS + s) * N + data[s * D + j]);
+            w->idx[p * AR8030_PAIR_IDX + i / 32 * 16 + i % 16] |= place << (i % 32 / 16 * 16);
+        }
+    }
+    return 0;
+}
+
+void ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
+                       const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]) {
+    enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, Z = AR8030_LDPC_Z, PERIOD = 2047 };
+    static int16_t v[4][S][N];
+    uint8_t seq[PERIOD] = { 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0 };  /* ar8030_tone_signs() */
+    for (int i = 11; i < PERIOD; i++) seq[i] = seq[i - 11] ^ seq[i - 2];
+
+    /* The mean channel's power, as a factor (2 / sqrt(10) * 2^15 / (2^15 * 24 / 16) * 2^24 * 432 / 2^4) */
+    int16_t power[N];
+    int32_t sum = 0;
+    for (int t = 0; t < N; t++) sum += power[t] = mulc16(h[t], h[t]).i;
+    const int32_t less = sum >> 4 > 5829 ? 191010960 / (sum >> 4) : 32767;
+    /* The strongest symbol's outer point to 170..341: the others follow, a weaker one counts less */
+    uint32_t size[S], most = 0u;
+    for (int s = 0; s < S; s++) most |= size[s] = (uint32_t)(by[s].i * by[s].i + by[s].q * by[s].q) >> (2 * twice[s]);
+    int up = -8;
+    for (most >>= 8; up < 15 && most < 1u << 23; up++) most <<= 1;
+    for (int s = 0; s < S; s++) {
+        const int n = up - twice[s];
+        const uint32_t q = up < 0 ? size[s] >> -up : size[s] << up;
+        const int32_t f = (int32_t)(q >> 9) * less >> 15;
+        for (int t = 0; t < N; t++) {
+            const int m = -(int)!seq[(t + (t >= N / 2) + PERIOD - s - half * S) % PERIOD];
+            const int x[2] = { n < 0 ? z[s][t].i >> -n : (int16_t)(z[s][t].i << n), n < 0 ? z[s][t].q >> -n : (int16_t)(z[s][t].q << n) };
+            const int border = power[t] * f >> 15;
+            for (int a = 0; a < 2; a++) {
+                const int mm = (a == 0 && s % 2 == 0 ? ~m : m) ^ (x[a] < 0 ? -1 : 0);
+                int amount = x[a] < 0 ? -x[a] : x[a];
+                if (amount > AR8030_SOFT_LIMIT) amount = AR8030_SOFT_LIMIT;   /* interference must not outvote the others */
+                v[a][s][t] = (int16_t)((amount ^ mm) - mm);
+                v[2 + a][s][t] = (int16_t)(amount - border);
+            }
+        }
+    }
+    int turn[AR8030_LDPC_COLS];
+    ar8030_ldpc_turns((ar8030_ldpc_rate)w->rate, turn);
+    const int data = AR8030_LDPC_N - ar8030_ldpc_checks((ar8030_ldpc_rate)w->rate);
+    for (int p = 0; p < w->pairs; p++) {
+        for (int i = 0; i < AR8030_LDPC_N; i++) {
+            const int c = i / Z, to = c * Z + (i % Z + turn[c]) % Z;
+            const int at = w->idx[p * AR8030_PAIR_IDX + i / 32 * 16 + i % 16] >> (i % 32 / 16 * 16) & 0xffffu;
+            const int plane = at / (S * N), s = at / N % S, t = at % N, sg = to < data ? -1 : 1;
+            llr[p][to] = (int16_t)(sg * v[plane][s][t]);
+            llr[p + w->pairs][to] = (int16_t)(sg * v[plane][(s + S / 2) % S][t]);
+        }
+    }
+}
+
 void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]) {

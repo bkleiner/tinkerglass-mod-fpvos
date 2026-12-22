@@ -48,6 +48,14 @@ int ar8030_ldpc_checks(ar8030_ldpc_rate rate) {
     return k_code[rate].rows * AR8030_LDPC_Z;
 }
 
+void ar8030_ldpc_turns(ar8030_ldpc_rate rate, int turn[AR8030_LDPC_COLS]) {
+    for (int r = 0; r < k_code[rate].rows; r++) {
+        for (int c = 0; c < AR8030_LDPC_COLS; c++) {
+            if (k_code[rate].base[r][c] >= 0) turn[c] = k_code[rate].base[r][c];
+        }
+    }
+}
+
 void ar8030_tone_signs(const uint16_t *tones, size_t per_symbol, uint8_t *in_phase, uint8_t *quadrature) {
     enum { PERIOD = 2047 };
     uint8_t seq[PERIOD] = { 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 0 };

@@ -68,6 +68,8 @@ int ar8030_ldpc_checks(ar8030_ldpc_rate rate);
  * Data: x^15 + x + 1 over the block's data bits in order. */
 void ar8030_tone_signs(const uint16_t *tones, size_t per_symbol, uint8_t *in_phase, uint8_t *quadrature);
 void ar8030_data_scrambler(uint8_t *bits, size_t n);
+/* How far the last row of a pass leaves each column turned. */
+void ar8030_ldpc_turns(ar8030_ldpc_rate rate, int turn[AR8030_LDPC_COLS]);
 int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDPC_N], const uint8_t *target, uint8_t *out_sum);
 int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out);

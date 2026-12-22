@@ -396,6 +396,79 @@ static void test_slot_soft(double size, int up) {
     assert(st.up == up);
 }
 
+/* Half a burst of points, some of them hit by interference, back to its code words' bits. */
+static void test_soft_words(int four, int half) {
+    enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, D = AR8030_WIDE_DATA_TONES, L = AR8030_LDPC_N };
+    static uint16_t pilots[24 * AR8030_WIDE_PILOTS], data[24 * D], map[8 * L];
+    static int8_t signs[24 * AR8030_WIDE_PILOTS];
+    static uint8_t in_phase[24 * D], quadrature[24 * D], sent[8][L];
+    static ar8030_ci16 z[S][N], h[N];
+    static int16_t llr[8][L];
+    static ar8030_words_tab tab;
+    ar8030_gen_pilots_5m(pilots, signs, data);
+    ar8030_tone_signs(data, D, in_phase, quadrature);
+    const int bits = four ? 4 : 2, words = S * D * bits / L, all = words * L;
+    for (int i = 0; i < all / 2; i++) {     /* the first half of the words has either of two places six symbols apart */
+        const int j = (int)(xorshift32() % (uint32_t)(i + 1));
+        map[i] = map[j];
+        map[j] = (uint16_t)i;
+    }
+    for (int i = 0; i < all / 2; i++) {
+        map[i] = (uint16_t)(map[i] + (int)(xorshift32() >> 31) * all / 2);
+        map[i + all / 2] = (uint16_t)((map[i] + all / 2) % all);
+    }
+    assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, four) == 0 && tab.pairs == words / 2);
+
+    ar8030_ci16 by[S];
+    int twice[S];
+    for (int t = 0; t < N; t++) h[t] = (ar8030_ci16){ (int16_t)(3000 + 5 * t), (int16_t)(1000 - 3 * t) };
+    memset(z, 0, sizeof z);
+    double mean = 0.0;
+    for (int t = 0; t < N; t++) mean += (h[t].i * h[t].i + h[t].q * h[t].q) / 32768.0 / N;
+    for (int s = 0; s < S; s++) {           /* by = what the pilots add up to, 24 of them / 16, doubled */
+        twice[s] = s % 3;
+        by[s] = (ar8030_ci16){ (int16_t)(2500 << twice[s]), (int16_t)(-1500 << twice[s]) };
+    }
+    const int k = AR8030_LDPC_N / 2;
+    for (int w = 0; w < words; w++) {
+        for (int i = 0; i < L; i++) {
+            const int at = map[w * L + i], s = at / (D * bits), j = at % (D * bits) / bits, b = at % bits;
+            const int t = data[(half * S + s) * D + j], q = four ? b >> 1 : b, seq = (q ? quadrature : in_phase)[(half * S + s) * D + j];
+            const int bit = sent[w][i] = (uint8_t)(xorshift32() >> 31), air = bit ^ (i < k);
+            /* An outer point is |by| * a pilot's size: that is |by| * 16 / 24, not doubled, scaled by the tone's power */
+            const double pilot = hypot(by[s].i, by[s].q) / (1 << twice[s]) * 16.0 / 24.0;
+            const double outer = (four ? 3.0 / sqrt(10.0) : sqrt(0.5)) * pilot * hypot(by[s].i, by[s].q) / 32768.0
+                               * (h[t].i * h[t].i + h[t].q * h[t].q) / 32768.0 / mean;
+            int16_t *x = q ? &z[s][t].q : &z[s][t].i;
+            if (!four || !(b & 1)) {
+                const int size = *x ? *x : (int)lround(outer);
+                *x = (int16_t)(air != seq ? size : -size);
+            } else {
+                const int size = air ? (int)lround(outer / 3.0) : (int)lround(outer);
+                *x = (int16_t)(*x < 0 ? -size : size);
+            }
+        }
+    }
+    ar8030_soft_words(&tab, half, (const ar8030_ci16 (*)[N])z, by, twice, h, llr);
+    int least = 1 << 20, most = 0;
+    for (int w = 0; w < words; w++) {
+        for (int i = 0; i < L; i++) {
+            assert((llr[w][i] > 0) == !sent[w][i]);
+            least = abs(llr[w][i]) < least ? abs(llr[w][i]) : least;
+            most = abs(llr[w][i]) > most ? abs(llr[w][i]) : most;
+        }
+    }
+    assert(least > 10 && most <= AR8030_SOFT_LIMIT);
+
+    ar8030_ci16 *hit = &z[5][data[5 * D + 100]];
+    hit->i = 32767;                         /* one tone of interference: no bit counts more than the limit */
+    ar8030_soft_words(&tab, half, (const ar8030_ci16 (*)[N])z, by, twice, h, llr);
+    for (int w = 0; w < words; w++) for (int i = 0; i < L; i++) assert(abs(llr[w][i]) <= AR8030_SOFT_LIMIT);
+
+    map[3] ^= 1;                            /* a map without the property is refused */
+    assert(ar8030_words_table(&tab, map, words, AR8030_LDPC_R12, four) == -1);
+}
+
 static void test_nco_and_2m5_resampler(void) {
     /* Generate a complex tone at -240 kHz sampled at 15.36 MS/s, mix by +240 kHz to DC,
      * and resample 35/192 -> 2.8 MS/s (exact 2.5 MHz bind mode rate). */
@@ -1184,6 +1257,7 @@ int main(void) {
     test_slot_soft(500.0, 3); /* symbol 0 peaks at 990 */
     test_slot_soft(60.0, 6);
     test_slot_soft(9000.0, -2);
+    for (int k = 0; k < 4; k++) test_soft_words(k & 1, k >> 1);
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();
     test_demod_wide_qpsk_and_16qam();

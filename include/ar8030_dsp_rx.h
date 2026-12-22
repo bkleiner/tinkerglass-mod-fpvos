@@ -131,6 +131,25 @@ typedef struct {
 void   ar8030_soft_table(float eps, const int8_t sym0[AR8030_TONES_5M], uint32_t tab[FPVOS_TAB_WORDS]);
 void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const ar8030_ci16 *bins,
                         int k, int count, int place, uint8_t *out);
+
+/* From half a burst's soft values to its code words, for the rates above the base rate: exactly what our DSP image does.
+ * Words come in pairs with the same tones, six symbols apart, and the tones' roles repeat after six symbols: one table
+ * (ar8030_words_table()) serves both words of a pair and both halves of a burst. */
+#define AR8030_SOFT_LIMIT 256 /* an outer point of the strongest symbol has 160..320 */
+enum { AR8030_HALF_SYMS = 12, AR8030_PAIRS_MAX = 4, AR8030_PAIR_IDX = AR8030_LDPC_N / 2 };
+typedef struct {
+    int      pairs, four;   /* four: 16-QAM, else QPSK */
+    int      rate;          /* ar8030_ldpc_rate */
+    /* A pair's bits, as the decoder's columns are turned to begin with: 32 of them take 16 words, the later 16 in the high
+     * halves. Each is a place in the four planes (I, Q, their sizes) x 12 symbols x 432 tones. */
+    uint32_t idx[AR8030_PAIRS_MAX * AR8030_PAIR_IDX];
+} ar8030_words_tab;
+/* Returns -1 if the map does not have those properties. */
+int    ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, int rate, int four);
+/* `half`: 0 or 1, `z`: 12 rows of soft values, `by`: what each was multiplied by, `twice`: how often that had been doubled, `h`: the channel.
+ * llr: [word][bit], > 0: a 0. */
+void   ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
+                         const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]);
 /* A burst's delay (samples, > 0: it is late) and leftover carrier offset (tones) by its pilots. */
 void   ar8030_pilot_drift_5m(const ar8030_cf *tones, int n_sym, const uint16_t *pilots, const int8_t *signs, int tone_shift,
                              int ds_off, float *delay, float *eps);
