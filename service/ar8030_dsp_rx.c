@@ -422,6 +422,53 @@ void ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar8030
     }
 }
 
+static int16_t round16(double v) {
+    v = floor(v + 0.5);
+    return (int16_t)(v > 32767.0 ? 32767.0 : v < -32768.0 ? -32768.0 : v);
+}
+
+void ar8030_slot_turn(const ar8030_slot_ddc *d, float eps, uint32_t turn[FPVOS_BINS_TURN]) {
+    for (int k = 0; k < FPVOS_BINS_TURN; k++) {
+        const double a = -2.0 * PI_D * (double)eps * k / AR8030_FFT_5M, c = cos(a), s = sin(a);
+        const double rr = d->rot_re[k % AR8030_SLOT_PHASES], ri = d->rot_im[k % AR8030_SLOT_PHASES];
+        turn[k] = (uint32_t)(uint16_t)round16(32767.0 * (rr * c - ri * s)) |
+                  (uint32_t)(uint16_t)round16(-32767.0 * (rr * s + ri * c)) << 16; /* conjugated */
+    }
+}
+
+void ar8030_slot_bins(const uint32_t turn[FPVOS_BINS_TURN], ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT],
+                      const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, ar8030_ci16 *bins) {
+    enum { P = AR8030_SLOT_PHASES, N = AR8030_SLOT_LANES };
+    int64_t si = 0, sq = 0;
+    for (int k = 0; k < AR8030_SLOT_OUT; k++) {
+        si += packed[k].i;
+        sq += packed[k].q;
+    }
+    const int mi = (int)floor((double)si / AR8030_SLOT_OUT), mq = (int)floor((double)sq / AR8030_SLOT_OUT);
+    memmove(time, time + AR8030_SLOT_OUT, FPVOS_BINS_HIST * sizeof *time);
+    for (int k = 0; k < AR8030_SLOT_OUT; k++) {
+        const ar8030_ci16 *v = packed + k / (P * N) * (P * N) + k % P * N + k / P % N;
+        time[FPVOS_BINS_HIST + k].i = (int16_t)(v->i - mi);
+        time[FPVOS_BINS_HIST + k].q = (int16_t)(v->q - mq);
+    }
+    for (int s = 0; s < count; s++) {
+        const ar8030_ci16 *x = time + FPVOS_BINS_HIST + first + s * FPVOS_BINS_SYMBOL;
+        const uint32_t *w = turn + (place + s * FPVOS_BINS_SYMBOL) % P;
+        ar8030_cf z[AR8030_FFT_5M];
+        for (int k = 0; k < (int)AR8030_FFT_5M; k++) {
+            const float c = (float)(int16_t)(w[k] & 0xffffu) / 32768.0f, i = (float)(int16_t)(w[k] >> 16) / 32768.0f;
+            z[k].re = floorf((float)x[k].i * c + (float)x[k].q * i + 0.5f);
+            z[k].im = floorf((float)x[k].q * c - (float)x[k].i * i + 0.5f);
+        }
+        ar8030_fft(z, AR8030_FFT_5M);
+        for (int k = 0; k < (int)AR8030_FFT_5M; k++) {
+            const float g = 1.0f / (AR8030_SLOT_DDC_GAIN * AR8030_BINS_SCALE);
+            bins[s * (int)AR8030_FFT_5M + k].i = round16((double)(z[k].re * g));
+            bins[s * (int)AR8030_FFT_5M + k].q = round16((double)(z[k].im * g));
+        }
+    }
+}
+
 void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]) {
@@ -565,6 +612,46 @@ void ar8030_pilot_equalize_symbol_5m(const ar8030_cf *const sym_in[AR8030_MAX_AN
         y_out[i].re = sr / den;
         y_out[i].im = si / den;
     }
+}
+
+void ar8030_pilot_drift_5m(const ar8030_cf *tones, int n_sym, const uint16_t *pilots, const int8_t *signs, int tone_shift,
+                           int ds_off, float *delay, float *eps) {
+    enum { P = AR8030_WIDE_PILOTS, HALF = AR8030_TONES_5M / 2, APART = 6 };
+    double tr = 0.0, ti = 0.0, er = 0.0, ei = 0.0;
+    int step = 0;
+    for (int s = 0; s < n_sym; s++) {
+        const int ds = s + ds_off;
+        if (ds < 0 || ds >= (int)AR8030_DL_DATA_SYMBOLS) continue;
+        const ar8030_cf *x = tones + (size_t)s * AR8030_TONES_5M;
+        const uint16_t *at = pilots + ds * P;
+        const int8_t *sg = signs + ds * P;
+        ar8030_cf last = { 0.0f, 0.0f };
+        int last_c = 0, have = 0;
+        for (int j = 0; j < P; j++) {
+            const int i = shift_tone_idx_5m(at[j], tone_shift);
+            if (i < 0) { have = 0; continue; }
+            const int c = i < HALF ? i - HALF : i - HALF + 1;
+            const ar8030_cf v = { x[i].re * (float)sg[j], x[i].im * (float)sg[j] };
+            if (have && (!step || c - last_c == step)) { /* neighbours: the slope over the carriers */
+                step = c - last_c;
+                tr += (double)(v.re * last.re + v.im * last.im);
+                ti += (double)(v.im * last.re - v.re * last.im);
+            }
+            last = v;
+            last_c = c;
+            have = 1;
+            if (ds + APART < (int)AR8030_DL_DATA_SYMBOLS && s + APART < n_sym) { /* the same carrier again */
+                const ar8030_cf w = x[i + APART * (int)AR8030_TONES_5M];
+                const float g = (float)sg[j + APART * P];
+                er += (double)((w.re * v.re + w.im * v.im) * g);
+                ei += (double)((w.im * v.re - w.re * v.im) * g);
+            }
+        }
+    }
+    *delay = step ? (float)(-atan2(ti, tr) * AR8030_FFT_5M / (2.0 * PI_D * step)) : 0.0f;
+    double a = atan2(ei, er) / (2.0 * PI_D) - (double)(tone_shift * APART * (int)AR8030_CP_5M) / (double)AR8030_FFT_5M;
+    a -= floor(a + 0.5); /* (the shift alone turns the carriers by its prefixes) */
+    *eps = (float)(a * AR8030_FFT_5M / (APART * AR8030_SYM_5M));
 }
 
 float ar8030_pilot_score_5m(const ar8030_cf *sym_ant0, int avail_syms,

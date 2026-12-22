@@ -35,7 +35,7 @@ of fpvDROID's bodies, at the recorded carrier offset. This is done offline. With
 from the bodies alone, and an air unit with another identity ignores those. Another air unit needs its own recording.
 
 Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware),
-`FPVOS_DDC=0` (resample on the ARM).
+`FPVOS_DDC=0` (resample on the ARM), `FPVOS_BINS=0` (the DSP resamples, the FFT stays on the ARM).
 
 ## Things to know before changing the receiver
 
@@ -66,6 +66,7 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 | all rates corrected, packets checked by CRC and number, three 20 s runs | pictures complete 1,103 of 1,114, 1,026 of 1,103, 1,086 of 1,141; slice records lost in the first 150 pictures 9, 79, 92 (before: 273 with error correction from MCS 3 up only, 55 with MCS 0 added and the gain held, one run each) |
 | the same with the quarter turn of each base-rate symbol taken from the pilots, two 20 s runs | pictures complete 1,143 of 1,154 and 1,111 of 1,114; slice records lost in the first 150 pictures 0 and 0; failed base-rate blocks 2 of 1,236 and 0 of 1,228 |
 | ARM load while linked at MCS 6, 10 s each | before the faster error correction and demapping 278 % of a core (400 % = all four), whole system 88 % busy; after 235 % and 83 %. The first run had the weaker signal, which costs more; on one recording the receiver went from 1.29 to 1.10 cores |
+| FFT on the DSP, three runs of 14..20 s and one without for comparison | every burst received (2,383, 3,451, 2,374), DSP jobs avg 158 us, max 250 us, none late. Program 133 % of a core against 173 %, whole system 70 % against 74 %. Two of the three lost 7 and 8 slice records in the first 250 pictures, the third and the comparison none; every block received was right, so the cause is open |
 | where the time goes (`simpleperf`, live, before) | error correction 23 %, demapping 17 %, USB receive thread 21 % (nearly all in the kernel), FFT 6 % |
 
 ## Open items, in order
@@ -77,9 +78,9 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. Move the rest of the receive chain into our DSP image, in the order the data flows: burst sync and FFT, equalising
-   and demapping, error correction. The first step alone saves only ~6 % of the ARM work, and error correction alone
-   would need the soft bits sent back to the DSP. With all of it there, only decoded packets cross the USB.
+7. Move the rest of the receive chain into our DSP image, in the order the data flows: equalising and demapping, then
+   error correction (alone it would need the soft bits sent back to the DSP). With all of it there, only decoded packets
+   cross the USB. Until then a slot of symbols still takes a whole 32 KB transfer, also when it is empty.
 8. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
 9. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
    the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet;

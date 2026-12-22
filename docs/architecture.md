@@ -12,11 +12,13 @@ What works today, how to run it and what is open: [status.md](status.md).
 Sparrow2 radio (volatile RAM, stock O4 restored on exit)
   stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
   our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna,
-                      mixes and resamples 15.36 -> 5.6 MS/s
+                      mixes and resamples 15.36 -> 5.6 MS/s; once linked, also cuts out
+                      the burst's symbols and transforms them (FFT)
   AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
-  fpvos_rx.c          burst timing, FFT, equalizer, demapping, LDPC (3 worker threads)
+  fpvos_rx.c          burst timing, equalizer, demapping, LDPC (3 worker threads); FFT
+                      until the DSP does it
   fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
@@ -33,6 +35,14 @@ Goggles Linux SoC, fpvos_view
 `join` holds the stock channel search, because the search closes the receiver for 8 ms at irregular times, ~7 % of the
 time. The hold freezes the RXDFE banks, so samples come from the radio's IQ dump ring instead. Once the rhythm is locked,
 bursts are cut out where they are due: our own uplink is stronger than the downlink and would mislead an energy detector.
+
+**Symbols from the DSP.** The DSP cannot look for a burst, and need not: symbol 0 lies within ~1 sample of where the rhythm
+puts it, and the carrier offset moves by ~0.002 tones between bursts. After 8 bursts on the rhythm the receiver sends the
+position, the period and a table that takes out the offset (`fpvos_rx_next_order()`). The bridge works out which symbols
+end in each 1 ms block (`fpvos_bins_sched.h`) and has the DSP transform just those. The slot then carries up to 11 x 512
+bins instead of 5,600 samples. Without samples there are no cyclic prefixes to compare, so the pilots tell how late a
+burst was and what is left of the carrier offset (`ar8030_pilot_drift_5m()`), and the next order follows them. When bursts
+stop coming the receiver orders samples again.
 
 ### Transmit path
 

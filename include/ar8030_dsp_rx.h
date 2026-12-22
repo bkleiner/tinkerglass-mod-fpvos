@@ -18,6 +18,7 @@
 #ifndef FPVOS_AR8030_DSP_RX_H
 #define FPVOS_AR8030_DSP_RX_H
 
+#include "fpvos_bins_sched.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -111,6 +112,18 @@ typedef struct {
 void   ar8030_slot_ddc_init(ar8030_slot_ddc *d);
 /* `in` has AR8030_SLOT_HIST samples of the slot before in front of it. */
 void   ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar8030_ci16 out[AR8030_SLOT_OUT]);
+
+/* The symbols' transforms as our DSP image makes them (op_bins): a 512-point FFT, 1/AR8030_BINS_SCALE of the sum over the
+ * samples as received, less the block's mean, turned by the mixer's last turn and `eps` tones of carrier offset counted from
+ * the window's place in the cycle of 35. turn[]: the DSP's table. */
+#define AR8030_BINS_SCALE     4
+void   ar8030_slot_turn(const ar8030_slot_ddc *d, float eps, uint32_t turn[FPVOS_BINS_TURN]);
+/* The DSP's job, for tests: `packed` is ar8030_slot_ddc_run()'s block, `time` keeps FPVOS_BINS_HIST samples ahead of it. */
+void   ar8030_slot_bins(const uint32_t turn[FPVOS_BINS_TURN], ar8030_ci16 time[FPVOS_BINS_HIST + AR8030_SLOT_OUT],
+                        const ar8030_ci16 packed[AR8030_SLOT_OUT], int first, int count, int place, ar8030_ci16 *bins);
+/* A burst's delay (samples, > 0: it is late) and leftover carrier offset (tones) by its pilots. */
+void   ar8030_pilot_drift_5m(const ar8030_cf *tones, int n_sym, const uint16_t *pilots, const int8_t *signs, int tone_shift,
+                             int ds_off, float *delay, float *eps);
 /* Output m is centred on input m * down / up. Returns the number of samples written. */
 size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, double nco_hz, double fs_hz,
                       ar8030_cf *out, size_t out_cap);

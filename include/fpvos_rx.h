@@ -71,6 +71,7 @@ typedef struct {
     uint64_t slots_fresh;
     uint64_t slots_bad;
     uint64_t slots_dropped;
+    uint64_t slots_bins;     /* came as symbols (fpvos_rx_use_bins) */
     uint64_t bursts_detected;
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
@@ -116,6 +117,14 @@ void fpvos_rx_flush(fpvos_rx *rx);
 void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out);
 /* Whether slots may come resampled (S2_FIQ_DDC_BYTES): the DSP's mixer is fixed at the usual 480 kHz. */
 int fpvos_rx_takes_resampled(const fpvos_rx *rx);
+/* Let the DSP transform the symbols once the rhythm is locked. What it has to be told comes from fpvos_rx_next_order(), to
+ * be sent in this order: op, a0, a1 (S2_DUPLEX_OP_TURN, _BINS) and len bytes. Returns 0 if there is nothing to send. */
+typedef struct {
+    uint32_t op, a0, a1, len;
+    uint32_t data[FPVOS_BINS_TURN + 1];
+} fpvos_rx_order;
+void fpvos_rx_use_bins(fpvos_rx *rx, int on);
+int  fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o);
 const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);
 /* Unwrap a linear baseband tick close to now (+-0.5 s) into the rhythm tracker's 64-bit time line,
  * also after a pause longer than the timer's 1.024 s wrap. Returns 0, or -1 before the first slot. */

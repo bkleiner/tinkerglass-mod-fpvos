@@ -1148,6 +1148,13 @@ int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                        stop, out_frames, timeout_ms);
 }
 
+/* What our DSP image has worked on fits one USB transfer. */
+static int slot_is_short(const uint8_t *slot) {
+    uint32_t n;
+    memcpy(&n, slot + 28u, 4u);
+    return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES;
+}
+
 static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                        s2_fiq_slot_cb cb, void *ctx,
                        s2_duplex_pull_cb pull, void *pull_ctx,
@@ -1341,9 +1348,8 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                     src += take;
                     slot_fill += take;
                     copy_len -= take;
-                    if (slot_fill == URB_CHUNK && slot_buf[28] == (S2_FIQ_DDC_BYTES & 0xffu) &&
-                        slot_buf[29] == (S2_FIQ_DDC_BYTES >> 8) && slot_buf[30] == 0u && slot_buf[31] == 0u) {
-                        /* resampled: all in one chunk, the telemetry at its place in the second */
+                    if (slot_fill == URB_CHUNK && slot_is_short(slot_buf)) {
+                        /* all in one chunk, the telemetry at its place in the second */
                         memcpy(slot_buf + S2_FIQ_TLM_OFF, slot_buf + S2_FIQ_TLM_OFF - URB_CHUNK, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
                         slot_fill = S2_FIQ_SLOT_BYTES;
                     }
@@ -1713,10 +1719,10 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_SLOT_BYTES]) {
     uint32_t n;
     memcpy(&n, src + 28u, 4u);
-    if (n != S2_FIQ_DDC_BYTES) {
+    if (n != S2_FIQ_DDC_BYTES && n != S2_FIQ_BINS_BYTES) {
         memcpy(dst, src, S2_FIQ_SLOT_BYTES);
         return;
     }
-    memcpy(dst, src, 64u + S2_FIQ_DDC_BYTES);
+    memcpy(dst, src, S2_FIQ_BINS_OFF + 12u);
     memcpy(dst + S2_FIQ_TLM_OFF, src + S2_FIQ_TLM_OFF, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
 }

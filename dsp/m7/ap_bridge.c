@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../../include/fpvos_bins_sched.h"
 #include "../../include/fpvos_tx_sched.h"
 #include "../../gen/tg_fpvos_contract.h"
 
@@ -179,6 +180,8 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 #define DUPLEX_OP_READY     2u /* a0 = slot, a1 = seq */
 #define DUPLEX_OP_HB        3u
 #define DUPLEX_OP_ANCHOR    4u /* a0 = anchor_tx, a1 = anchor_frac */
+#define DUPLEX_OP_TURN      7u
+#define DUPLEX_OP_BINS      8u
 #define DUPLEX_OP_RXGAIN    6u /* a0 = antenna (0/1), a1 = 2 dB steps below the gain the stock L1C set */
 #define DUPLEX_OP_END       5u /* host is done: leave the stream loop now (clean early stop) */
 #define DUPLEX_MAX_CHUNK    16384u
@@ -463,7 +466,11 @@ static void sched_tlm(volatile uint32_t *out) {
  * it arrives (state kept across polls), so a 16 KiB packet whose USB data is still in flight
  * does not stall FIQ1 streaming for whole 1 ms RTOS ticks. A WRITE to a slot that is still
  * PLAYING is deferred (header kept) until the burst has finished; order is preserved. */
-static uint32_t g_dx_addr, g_dx_left, g_dx_sink;
+static uint32_t g_dx_addr, g_dx_left, g_dx_sink; /* sink: 1 = nowhere, 2 = the DSP's table */
+static fpvos_bins_sched g_bins;     /* which symbols are in which block */
+static fpvos_bins_step  g_bins_step;
+static uint32_t         g_bins_tag;
+static int32_t          g_bins_period;
 static uint32_t g_dx_hold, g_dx_hold_addr, g_dx_hold_len;
 static uint32_t g_dx_nb_fallback;
 static uint32_t g_dx_prof[8]; /* [0] empty hdr reads [1] ms in them [2] max ms [3] empty payload reads [4] ms in them [5] max [6] idle-no-slot ms [7] frames */
@@ -497,6 +504,7 @@ static int dx_read(void *dev, void *dst, uint32_t len, uint32_t k) {
 
 static void duplex_reset(void) {
     g_dx_addr = g_dx_left = g_dx_sink = 0u;
+    g_bins.on = g_bins.run = g_bins.renew = 0u;
     g_dx_hold = g_dx_hold_addr = g_dx_hold_len = 0u;
     g_dx_nb_fallback = 0u;
     for (uint32_t i = 0u; i < 8u; i++) g_dx_prof[i] = 0u;
@@ -657,6 +665,9 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_MB_MAGIC        ((uint32_t)TG_S2DSP_DSP_MAGIC)
 #define DSP_OP_RING_BLOCK   1u
 #define DSP_OP_RESAMPLE     2u          /* a0 = block, a1 = where the 5,600 samples go */
+#define DSP_OP_BINS         3u          /* and a2 = first window, a3 = symbols, a4 = its place in the cycle of 35 */
+#define DSP_TURN            0x1000u     /* in DMEM: op 3's table */
+#define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
 #define DSP_JOB_MAX         187200u     /* 300 us at 624 MHz */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
@@ -705,24 +716,30 @@ static void dsp_swap(const volatile uint32_t *l1c) {
     do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
 }
 
-/* The DSP brings a block of the ring to the two USB buffers, or its resampled form to the first. 0 = it is still busy with the one before. */
+/* The DSP brings a block of the ring to the two USB buffers, or its resampled form or its symbols to the first.
+ * 0 = it is still busy with the one before. */
 __attribute__((noinline, minsize))
-static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t ddc) {
+static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t ddc, uint32_t len) {
     if (g_dsp_state != DSP_RUNS) return 0u;
     if (DSP_DMEM(DSP_MB + 4u) != 0u) { g_dsp_late++; return 0u; }
-    if (ddc) REG32(dst0) = REG32(dst0 + DDC_BYTES - 4u) = DSP_UNTOUCHED;
+    if (len) REG32(dst0) = REG32(dst0 + len - 4u) = DSP_UNTOUCHED;
     g_dsp_t0 = REG32(DWT_CYCCNT);
     DSP_DMEM(DSP_MB + 0x08u) = src;
     DSP_DMEM(DSP_MB + 0x0cu) = dst0;
     DSP_DMEM(DSP_MB + 0x10u) = dst1;
+    if (ddc == DSP_OP_BINS) {
+        DSP_DMEM(DSP_MB + 0x10u) = (uint32_t)g_bins_step.first;
+        DSP_DMEM(DSP_MB + 0x14u) = g_bins_step.count;
+        DSP_DMEM(DSP_MB + 0x18u) = g_bins_step.place;
+    }
     __asm__ volatile("dsb sy" ::: "memory");
-    DSP_DMEM(DSP_MB + 0x04u) = ddc ? DSP_OP_RESAMPLE : DSP_OP_RING_BLOCK;
+    DSP_DMEM(DSP_MB + 0x04u) = ddc ? ddc : DSP_OP_RING_BLOCK;
     __asm__ volatile("dsb sy" ::: "memory");
     return 1u;
 }
 
 __attribute__((noinline, minsize))
-static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc) {
+static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc, uint32_t len) {
     uint32_t dt;
     do dt = REG32(DWT_CYCCNT) - g_dsp_t0; while (DSP_DMEM(DSP_MB + 4u) != 0u && dt < DSP_JOB_MAX);
     if (dt >= DSP_JOB_MAX) { g_dsp_late++; return 0u; }
@@ -730,7 +747,7 @@ static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc) {
     g_dsp_ticks += dt >> 3;
     if (dt > g_dsp_max) g_dsp_max = dt;
     if (ddc) {
-        if (REG32(dst0) != DSP_UNTOUCHED && REG32(dst0 + DDC_BYTES - 4u) != DSP_UNTOUCHED) return 1u;
+        if (!len || (REG32(dst0) != DSP_UNTOUCHED && REG32(dst0 + len - 4u) != DSP_UNTOUCHED)) return 1u;
         g_dsp_bad++;
         return 0u;
     }
@@ -767,7 +784,12 @@ __attribute__((noinline, minsize))
 static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28,
                            const volatile uint32_t *l1c, uint32_t cal, uint32_t ddc) {
     volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
-    uint32_t by_dsp = dsp_start(src, b0 + 64u, b1, ddc);
+    uint32_t len = 0u;
+    if (ddc) {
+        ddc = fpvos_bins_next(&g_bins, g_rr_seq, &g_bins_step) ? DSP_OP_BINS : DSP_OP_RESAMPLE;
+        len = ddc == DSP_OP_BINS ? g_bins_step.count * 2048u : DDC_BYTES;
+    }
+    uint32_t by_dsp = dsp_start(src, b0 + 64u, b1, ddc, len);
     h[0] = h[2] = g_rr_seq;
     h[1] = FIQ_MAGIC;
     h[3] = end_bb28;
@@ -789,13 +811,21 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
         for (uint32_t i = 0u; i < 4u; i++) h[12u + i] = p[16u + 1000u + i];
     }
     uint32_t n0 = FIQ_CHUNK_BYTES - 64u, chunks = 2u;
-    if (by_dsp && dsp_done(src, b0 + 64u, ddc)) {
+    if (by_dsp && dsp_done(src, b0 + 64u, ddc, len)) {
         if (ddc) {
             h[7] = DDC_BYTES;
+            if (ddc == DSP_OP_BINS) {
+                h[7] = BINS_BYTES;
+                volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)(b0 + 64u + BINS_BYTES);
+                w[0] = (uint32_t)g_bins_step.pos;
+                w[1] = g_bins_step.k | g_bins_step.count << 8 | g_bins_step.burst << 16;
+                w[2] = g_bins_tag;
+            }
             b1 = b0;
             chunks = 1u;
         }
     } else {
+        g_bins.hist = 0u; /* the DSP has not seen this block */
         ring_copy(b0 + 64u, src, n0);
         ring_copy(b1, src + 2u * n0, RING_BLOCK / 2u - n0);
     }
@@ -821,6 +851,14 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
             if (!g_dx_sink) {
                 dcache_clean_range(g_dx_addr, (uint32_t)n);
                 g_dx_addr += (uint32_t)n;
+            }
+            if (g_dx_sink == 2u) { /* the DSP's table, and the period behind it */
+                const uint32_t *v = (const uint32_t *)g_tx;
+                for (uint32_t i = 0u; i < (uint32_t)n / 4u; i++, g_dx_addr += 4u) {
+                    if (g_dx_addr < DSP_TURN + 4u * FPVOS_BINS_TURN) DSP_DMEM(g_dx_addr) = v[i];
+                    else g_bins_period = (int32_t)v[i];
+                }
+                __asm__ volatile("dsb sy" ::: "memory");
             }
             g_dx_left -= (uint32_t)n;
             moved = 1u;
@@ -851,6 +889,13 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 g_rxg_down = h->a1;
                 rxgain_apply();
             }
+        } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * (FPVOS_BINS_TURN + 1u) && g_dsp_state == DSP_RUNS) {
+            g_bins_tag = h->a0;
+            g_dx_addr = DSP_TURN;
+            g_dx_left = h->a1;
+            g_dx_sink = 2u;
+        } else if (h->cmd == DUPLEX_OP_BINS) {
+            fpvos_bins_order(&g_bins, h->a0, (int32_t)h->a1, g_bins_period);
         } else if (h->cmd == DUPLEX_OP_END) {
             g_duplex_end = 1u;
             break;

@@ -38,6 +38,13 @@
 #define GRID_SLOT             122880 /* ticks in a slot */
 #define GATE_TICKS            ((int64_t)FPVOS_GATE_WINDOW_US * GRID_SLOT / 1000)
 #define FPVOS_GATE_SYNC       64     /* timing search, +/- samples at 5.6 MS/s (11 us) */
+/* Symbol 0 in a window */
+#define FPVOS_GATE_SYM0       ((int)AR8030_DL_DS0_FROM_ONSET_5M - (int)(AR8030_DL_HDR_SYMBOLS * AR8030_SYM_5M) + \
+                               (int)(FPVOS_GATE_LEAD_US * 5.6))
+#define FPVOS_BINS_CFO_BURSTS 8u     /* bursts that tell the carrier offset before the DSP takes over */
+#define FPVOS_BINS_CFO_TOL    0.004  /* tones it may be off in the DSP's table */
+#define FPVOS_BINS_REORDER    64u    /* slots between two orders of the position */
+#define FPVOS_BINS_SILENT     16u    /* slots of samples in a row: the DSP does not do it (any more) */
 #define FPVOS_GATE_MISSES     12u    /* consecutive misses that hand back to the energy detector */
 #define FPVOS_BASE_CODED      (12 * AR8030_WIDE_DATA_TONES) /* code bits in a base-rate block: 2 words */
 #define FPVOS_BURST_SYMS      32
@@ -99,10 +106,13 @@ typedef struct {
     ar8030_cf   *bins;      /* [FPVOS_BURST_SYMS * 512] */
     ar8030_cf   *S_tmp, *S_best, *S_eq, *Y_eq, *Y_l1;
 
+    int          from_bins; /* bins[] came from the DSP: eps_in is taken out of them, symbol 0 is where it was ordered */
+    float        eps_in;
     ar8030_cf    sym0[2][AR8030_TONES_5M]; /* fpvos_rx's when the burst was cut out */
     int          sym0_ok[2];
 
     /* out */
+    float        delay, drift; /* from_bins: how late the burst was (samples), carrier offset left (tones) */
     int          settled;   /* the sign is known from symbol 0 */
     int          detected, locked, used_alt;
     int          avail, dsoff, best_o, full;
@@ -222,6 +232,23 @@ struct fpvos_rx {
     size_t                gate_filled;  /* samples received into it */
     int64_t               gate_next;    /* no window starts before this tick */
     unsigned              gate_miss;
+
+    /* The DSP transforms the symbols (fpvos_rx_use_bins): it is told where they are, from the rhythm, and the carrier
+     * offset, from the bursts before. Samples come until the rhythm and the offset are known, and again when they get lost. */
+    int                   bins_wanted, bins_ordered, bins_live;
+    unsigned              bins_since;    /* slots since the last order */
+    unsigned              bins_silent;   /* slots without bins since */
+    double                cfo;           /* the bursts' carrier offset, whole tones included */
+    unsigned              cfo_n;
+    uint32_t              turn_tag;      /* the table ordered last; those before by tag */
+    float                 turn_eps[4];
+    int                   turn_kcfo[4];
+    int                   want_turn, want_plan;
+    int32_t               plan_q8;
+    uint32_t              plan_seq;
+    int                   bins_open;     /* a burst is being put together in cur */
+    unsigned              bins_have;     /* its symbols so far */
+    uint32_t              bins_burst;
 
     /* Bursts, oldest at job_tail; cur is being filled (jobs[job_head]) */
     burst_job             jobs[FPVOS_JOBS];
@@ -997,28 +1024,40 @@ static void burst_demod(const fpvos_rx *rx, burst_job *job) {
     job->locked = job->used_alt = job->full = 0;
     job->kind = JOB_NONE;
 
+    job->delay = job->drift = 0.0f;
+
 retry_nco:
-    if (job->resampled) n_out = load_resampled(&rx->sddc, job);
+    if (job->from_bins) n_out = (size_t)FPVOS_GATE_SYM0 + (size_t)AR8030_DL_SYMBOLS * AR8030_SYM_5M;
+    else if (job->resampled) n_out = load_resampled(&rx->sddc, job);
     else n_out = ar8030_ddc_run(&job->ddc, job->iq, job->n_in, job->nco_hz, 15.36e6, job->cf_buf, job->cf_cap);
     best_kcfo = 0;
     best_dsoff = 0;
     best_pcoh = 0.0f;
     if (gated) {
-        int due = (int)lround(FPVOS_GATE_LEAD_US * 5.6) +
-                  (int)AR8030_DL_DS0_FROM_ONSET_5M - (int)(AR8030_DL_HDR_SYMBOLS * AR8030_SYM_5M);
-        int lo = due - FPVOS_GATE_SYNC, hi = due + FPVOS_GATE_SYNC;
+        int lo = FPVOS_GATE_SYM0 - FPVOS_GATE_SYNC, hi = FPVOS_GATE_SYM0 + FPVOS_GATE_SYNC;
         avail = (int)AR8030_DL_SYMBOLS;
-        if (lo < 0 || (size_t)hi + (size_t)avail * AR8030_SYM_5M > n_out) return;
-        best_o = cp_search(job, lo, hi, avail - 1, &eps, &cp_coh);
-        if (cp_coh < 0.3) return; /* nothing there */
-        job->detected = 1;
-        ar8030_symbol_bins_5m(job->cf_buf, best_o, avail, eps, job->bins);
+        if (job->from_bins) {
+            best_o = FPVOS_GATE_SYM0;
+            eps = job->eps_in;
+            cp_coh = 0.0; /* the prefixes stayed on the DSP */
+            job->detected = 1;
+        } else {
+            if (lo < 0 || (size_t)hi + (size_t)avail * AR8030_SYM_5M > n_out) return;
+            best_o = cp_search(job, lo, hi, avail - 1, &eps, &cp_coh);
+            if (cp_coh < 0.3) return; /* nothing there */
+            job->detected = 1;
+            ar8030_symbol_bins_5m(job->cf_buf, best_o, avail, eps, job->bins);
+        }
         best_dsoff = -(int)AR8030_DL_HDR_SYMBOLS;
         const int order[3] = { job->kcfo, job->kcfo - 1, job->kcfo + 1 };
         for (int ki = 0; ki < 3 && best_pcoh < 0.70f; ki++) { /* (eps wraps near half a tone) */
             ar8030_tones_from_bins_5m(job->bins, avail, order[ki], job->S_best);
             best_pcoh = ar8030_pilot_score_5m(job->S_best, avail, rx->u_pilots, rx->u_signs, -1, best_dsoff);
             best_kcfo = order[ki];
+        }
+        if (job->from_bins) job->pcoh = best_pcoh;
+        if (job->from_bins && best_pcoh >= 0.70f) {
+            ar8030_pilot_drift_5m(job->S_best, avail, rx->u_pilots, rx->u_signs, -1, best_dsoff, &job->delay, &job->drift);
         }
     } else {
         if (n_out < 6000u) return;
@@ -1178,7 +1217,12 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
     /* Update 122.88 MHz TDD rhythm tracker using burst energy onset
      * (data symbol 0 minus preamble + 3 header symbols = 2642 samples). */
     int ds0_off = job->best_o - job->dsoff * (int)AR8030_SYM_5M;
-    double onset_off = (double)ds0_off - (double)AR8030_DL_DS0_FROM_ONSET_5M;
+    double onset_off = (double)ds0_off - (double)AR8030_DL_DS0_FROM_ONSET_5M + (double)job->delay;
+    if (job->gated) {
+        const double cfo = (double)job->eps + (double)job->drift + job->kcfo;
+        if (rx->cfo_n && fabs(cfo - rx->cfo) > 0.1) rx->cfo_n = 0u; /* another transmitter */
+        rx->cfo += (cfo - rx->cfo) / (rx->cfo_n < 8u ? (double)++rx->cfo_n : 8.0);
+    }
     ar8030_ul_mode ul_mode = rx->cfg.mode_2m5 ? AR8030_UL_MODE_2M5 : AR8030_UL_MODE_5M;
     int64_t onset_tick = ar8030_burst_tick_from_sym0(job->tick, onset_off, ul_mode);
     (void)ar8030_rhythm_observe_u64(&rx->rhythm, onset_tick);
@@ -1253,6 +1297,7 @@ static void burst_prepare(fpvos_rx *rx, burst_job *job, int gated) {
     job->nco_hz  = rx->nco_hz;
     job->kcfo    = rx->last_kcfo;
     job->resampled = rx->resampled;
+    job->from_bins = gated && rx->bins_open;
     memcpy(job->sym0, rx->sym0, sizeof job->sym0);
     memcpy(job->sym0_ok, rx->sym0_ok, sizeof job->sym0_ok);
     job->try_alt = !gated && !rx->resampled && !rx->cfg.offset_override && !rx->cfg.mode_2m5 &&
@@ -1405,6 +1450,138 @@ static void gate_slot(fpvos_rx *rx, const ar8030_ci16 *iq, int dc_i, int dc_q, i
         gate_close(rx);
         if (!rx->gate_on) return;
     }
+}
+
+/* Bins mode: the burst is complete, or its slots are over. */
+static void bins_close(fpvos_rx *rx) {
+    if (rx->bins_have < AR8030_DL_SYMBOLS * 3u / 4u) {
+        rx->stats.bursts_missing++;
+    } else {
+        rx->burst_len = (size_t)gate_window(rx);
+        rx->burst_tick122 = rx->gate_tick;
+        rx->burst_seq = rx->last_seq;
+        (void)dispatch_burst(rx, 1); /* reads bins_open */
+    }
+    rx->bins_open = 0;
+    if (rx->gate_miss >= FPVOS_GATE_MISSES) {
+        jobs_reap(rx, 0u);
+        rx->gate_on = 0;
+        reset_burst_accum(rx);
+    }
+}
+
+/* A slot of symbols: put the burst together, as if its samples had been turned and transformed here. `start`: the tick of
+ * the slot's first resampled sample. */
+static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start) {
+    const int pos = (int)(int32_t)rd_le32(slot + S2_FIQ_BINS_OFF);
+    const uint32_t what = rd_le32(slot + S2_FIQ_BINS_OFF + 4u), tag = rd_le32(slot + S2_FIQ_BINS_OFF + 8u);
+    const unsigned k0 = what & 0xffu, count = (what >> 8) & 0xffu, burst = what >> 16;
+    rx->bins_live = 1;
+    rx->bins_silent = 0u;
+    rx->gate_open = 0;
+    if (rx->bins_open && burst != rx->bins_burst) bins_close(rx);
+    if (count && rx->bins_have && burst != rx->bins_burst && ((burst - rx->bins_burst) & 0xffffu) != 1u) {
+        rx->stats.bursts_missing += ((burst - rx->bins_burst) & 0xffffu) - 1u;
+    }
+    if (!rx->gate_on || count == 0u) return;
+    if (k0 + count > AR8030_DL_SYMBOLS || count > FPVOS_BINS_MAX || rx->turn_tag - tag > 3u) return;
+    burst_job *job = rx->cur;
+    if (!rx->bins_open) {
+        memset(job->bins, 0, (size_t)AR8030_DL_SYMBOLS * AR8030_FFT_5M * sizeof *job->bins);
+        job->eps_in = rx->turn_eps[tag & 3u];
+        rx->last_kcfo = rx->turn_kcfo[tag & 3u];
+        job->ddc.peak_mid = 0;
+        rx->gate_tick = start + sample_ticks(rx, pos - (int)(AR8030_CP_5M / 2u) - FPVOS_GATE_SYM0);
+        rx->gate_next = rx->gate_tick + GATE_TICKS;
+        rx->bins_open = 1;
+        rx->bins_have = 0u;
+        rx->bins_burst = burst;
+    }
+    const float eps = rx->turn_eps[tag & 3u];
+    const ar8030_ci16 *v = (const ar8030_ci16 *)(const void *)(slot + 64u);
+    double power = 0.0;
+    for (unsigned n = 0u; n < count; n++) {
+        const int s = (int)(k0 + n), at = s * (int)AR8030_SYM_5M + (int)(AR8030_CP_5M / 2u);
+        const int place = ((pos + s * (int)AR8030_SYM_5M) % AR8030_SLOT_PHASES + AR8030_SLOT_PHASES) % AR8030_SLOT_PHASES;
+        /* The table starts anew with each symbol: the phase it leaves, in the window's middle */
+        const double mid = 0.5 * AR8030_FFT_5M;
+        const double a = -2.0 * FIQ_PI * ((double)job->eps_in * (at + mid) - (double)eps * (place + mid)) / AR8030_FFT_5M;
+        const float c = (float)(AR8030_BINS_SCALE * cos(a)), i = (float)(AR8030_BINS_SCALE * sin(a));
+        ar8030_cf *o = job->bins + (size_t)s * AR8030_FFT_5M;
+        float sum = 0.0f;
+        for (int k = 0; k < (int)AR8030_FFT_5M; k++) {
+            const float re = (float)v[k].i, im = (float)v[k].q;
+            o[k].re = re * c - im * i;
+            o[k].im = re * i + im * c;
+            sum += re * re + im * im;
+        }
+        power += (double)sum;
+        v += AR8030_FFT_5M;
+    }
+    /* Without the samples: a burst's largest ones are some 3 times their mean */
+    const int peak = (int)(3.0 * AR8030_BINS_SCALE * sqrt(0.5 * power / count) / AR8030_FFT_5M);
+    if (peak > job->ddc.peak_mid) job->ddc.peak_mid = peak;
+    if (peak > rx->stats.peak_iq) rx->stats.peak_iq = peak;
+    rx->bins_have += count;
+    if (k0 + count == AR8030_DL_SYMBOLS) bins_close(rx);
+}
+
+/* Tell the DSP where the symbols are, or to go back to samples. `start` as above, of slot `seq`. */
+static void bins_manage(fpvos_rx *rx, uint32_t seq, int64_t start) {
+    rx->bins_since++;
+    if (!rx->gate_on || !rx->rhythm.locked) {
+        if (rx->bins_ordered || (rx->bins_live && rx->bins_since >= FPVOS_BINS_REORDER)) {
+            rx->want_turn = 0;
+            rx->want_plan = 1;
+            rx->plan_seq = 0u;
+            rx->plan_q8 = 0;
+            rx->bins_ordered = 0;
+            rx->bins_since = 0u;
+        }
+        return;
+    }
+    if (rx->cfo_n < FPVOS_BINS_CFO_BURSTS || rx->bins_open) return;
+    const uint32_t t = rx->turn_tag & 3u;
+    if (!rx->bins_ordered || fabs(rx->cfo - (double)rx->turn_eps[t] - rx->turn_kcfo[t]) > FPVOS_BINS_CFO_TOL) {
+        const uint32_t n = ++rx->turn_tag & 3u;
+        rx->turn_kcfo[n] = (int)lround(rx->cfo);
+        rx->turn_eps[n] = (float)(rx->cfo - rx->turn_kcfo[n]);
+        rx->want_turn = 1;
+    } else if (rx->bins_since < (rx->gate_miss >= 2u ? FPVOS_BINS_REORDER / 4u : FPVOS_BINS_REORDER)) {
+        return;
+    }
+    const double at = (double)(gate_window_after(rx, start) - start) * AR8030_SLOT_OUT / (double)GRID_SLOT;
+    rx->plan_seq = seq;
+    rx->plan_q8 = (int32_t)lround(256.0 * (at + FPVOS_GATE_SYM0 + (double)(AR8030_CP_5M / 2u)));
+    rx->want_plan = 1;
+    rx->bins_ordered = 1;
+    rx->bins_since = 0u;
+}
+
+void fpvos_rx_use_bins(fpvos_rx *rx, int on) {
+    if (rx) rx->bins_wanted = on && fpvos_rx_takes_resampled(rx);
+}
+
+int fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o) {
+    if (!rx || !o) return 0;
+    memset(o, 0, offsetof(fpvos_rx_order, data));
+    if (rx->want_turn) {
+        rx->want_turn = 0;
+        o->op = S2_DUPLEX_OP_TURN;
+        o->a0 = rx->turn_tag;
+        o->a1 = o->len = (uint32_t)sizeof o->data;
+        ar8030_slot_turn(&rx->sddc, rx->turn_eps[rx->turn_tag & 3u], o->data);
+        o->data[FPVOS_BINS_TURN] = (uint32_t)lround(256.0 * rx->rhythm.cycle_ticks * AR8030_SLOT_OUT / (double)GRID_SLOT);
+        return 1;
+    }
+    if (rx->want_plan) {
+        rx->want_plan = 0;
+        o->op = S2_DUPLEX_OP_BINS;
+        o->a0 = rx->plan_seq;
+        o->a1 = (uint32_t)rx->plan_q8;
+        return 1;
+    }
+    return 0;
 }
 
 /* Samples resampled by the DSP, or not. What was collected at the other rate is of no use. */
@@ -1618,7 +1795,7 @@ static int64_t grid_place(fpvos_rx *rx, int64_t stamp, int64_t *start) {
     rx->grid_tick += n * GRID_SLOT;
     /* Latency only ever delays a stamp: follow early ones quickly, late ones slowly, and never move
      * the grid inside a burst. */
-    if (!rx->gate_open && !rx->in_burst) rx->grid_tick += (r < 0) ? r / 4 : r / 64;
+    if (!rx->gate_open && !rx->in_burst && !rx->bins_open) rx->grid_tick += (r < 0) ? r / 4 : r / 64;
     *start = rx->grid_tick;
     return n;
 }
@@ -1638,7 +1815,8 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     uint32_t seq_tail = rd_le32(slot + (S2_FIQ_SLOT_BYTES - 4u));
 
     if (magic != S2_FIQ_MAGIC || seq_head == 0u || seq_head != seq ||
-        seq_tail != seq || (pay_len != S2_FIQ_PAYLOAD_BYTES && (pay_len != S2_FIQ_DDC_BYTES || rx->cfg.mode_2m5))) {
+        seq_tail != seq || (pay_len != S2_FIQ_PAYLOAD_BYTES &&
+                            ((pay_len != S2_FIQ_DDC_BYTES && pay_len != S2_FIQ_BINS_BYTES) || rx->cfg.mode_2m5))) {
         rx->stats.slots_bad++;
         reset_burst_accum(rx);
         return -1;
@@ -1672,6 +1850,19 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     rx->last_tick122 = slot_tick122;
     rx->last_host_ns = now_ns;
     rx->stats.slots_ok++;
+
+    if (pay_len == S2_FIQ_BINS_BYTES) {
+        int64_t at = 0;
+        rx->stats.slots_fresh++;
+        rx->stats.slots_bins++;
+        if (!rx->resampled) set_rate(rx, 1);
+        jobs_reap(rx, FPVOS_JOBS);
+        if (grid_place(rx, slot_tick122, &at) == 0) return 0;
+        at -= AR8030_SLOT_DDC_DELAY * 8;
+        bins_slot(rx, slot, at);
+        bins_manage(rx, seq, at);
+        return 0;
+    }
 
     /* Track per-bank sample freshness (32-byte fingerprint at sample 1024) */
     uint32_t src_bank = rd_le32(slot + 20u);
@@ -1719,6 +1910,11 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
         return 0;
     }
     if (rx->resampled) slot_start -= AR8030_SLOT_DDC_DELAY * 8;
+    if (rx->bins_live) { /* the DSP missed this one, or is back at samples */
+        if (rx->gate_on && ++rx->bins_silent < FPVOS_BINS_SILENT) return 0;
+        rx->bins_live = rx->bins_open = rx->bins_ordered = 0;
+    }
+    if (rx->bins_wanted && resampled) bins_manage(rx, seq, slot_start);
     if (rx->gate_on) {
         for (size_t k = 0; k < rx->per_slot; k += 16u) {
             int32_t ai = abs(raw_iq[k].i - dc_i) / raw_scale, aq = abs(raw_iq[k].q - dc_q) / raw_scale;
@@ -1821,6 +2017,7 @@ void fpvos_rx_flush(fpvos_rx *rx) {
     if (rx->in_burst && rx->burst_len > 0u) {
         (void)dispatch_burst(rx, 0);
     }
+    if (rx->bins_open) bins_close(rx);
     if (rx->gate_open) gate_close(rx);
     jobs_reap(rx, 0u);
     reset_burst_accum(rx);

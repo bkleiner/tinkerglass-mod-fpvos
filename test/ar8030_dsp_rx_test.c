@@ -260,6 +260,82 @@ static void test_slot_resampler(void) {
     assert(worst < 9.0);
 }
 
+/* The bridge's schedule: every symbol once and in its place, whatever block its window ends in. */
+static void test_bins_schedule(void) {
+    const int32_t period = 8076844; /* 5633.96 us */
+    const double first = 9000.4;    /* symbol 0's window of burst 0, in samples from block 100 */
+    fpvos_bins_sched s;
+    memset(&s, 0, sizeof s);
+    fpvos_bins_order(&s, 100u, (int32_t)(first * 256.0), period);
+    int seen = 0, bursts = 0, lost = 0;
+    for (uint32_t seq = 103u; seq < 1500u; seq++) {
+        fpvos_bins_step o;
+        if (seq == 400u || seq == 401u) { lost++; continue; }                    /* the bridge skipped blocks */
+        if (seq % 64u == 0u) {                                                   /* ordered anew, some blocks late */
+            double k = ceil(((double)(seq - 105u) * 5600.0 - first) * 256.0 / period);
+            fpvos_bins_order(&s, seq - 5u, (int32_t)((first - (double)(seq - 105u) * 5600.0) * 256.0 + k * period), period);
+        }
+        if (!fpvos_bins_next(&s, seq, &o)) { assert(seq < 110u); continue; }
+        const double at = (double)(seq - 100u) * 5600.0 + o.pos;                 /* symbol 0, on the whole time line */
+        const double n = (at - first) * 256.0 / period;
+        assert(fabs(n - floor(n + 0.5)) * period / 256.0 < 1.5);
+        assert(o.first == o.pos + (int32_t)o.k * 544 && o.count <= FPVOS_BINS_MAX && o.k + o.count <= 27u);
+        assert(!o.count || (o.first >= -FPVOS_BINS_HIST && o.first + (int32_t)(o.count - 1u) * 544 + 512 <= 5600));
+        assert((int)o.place == ((o.first % 35) + 35) % 35);
+        if (seq > 110u && (seq < 399u || seq > 412u) && o.count) {
+            assert((int)o.k == seen % 27);
+            seen += (int)o.count;
+            bursts += o.k + o.count == 27u;
+        } else if (o.count) {
+            seen = (int)(o.k + o.count) % 27;
+        }
+    }
+    assert(bursts > 235 && lost == 2);
+    fpvos_bins_order(&s, 0u, 0, 0);
+    fpvos_bins_step o;
+    assert(!fpvos_bins_next(&s, 1500u, &o));
+}
+
+/* The DSP's symbols against ar8030_symbol_bins_5m() on the same samples. */
+static void test_slot_bins(void) {
+    static ar8030_slot_ddc d;
+    static ar8030_ci16 packed[AR8030_SLOT_OUT], keep[FPVOS_BINS_HIST + AR8030_SLOT_OUT], bins[FPVOS_BINS_MAX * 512];
+    static ar8030_cf x[2 * AR8030_SLOT_OUT], ref[512];
+    static uint32_t turn[FPVOS_BINS_TURN];
+    const float eps = -0.47f;
+    ar8030_slot_ddc_init(&d);
+    ar8030_slot_turn(&d, eps, turn);
+    uint32_t rng = 5u;
+    double sig = 0.0, err = 0.0;
+    for (int slot = 0; slot < 2; slot++) {
+        for (int k = 0; k < AR8030_SLOT_OUT; k++) {
+            rng = rng * 1664525u + 1013904223u;
+            packed[k].i = (int16_t)((int)(rng >> 18) - 8192);
+            packed[k].q = (int16_t)((int)((rng >> 4) & 0x3fffu) - 8192);
+        }
+        const int first = slot ? -300 : 0, count = slot ? 10 : 0, place = ((first % 35) + 35) % 35;
+        ar8030_slot_bins(turn, keep, packed, first, count, place, bins);
+        for (int k = 0; k < AR8030_SLOT_OUT; k++) { /* time order, turned, scale 1 */
+            const ar8030_ci16 v = packed[k / 560 * 560 + k % 35 * 16 + k / 35 % 16];
+            const float r = d.rot_re[k % 35] / 8.0f, i = d.rot_im[k % 35] / 8.0f;
+            x[slot * AR8030_SLOT_OUT + k].re = (float)v.i * r - (float)v.q * i;
+            x[slot * AR8030_SLOT_OUT + k].im = (float)v.i * i + (float)v.q * r;
+        }
+        for (int s = 0; s < count; s++) {
+            const int at = first + s * 544, pl = ((at % 35) + 35) % 35;
+            ar8030_symbol_bins_5m(x + AR8030_SLOT_OUT + at - 16, 0, 1, eps, ref);
+            const double a = -2.0 * M_PI * (double)eps * (16 - pl) / 512.0; /* counted from another sample */
+            for (int k = 0; k < 512; k++) {
+                const double re = 4.0 * bins[s * 512 + k].i, im = 4.0 * bins[s * 512 + k].q;
+                const double dr = re * cos(a) - im * sin(a) - (double)ref[k].re, di = re * sin(a) + im * cos(a) - (double)ref[k].im;
+                sig += (double)(ref[k].re * ref[k].re + ref[k].im * ref[k].im);
+                err += dr * dr + di * di;
+            }
+        }
+    }
+    assert(sig > 0.0 && err < sig * 1e-3); /* what is left is the block's mean, taken off by the DSP */
+}
+
 static void test_nco_and_2m5_resampler(void) {
     /* Generate a complex tone at -240 kHz sampled at 15.36 MS/s, mix by +240 kHz to DC,
      * and resample 35/192 -> 2.8 MS/s (exact 2.5 MHz bind mode rate). */
@@ -1043,6 +1119,8 @@ int main(void) {
     test_uplink_ifft_synthesis();
     test_s2_dsp_record_chain();
     test_slot_resampler();
+    test_bins_schedule();
+    test_slot_bins();
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();
     test_demod_wide_qpsk_and_16qam();

@@ -12,6 +12,8 @@ jobs through a mailbox in DMEM; `op` goes back to 0 when a job is done.
 from __future__ import annotations
 
 import argparse
+import cmath
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -35,9 +37,10 @@ BOOT_BASE, STAGE_BASE, MAGIC = K["dsp_image_boot_base"], K["dsp_image_base"], K[
 
 PMEM_BASE, ENTRY = 0x2C0, 0x2D0
 # Mailbox in DMEM
-MB_MAGIC, MB_OP, MB_A0, MB_JOBS = 0x100, 0x104, 0x108, 0x11C  # a0..a4 follow each other
-OP_RING_BLOCK, OP_RESAMPLE = 1, 2
-OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample"}
+MB_MAGIC, MB_OP, MB_A0, MB_JOBS, MB_DC = 0x100, 0x104, 0x108, 0x11C, 0x120  # a0..a4 follow each other
+FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
+OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
+OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
 
 # One block of the IQ dump ring: 15,360 samples, each followed by a zero word of the antenna that is off
 RING_BLOCK = 122880
@@ -53,7 +56,25 @@ X8 = 0x50000                    # samples times 8, history ahead of them
 ROWS = 0x60000                  # row t: sample t - 48 of each lane's piece
 COEF = 0x62800                  # a vector per tap, each coefficient 16 times
 OUT_BYTES = PIECE * 10 // 96 * PHASES * 4
-DMEM_USE = [(0x100, 0x120), (OUT, OUT + OUT_BYTES), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
+
+# The symbols' transforms: 512 bins each, 1/32 of the plain sum, of samples turned by TURN (its conjugate is stored; the
+# host writes it). TURN has one entry a sample, from the first window's place in the resampler's cycle of 35 on.
+SYMBOL, BINS_MAX = 544, 11
+TURN = 0x1000                   # 35 + 512 + 15 words
+TIME = 0x2000                   # samples in time order, TIME_HIST of the block before ahead of them
+TIME_HIST = 576
+BINS = 0x9000
+TURNED = 0x1D000                # one window
+SUMS = 0x1D800
+# The SDK's 512 halves only from its third stage on, and noise at full scale wraps there. One halving moved from the
+# second pass (its last radix-4 stage is the /2 one, under the /4 label the SDK calls) to the first.
+FFT512 = dataclasses.replace(next(sp for sp in kern.FFT_SPECS if sp.n == 512), s1=(False, True, True, False, True))
+FFT_TABLES = kern.build_fft_tables(specs=(FFT512,))
+
+DMEM_USE = [(0x100, 0x190), (TURN, TURN + 562 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+            (BINS, BINS + BINS_MAX * 2048), (OUT, OUT + OUT_BYTES),
+            (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)),
+            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 128), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
             (X8 - HIST * 4, X8 + RING_BLOCK // 2), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
             (0x7D000, 0x7F000)]     # the last: the transpose's scratch and the stack
 assert all(a[1] <= b[0] for a, b in zip(DMEM_USE, DMEM_USE[1:]))
@@ -215,6 +236,118 @@ def emit_sub_pick_even(a: ca.CevaAsm, label: str, src: int, dst: int, nbytes: in
     a.nop(2)
 
 
+def emit_sub_less_mean(a: ca.CevaAsm, label: str) -> None:
+    """Take the mean of the 5,600 samples at OUT off them; it also goes to MB_DC."""
+    n = OUT_BYTES // 64
+    a.label(label)
+    a.mov32_r(OUT, 0)
+    a.mov32_r(SUMS, 1)
+    a.mov32_r(64, "s0")
+    a.vmovi(16, 0)              # shift counts: left (or up), right with sign
+    a.vmovi(-16, 1)
+    a.vxor("vi4", "vi4", "vi4")
+    a.vxor("vi5", "vi5", "vi5")
+    a.mov32_d(n - 1, 1)
+    a.nop(7)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_sum")
+    a.vlddw(0, "vi0", mode="s0")
+    a.nop(1)
+    a.vshift("vi0", 0, "vi1")           # I alone
+    a.vshift("vi0", 1, "vi2")           # Q
+    a.nop(1)
+    a.vshift("vi1", 1, "vi1")
+    a.vadd32("vi5", "vi2", "vi5")
+    a.nop(1)
+    a.label(f"{label}_sum")
+    a.vadd32("vi4", "vi1", "vi4")
+    a.nop(3)
+    a.vstdw("vi4", 1, mode="s0")
+    a.vstdw("vi5", 1, mode="s0")
+    a.nop(2)
+    a.mov32_r(SUMS, 1)
+    for d in (4, 5):                    # a4, a5 = the sums over the 16 lanes
+        a.mov32_d(0, d)
+        a.mov32_d(15, 1)
+        a.nop(7)
+        a.mov_lci0(1)
+        a.nop(3)
+        a.bkrep(f"{label}_lanes{d}")
+        a.ldw(1, 2, post_inc=True)
+        a.nop(4)
+        a.label(f"{label}_lanes{d}")
+        a.add(d, 2, d)
+        a.nop(4)
+    a.mov32_d(23967, 6)                 # 2^27 / 5600
+    a.shift(4, -12, 4)
+    a.shift(5, -12, 5)
+    a.nop(4)
+    a.mpy(4, False, 6, False, 7)
+    a.mpy(5, False, 6, False, 8)
+    a.nop(6)
+    a.shift(7, -15, 7)
+    a.shift(8, -15, 8)
+    a.mov32_d(0xFFFF, 9)
+    a.nop(4)
+    a.band(9, 7)
+    a.shift(8, 16, 8)
+    a.nop(5)
+    a.bor(7, 8)
+    a.mov32_r(MB_DC, 1)
+    a.nop(5)
+    a.stw(8, 1)
+    a.mov_a_to_a(0, 8)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.mov32_r(OUT, 0)
+    a.mov32_r(OUT, 1)
+    a.nop(3)
+    a.vfill(0, "vi3")
+    a.mov32_d(n // 2 - 1, 1)
+    a.nop(7)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_end")
+    a.vlddw(0, "vi0", mode="s0")
+    a.vlddw(0, "vi1", mode="s0")
+    a.vsub16("vi0", "vi3", "vi0")
+    a.vsub16("vi1", "vi3", "vi1")
+    a.vstdw("vi0", 1, mode="s0")
+    a.label(f"{label}_end")
+    a.vstdw("vi1", 1, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_turn(a: ca.CevaAsm, label: str) -> None:
+    """TURNED[k] = a0[k] * conj(a1[k]), 512 samples; both may start at any sample."""
+    a.label(label)
+    a.mov_d_to_r(0, 0)
+    a.mov_d_to_r(1, 1)
+    a.mov32_r(TURNED, 2)
+    a.mov32_r(64, "s0")
+    a.mov32_d(7, 1)
+    a.nop(7)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep(f"{label}_end")
+    for k in range(4):
+        ops = [ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{4 + k}", mode="s0", unit=1)]
+        a.pkt(*ops)
+    for k in range(4):
+        a.vmpyxp_conj(f"vi{k}", f"vi{4 + k}", f"vi{8 + k}")
+    a.nop(2)
+    for k in range(4):
+        if k == 3:
+            a.label(f"{label}_end")
+        a.vstdw(f"vi{8 + k}", 2, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
 def load_arg(a: ca.CevaAsm, i: int, areg: int) -> None:
     a.mov32_r(MB_A0 + 4 * i, 4)
     a.nop(2)
@@ -296,28 +429,141 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.br("done")
     a.nop(2)
 
+    def resample() -> None:             # a0 = the block in the ring; 350 vectors to OUT
+        fetch()
+        a.call_label("times8")
+        a.nop(2)
+        a.mov32_r(OUT, 2)
+        for piece in range(RING_BLOCK // 8 // PIECE):
+            a.mov32_r(OUT + piece * PHASES * 64, 12)    # g4: the transpose needs r0..r6
+            a.mov32_d(X8 + (piece * PIECE - 48) * 4, 0)
+            a.mov32_d(ROWS, 1)
+            a.mov32_d(1, 2)
+            a.mov32_d(9, 3)
+            a.mov32_d(96 * 4, 4)
+            a.mov32_d(64, 5)
+            dma(a, "sub_transpose_vtrans")
+            a.adds_r(12, 0, 2)
+            a.nop(3)
+            a.call_label("fir")
+            a.nop(2)
+
     # a1 = where the 5,600 samples at 5.6 MS/s go
     a.label("op_resample")
-    fetch()
-    a.call_label("times8")
-    a.nop(2)
-    a.mov32_r(OUT, 2)
-    for piece in range(RING_BLOCK // 8 // PIECE):
-        a.mov32_r(OUT + piece * PHASES * 64, 12)    # g4: the transpose needs r0..r6
-        a.mov32_d(X8 + (piece * PIECE - 48) * 4, 0)
-        a.mov32_d(ROWS, 1)
-        a.mov32_d(1, 2)
-        a.mov32_d(9, 3)
-        a.mov32_d(96 * 4, 4)
-        a.mov32_d(64, 5)
-        dma(a, "transpose")
-        a.adds_r(12, 0, 2)
-        a.nop(3)
-        a.call_label("fir")
-        a.nop(2)
+    resample()
     a.mov32_d(OUT, 0)
     load_arg(a, 1, 1)
     a.mov32_d(OUT_BYTES, 2)
+    dma(a, "dma_out")
+    a.br("done")
+    a.nop(2)
+
+    # a1 = where the bins go, a2 = first sample of the first window in this block (from -TIME_HIST), a3 = how many symbols,
+    # a4 = that window's place in the cycle of 35
+    a.label("op_bins")
+    resample()
+    a.call_label("less_mean")
+    a.nop(2)
+    a.mov32_r(TIME + 5600 * 4, 0)
+    a.mov32_r(TIME, 1)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    for _ in range(TIME_HIST * 4 // 64):
+        a.vlddw(0, "vi0", mode="s0")
+        a.nop(1)
+        a.vstdw("vi0", 1, mode="s0")
+    a.nop(2)
+    # A piece's 35 rows of 16 lanes to 16 runs of 35. The last tile writes 13 words too many a run: it goes first.
+    for piece in range(RING_BLOCK // 8 // PIECE):
+        for row, tiles in ((32, 1), (0, 2)):
+            a.mov32_d(OUT + (piece * PHASES + row) * 64, 0)
+            a.mov32_d(TIME + (TIME_HIST + piece * PHASES * LANES + row) * 4, 1)
+            a.mov32_d(tiles, 2)
+            a.mov32_d(1, 3)
+            a.mov32_d(64, 4)
+            a.mov32_d(PHASES * 4, 5)
+            dma(a, "sub_transpose_vtrans")
+    load_arg(a, 3, 1)
+    a.nop(5)
+    a.cmp_eq_zero(1, pr=0)
+    a.nop(3)
+    a.br("done", cc="pr0")
+    a.nop(2)
+    load_arg(a, 2, 0)
+    a.mov32_d(TIME + TIME_HIST * 4, 2)
+    a.mov32_d(BINS, 3)
+    a.nop(5)
+    a.shift(0, 2, 0)
+    a.nop(5)
+    a.add(0, 2, 0)
+    a.mov32_r(FFT_IN, 4)
+    a.mov32_r(FFT_OUT, 5)
+    a.mov32_r(FFT_LEFT, 6)
+    a.nop(5)
+    a.stw(0, 4)
+    a.stw(3, 5)
+    a.stw(1, 6)
+    a.nop(2)
+
+    a.label("bins_loop")                # a4 = the window's place in the cycle, kept in the mailbox
+    a.mov32_r(FFT_IN, 4)
+    a.nop(2)
+    a.ldw(4, 0)
+    load_arg(a, 4, 1)
+    a.mov32_d(TURN, 2)
+    a.nop(5)
+    a.shift(1, 2, 1)
+    a.nop(5)
+    a.add(1, 2, 1)
+    dma(a, "turn")
+    a.mov32_r(FFT_ARG, 4)
+    a.mov32_d(TURNED, 0)
+    a.nop(5)
+    a.stw(0, 4)
+    a.nop(2)
+    kern.emit_fourstep_fft_body(a, FFT512, FFT_TABLES, FFT_ARG, FFT_OUT, 0)
+    # on to the next symbol
+    a.mov32_r(FFT_IN, 4)
+    a.mov32_r(FFT_OUT, 5)
+    a.mov32_r(MB_A0 + 16, 6)
+    a.mov32_r(FFT_LEFT, 7)
+    a.nop(2)
+    a.ldw(4, 0)
+    a.ldw(5, 1)
+    a.ldw(6, 2)
+    a.ldw(7, 3)
+    a.mov32_d(SYMBOL * 4, 4)
+    a.mov32_d(2048, 5)
+    a.mov32_d(35 - SYMBOL % 35, 6)
+    a.nop(5)
+    a.add(0, 4, 0)
+    a.add(1, 5, 1)
+    a.sub(2, 6, 2)                      # the place goes on by 544, less a cycle if it is past one
+    a.sub_imm(3, 1, 3)
+    a.nop(5)
+    a.shift(2, -31, 7)                  # all ones if below 0
+    a.mov32_d(35, 8)
+    a.nop(5)
+    a.band(7, 8)
+    a.nop(5)
+    a.add(2, 8, 2)
+    a.stw(0, 4)
+    a.stw(1, 5)
+    a.stw(3, 7)
+    a.nop(4)
+    a.stw(2, 6)
+    a.cmp_eq_zero(3, pr=0)
+    a.nop(3)
+    a.br("bins_out", cc="pr0")
+    a.nop(2)
+    a.br("bins_loop")
+    a.nop(4)
+    a.label("bins_out")
+    a.mov32_d(BINS, 0)
+    load_arg(a, 1, 1)
+    load_arg(a, 3, 2)
+    a.nop(5)
+    a.shift(2, 11, 2)
     dma(a, "dma_out")
     a.br("done")
     a.nop(2)
@@ -342,13 +588,22 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     kern.emit_sub_ddma(a, is_out=True, label="dma_out")
     emit_sub_pick_even(a, "pick_ring", RAW, IQ, RING_BLOCK)
     emit_sub_times8(a, "times8", IQ - HIST * 4, X8 - HIST * 4, RING_BLOCK // 2 + HIST * 4)
-    kern.emit_sub_transpose_vtrans(a, label="transpose")
+    kern.emit_sub_transpose_vtrans(a)
     emit_sub_fir(a, "fir")
+    emit_sub_less_mean(a, "less_mean")
+    emit_sub_turn(a, "turn")
+    kern.emit_sub_bitrev_stage0(a, 1, "sub_stage0_v1")
+    for div2 in (False, True):
+        kern.emit_sub_fft_stage(a, 1, div2, f"sub_stage_v1_{'div2' if div2 else 'nosc'}")
+    kern.emit_sub_twiddle_mul(a)
+    kern.emit_sub_r4_stage0_v2(a, True, "sub_r4_stage0_v2_div2")
+    kern.emit_sub_r4_stage2_v2(a, False, "sub_r4_stage2_v2_div4")     # /2: see FFT512
     code, words = a.finalize(align_bytes=32)
     assert len(code) < 0x3F000
     # PMEM in pieces of 4 KiB, as the stock loader does
     parts = [(1, PMEM_BASE + o, code[o:o + 4096]) for o in range(0, len(code), 4096)]
-    return boot, dsp_container.pack_container(parts + [(2, COEF, coef_blob())]), a, words, boot_words
+    return boot, dsp_container.pack_container(
+        parts + [(2, COEF, coef_blob()), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
 
 
 class Sim(ceva_sim.CevaSim):
@@ -413,22 +668,74 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes)
     assert s.read_u32(d0 + N0) == 0 and s.read_u32(d1 + N1) == 0 and s.read_u32(d0 - 4) == 0
     print(f"ring block: {n} packets without the DMA")
 
-    x = iq[-HIST:] + block()
+    def resampled(x: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:    # [piece * 35 + output][lane]
+        rows = []
+        for piece in range(10):
+            for p in range(PHASES):
+                row = []
+                for lane in range(LANES):
+                    b = HIST + piece * PIECE + lane * 96 + FIRST[p]
+                    sr = si = 0
+                    for (i, q), (cr, ci) in zip(x[b:b + TAPS], TAPS_Q15[p]):
+                        sr += (8 * i * cr + 8 * q * ci) >> 15
+                        si += (8 * q * cr - 8 * i * ci) >> 15
+                    row.append((sr, si))
+                rows.append(row)
+        return rows
+
+    iq2 = block()
     n = job(OP_RESAMPLE, src, d1)
     at = 0
-    for piece in range(10):
-        for p in range(PHASES):
-            for lane in range(LANES):
-                b = HIST + piece * PIECE + lane * 96 + FIRST[p]
-                sr = si = 0
-                for (i, q), (cr, ci) in zip(x[b:b + TAPS], TAPS_Q15[p]):
-                    sr += (8 * i * cr + 8 * q * ci) >> 15
-                    si += (8 * q * cr - 8 * i * ci) >> 15
-                v = s.read_u32(d1 + at)
-                assert v == sr & 0xFFFF | (si & 0xFFFF) << 16, f"resampled: piece {piece} output {p} lane {lane} differs"
-                at += 4
+    for k, row in enumerate(resampled(iq[-HIST:] + iq2)):
+        for lane, (sr, si) in enumerate(row):
+            assert s.read_u32(d1 + at) == sr & 0xFFFF | (si & 0xFFFF) << 16, f"resampled: row {k} lane {lane} differs"
+            at += 4
     assert at == OUT_BYTES and s.read_u32(d1 + at) == got[(d1 + at - d1) // 4 + N0 // 4]
     print(f"resample: {n} packets without the DMA")
+    verify_bins(s, job, block, resampled, iq2, src, d1)
+
+
+def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> None:
+    """Two blocks in a row: the second one's first window begins in the first."""
+    eps = 0.13
+    turn = [cmath.exp(-2j * math.pi * (3 * k / 35 + eps * k / 512)) for k in range(562)]
+    for k, t in enumerate(turn):
+        s.write_u32(TURN + 4 * k, round(32767 * t.real) & 0xFFFF | (round(-32767 * t.imag) & 0xFFFF) << 16)
+    s16 = lambda v: v - 0x10000 if v & 0x8000 else v
+    word = lambda v: complex(s16(v & 0xFFFF), s16(v >> 16))
+    time: list[complex] = []
+    for first, count, place in ((300, 9, 11), (300 + 9 * 544 - 5600, 11, (11 + 9 * 19) % 35), (0, 0, 0)):
+        iq = block()
+        rows = resampled(before[-HIST:] + iq)
+        before = iq
+        x = [complex(*rows[t * PHASES + p][lane]) for t in range(10) for lane in range(LANES) for p in range(PHASES)]
+        n = job(OP_BINS, src, dst, first & 0xFFFFFFFF, count, place)
+        dc = word(s.read_u32(MB_DC))
+        assert abs(dc - sum(x) / 5600) < 2, f"mean: {dc} for {sum(x) / 5600}"
+        assert s.read_u32(MB_A0 + 8) == first & 0xFFFFFFFF
+        time = time[-TIME_HIST:] + [v - dc for v in x]
+        base = len(time) - 5600
+        signal = noise = 0.0
+        for sym in range(count):
+            at, r = base + first + sym * SYMBOL, (place + sym * 19) % 35
+            want = fft([time[at + k] * turn[r + k] / 32 for k in range(512)])
+            for k in range(512):
+                have = word(s.read_u32(dst + sym * 2048 + 4 * k))
+                signal += abs(want[k]) ** 2
+                noise += abs(want[k] - have) ** 2
+        if count:
+            print(f"bins: {count} symbols, {n} packets without the DMA, error {10 * math.log10(noise / signal):.1f} dB")
+            assert noise < signal * 1e-5
+        else:
+            print(f"bins: no symbol, {n} packets without the DMA")
+
+
+def fft(x: list[complex]) -> list[complex]:
+    if len(x) == 1:
+        return x
+    even, odd = fft(x[::2]), fft(x[1::2])
+    t = [cmath.exp(-2j * math.pi * k / len(x)) * v for k, v in enumerate(odd)]
+    return [a + b for a, b in zip(even, t)] + [a - b for a, b in zip(even, t)]
 
 
 def main() -> int:
