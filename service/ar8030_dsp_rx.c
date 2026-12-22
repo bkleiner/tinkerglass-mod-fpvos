@@ -8,11 +8,15 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "ar8030_dsp_rx.h"
+#include "ar8030_fastmath.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #define PI_D 3.14159265358979323846
 
@@ -200,6 +204,173 @@ void ar8030_nco_shift_ci16(ar8030_ci16 *iq, size_t len, double freq_hz, double f
     }
 }
 
+int ar8030_ddc_init(ar8030_ddc *d, int up, int down, int taps) {
+    if (!d || up <= 0 || down <= 0 || taps < 8 || taps > 256 || (taps & 7)) return -1;
+    memset(d, 0, sizeof *d);
+    int total = up * taps + 1;
+    int half = up * taps / 2;
+    double fc = 1.0 / (double)(up > down ? up : down);
+    const double beta = 4.5;
+    const double i0b = bessel_i0(beta);
+    d->h = calloc((size_t)up * (size_t)taps, sizeof(int16_t));
+    d->work = calloc(2u * ((size_t)taps + 1024u + 8u), sizeof(int16_t));
+    if (!d->h || !d->work) {
+        ar8030_ddc_free(d);
+        return -2;
+    }
+    for (int p = 0; p < up; p++) {
+        double v[256], sum = 0.0;
+        for (int k = 0; k < taps; k++) {
+            double m = (double)(k * up + p - half);
+            double a = PI_D * fc * m;
+            double u = 2.0 * m / (double)(total - 1);
+            double arg = 1.0 - u * u;
+            v[k] = (m == 0.0 ? 1.0 : sin(a) / a) * bessel_i0(beta * sqrt(arg > 0.0 ? arg : 0.0)) / i0b;
+            sum += v[k];
+        }
+        for (int k = 0; k < taps; k++) d->h[p * taps + (taps - 1 - k)] = (int16_t)lround(32767.0 * v[k] / sum);
+    }
+    d->up = up;
+    d->down = down;
+    d->taps = taps;
+    d->half = half;
+    return 0;
+}
+
+void ar8030_ddc_free(ar8030_ddc *d) {
+    if (!d) return;
+    free(d->h);
+    free(d->work);
+    memset(d, 0, sizeof *d);
+}
+
+static inline int16_t sat16(int32_t v) { return (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v)); }
+
+/* 64 samples times a Q15 turn, scaled up by `sh` bits, into separate I and Q rows. */
+static void ddc_mix64(const ar8030_ci16 *restrict v, size_t n, int sh, float cr, float ci,
+                      const float *restrict tr, const float *restrict ti,
+                      int16_t *restrict yr, int16_t *restrict yi) {
+    int16_t pr[64], pi[64];
+    for (int k = 0; k < 64; k++) {
+        pr[k] = (int16_t)((cr * tr[k] - ci * ti[k]) * 32767.0f);
+        pi[k] = (int16_t)((cr * ti[k] + ci * tr[k]) * 32767.0f);
+    }
+    size_t k = 0;
+#ifdef __ARM_NEON
+    const int16x8_t up = vdupq_n_s16((int16_t)sh);
+    for (; k + 8u <= n; k += 8u) {
+        int16x8x2_t x = vld2q_s16(&v[k].i);
+        int16x8_t xr = vshlq_s16(x.val[0], up), xi = vshlq_s16(x.val[1], up);
+        int16x8_t wr = vld1q_s16(pr + k), wi = vld1q_s16(pi + k);
+        vst1q_s16(yr + k, vqsubq_s16(vqrdmulhq_s16(xr, wr), vqrdmulhq_s16(xi, wi)));
+        vst1q_s16(yi + k, vqaddq_s16(vqrdmulhq_s16(xr, wi), vqrdmulhq_s16(xi, wr)));
+    }
+#endif
+    for (; k < n; k++) {
+        int32_t xr = v[k].i * (1 << sh), xi = v[k].q * (1 << sh);
+        yr[k] = sat16(((xr * pr[k] + 16384) >> 15) - ((xi * pi[k] + 16384) >> 15));
+        yi[k] = sat16(((xr * pi[k] + 16384) >> 15) + ((xi * pr[k] + 16384) >> 15));
+    }
+    for (; k < 64u; k++) yr[k] = yi[k] = 0;
+}
+
+static void ddc_fir(const int16_t *restrict r, const int16_t *restrict i, const int16_t *restrict h, int nt,
+                    int32_t *sr, int32_t *si) {
+#ifdef __ARM_NEON
+    int32x4_t r0 = vdupq_n_s32(0), r1 = r0, i0 = r0, i1 = r0;
+    for (int k = 0; k < nt; k += 8) {
+        int16x8_t c = vld1q_s16(h + k), a = vld1q_s16(r + k), b = vld1q_s16(i + k);
+        r0 = vmlal_s16(r0, vget_low_s16(a), vget_low_s16(c));
+        i0 = vmlal_s16(i0, vget_low_s16(b), vget_low_s16(c));
+        r1 = vmlal_s16(r1, vget_high_s16(a), vget_high_s16(c));
+        i1 = vmlal_s16(i1, vget_high_s16(b), vget_high_s16(c));
+    }
+    int32x4_t rs = vaddq_s32(r0, r1), is = vaddq_s32(i0, i1);
+    int32x2_t t = vpadd_s32(vpadd_s32(vget_low_s32(rs), vget_high_s32(rs)),
+                            vpadd_s32(vget_low_s32(is), vget_high_s32(is)));
+    *sr = vget_lane_s32(t, 0);
+    *si = vget_lane_s32(t, 1);
+#else
+    int32_t a = 0, b = 0;
+    for (int k = 0; k < nt; k++) {
+        a += (int32_t)r[k] * h[k];
+        b += (int32_t)i[k] * h[k];
+    }
+    *sr = a;
+    *si = b;
+#endif
+}
+
+size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, double nco_hz, double fs_hz,
+                      ar8030_cf *out, size_t out_cap) {
+    enum { BLK = 64, CHUNK = 1024 };
+    if (!d || !d->h || !in || !out || in_len == 0 || fs_hz <= 0.0) return 0;
+    const int nt = d->taps;
+    int16_t *restrict xr = d->work;
+    int16_t *restrict xi = d->work + nt + CHUNK + 8;
+    memset(xr, 0, (size_t)nt * sizeof *xr);
+    memset(xi, 0, (size_t)nt * sizeof *xi);
+
+    /* Use the 16 bits: the converter gives 12, and the mixer can grow a component by sqrt(2). */
+    int lo = 0, hi = 0;
+    const int16_t *raw = &in[0].i;
+    for (size_t k = 0; k < 2u * in_len; k++) {
+        int v = raw[k];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    int peak = -lo > hi ? -lo : hi, sh = 0;
+    d->peak = peak;
+    while (sh < 6 && (peak << (sh + 1)) < 23000) sh++;
+    const float scale = 1.0f / (32767.0f * (float)(1 << sh));
+
+    const double step = 2.0 * PI_D * nco_hz / fs_hz;
+    float tr[BLK], ti[BLK];
+    for (int k = 0; k < BLK; k++) {
+        tr[k] = (float)cos(step * k);
+        ti[k] = (float)sin(step * k);
+    }
+
+    size_t n_out = (size_t)(((uint64_t)in_len * (uint64_t)d->up) / (uint64_t)d->down);
+    if (n_out > out_cap) n_out = out_cap;
+    int64_t base = d->half / d->up; /* newest input sample of output m */
+    int phase = d->half % d->up;
+    const int dq = d->down / d->up, dr = d->down % d->up;
+    size_t m = 0;
+    /* A cache-sized piece of input at a time, `nt` samples of history kept in front of it. */
+    for (size_t c0 = 0; m < n_out; c0 += CHUNK) {
+        for (size_t b = 0; b < CHUNK; b += BLK) {
+            size_t at = c0 + b;
+            size_t n = at >= in_len ? 0 : (in_len - at < BLK ? in_len - at : BLK);
+            if (n) {
+                float cr, ci;
+                ar8030_fast_sincos((float)remainder(step * (double)at, 2.0 * PI_D), &ci, &cr);
+                ddc_mix64(in + at, n, sh, cr, ci, tr, ti, xr + nt + b, xi + nt + b);
+            } else {
+                memset(xr + nt + b, 0, BLK * sizeof *xr);
+                memset(xi + nt + b, 0, BLK * sizeof *xi);
+            }
+        }
+        const int64_t last = (int64_t)(c0 + CHUNK);
+        for (; m < n_out && base < last; m++) {
+            const int64_t at = base - (int64_t)c0 + 1;
+            int32_t sr, si;
+            ddc_fir(xr + at, xi + at, d->h + (size_t)phase * (size_t)nt, nt, &sr, &si);
+            out[m].re = (float)sr * scale;
+            out[m].im = (float)si * scale;
+            base += dq;
+            phase += dr;
+            if (phase >= d->up) {
+                phase -= d->up;
+                base++;
+            }
+        }
+        memmove(xr, xr + CHUNK, (size_t)nt * sizeof *xr);
+        memmove(xi, xi + CHUNK, (size_t)nt * sizeof *xi);
+    }
+    return n_out;
+}
+
 void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]) {
@@ -345,6 +516,35 @@ void ar8030_pilot_equalize_symbol_5m(const ar8030_cf *const sym_in[AR8030_MAX_AN
     }
 }
 
+float ar8030_pilot_score_5m(const ar8030_cf *sym_ant0, int avail_syms,
+                            const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                            const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                            int tone_shift, int ds_off) {
+    if (!sym_ant0 || !pilots || !signs) return 0.0f;
+    double sum_re = 0.0, sum_im = 0.0, sum_abs = 0.0;
+    int pairs = 0;
+    for (int s = 0; s + 6 < avail_syms; s++) {
+        int ds = s + ds_off;
+        if (ds < 0 || ds + 6 >= (int)AR8030_DL_DATA_SYMBOLS) continue;
+        const ar8030_cf *s0 = sym_ant0 + (size_t)s * AR8030_TONES_5M;
+        const ar8030_cf *s6 = sym_ant0 + (size_t)(s + 6) * AR8030_TONES_5M;
+        for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
+            int idx = shift_tone_idx_5m(pilots[ds * AR8030_WIDE_PILOTS + j], tone_shift);
+            if (idx < 0) continue;
+            float sg = (float)(signs[(ds + 6) * AR8030_WIDE_PILOTS + j] * signs[ds * AR8030_WIDE_PILOTS + j]);
+            /* s6 * conj(s0) * sg */
+            float pr = (s6[idx].re * s0[idx].re + s6[idx].im * s0[idx].im) * sg;
+            float pi = (s6[idx].im * s0[idx].re - s6[idx].re * s0[idx].im) * sg;
+            sum_re += (double)pr;
+            sum_im += (double)pi;
+            sum_abs += sqrt((double)pr * (double)pr + (double)pi * (double)pi);
+            pairs++;
+        }
+    }
+    if (pairs < 96 || sum_abs <= 1e-12) return 0.0f;
+    return (float)(sqrt(sum_re * sum_re + sum_im * sum_im) / sum_abs);
+}
+
 float ar8030_find_pilot_lock_5m(const ar8030_cf *sym_ant0, int avail_syms,
                                 const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                                 const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
@@ -354,31 +554,8 @@ float ar8030_find_pilot_lock_5m(const ar8030_cf *sym_ant0, int avail_syms,
 
     float best_score = 0.0f;
     int best_off = 0;
-
     for (int ds_off = -6; ds_off <= 17; ds_off++) {
-        double sum_re = 0.0, sum_im = 0.0, sum_abs = 0.0;
-        int pairs = 0;
-        for (int s = 0; s + 6 < avail_syms; s++) {
-            int ds = s + ds_off;
-            if (ds < 0 || ds + 6 >= (int)AR8030_DL_DATA_SYMBOLS) continue;
-            const ar8030_cf *s0 = sym_ant0 + (size_t)s * AR8030_TONES_5M;
-            const ar8030_cf *s6 = sym_ant0 + (size_t)(s + 6) * AR8030_TONES_5M;
-            for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
-                int idx = shift_tone_idx_5m(pilots[ds * AR8030_WIDE_PILOTS + j], tone_shift);
-                if (idx < 0) continue;
-                double sg = (double)signs[(ds + 6) * AR8030_WIDE_PILOTS + j] *
-                            (double)signs[ds * AR8030_WIDE_PILOTS + j];
-                /* s6 * conj(s0) * sg */
-                double pr = (s6[idx].re * s0[idx].re + s6[idx].im * s0[idx].im) * sg;
-                double pi = (s6[idx].im * s0[idx].re - s6[idx].re * s0[idx].im) * sg;
-                sum_re += pr;
-                sum_im += pi;
-                sum_abs += sqrt(pr * pr + pi * pi);
-                pairs++;
-            }
-        }
-        if (pairs < 96 || sum_abs <= 1e-12) continue;
-        float score = (float)(sqrt(sum_re * sum_re + sum_im * sum_im) / sum_abs);
+        float score = ar8030_pilot_score_5m(sym_ant0, avail_syms, pilots, signs, tone_shift, ds_off);
         if (score > best_score) {
             best_score = score;
             best_off = ds_off;
@@ -418,108 +595,130 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
     ar8030_cf *z = calloc((size_t)AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES, sizeof(ar8030_cf));
     if (!z) return;
     float sym_power[AR8030_DL_DATA_SYMBOLS];
+    int near_k = -1, best_k = 200;
 
     for (int s = 0; s < (int)AR8030_DL_DATA_SYMBOLS; s++) {
         const ar8030_cf *y = y_in + (size_t)(s + 3) * AR8030_TONES_5M;
         ar8030_cf q[AR8030_WIDE_PILOTS];
-        int pt[AR8030_WIDE_PILOTS];
+        float pt[AR8030_WIDE_PILOTS];
         for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
             uint16_t pidx = pilots[s * AR8030_WIDE_PILOTS + j];
             float sg = (float)signs[s * AR8030_WIDE_PILOTS + j];
             q[j].re = y[pidx].re * sg;
             q[j].im = y[pidx].im * sg;
-            pt[j] = ar8030_tone_5m((int)pidx);
+            pt[j] = (float)ar8030_tone_5m((int)pidx);
         }
 
-        /* Coarse-to-fine pilot slope search (401 slopes, step 5e-5 rad/tone). */
-        int best_k = 200;
+        /* Pilot slope search (401 slopes, step 5e-5 rad/tone). Within a burst the slope hardly moves, so
+         * look next to the last symbol's first; coarse-to-fine over all only when that runs off its edge. */
         float best_mag2 = -1.0f;
         float best_re = 1.0f, best_im = 0.0f;
-        for (int pass = 0; pass < 2; pass++) {
-            int k_lo = (pass == 0) ? 0 : (best_k - 19 > 0 ? best_k - 19 : 0);
-            int k_hi = (pass == 0) ? 400 : (best_k + 19 < 400 ? best_k + 19 : 400);
-            int k_step = (pass == 0) ? 20 : 1;
+        for (int pass = near_k >= 0 ? 0 : 1; pass < 3; pass++) {
+            int span = pass == 0 ? 4 : 19;
+            int mid = pass == 0 ? near_k : best_k;
+            int k_lo = pass == 1 ? 0 : (mid - span > 0 ? mid - span : 0);
+            int k_hi = pass == 1 ? 400 : (mid + span < 400 ? mid + span : 400);
+            int k_step = pass == 1 ? 20 : 1;
+            if (pass == 1) best_mag2 = -1.0f;
             for (int k = k_lo; k <= k_hi; k += k_step) {
-                double sl = 5e-5 * (double)(k - 200);
-                double sr = 0.0, si = 0.0;
+                AR8030_FP_REASSOC
+                float sl = 5e-5f * (float)(k - 200);
+                float sr = 0.0f, si = 0.0f;
                 for (int j = 0; j < AR8030_WIDE_PILOTS; j++) {
-                    double a = -sl * (double)pt[j];
-                    double c = cos(a), sn = sin(a);
-                    sr += (double)q[j].re * c - (double)q[j].im * sn;
-                    si += (double)q[j].re * sn + (double)q[j].im * c;
+                    float c, sn;
+                    ar8030_fast_sincos(-sl * pt[j], &sn, &c);
+                    sr += q[j].re * c - q[j].im * sn;
+                    si += q[j].re * sn + q[j].im * c;
                 }
-                float m2 = (float)(sr * sr + si * si);
+                float m2 = sr * sr + si * si;
                 if (m2 > best_mag2) {
                     best_mag2 = m2;
                     best_k = k;
-                    best_re = (float)sr;
-                    best_im = (float)si;
+                    best_re = sr;
+                    best_im = si;
                 }
             }
+            if (pass == 0 && best_k > k_lo && best_k < k_hi) break;
         }
-        double slope = 5e-5 * (double)(best_k - 200);
-        double phase = atan2((double)best_im, (double)best_re);
+        near_k = best_k;
+        float slope = 5e-5f * (float)(best_k - 200);
+        float phase = ar8030_fast_atan2(best_im, best_re);
 
-        ar8030_cf *d = z + (size_t)s * AR8030_WIDE_DATA_TONES;
+        /* I and Q of the data tones in separate rows, so that each step below vectorizes. */
         const uint16_t *tlist = data_tones + (size_t)s * AR8030_WIDE_DATA_TONES;
+        float dr[AR8030_WIDE_DATA_TONES], di[AR8030_WIDE_DATA_TONES], x[AR8030_WIDE_DATA_TONES];
         float power = 1e-20f;
         for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
-            int t = ar8030_tone_5m((int)tlist[j]);
-            double a = -(phase + slope * (double)t);
-            float c = (float)cos(a), sn = (float)sin(a);
-            ar8030_cf v = y[tlist[j]];
-            d[j].re = v.re * c - v.im * sn;
-            d[j].im = v.re * sn + v.im * c;
-            power += d[j].re * d[j].re + d[j].im * d[j].im;
+            x[j] = (float)ar8030_tone_5m((int)tlist[j]);
+            dr[j] = y[tlist[j]].re;
+            di[j] = y[tlist[j]].im;
+        }
+        {
+            AR8030_FP_REASSOC
+            for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) power += dr[j] * dr[j] + di[j] * di[j];
         }
         sym_power[s] = power / (float)AR8030_WIDE_DATA_TONES;
         float gain = 1.0f / sqrtf(sym_power[s]);
         for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
-            d[j].re *= gain;
-            d[j].im *= gain;
+            float c, sn;
+            ar8030_fast_sincos(-(phase + slope * x[j]), &sn, &c);
+            float nr = (dr[j] * c - di[j] * sn) * gain;
+            di[j] = (dr[j] * sn + di[j] * c) * gain;
+            dr[j] = nr;
         }
 
         /* 2 iterations of decision-directed phase, tilt, and amplitude refinement. */
         for (int it = 0; it < 2; it++) {
-            double sw = 0.0, sx = 0.0, sa = 0.0, sxx = 0.0, sxa = 0.0;
+            float a[AR8030_WIDE_DATA_TONES], wt[AR8030_WIDE_DATA_TONES];
             for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
-                float rr = qam_level(d[j].re, four, inner, border);
-                float ri = qam_level(d[j].im, four, inner, border);
-                double wt = (double)(rr * rr + ri * ri);
-                double err_re = (double)d[j].re * (double)rr + (double)d[j].im * (double)ri;
-                double err_im = (double)d[j].im * (double)rr - (double)d[j].re * (double)ri;
-                double a = atan2(err_im, err_re);
-                double x = (double)ar8030_tone_5m((int)tlist[j]);
-                sw += wt;
-                sx += wt * x;
-                sa += wt * a;
-                sxx += wt * x * x;
-                sxa += wt * x * a;
+                float rr = qam_level(dr[j], four, inner, border);
+                float ri = qam_level(di[j], four, inner, border);
+                wt[j] = rr * rr + ri * ri;
+                a[j] = ar8030_fast_atan2(di[j] * rr - dr[j] * ri, dr[j] * rr + di[j] * ri);
             }
-            double denom = sw * sxx - sx * sx;
-            double tilt = (fabs(denom) > 1e-12) ? ((sw * sxa - sx * sa) / denom) : 0.0;
-            double shift = (sw > 1e-12) ? ((sa - tilt * sx) / sw) : 0.0;
-
-            double along = 0.0, size = 0.0;
-            for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
-                double a = -(shift + tilt * (double)ar8030_tone_5m((int)tlist[j]));
-                float c = (float)cos(a), sn = (float)sin(a);
-                float nr = d[j].re * c - d[j].im * sn;
-                float ni = d[j].re * sn + d[j].im * c;
-                d[j].re = nr;
-                d[j].im = ni;
-                float rr = qam_level(nr, four, inner, border);
-                float ri = qam_level(ni, four, inner, border);
-                along += (double)(rr * nr + ri * ni);
-                size += (double)(rr * rr + ri * ri);
-            }
-            if (along > 1e-9) {
-                float back = (float)(size / along);
+            float sw = 0.0f, sx = 0.0f, sa = 0.0f, sxx = 0.0f, sxa = 0.0f;
+            {
+                AR8030_FP_REASSOC
                 for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
-                    d[j].re *= back;
-                    d[j].im *= back;
+                    sw += wt[j];
+                    sx += wt[j] * x[j];
+                    sa += wt[j] * a[j];
+                    sxx += wt[j] * x[j] * x[j];
+                    sxa += wt[j] * x[j] * a[j];
                 }
             }
+            float denom = sw * sxx - sx * sx;
+            float tilt = (fabsf(denom) > 1e-12f) ? ((sw * sxa - sx * sa) / denom) : 0.0f;
+            float shift = (sw > 1e-12f) ? ((sa - tilt * sx) / sw) : 0.0f;
+
+            float along = 0.0f, size = 0.0f;
+            {
+                AR8030_FP_REASSOC
+                for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+                    float c, sn;
+                    ar8030_fast_sincos(-(shift + tilt * x[j]), &sn, &c);
+                    float nr = dr[j] * c - di[j] * sn;
+                    float ni = dr[j] * sn + di[j] * c;
+                    dr[j] = nr;
+                    di[j] = ni;
+                    float rr = qam_level(nr, four, inner, border);
+                    float ri = qam_level(ni, four, inner, border);
+                    along += rr * nr + ri * ni;
+                    size += rr * rr + ri * ri;
+                }
+            }
+            if (along > 1e-9f) {
+                float back = size / along;
+                for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+                    dr[j] *= back;
+                    di[j] *= back;
+                }
+            }
+        }
+        ar8030_cf *d = z + (size_t)s * AR8030_WIDE_DATA_TONES;
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            d[j].re = dr[j];
+            d[j].im = di[j];
         }
     }
 
@@ -628,6 +827,138 @@ static void fft_core(ar8030_cf *x, int n, int inverse) {
             x[i].im *= inv_n;
         }
     }
+}
+
+/* 512-point forward transform on separate I/Q rows with the turns of each stage in a table. */
+static struct {
+    float    wr[AR8030_FFT_5M], wi[AR8030_FFT_5M]; /* stage of half-length h: entries h..2h-1 */
+    uint16_t rev[AR8030_FFT_5M];
+    float    pre_re[AR8030_FFT_5M], pre_im[AR8030_FFT_5M]; /* half-prefix window turn, by bin */
+} g_fft512;
+
+__attribute__((constructor)) static void fft512_tables(void) {
+    const int n = (int)AR8030_FFT_5M;
+    for (int h = 1; h < n; h *= 2) {
+        for (int j = 0; j < h; j++) {
+            g_fft512.wr[h + j] = (float)cos(-PI_D * j / h);
+            g_fft512.wi[h + j] = (float)sin(-PI_D * j / h);
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int r = 0;
+        for (int b = 1, v = i; b < n; b <<= 1, v >>= 1) r = (r << 1) | (v & 1);
+        g_fft512.rev[i] = (uint16_t)r;
+        double a = 2.0 * PI_D * (double)((i * (int)(AR8030_CP_5M / 2u)) % n) / n;
+        g_fft512.pre_re[i] = (float)cos(a);
+        g_fft512.pre_im[i] = (float)sin(a);
+    }
+}
+
+static void fft512(float *restrict re, float *restrict im) { /* input already in bit-reversed order */
+    const int n = (int)AR8030_FFT_5M;
+    for (int i = 0; i < n; i += 4) { /* first two stages: turns are 1 and -j */
+        float ar = re[i] + re[i + 1], ai = im[i] + im[i + 1];
+        float br = re[i] - re[i + 1], bi = im[i] - im[i + 1];
+        float cr = re[i + 2] + re[i + 3], ci = im[i + 2] + im[i + 3];
+        float dr = re[i + 2] - re[i + 3], di = im[i + 2] - im[i + 3];
+        re[i] = ar + cr;
+        im[i] = ai + ci;
+        re[i + 1] = br + di;
+        im[i + 1] = bi - dr;
+        re[i + 2] = ar - cr;
+        im[i + 2] = ai - ci;
+        re[i + 3] = br - di;
+        im[i + 3] = bi + dr;
+    }
+    for (int h = 4; h < n; h *= 2) {
+        const float *restrict wr = g_fft512.wr + h;
+        const float *restrict wi = g_fft512.wi + h;
+        for (int i = 0; i < n; i += 2 * h) {
+            float *restrict ar = re + i;
+            float *restrict ai = im + i;
+            float *restrict br = re + i + h;
+            float *restrict bi = im + i + h;
+            for (int j = 0; j < h; j++) {
+                float vr = br[j] * wr[j] - bi[j] * wi[j];
+                float vi = br[j] * wi[j] + bi[j] * wr[j];
+                br[j] = ar[j] - vr;
+                bi[j] = ai[j] - vi;
+                ar[j] += vr;
+                ai[j] += vi;
+            }
+        }
+    }
+}
+
+void ar8030_symbol_bins_5m(const ar8030_cf *in, int sym0, int n_sym, float eps, ar8030_cf *bins) {
+    const int n = (int)AR8030_FFT_5M;
+    const float step = (float)(-2.0 * PI_D * (double)eps / n);
+    float cr[AR8030_FFT_5M], ci[AR8030_FFT_5M];
+    for (int i = 0; i < n; i++) ar8030_fast_sincos(step * (float)i, &ci[i], &cr[i]);
+    for (int s = 0; s < n_sym; s++) {
+        int at = s * (int)AR8030_SYM_5M + (int)(AR8030_CP_5M / 2u);
+        const ar8030_cf *x = in + sym0 + at;
+        float pr, pi, tr[AR8030_FFT_5M], ti[AR8030_FFT_5M], re[AR8030_FFT_5M], im[AR8030_FFT_5M];
+        ar8030_fast_sincos(step * (float)at, &pi, &pr);
+        for (int i = 0; i < n; i++) {
+            float wr = cr[i] * pr - ci[i] * pi, wi = cr[i] * pi + ci[i] * pr;
+            tr[i] = x[i].re * wr - x[i].im * wi;
+            ti[i] = x[i].re * wi + x[i].im * wr;
+        }
+        for (int i = 0; i < n; i++) {
+            re[i] = tr[g_fft512.rev[i]];
+            im[i] = ti[g_fft512.rev[i]];
+        }
+        fft512(re, im);
+        ar8030_cf *o = bins + (size_t)s * AR8030_FFT_5M;
+        for (int i = 0; i < n; i++) {
+            o[i].re = re[i];
+            o[i].im = im[i];
+        }
+    }
+}
+
+void ar8030_tones_from_bins_5m(const ar8030_cf *bins, int n_sym, int k, ar8030_cf *tones) {
+    const int n = (int)AR8030_FFT_5M, half = (int)AR8030_TONES_5M / 2;
+    for (int s = 0; s < n_sym; s++) {
+        int at = s * (int)AR8030_SYM_5M + (int)(AR8030_CP_5M / 2u);
+        double a = -2.0 * PI_D * (double)((k * at) & (n - 1)) / (double)n;
+        const float kr = (float)cos(a), ki = (float)sin(a);
+        /* used tones -216..-1, then 1..216 */
+        for (int side = 0; side < 2; side++) {
+            const int t0 = side ? 1 : -half;
+            const float *restrict qr = g_fft512.pre_re + (side ? 1 : n - half);
+            const float *restrict qi = g_fft512.pre_im + (side ? 1 : n - half);
+            ar8030_cf *restrict o = tones + (size_t)s * AR8030_TONES_5M + (side ? half : 0);
+            const ar8030_cf *restrict row = bins + (size_t)s * AR8030_FFT_5M;
+            const int b0 = (t0 + k) & (n - 1);
+            int run = n - b0 < half ? n - b0 : half; /* the bins may wrap once */
+            for (int part = 0, i0 = 0; part < 2; part++) {
+                const ar8030_cf *restrict v = part ? row : row + b0;
+                const int m = part ? half - run : run;
+                for (int i = 0; i < m; i++) {
+                    float wr = qr[i0 + i] * kr - qi[i0 + i] * ki, wi = qr[i0 + i] * ki + qi[i0 + i] * kr;
+                    o[i0 + i].re = v[i].re * wr - v[i].im * wi;
+                    o[i0 + i].im = v[i].re * wi + v[i].im * wr;
+                }
+                i0 += m;
+            }
+        }
+    }
+}
+
+float ar8030_guard_noise_5m(const ar8030_cf *bins, int n_sym) {
+    double quiet = 0.0;
+    int n = 0;
+    for (int s = 1; s < n_sym; s++) {
+        const ar8030_cf *x = bins + (size_t)s * AR8030_FFT_5M;
+        for (int t = 221; t < 250; t++) {
+            int m = (int)AR8030_FFT_5M - t;
+            quiet += (double)(x[t].re * x[t].re + x[t].im * x[t].im + x[m].re * x[m].re + x[m].im * x[m].im);
+            n += 2;
+        }
+    }
+    return n ? (float)(quiet / n) + 1e-12f : 1e-12f;
 }
 
 void ar8030_fft(ar8030_cf *x, int n) {
@@ -796,19 +1127,19 @@ void ar8030_mrc_equalize_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT],
         smooth_cf(q, qs, hann, 11, (int)AR8030_TONES_5M);
         smooth_f(p, ps, box, 15, (int)AR8030_TONES_5M);
 
-        double phase = atan2((double)qs[0].im, (double)qs[0].re);
+        double phase = (double)ar8030_fast_atan2(qs[0].im, qs[0].re);
         double unwrapped = phase;
         for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
-            double now = atan2((double)qs[i].im, (double)qs[i].re);
+            double now = (double)ar8030_fast_atan2(qs[i].im, qs[i].re);
             double d = now - phase;
             while (d > PI_D) d -= 2.0 * PI_D;
             while (d < -PI_D) d += 2.0 * PI_D;
             unwrapped += d;
             phase = now;
-            float mag = sqrtf(ps[i] > 0.0f ? ps[i] : 0.0f);
-            float ang = (float)(unwrapped * 0.5);
-            H[a][i].re = mag * cosf(ang);
-            H[a][i].im = mag * sinf(ang);
+            float mag = sqrtf(ps[i] > 0.0f ? ps[i] : 0.0f), sn, cs;
+            ar8030_fast_sincos((float)(unwrapped * 0.5), &sn, &cs);
+            H[a][i].re = mag * cs;
+            H[a][i].im = mag * sn;
         }
         sign[a] = 1.0f;
     }
@@ -832,29 +1163,29 @@ void ar8030_mrc_equalize_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT],
         sign[a] = (agree < 0.0) ? -1.0f : 1.0f;
     }
 
-    for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+    static const int n = (int)AR8030_TONES_5M;
+    ar8030_cf w[AR8030_MAX_ANT][AR8030_TONES_5M];
+    for (int i = 0; i < n; i++) {
         float den = 1e-20f;
-        for (int a = 0; a < n_ant; a++) {
-            float h2 = H[a][i].re * H[a][i].re + H[a][i].im * H[a][i].im;
-            den += h2 / noise[a];
-        }
+        for (int a = 0; a < n_ant; a++)
+            den += (H[a][i].re * H[a][i].re + H[a][i].im * H[a][i].im) / noise[a];
         if (sure_out) sure_out[i] = den;
-
-        ar8030_cf w[AR8030_MAX_ANT];
         for (int a = 0; a < n_ant; a++) {
             float scale = sign[a] / (noise[a] * den);
-            w[a].re =  H[a][i].re * scale;
-            w[a].im = -H[a][i].im * scale;
+            w[a][i].re =  H[a][i].re * scale;
+            w[a][i].im = -H[a][i].im * scale;
         }
-        for (int s = 0; s < (int)AR8030_DL_SYMBOLS; s++) {
-            float sr = 0.0f, si = 0.0f;
-            for (int a = 0; a < n_ant; a++) {
-                ar8030_cf v = sym_in[a][s * (int)AR8030_TONES_5M + i];
-                sr += v.re * w[a].re - v.im * w[a].im;
-                si += v.re * w[a].im + v.im * w[a].re;
+    }
+    for (int s = 0; s < (int)AR8030_DL_SYMBOLS; s++) {
+        ar8030_cf *restrict y = y_out + s * n;
+        for (int a = 0; a < n_ant; a++) {
+            const ar8030_cf *restrict v = sym_in[a] + s * n;
+            const ar8030_cf *restrict g = w[a];
+            if (a == 0) memset(y, 0, (size_t)n * sizeof *y);
+            for (int i = 0; i < n; i++) {
+                y[i].re += v[i].re * g[i].re - v[i].im * g[i].im;
+                y[i].im += v[i].re * g[i].im + v[i].im * g[i].re;
             }
-            y_out[s * (int)AR8030_TONES_5M + i].re = sr;
-            y_out[s * (int)AR8030_TONES_5M + i].im = si;
         }
     }
 }

@@ -75,6 +75,30 @@ size_t ar8030_resample_cf_to_ci16(const ar8030_resampler *r,
  * Used to remove Sparrow2's RFIC LO half-step (+480,062.5 Hz for 5 MHz, +240,000 Hz for 2.5 MHz). */
 void ar8030_nco_shift_ci16(ar8030_ci16 *iq, size_t len, double freq_hz, double fs_hz);
 
+/* Receive down-converter: mixes ci16 I/Q by exp(+j*2*pi*nco*n/fs) and resamples by up/down in one pass
+ * (Q15; long taps: the channel edge and the adjacent channel's alias are only ~0.8 MHz apart). */
+typedef struct {
+    int    up, down, taps, half;
+    int16_t *h;    /* [up * taps] Q15, each phase in input order */
+    int peak;      /* largest |I| or |Q| of the last input */
+    int16_t *work; /* mixed input, one piece at a time: I, then Q */
+} ar8030_ddc;
+
+int    ar8030_ddc_init(ar8030_ddc *d, int up, int down, int taps);
+void   ar8030_ddc_free(ar8030_ddc *d);
+/* Output m is centred on input m * down / up. Returns the number of samples written. */
+size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, double nco_hz, double fs_hz,
+                      ar8030_cf *out, size_t out_cap);
+
+/* Transform `n_sym` consecutive symbols starting at `sym0` (fractional CFO `eps` removed) into all
+ * 512 bins each. A carrier offset of whole tones is then only a shift of the bins, so one pass
+ * serves every candidate offset and both layouts' frames. */
+void ar8030_symbol_bins_5m(const ar8030_cf *in, int sym0, int n_sym, float eps, ar8030_cf *bins);
+/* The 432 used tones of each symbol, for a carrier `k` tones away. */
+void ar8030_tones_from_bins_5m(const ar8030_cf *bins, int n_sym, int k, ar8030_cf *tones);
+/* Mean power of the guard bins of symbols 1..n_sym-1. */
+float ar8030_guard_noise_5m(const ar8030_cf *bins, int n_sym);
+
 /* Generate the universal AR8030 5 MHz / 2.5 MHz pilot comb & x^11+x^10+x^3+x^2+1 PRBS signs
  * (offset 144, matching mh1412/Artosyn-Reverse-Engineering and verified 576/576 on live VTX).
  * `pilots_out`: [24 * 24] used-tone indices (0..431)
@@ -100,6 +124,12 @@ float ar8030_find_pilot_lock_5m(const ar8030_cf *sym_ant0, int avail_syms,
                                 const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                                 int tone_shift,
                                 int *out_ds_off);
+
+/* The same score for one known `ds_off` (a burst whose timing is already predicted). */
+float ar8030_pilot_score_5m(const ar8030_cf *sym_ant0, int avail_syms,
+                            const uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                            const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
+                            int tone_shift, int ds_off);
 
 /* Track and demodulate 24 equalized data symbols (Y[3..26]) for QPSK (bits=2) or 16-QAM (bits=4).
  * Outputs packed hard bits (`block_bits[2][...]`) and soft int8 LLRs (`soft_out[2][...]`, positive = 1)

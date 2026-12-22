@@ -50,6 +50,8 @@ typedef void (*fpvos_rx_beacon_cb)(int half, const uint8_t *payload, size_t len,
 typedef void (*fpvos_rx_mac_cb)(const open8030_mac_packet *pkt, void *ctx);
 
 typedef struct {
+    int workers;             /* demodulator threads for bursts on a locked rhythm; 0: on the caller's */
+    int worker_nice;         /* their priority (0: as the caller's) */
     int                mode_2m5;        /* 0 = 5 MHz (5.6 MS/s), 1 = 2.5 MHz bind (2.8 MS/s) */
     int                offset_override; /* nonzero: use offset_hz instead of mode default */
     double             offset_hz;       /* custom RX NCO shift in Hz */
@@ -69,6 +71,8 @@ typedef struct {
     uint64_t slots_dropped;
     uint64_t bursts_detected;
     uint64_t bursts_locked;
+    uint64_t bursts_clipped; /* locked bursts that hit the converter's limit: another antenna or less gain */
+    uint64_t bursts_missing;  /* due while locked, but the radio did not deliver enough of the slot */
     uint64_t beacons_ok;
     uint64_t mac_pkts;
     uint64_t video_bytes;
