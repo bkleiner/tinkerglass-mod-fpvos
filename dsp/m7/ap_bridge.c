@@ -596,7 +596,7 @@ static void rxgain_keep(void) {
 #define RING_INSIDE         12288u /* the pointer enters a block, by ~4 KiB, before its subframe is over */
 #define RING_WRITTEN_TICKS  36864u /* 300 us into a subframe: the block of the one before is there */
 #define RING_STAMP_TICKS    5560u  /* where the receiver settled for the L1C's stamps: keeps the reply timing */
-static uint32_t g_rr_rd, g_rr_seq, g_rr_sf[RING_BLOCKS], g_rr_ptr, g_rr_bb, g_rr_behind; /* g_rr_sf: 0 = not known, else 1 + the sf it was written in */
+static uint32_t g_rr_rd, g_rr_seq, g_rr_sf[RING_BLOCKS], g_rr_ptr, g_rr_bb, g_rr_behind, g_rr_unsure; /* g_rr_sf: 0 = not known, else 1 + the sf it was written in */
 
 /* The stock L1C keeps searching and closes the receiver for 8 ms each time (method and words: tinkerglass
  * mods/analog/hook/hook.c). Only once the receiver has run in the wanted mode for a while: a window prepared before
@@ -622,7 +622,7 @@ static uint32_t ring_watch(uint32_t base) {
     uint32_t blk = off / RING_BLOCK, pos = off % RING_BLOCK;
     uint32_t sf1 = 1u + ((bb >> 20) & 0x3ffu), prev = (blk + RING_BLOCKS - 1u) % RING_BLOCKS;
     if (pos >= RING_INSIDE) g_rr_sf[blk] = sf1;
-    else if ((bb & 0xfffffu) >= RING_WRITTEN_TICKS && g_rr_sf[prev] == 0u) g_rr_sf[prev] = sf1;
+    else if ((bb & 0xfffffu) >= RING_WRITTEN_TICKS && g_rr_sf[prev] == 0u && blk != g_rr_rd) g_rr_sf[prev] = sf1; /* not one already sent */
     return blk;
 }
 
@@ -630,6 +630,7 @@ static uint32_t ring_watch(uint32_t base) {
 __attribute__((noinline, minsize))
 static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
     uint32_t blk = ring_watch(base);
+    g_rr_unsure = 0u;
     if (blk >= RING_BLOCKS || blk == g_rr_rd) return 0u;
     uint32_t avail = (blk + RING_BLOCKS - g_rr_rd) % RING_BLOCKS;
     if (avail > RING_BEHIND_MAX) {
@@ -638,9 +639,17 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
         avail = 4u;
     }
     uint32_t sf = g_rr_sf[g_rr_rd];
-    if (sf == 0u) {
-        if (g_rr_sf[blk] == 0u) return 0u; /* look again when the pointer is well inside its block */
-        sf = 1u + (g_rr_sf[blk] - 1u + 1024u - avail) % 1024u;
+    if (sf == 0u) { /* finished unseen: count back from the block being written, or from the last whole one */
+        uint32_t back = avail, at = g_rr_sf[blk];
+        if (at == 0u) {
+            back--;
+            at = g_rr_sf[(blk + RING_BLOCKS - 1u) % RING_BLOCKS];
+        }
+        if (at == 0u) { /* for 300 us at most. Do not sleep: a tick is as long as a block, it would look the same again */
+            g_rr_unsure = 1u;
+            return 0u;
+        }
+        sf = 1u + (at - 1u + 1024u - back) % 1024u;
     }
     *end_bb28 = ((sf % 1024u) << 20) | RING_STAMP_TICKS; /* the L1C hands a block on one subframe after this write */
     g_rr_behind = avail - 1u;
@@ -1707,7 +1716,7 @@ static void fpvos_ap_task(void *arg) {
                 break;
             }
 
-            uint32_t sent = 0u, idle_ms = 0u, no_yield = 0u, exit_why = 0u;
+            uint32_t sent = 0u, idle_ms = 0u, no_yield = 0u, exit_why = 0u, unsure = 0u;
             uint32_t t_start = XTASK_GET_TICK();
             uint32_t max_ms = n_frames * 4u + 500u;
             g_duplex_end = 0u;
@@ -1734,6 +1743,7 @@ static void fpvos_ap_task(void *arg) {
                     }
                 }
                 if (best_base == 0u) {
+                    if (ring && g_rr_unsure && ++unsure < 2000u) continue; /* limited: with the radio stopped it never ends */
                     /* The ring holds 4 ms more: sleep now, when nothing is waiting, not after a fixed number of blocks */
                     uint32_t rest = ring && no_yield >= 16u;
                     if (duplex && !rest && duplex_poll(opened, 8u) != 0u) continue;
@@ -1746,7 +1756,7 @@ static void fpvos_ap_task(void *arg) {
                     SCHED->rsv0[2] = l1c[6u];                    /* c44b at stall end */
                     continue;
                 }
-                idle_ms = 0u;
+                idle_ms = unsure = 0u;
 
                 uint32_t i0 = 0u, i1 = 0u;
                 if (async_alloc_pair(opened, duplex, &i0, &i1) != 0) {
