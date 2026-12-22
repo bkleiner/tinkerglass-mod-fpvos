@@ -95,6 +95,7 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_KEY_MSGS       32u      /* requests by message number: the air unit ignores one it has seen */
 #define JOIN_KEY_RUN        8u       /* keyframe requests in a row (a reply can get lost) */
 #define JOIN_KEY_EVERY_US   500000u  /* ... at most this often. A keyframe takes only ~2 KB */
+#define JOIN_KEY_WAIT_US    1500000u /* pictures held back for one at most this long */
 #define JOIN_KEY_MIN_BYTES  1000u    /* video in that time that says the rate is one we can decode */
 #define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
 #define JOIN_LOCK_FRAMES    200u
@@ -118,10 +119,12 @@ typedef struct {
     fpvos_rx        *rx_bind;       /* lock phase only: 2.5 MHz bind-mode probe on the same slots */
     fpvos_video_out *vout;
     /* Pictures go to the hardware decoder from their own thread: it blocks for as long as the decoder is
-     * busy, about 50 ms for each damaged picture. When the queue is full the new picture is dropped. */
+     * busy, about 50 ms for each damaged picture. A dropped picture damages those after it, so one drop can
+     * go on for many seconds: when the queue is full it is emptied, and pictures go on with a new keyframe. */
     struct { uint8_t *data; size_t len, cap; uint64_t pts; } auq[JOIN_AUQ];
     uint32_t         auq_head, auq_tail, au_drops, au_errs;
     int              au_done;
+    uint64_t         au_wait_key;   /* waiting for that keyframe since (0: not waiting) */
     int              gain_req;   /* under a_mu: send gain_down for gain_ant */
     uint32_t         gain_ant, gain_down, gain_tlm;
     pthread_mutex_t  au_mu;
@@ -276,13 +279,18 @@ static void jp_report(uint32_t first, uint32_t last) {
 /* ---- RX: USB thread enqueues FIQ1 slots, decode thread feeds fpvos_rx ---- */
 static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
-    (void)is_keyframe;
     uint64_t now = join_now_us();
     __atomic_fetch_add(&c->video_aus, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&c->last_video_us, now, __ATOMIC_RELAXED);
     if (!c->vout) return;
     pthread_mutex_lock(&c->au_mu);
-    if (c->auq_head - c->auq_tail >= JOIN_AUQ) {
+    if (c->auq_head - c->auq_tail >= JOIN_AUQ && c->key_c.iq) {
+        c->au_drops += c->auq_head - c->auq_tail - 1u;
+        c->auq_head = c->auq_tail + 1u; /* the decoder has that one */
+        c->au_wait_key = now;
+    }
+    if (is_keyframe || now - c->au_wait_key > JOIN_KEY_WAIT_US) c->au_wait_key = 0u;
+    if (c->au_wait_key || c->auq_head - c->auq_tail >= JOIN_AUQ) {
         c->au_drops++;
     } else {
         uint32_t i = c->auq_head % JOIN_AUQ;
@@ -764,7 +772,7 @@ typedef struct {
     int                sweep;
     uint64_t           t_gain, gain_n, gain_sum;
     float              peak;
-    uint64_t           last_vbytes, last_key;
+    uint64_t           last_vbytes, last_key, last_ask;
     uint64_t           last_lk;
 } join_ctl;
 
@@ -861,8 +869,19 @@ static void *join_ctl_worker(void *arg) {
             k->t_gain = now;
         }
 
-        /* The handshake's own keyframe requests are answered at the slowest rate, which we cannot decode, and with
-         * intra refresh no other keyframe follows: ask while video arrives without a picture. */
+        /* The keyframe the handshake asks for can get lost, and with intra refresh no other follows: ask while video
+         * arrives without a picture. Also ask for the one that join_on_au() waits for. */
+        pthread_mutex_lock(&c->au_mu);
+        const int wait_key = c->au_wait_key != 0u;
+        pthread_mutex_unlock(&c->au_mu);
+        if (wait_key && now - k->last_ask >= JOIN_KEY_EVERY_US) {
+            k->last_ask = now;
+            pthread_mutex_lock(&c->s_mu);
+            c->key_runs++;
+            c->key_left = JOIN_KEY_RUN;
+            pthread_mutex_unlock(&c->s_mu);
+            printf("join: the decoder fell behind: asking for a keyframe (%u)\n", c->key_runs);
+        }
         if (c->key_c.iq && now - k->last_key >= JOIN_KEY_EVERY_US) {
             fpvos_rx_stats ks;
             pthread_mutex_lock(&c->rx_mu);
@@ -874,6 +893,7 @@ static void *join_ctl_worker(void *arg) {
             /* a picture may have come since `now` was read */
             if (vb >= JOIN_KEY_MIN_BYTES &&
                 (int64_t)(now - __atomic_load_n(&c->last_video_us, __ATOMIC_RELAXED)) >= (int64_t)JOIN_KEY_EVERY_US) {
+                k->last_ask = now;
                 pthread_mutex_lock(&c->s_mu);
                 c->key_runs++;
                 c->key_left = JOIN_KEY_RUN;
@@ -919,7 +939,7 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -930,7 +950,9 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.coded_bad[0], (unsigned long long)st.coded_blocks[0],
                    (unsigned long long)st.coded_bad[1], (unsigned long long)st.coded_blocks[1],
                    (unsigned long long)st.coded_bad[2], (unsigned long long)st.coded_blocks[2],
-                   (unsigned long long)st.coded_bad[3], (unsigned long long)st.coded_blocks[3]);
+                   (unsigned long long)st.coded_bad[3], (unsigned long long)st.coded_blocks[3],
+                   (unsigned long long)st.coded_bad[4], (unsigned long long)st.coded_blocks[4],
+                   (unsigned long long)st.mac_missing, (unsigned long long)st.mac_late, (unsigned long long)st.mac_resent);
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
                 printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): %s\n",
@@ -1098,7 +1120,6 @@ int cmd_join(int argc, char **argv) {
         memset(&rcfg, 0, sizeof rcfg);
         (void)fpvos_dsp_image_load();
         rcfg.assets_dir = assets;
-        rcfg.learned_dir = assets;
         rcfg.workers = JOIN_RX_WORKERS;
         rcfg.worker_nice = JOIN_RX_NICE;
         rcfg.on_au = join_on_au;
