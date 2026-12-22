@@ -73,11 +73,15 @@ struct fpvos_sched {
     volatile uint32_t hb_age;      /* +0x19c RFC calls since heartbeat changed */
     volatile uint32_t wd_trips;    /* +0x1a0 heartbeat watchdog disables */
     volatile uint32_t done;        /* +0x1a4 bursts completed (AFE powered down) */
+    /* why a cycle was counted in `misses` */
+    volatile uint32_t miss_slot;   /* +0x1a8 slot not READY; [31:16] of these: still PLAYING */
+    volatile uint32_t miss_seq;    /* +0x1ac slot READY with another reply */
+    volatile uint32_t miss_margin; /* +0x1b0 [31:16] too little time to the request, [15:0] last time left / 16 ticks */
 };
 
 #define FPVOS_SCHED_TLM_OFF     0x170u
 #define FPVOS_SCHED_TLM_WORDS   14u
-#define FPVOS_SCHED_SIZE        0x1a8u
+#define FPVOS_SCHED_SIZE        0x1b4u
 
 /* bb28 [31:20] = sf (0..1023), [19:0] = tick (0..122879) -> linear tick. */
 static inline uint32_t fpvos_sched_lin(uint32_t bb28) {

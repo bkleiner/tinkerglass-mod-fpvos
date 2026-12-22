@@ -568,6 +568,132 @@ static void rxgain_keep(void) {
     if (g_rxg_on && g_rxg_err < 16u && ++g_rxg_n % RXGAIN_EVERY == 0u) rxgain_apply();
 }
 
+/* ---- Streaming from the IQ dump ring ----
+ * Six blocks of one subframe at 15.36 MS/s, written by the radio itself: two antennas' samples in turn, with one
+ * antenna chosen zeros in place of the second. Unlike the RXDFE banks the
+ * L1C copies from, the ring goes on while the stock search is held. The radio writes
+ * a finished subframe in one go in the first ~270 us of the next, so the subframe in which the write
+ * pointer is seen inside a block gives its time. Stamped as the L1C stamps its copy of the same samples. */
+#define STREAM_F_RING       0x100u
+#define STREAM_F_HOLD       0x200u
+#define STREAM_F_CAL        0x400u
+#define RING_BLOCK          IQ_RING_SUBFRAME
+#define RING_BLOCKS         (IQ_RING_LEN / RING_BLOCK)
+#define RING_BEHIND_MAX     (RING_BLOCKS - 2u)
+#define HOLD_MIN_C44B       600u
+#define SEARCH_IS_HELD()    (REG32(L1C_SEARCH_BR) == L1C_SEARCH_HOLD ? 1u : 0u)
+#define RING_INSIDE         12288u /* the pointer enters a block, by ~4 KiB, before its subframe is over */
+#define RING_WRITTEN_TICKS  36864u /* 300 us into a subframe: the block of the one before is there */
+#define RING_STAMP_TICKS    5560u  /* where the receiver settled for the L1C's stamps: keeps the reply timing */
+static uint32_t g_rr_rd, g_rr_seq, g_rr_sf[RING_BLOCKS], g_rr_ptr, g_rr_bb, g_rr_behind; /* g_rr_sf: 0 = not known, else 1 + the sf it was written in */
+
+/* The stock L1C keeps searching and closes the receiver for 8 ms each time (method and words: tinkerglass
+ * mods/analog/hook/hook.c). Only once the receiver has run in the wanted mode for a while: a window prepared before
+ * a change would stay open for good. A new tune or a radio restart lets it go. */
+__attribute__((noinline, minsize))
+static void search_hold_poll(const volatile uint32_t *l1c) {
+    if (l1c[6] >= HOLD_MIN_C44B && (l1c[31] & 0xffffu) == 0x0404u &&
+        (REG32(L1C_RF_CUR_NF) & 0xffffu) == (l1c[2] & 0xffffu)) search_hold();
+}
+
+__attribute__((noinline, minsize))
+static uint32_t ring_watch(uint32_t base) {
+    uint32_t c1, c2, bb, tries = 0u;
+    do {
+        c1 = REG32(base + 0x5cu);
+        bb = REG32(BB_TIMER_0);
+        c2 = REG32(base + 0x5cu);
+    } while (c2 - c1 > 64u && ++tries < 8u);
+    uint32_t off = c1 - IQ_RING_BASE;
+    if (off >= IQ_RING_LEN) return RING_BLOCKS;
+    g_rr_ptr = off;
+    g_rr_bb = bb;
+    uint32_t blk = off / RING_BLOCK, pos = off % RING_BLOCK;
+    uint32_t sf1 = 1u + ((bb >> 20) & 0x3ffu), prev = (blk + RING_BLOCKS - 1u) % RING_BLOCKS;
+    if (pos >= RING_INSIDE) g_rr_sf[blk] = sf1;
+    else if ((bb & 0xfffffu) >= RING_WRITTEN_TICKS && g_rr_sf[prev] == 0u) g_rr_sf[prev] = sf1;
+    return blk;
+}
+
+/* The next whole block: its address, or 0. *end_bb28 is the bb28 time of its end. */
+__attribute__((noinline, minsize))
+static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
+    uint32_t blk = ring_watch(base);
+    if (blk >= RING_BLOCKS || blk == g_rr_rd) return 0u;
+    uint32_t avail = (blk + RING_BLOCKS - g_rr_rd) % RING_BLOCKS;
+    if (avail > RING_BEHIND_MAX) {
+        g_rr_seq += avail - 4u;
+        for (; g_rr_rd != (blk + RING_BLOCKS - 4u) % RING_BLOCKS; g_rr_rd = (g_rr_rd + 1u) % RING_BLOCKS) g_rr_sf[g_rr_rd] = 0u;
+        avail = 4u;
+    }
+    uint32_t sf = g_rr_sf[g_rr_rd];
+    if (sf == 0u) {
+        if (g_rr_sf[blk] == 0u) return 0u; /* look again when the pointer is well inside its block */
+        sf = 1u + (g_rr_sf[blk] - 1u + 1024u - avail) % 1024u;
+    }
+    *end_bb28 = ((sf % 1024u) << 20) | RING_STAMP_TICKS; /* the L1C hands a block on one subframe after this write */
+    g_rr_behind = avail - 1u;
+    uint32_t src = IQ_RING_BASE + g_rr_rd * RING_BLOCK;
+    g_rr_sf[g_rr_rd] = 0u;
+    g_rr_rd = (g_rr_rd + 1u) % RING_BLOCKS;
+    g_rr_seq++;
+    if (g_rr_seq == 0u) g_rr_seq = 1u;
+    return src;
+}
+
+/* The first of each two samples; n: bytes written, a multiple of 64 */
+__attribute__((noinline))
+static void ring_copy(uint32_t dst, uint32_t src, uint32_t n) {
+    uint32_t end = dst + n;
+    __asm__ volatile(
+        "1:\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r4, r6, r8}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r4, r6, r8}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r4, r6, r8}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "stmia %1!, {r2, r4, r6, r8}\n\t"
+        "cmp   %1, %2\n\t"
+        "blo   1b\n\t"
+        : "+r"(src), "+r"(dst)
+        : "r"(end)
+        : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory"
+    );
+}
+
+__attribute__((noinline, minsize))
+static void ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28,
+                           const volatile uint32_t *l1c, uint32_t cal) {
+    volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
+    h[0] = h[2] = g_rr_seq;
+    h[1] = FIQ_MAGIC;
+    h[3] = end_bb28;
+    h[4] = 0u;
+    h[5] = IQ_RING_BASE;
+    h[6] = ant;
+    h[7] = RING_BLOCK / 2u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        h[12u + i] = REG32(RXDFE_POWER(i));
+    }
+    h[8] = g_rr_ptr;
+    h[9] = g_rr_bb;
+    h[10] = src - IQ_RING_BASE;
+    h[11] = SEARCH_IS_HELD();
+    if (cal) {
+        const volatile uint32_t *p =
+            (const volatile uint32_t *)(uintptr_t)(FIQ_RING_BASE + ((l1c[8] - 1u) & (FIQ_RING_SLOTS - 1u)) * FIQ_SLOT_BYTES);
+        h[11] = p[3];
+        for (uint32_t i = 0u; i < 4u; i++) h[12u + i] = p[16u + 1000u + i];
+    }
+    uint32_t n0 = FIQ_CHUNK_BYTES - 64u;
+    ring_copy(b0 + 64u, src, n0);
+    ring_copy(b1, src + 2u * n0, RING_BLOCK / 2u - n0);
+    REG32(b1 + (FIQ_CHUNK_BYTES - 4u)) = g_rr_seq;
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
 /* Handle host packets already waiting on bulk-OUT (non-blocking); at most `max_pkts` headers
  * and ~112 KiB of payload per call. Returns nonzero if anything was consumed. */
 __attribute__((noinline, minsize))
@@ -728,13 +854,18 @@ static void dwt_enable(void) {
     REG32(DWT_CTRL)        |= 1u;
 }
 
-static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
-    uint32_t base = get_live_dump_base();
-    dwt_enable();
-
+__attribute__((noinline, minsize))
+static void iq_ring_stop(uint32_t base) {
     REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
     REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\t" ::: "memory");
+    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+}
+
+/* All but the last write, which starts it: L1C_RXDFE_DUMP_CTL = IQ_RING_GO(antennas) */
+#define IQ_RING_GO(mask) (1u | (1u << 8) | ((mask) << 16))
+__attribute__((noinline, minsize))
+static void iq_ring_prepare(uint32_t base) {
+    iq_ring_stop(base);
     VTASK_DELAY(2u);
 
     REG32(base + 0x38u) = 0u;
@@ -755,9 +886,16 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     REG32(L1C_RXDFE_DUMP_CTL + 0x14u) = 0u;
     REG32(L1C_RXDFE_DUMP_CTL + 0x20u) = 0u;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+
+static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
+    uint32_t base = get_live_dump_base();
+    dwt_enable();
+
+    iq_ring_prepare(base);
     g_cap_meta[0] = REG32(DWT_CYCCNT);
     g_cap_meta[4] = REG32(BB_TIMER_0);
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 1u | (1u << 8) | ((ant_mask & 0xfu) << 16);
+    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = IQ_RING_GO(ant_mask & 0xfu);
 
     uint32_t got = 0u, first_seen = 0u, t0 = XTASK_GET_TICK();
     g_cap_meta[1] = g_cap_meta[0];
@@ -794,9 +932,7 @@ static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
     g_cap_meta[2] = REG32(DWT_CYCCNT);
     g_cap_meta[5] = REG32(BB_TIMER_0);
 
-    REG32(L1C_RXDFE_DUMP_CTL + 0x00u) = 0u;
-    REG32(base + 0x38u) = 1u;
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
+    iq_ring_stop(base);
 
     return (got >= want_bytes) ? want_bytes : (got & ~3u);
 }
@@ -1374,7 +1510,16 @@ static void fpvos_ap_task(void *arg) {
             uint32_t last_seq = l1c[8u]; /* st->last_seq at +0x20 */
             l1c[1u] = ant_sel;
             __asm__ volatile("dsb sy" ::: "memory");
-            l1c[0u] = FIQ_MAGIC;
+            uint32_t ring = req->a0 & STREAM_F_RING, hold = req->a0 & STREAM_F_HOLD, cal = req->a0 & STREAM_F_CAL;
+            uint32_t dump = get_live_dump_base();
+            if (ring) {
+                if (ant_sel > 3u) ant_sel = 1u;
+                iq_ring_prepare(dump);
+                for (uint32_t i = 0u; i < RING_BLOCKS; i++) g_rr_sf[i] = 0u;
+                g_rr_rd = 0u;
+                REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(1u << ant_sel);
+            }
+            if (!ring || cal) l1c[0u] = FIQ_MAGIC;
             __asm__ volatile("dsb sy" ::: "memory");
 
             /* Send 16-byte FPVS response header committing exact stream length */
@@ -1395,7 +1540,12 @@ static void fpvos_ap_task(void *arg) {
                 /* Pick the oldest unpublished complete FIQ1 slot with seq > last_seq */
                 uint32_t best_seq = 0u, best_base = 0u;
                 __asm__ volatile("dmb sy" ::: "memory");
-                for (uint32_t s = 0u; s < FIQ_RING_SLOTS; s++) {
+                uint32_t end_bb28 = 0u;
+                if (ring) {
+                    best_base = ring_next(dump, &end_bb28);
+                    best_seq = g_rr_seq;
+                }
+                for (uint32_t s = 0u; !ring && s < FIQ_RING_SLOTS; s++) {
                     uint32_t base = FIQ_RING_BASE + s * FIQ_SLOT_BYTES;
                     const volatile uint32_t *p = (const volatile uint32_t *)(uintptr_t)base;
                     uint32_t sh = p[0];
@@ -1407,7 +1557,9 @@ static void fpvos_ap_task(void *arg) {
                     }
                 }
                 if (best_base == 0u) {
-                    if (duplex && duplex_poll(opened, 8u) != 0u) continue;
+                    /* The ring holds 4 ms more: sleep now, when nothing is waiting, not after a fixed number of blocks */
+                    uint32_t rest = ring && no_yield >= 16u;
+                    if (duplex && !rest && duplex_poll(opened, 8u) != 0u) continue;
                     VTASK_DELAY(1u);
                     no_yield = 0u;
                     idle_ms++;
@@ -1427,6 +1579,11 @@ static void fpvos_ap_task(void *arg) {
                 }
                 uint32_t b0 = AP_BOUNCE_BASE + i0 * FIQ_CHUNK_BYTES;
                 uint32_t b1 = AP_BOUNCE_BASE + i1 * FIQ_CHUNK_BYTES;
+                if (ring) {
+                    if (hold) search_hold_poll(l1c);
+                    ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal);
+                    goto filled;
+                }
                 /* Copy active 64 B header + 61,440 B IQ (61,504 B = 32,768 + 28,736; multiple of 128 B) + seq_tail */
                 fast_copy32(b0, best_base, FIQ_CHUNK_BYTES);
                 fast_copy32(b1, best_base + FIQ_CHUNK_BYTES, 28800u);
@@ -1445,6 +1602,7 @@ static void fpvos_ap_task(void *arg) {
                     }
                     continue;
                 }
+            filled:
                 if (duplex) {
                     volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)(b1 + (FIQ_TLM_OFF - FIQ_CHUNK_BYTES));
                     sched_tlm(tw);
@@ -1464,8 +1622,9 @@ static void fpvos_ap_task(void *arg) {
                 g_stream_tx_ok++;
                 /* Not after the last frame: the host may already have queued its next bridge command,
                  * and duplex_poll() would read and drop it (the epoch restart then failed). */
-                if (duplex && sent < n_frames) (void)duplex_poll(opened, 8u);
-                if (++no_yield >= 16u) {
+                /* A poll may block until the host's next packet: while behind on the ring only after every other block. */
+                if (duplex && sent < n_frames && (!ring || g_rr_behind == 0u || (sent & 1u))) (void)duplex_poll(opened, 8u);
+                if (++no_yield >= 16u && (!ring || no_yield >= 200u)) {
                     VTASK_DELAY(1u); /* feed FreeRTOS watchdog only if we ran 16 frames without idling */
                     no_yield = 0u;
                 }
@@ -1480,6 +1639,7 @@ static void fpvos_ap_task(void *arg) {
 
             l1c[0u] = 0u;
             __asm__ volatile("dsb sy" ::: "memory");
+            if (ring) iq_ring_stop(dump);
             (void)async_pool_drain();
             sched_stop(); /* no host left to feed the heartbeat: never leave the scheduler armed */
             break;

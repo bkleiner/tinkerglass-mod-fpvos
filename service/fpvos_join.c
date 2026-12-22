@@ -7,6 +7,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +90,7 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_AUQ            6u   /* pictures waiting for the hardware decoder (0.1 s) */
 #define JOIN_RX_WORKERS     3    /* one core is not enough: MCS 6 takes about 2.2 ms per 1 ms slot */
 #define JOIN_RX_NICE        (-15) /* before the stock services, after the USB thread (-10) */
+#define JOIN_SYNTH_NICE     (-17) /* little work, but a reply that is not there in time costs a whole TDD cycle */
 #define JOIN_SYNTH_RING     8u
 #define JOIN_KEY_MSGS       32u      /* requests by message number: the air unit ignores one it has seen */
 #define JOIN_KEY_RUN        8u       /* keyframe requests in a row (a reply can get lost) */
@@ -196,6 +198,8 @@ static int      g_jp_on, g_jp_nofill;
 static uint64_t g_jp_fire[JP_N], g_jp_w0[JP_N], g_jp_rdy[JP_N];
 static uint32_t g_jp_prev_cons, g_jp_prev_miss, g_jp_have;
 static uint32_t g_jp_miss_nordy, g_jp_miss_rdy, g_jp_miss_nowrite;
+/* what last kept the next reply from being started: 1 = two are ahead already, 3 = none built */
+static uint32_t g_jp_gate, g_jp_miss_gate[4];
 static uint64_t g_jp_last_frame;
 static uint32_t g_jp_ap[8];
 static uint32_t g_jp_last_seq, g_jp_frames, g_jp_skipped;
@@ -221,12 +225,15 @@ static void jp_tlm(const s2_sched_tlm *t) {
     }
     g_jp_last_frame = now;
     if (!g_jp_have) { g_jp_prev_cons = t->consume_seq; g_jp_prev_miss = t->misses; g_jp_have = 1; return; }
-    for (uint32_t q = g_jp_prev_cons; (int32_t)(t->consume_seq - q) > 0; q++) g_jp_fire[q % JP_N] = now;
+    for (uint32_t q = g_jp_prev_cons; (int32_t)(t->consume_seq - q) > 0; q++) {
+        g_jp_fire[q % JP_N] = now;
+        g_jp_w0[(q + JP_N / 2u) % JP_N] = g_jp_rdy[(q + JP_N / 2u) % JP_N] = 0; /* from a lap ago */
+    }
     if (t->misses != g_jp_prev_miss) {
         uint32_t s = t->consume_seq; /* the reply that was not READY */
         if (g_jp_rdy[s % JP_N] && g_jp_w0[s % JP_N]) g_jp_miss_rdy++;         /* READY pulled, not landed */
         else if (g_jp_w0[s % JP_N]) g_jp_miss_nordy++;                           /* still writing */
-        else g_jp_miss_nowrite++;                                                /* not started */
+        else { g_jp_miss_nowrite++; g_jp_miss_gate[g_jp_gate & 3u]++; }          /* not started */
     }
     g_jp_prev_cons = t->consume_seq;
     g_jp_prev_miss = t->misses;
@@ -259,6 +266,8 @@ static void jp_report(uint32_t first, uint32_t last) {
                (long long)arr[i][ns3[i] / 10], (long long)arr[i][ns3[i] / 2],
                (long long)arr[i][ns3[i] * 9 / 10], (long long)arr[i][ns3[i] - 1]);
     }
+    printf("prof not started because: no reply built=%u, two ahead=%u, other=%u\n",
+           g_jp_miss_gate[3], g_jp_miss_gate[1], g_jp_miss_gate[0]);
     printf("prof misses: not-started=%u writing=%u ready-pulled=%u | fiq cb gaps <1.5/<3/<5/<10/<20/<50/<100/>=100ms: %u %u %u %u %u %u %u %u\n",
            g_jp_miss_nowrite, g_jp_miss_nordy, g_jp_miss_rdy, g_jp_gap_hist[0], g_jp_gap_hist[1], g_jp_gap_hist[2],
            g_jp_gap_hist[3], g_jp_gap_hist[4], g_jp_gap_hist[5], g_jp_gap_hist[6], g_jp_gap_hist[7]);
@@ -419,6 +428,7 @@ static int join_lock_cb(const uint8_t *slot, void *ctx) {
 static void *join_synth_worker(void *arg) {
     join_ctx *c = (join_ctx *)arg;
     uint32_t my_gen = (uint32_t)-1, phase = 0u, reply = 0u;
+    (void)setpriority(PRIO_PROCESS, 0, JOIN_SYNTH_NICE);
     for (;;) {
         pthread_mutex_lock(&c->s_mu);
         while (!c->synth_done && c->gen == my_gen && c->r_head - c->r_tail >= JOIN_SYNTH_RING)
@@ -520,9 +530,12 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     uint64_t now = join_now_us();
     if (!c->pend_active && c->tlm_valid && !g_jp_nofill) {
         uint32_t s = c->next_seq;
-        int slot_ok = (int32_t)(s - (c->tlm.consume_seq + 2u)) < 0 &&
-                      c->tlm.slot_state[s & 1u] != S2_SLOT_PLAYING;
+        /* Its slot may still be on air: the AP bridge keeps the write back until the burst is over. Waiting here to
+         * be told so cost a round trip, and the ~2.5 ms transfer then ended after the L1C had looked for the reply. */
+        int slot_ok = (int32_t)(s - (c->tlm.consume_seq + 2u)) < 0;
+        g_jp_gate = slot_ok ? 3u : 1u;
         if (slot_ok && join_take(c, &c->pend, 0u) == 0) {
+            g_jp_gate = 0u;
             c->pend_active = 1;
             c->pend_off = 0u;
             c->pend_addr = c->slot_addr[s & 1u];
@@ -945,6 +958,9 @@ int cmd_join(int argc, char **argv) {
     fpvdroid_reply_default_cfg(&c->rcfg);
     c->ul_us = 3298.0 - FPVDROID_OUT_LEAD_US;
     join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->rcfg, &lat, &c->ul_us, slots, &secs, &fe);
+    /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. One antenna only. */
+    const char *re = getenv("FPVOS_RING");
+    const uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
     for (int i = 2; i < argc; i++)
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
     c->secs = secs;
@@ -1100,7 +1116,7 @@ int cmd_join(int argc, char **argv) {
     memset(&bst, 0, sizeof bst);
     for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < 25; tries++) {
         uint32_t got = 0u;
-        if (s2_bridge_stream_fiq_cb(ant, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000) != 0) break;
+        if (s2_bridge_stream_fiq_cb(ant | stream_f, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000) != 0) break;
         while (!g_stop) { /* let the decoder drain */
             pthread_mutex_lock(&c->q_mu);
             int empty = (c->rxq_head == c->rxq_tail);
@@ -1245,7 +1261,7 @@ int cmd_join(int argc, char **argv) {
         struct sched_param rt = { .sched_priority = 2 };
         if (sched_setscheduler(0, SCHED_FIFO, &rt) != 0) (void)setpriority(PRIO_PROCESS, 0, -10);
         uint32_t got = 0u;
-        int sr = s2_bridge_stream_duplex(ant, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
+        int sr = s2_bridge_stream_duplex(ant | stream_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
                                          &g_stop, &got, (int)(epoch_frames * 2u + 5000u));
         rt.sched_priority = 0;
         (void)sched_setscheduler(0, SCHED_OTHER, &rt);
@@ -1275,6 +1291,10 @@ int cmd_join(int argc, char **argv) {
         int ok_d = (s2_bridge_read_shm((uint32_t)TG_S2DSP_TXDFE_5G_MMIO + 0x3cu, txd, sizeof txd, 1000) == 0);
         int ok_r = (s2_bridge_read_shm(0x733f83a0u, rcmd_tail, sizeof rcmd_tail, 1000) == 0);
         int ok_v = (s2_bridge_read_shm(0x733f8524u, rsv, sizeof rsv, 1000) == 0);
+        uint32_t why[3] = { 0u };
+        if (s2_bridge_read_shm(FPVOS_SCHED_BASE + (uint32_t)offsetof(struct fpvos_sched, miss_slot), why, sizeof why, 1000) == 0)
+            printf("join: missed cycles: slot not ready=%u (still sending=%u) wrong reply=%u too late for the request=%u (last had %u ticks)\n",
+                   why[0] & 0xffffu, why[0] >> 16, why[1], why[2] >> 16, (why[2] & 0xffffu) << 4);
         s2_l1c_stat ls;
         int ok_l = (s2_bridge_l1c_stat(&ls, 1000) == 0);
         if (1) {

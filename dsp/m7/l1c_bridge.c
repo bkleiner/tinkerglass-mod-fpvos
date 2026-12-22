@@ -499,6 +499,12 @@ static int sched_slot(uint32_t *rw, struct fpvos_rfc_cmd *cmd, struct fpvos_sche
             fired = 1;
         } else {
             sc->misses++;
+            if (sl->state != FPVOS_SLOT_READY) sc->miss_slot += (sl->state == FPVOS_SLOT_PLAYING) ? 0x10001u : 1u;
+            else if (sl->seq != seq) sc->miss_seq++;
+            else {
+                uint32_t rem = fpvos_sched_sub(req_start_lin(rw), fpvos_sched_lin(REG32(BB_TIMER_0)));
+                sc->miss_margin = (sc->miss_margin & 0xffff0000u) + 0x10000u + ((rem >> 4) & 0xffffu);
+            }
         }
         fpvos_sched_advance(&tx, &frac, sc->period_q8);
     }

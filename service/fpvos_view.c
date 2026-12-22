@@ -2850,6 +2850,7 @@ static int cmd_rx_live(int argc, char **argv) {
     int use_video = 0;
     int quiet = 0;
     int no_dsp = 1;   /* default: keep stock DSP 0xC44B->0xD00D alive for continuous FIQ1 */
+    uint32_t stream_f = 0u; /* S2_STREAM_F_* */
     int no_hold = 1;  /* default: use native L1C SCAN_LOCK instead of search_hold() */
     fpvos_rx_config rcfg;
     memset(&rcfg, 0, sizeof rcfg);
@@ -2899,6 +2900,12 @@ static int cmd_rx_live(int argc, char **argv) {
             no_hold = 1;
         } else if (!strcmp(argv[i], "--hold")) {
             no_hold = 0;
+        } else if (!strcmp(argv[i], "--ring")) {
+            stream_f |= S2_STREAM_F_RING;
+        } else if (!strcmp(argv[i], "--ring-hold")) {
+            stream_f |= S2_STREAM_F_RING | S2_STREAM_F_HOLD;
+        } else if (!strcmp(argv[i], "--ring-cal")) {
+            stream_f |= S2_STREAM_F_RING | S2_STREAM_F_CAL;
         }
     }
 
@@ -2978,7 +2985,7 @@ static int cmd_rx_live(int argc, char **argv) {
                 while (thr_ok && !g_stop && (epochs == 0u || ep < epochs)) {
                     uint32_t got = 0u;
                     int timeout_ms = (int)(frames_per_epoch * 3u + 3000u);
-                    if (s2_bridge_stream_fiq_cb(ant_select, frames_per_epoch,
+                    if (s2_bridge_stream_fiq_cb(ant_select | stream_f, frames_per_epoch,
                                                 rx_live_enqueue_slot, &aq, &g_stop,
                                                 &got, timeout_ms) != 0) {
                         if (!g_stop) {
