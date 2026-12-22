@@ -122,6 +122,7 @@ static hal_dev_t g_hal_devs[4];
 
 struct fpvos_video_out {
     int hide_fd;
+    int ui_shown;       /* the lease lets the UI show over the picture */
     void *disp_dev, *disp, *ion, *vdec;
     int8_t plane;
     int w, h, stride;
@@ -219,7 +220,7 @@ static int gui_hide_begin(void) {
         return -1;
     }
     char msg[64];
-    int n = snprintf(msg, sizeof msg, "pid=%d\nalpha=0\n", (int)getpid());
+    int n = snprintf(msg, sizeof msg, "pid=%d\nalpha=000\n", (int)getpid());
     if (ftruncate(fd, 0) == 0 && n > 0) (void)write(fd, msg, (size_t)n);
 
     for (int i = 0; i < 50; i++) {
@@ -229,6 +230,14 @@ static int gui_hide_begin(void) {
     unlink(hide_path);
     close(fd);
     return -1;
+}
+
+void fpvos_video_show_ui(fpvos_video_out *v, int show) {
+    if (!v || v->hide_fd < 0 || v->ui_shown == !!show) return;
+    char msg[64];
+    /* the same length as gui_hide_begin's: core.display may read it at any time */
+    int n = snprintf(msg, sizeof msg, "pid=%d\nalpha=%03d\n", (int)getpid(), show ? 255 : 0);
+    if (pwrite(v->hide_fd, msg, (size_t)n, 0) == n) v->ui_shown = !!show;
 }
 
 static void gui_hide_end(int fd) {

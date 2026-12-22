@@ -36,6 +36,7 @@
 #include "ar8030_phy.h"
 #include "ar8030_stream.h"
 #include "ar8030_tx.h"
+#include "fpvos_osd_link.h"
 #include "fpvos_rx.h"
 #include "open8030_dev.h"
 #include "open8030_mac.h"
@@ -3600,6 +3601,35 @@ static int cmd_serve(const char *run_dir, const char *cfg_path) {
     return rc;
 }
 
+const char *fpvos_run_root(void) {
+    const char *r = getenv("TG_RUN_ROOT");
+    return r && *r ? r : TG_PATH_RUN;
+}
+
+/* Bench: a made-up OSD in DJI's overlay for a while, without radio or picture. */
+static int cmd_osd_test(int argc, char **argv) {
+    const int seconds = argc > 2 ? atoi(argv[2]) : 20;
+    fpvos_osd_link l;
+    if (fpvos_osd_link_open(&l, fpvos_run_root()) != 0) return 1;
+    int taken = 0;
+    for (int t = 0; t < seconds * 10 && !g_stop; t++) {
+        ar8030_osd_screen s;
+        char line[AR8030_OSD_COLS + 1];
+        memset(&s, 0, sizeof s);
+        memset(s.cell[0], '-', sizeof s.cell[0]);
+        memset(s.cell[AR8030_OSD_ROWS - 1], '-', sizeof s.cell[0]);
+        int n = snprintf(line, sizeof line, "FPVOS OSD TEST %d.%d", t / 10, t % 10);
+        memcpy(&s.cell[4][15], line, (size_t)n);
+        for (int c = 0x20; c < 0x100; c++) s.cell[7 + (c - 0x20) / 32][10 + c % 32] = (uint8_t)c; /* the font */
+        fpvos_osd_link_screen(&l, &s);
+        if (t % 10 == 0) taken = fpvos_osd_link_tick(&l);
+        usleep(100000);
+    }
+    fpvos_osd_link_close(&l);
+    printf("osd-test: %s\n", taken ? "the preload took the screens" : "no preload listening");
+    return taken ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -3622,6 +3652,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "shm-probe")) return cmd_shm_probe(argc, argv);
     if (!strcmp(cmd, "tx-cal")) return cmd_tx_cal(argc, argv);
     if (!strcmp(cmd, "join")) return cmd_join(argc, argv);
+    if (!strcmp(cmd, "osd-test")) return cmd_osd_test(argc, argv);
     if (!strcmp(cmd, "reply-iq")) return cmd_reply_iq(argc, argv);
     if (!strcmp(cmd, "stock")) return s2_radio_stock(1) == 0 ? 0 : 1;
     if (!strcmp(cmd, "status")) {
@@ -3633,6 +3664,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|lock|bind|rx-live|decode-iq <file>|decode-fiq <file>|shm-probe|tx-cal|join|reply-iq|stock|status|self-test]\n");
+    fprintf(stderr, "usage: fpvos_view [serve|replay <file>|probe-dsp|scan|lock|bind|rx-live|decode-iq <file>|decode-fiq <file>|shm-probe|tx-cal|join|osd-test|reply-iq|stock|status|self-test]\n");
     return 2;
 }

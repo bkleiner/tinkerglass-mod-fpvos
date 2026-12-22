@@ -21,6 +21,7 @@ int fpvos_dsp_image_load(void);
 int cmd_shm_probe(int argc, char **argv); /* service/fpvos_cmd_probe.c */
 int cmd_tx_cal(int argc, char **argv);    /* service/fpvos_cmd_txcal.c */
 int cmd_join(int argc, char **argv);      /* service/fpvos_join.c */
+const char *fpvos_run_root(void);         /* tinkerglass's run directory */
 int cmd_reply_iq(int argc, char **argv);  /* service/fpvos_join.c */
 
 #endif

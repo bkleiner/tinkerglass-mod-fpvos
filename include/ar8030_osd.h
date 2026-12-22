@@ -39,6 +39,7 @@ extern "C" {
 
 typedef struct {
     uint8_t  cell[AR8030_OSD_ROWS][AR8030_OSD_COLS];
+    uint8_t  attr[AR8030_OSD_ROWS][AR8030_OSD_COLS]; /* DisplayPort attribute; the low 2 bits are the font page */
     uint64_t count;
 } ar8030_osd_screen;
 

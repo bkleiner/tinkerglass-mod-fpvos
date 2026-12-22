@@ -26,8 +26,8 @@ Goggles Linux SoC, fpvos_view
 
 - `fpvos_view join` is the only command that links to an air unit. The menu entry runs `fpvos_view serve`, which only
   receives, with the stock DSP firmware, and so cannot start an air unit's video.
-- `fpvos_preload.so` in `dji_glasses` only publishes the idle status row.
-- OSD and telemetry are parsed (`ar8030_osd.c`) but not drawn yet.
+- `fpvos.so` in `dji_glasses` publishes the idle status row and shows the OSD (below). Telemetry is parsed
+  (`ar8030_osd.c`) but not shown yet.
 - `ap_bridge.c`, `l1c_bridge.c` and the DSP image are described in [dsp/README.md](../dsp/README.md).
 
 ### Receive path
@@ -55,6 +55,22 @@ place in the pattern.
 The air unit has two symbols 0, one while it idles and one for a link: the same tones, unrelated signs. The receiver
 learns them from bursts it has decoded. When the signs were the wrong ones, it takes the DSP's factors out again
 (`soft_undo()`), demodulates the burst itself, learns the new signs and sends the DSP a new table.
+
+### OSD
+
+DJI's own DisplayPort overlay draws it, so tinkerglass's `osd_fonts` and the goggles' FC type setting apply. Not tried on
+the goggles yet.
+
+- `fpvos_view join` sends every screen as a datagram to `run/fpvos/osd.sock` (`fpvos_osd_link.c`), at most once a second
+  while nothing changes.
+- A thread of the preload (`osd_feed.c`) calls `DisplayPortProcess` (`libapp_util.so`) with the events an O4 air unit
+  would cause: heartbeat, clear, writes of up to 32 characters, draw. It queues the picture for the UI thread itself.
+- The overlay is a view in DJI's OSD, so with the first screen the GUI lease goes from alpha 0 to 255. `stock_osd.c`
+  gives the O4 parts of the OSD opacity 0, drops the two "connecting" notifications and puts off sleep. The buttons
+  work DJI's UI meanwhile.
+- After 3 s without a message, or at the end of `join`, all of that is undone.
+- The canvas layout must be HD (53x20). With the other one nothing is drawn and the log says so.
+- `fpvos_view osd-test [seconds]` shows a made-up screen without radio or picture.
 
 ### Transmit path
 

@@ -42,6 +42,9 @@ jobs:
             service/open8030_mac.c service/open8030_dev.c test/fpvos_video_fixes_test.c \
             -lm -lpthread -o /tmp/fpvos_video_fixes_test
           /tmp/fpvos_video_fixes_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Ipreload \
+            service/fpvos_osd_link.c service/ar8030_osd.c test/fpvos_osd_test.c -lpthread -o /tmp/fpvos_osd_test
+          /tmp/fpvos_osd_test
   build:
     if: github.ref_type != 'tag'
     uses: tinkerglass-org/tinkerglass/.github/workflows/mod-build.yaml@eb2565f912d19e5fab2853eb9e11d4b196644c86

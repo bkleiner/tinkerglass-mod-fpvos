@@ -36,7 +36,9 @@
   "build": {
     "preload": {
       "src": [
-        "preload/fpvos_preload.c"
+        "preload/fpvos_preload.c",
+        "preload/osd_feed.c",
+        "preload/stock_osd.c"
       ],
       "include": [
         "include",
@@ -61,7 +63,8 @@
           "service/fpvdroid_reply.c",
           "service/fpvos_cmd_probe.c",
           "service/fpvos_cmd_txcal.c",
-          "service/fpvos_join.c"
+          "service/fpvos_join.c",
+          "service/fpvos_osd_link.c"
         ],
         "include": [
           "include",

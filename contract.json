@@ -34,6 +34,18 @@
     "osd_cols": 53,
     "osd_rows": 20
   },
+  "osd_ui": {
+    "$comment": "DJI's own DisplayPort OSD in dji_glasses (fw 01.00.1600): fields of the event DisplayPortProcess (libapp_util.so) takes, and of the UI objects (libew_gls.so) the preload reads.",
+    "socket_file": "osd.sock",
+    "event_seq": 12,
+    "event_len": 16,
+    "event_data": 20,
+    "layout_hd": 2,
+    "vmt_ancestor": 16,
+    "image_opacity": 140,
+    "note_kind": 128,
+    "note_code": 132
+  },
   "s2dsp": {
     "$comment": "Volatile Sparrow2 (C5) CEVA-XC DSP, SHARERAM landmarks, and 122.88 MHz TDD TX timing margins on Goggles 3 fw 01.00.1600. Resampling from S2 native 15.36 MS/s: 2.8 MS/s = 35/192, 5.6 MS/s = 35/96, 11.2 MS/s = 35/48.",
     "native_rate_hz": 15360000,

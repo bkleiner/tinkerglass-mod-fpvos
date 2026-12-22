@@ -336,8 +336,9 @@ static void push_video_bytes(fpvos_rx *rx, const uint8_t *data, size_t len) {
 
 static void push_osd_bytes(fpvos_rx *rx, const uint8_t *data, size_t len) {
     if (!data || len == 0u) return;
-    (void)ar8030_osd_push(&rx->osd, data, len);
+    const int fresh = ar8030_osd_push(&rx->osd, data, len);
     rx->stats.osd_screens = rx->osd.screen.count;
+    if (fresh && rx->cfg.on_osd) rx->cfg.on_osd(&rx->osd.screen, rx->cfg.cb_ctx);
 }
 
 static void route_block_payload(fpvos_rx *rx, const uint8_t *buf, size_t len, int *mac_cnt) {

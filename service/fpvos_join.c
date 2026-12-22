@@ -20,6 +20,7 @@
 #include "ar8030_tx.h"
 #include "fpvdroid_reply.h"
 #include "fpvos_join_policy.h"
+#include "fpvos_osd_link.h"
 #include "fpvos_rx.h"
 #include "fpvos_rx_gain.h"
 #include "fpvos_view_internal.h"
@@ -119,6 +120,7 @@ typedef struct {
     fpvos_rx        *rx;
     fpvos_rx        *rx_bind;       /* lock phase only: 2.5 MHz bind-mode probe on the same slots */
     fpvos_video_out *vout;
+    fpvos_osd_link   osd;
     /* Pictures go to the hardware decoder from their own thread: it blocks for as long as the decoder is
      * busy, about 50 ms for each damaged picture. A dropped picture damages those after it, so one drop can
      * go on for many seconds: when the queue is full it is emptied, and pictures go on with a new keyframe. */
@@ -281,6 +283,8 @@ static void jp_report(uint32_t first, uint32_t last) {
            g_jp_miss_nowrite, g_jp_miss_nordy, g_jp_miss_rdy, g_jp_gap_hist[0], g_jp_gap_hist[1], g_jp_gap_hist[2],
            g_jp_gap_hist[3], g_jp_gap_hist[4], g_jp_gap_hist[5], g_jp_gap_hist[6], g_jp_gap_hist[7]);
 }
+
+static void join_on_osd(const ar8030_osd_screen *s, void *ctx) { fpvos_osd_link_screen(&((join_ctx *)ctx)->osd, s); }
 
 /* ---- RX: USB thread enqueues FIQ1 slots, decode thread feeds fpvos_rx ---- */
 static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
@@ -994,6 +998,7 @@ static void *join_ctl_worker(void *arg) {
                        c->dump_path);
                 __atomic_store_n(&c->dump_left, 80u, __ATOMIC_RELEASE);
             }
+            fpvos_video_show_ui(c->vout, fpvos_osd_link_tick(&c->osd));
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
@@ -1145,6 +1150,7 @@ int cmd_join(int argc, char **argv) {
     if (c->top >= c->join_f.count) c->top = 0u;
 
     int rc = 1;
+    (void)fpvos_osd_link_open(&c->osd, fpvos_run_root());
     pthread_mutex_init(&c->rx_mu, NULL);
     pthread_mutex_init(&c->q_mu, NULL);
     pthread_cond_init(&c->q_cv, NULL);
@@ -1190,6 +1196,7 @@ int cmd_join(int argc, char **argv) {
         if (getenv("FPVOS_VIDEO_SAVE")) rcfg.video_save = fopen(getenv("FPVOS_VIDEO_SAVE"), "wb");
         rcfg.on_beacon = join_on_beacon;
         rcfg.on_mac = join_on_mac;
+        rcfg.on_osd = join_on_osd;
         rcfg.cb_ctx = c;
         c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, 1);
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
@@ -1465,6 +1472,7 @@ int cmd_join(int argc, char **argv) {
                c->video_aus, c->au_drops, c->au_errs, dec, push, err);
         fpvos_video_close(c->vout);
     }
+    fpvos_osd_link_close(&c->osd);
     for (uint32_t i = 0; i < JOIN_AUQ; i++) free(c->auq[i].data);
     pthread_mutex_destroy(&c->au_mu);
     pthread_cond_destroy(&c->au_cv);

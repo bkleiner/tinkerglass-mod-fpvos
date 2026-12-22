@@ -22,6 +22,7 @@ static uint8_t crc8_dvb_s2(uint8_t crc, uint8_t v) {
 static int apply_osd_frame(ar8030_osd_parser *p, const uint8_t *payload, size_t size) {
     if (size < 3u || payload[0] != 0x35u) return 0;
     memset(p->screen.cell, 0, sizeof p->screen.cell);
+    memset(p->screen.attr, 0, sizeof p->screen.attr);
     for (size_t i = 3u; i + 4u <= size;) {
         size_t total = payload[i];
         size_t row = payload[i + 1u];
@@ -30,6 +31,7 @@ static int apply_osd_frame(ar8030_osd_parser *p, const uint8_t *payload, size_t 
         for (size_t k = 0u; k + 4u < total; k++) {
             if (row < (size_t)AR8030_OSD_ROWS && col + k < (size_t)AR8030_OSD_COLS) {
                 p->screen.cell[row][col + k] = payload[i + 4u + k];
+                p->screen.attr[row][col + k] = payload[i + 3u];
             }
         }
         i += total;

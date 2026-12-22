@@ -49,6 +49,7 @@ typedef struct {
 typedef void (*fpvos_rx_burst_cb)(const fpvos_rx_burst_info *info, void *ctx);
 typedef void (*fpvos_rx_beacon_cb)(int half, const uint8_t *payload, size_t len, void *ctx);
 typedef void (*fpvos_rx_mac_cb)(const open8030_mac_packet *pkt, void *ctx);
+typedef void (*fpvos_rx_osd_cb)(const ar8030_osd_screen *screen, void *ctx);
 
 typedef struct {
     int workers;             /* demodulator threads for bursts on a locked rhythm; 0: on the caller's */
@@ -63,6 +64,7 @@ typedef struct {
     fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
     fpvos_rx_beacon_cb on_beacon;       /* optional AR8030L1 beacon payload callback */
     fpvos_rx_mac_cb    on_mac;          /* optional decoded 0x58 MAC packet callback */
+    fpvos_rx_osd_cb    on_osd;          /* optional complete OSD screen callback */
     void              *cb_ctx;          /* opaque user pointer passed to callbacks */
 } fpvos_rx_config;
 

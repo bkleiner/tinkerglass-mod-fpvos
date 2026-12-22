@@ -1,8 +1,8 @@
 /*
  * fpvos_preload.c — dji_glasses preload for the fpvOS Sparrow2 DSP mod.
  *
- * Publishes idle/ready status to run/fpvos/status and tracks live config
- * changes. Radio control, DSP loading, and video scanout live in the
+ * Publishes idle/ready status to run/fpvos/status, tracks live config
+ * changes and shows the air unit's OSD in DJI's overlay (osd_feed.c). Radio control, DSP loading, and video scanout live in the
  * out-of-process fpvos_view binary so UI threads are never blocked.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "osd.h"
 #include "tg.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
@@ -57,6 +58,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
         snprintf(g_status_path, sizeof g_status_path, "%s/" TG_HOME_STATUS, run);
     }
     publish_idle_status();
+    osd_feed_start(H);
     TG_LOG(H, TG_INFO, "preload ready (S2 DSP fpvOS scaffold)");
     return 0;
 }

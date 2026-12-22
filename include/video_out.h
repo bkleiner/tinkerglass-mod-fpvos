@@ -28,6 +28,9 @@ typedef struct fpvos_video_out fpvos_video_out;
  * Returns NULL on failure (e.g. non-goggles host or display unavailable). */
 fpvos_video_out *fpvos_video_open(int codec, int width, int height, int hide_gui);
 
+/* Show DJI's UI over the picture (it draws the OSD), or hide it again as after opening. One thread only. */
+void fpvos_video_show_ui(fpvos_video_out *v, int show);
+
 /* Submit one Annex-B Access Unit (H.265/H.264 NAL units with 00 00 00 01). */
 int fpvos_video_submit_au(fpvos_video_out *v, const uint8_t *au, size_t len, uint64_t pts_us);
 
