@@ -37,6 +37,10 @@ from the bodies alone, and an air unit with another identity ignores those. Anot
 Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware),
 `FPVOS_DDC=0` (resample on the ARM), `FPVOS_BINS=0` (the DSP resamples, the FFT stays on the ARM).
 
+Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
+With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and
+keeps the first slots from there; the DSP then goes back to symbols.
+
 ## Things to know before changing the receiver
 
 - **Speed.** MCS 6 needs about 2.2 ms of CPU per 1 ms slot on the A55, hence the worker threads.
@@ -83,8 +87,9 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
    cross the USB. Until then a slot of symbols still takes a whole 32 KB transfer, also when it is empty.
 8. Bring `join` into the menu entry, draw the OSD, and send the other commands to the air unit.
 9. Find out why MCS 6 blocks failed in the weak run (peak 200..500 of 2047). Not receiver noise: that is ~1.3 counts at
-   the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet;
-   in all recordings the channel is flat over the signal's width.
+   the stock gain, 40 dB below such a signal, and more gain would win 2 dB at most. No recording of such a run exists yet
+   (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
+   is fixed: a burst's sign hung on leakage, and noise could flip it.
 10. Find out why one start heard no air unit. `join` now prints what it received.
 
 ## Bench rules

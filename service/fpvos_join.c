@@ -129,6 +129,7 @@ typedef struct {
     int              gain_req;   /* under a_mu: send gain_down for gain_ant */
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
+    int              use_bins;
     uint32_t         gain_ant, gain_down, gain_tlm;
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
@@ -186,6 +187,8 @@ typedef struct {
     const char      *ring_path;     /* FPVOS_JOIN_RING: keep the last ring_n raw FIQ slots in RAM */
     uint8_t         *iqring;
     uint32_t         ring_n, ring_head, ring_on;
+    int              ring_bad;      /* FPVOS_JOIN_RING_BAD=N: record only once N % of a second's blocks fail */
+    int              ring_waits, ring_runs; /* for that; since they did (the first ring_n slots are kept) */
     uint64_t         heard_n;       /* on-rhythm burst count at the last change, and when that was */
     uint64_t         heard_us;
     int              free_run;      /* DRYRUN only: no air unit, synthetic nominal-cycle anchor */
@@ -412,6 +415,34 @@ static void join_ring_flush(join_ctx *c, const char *why) {
     fflush(stdout);
 }
 
+/* Once a second. Too many of its blocks failed: have the DSP send samples again and record them, once a run. They are
+ * written at exit: that takes seconds, and without this thread the replies stop and the air unit drops the link. */
+static void join_ring_when_bad(join_ctx *c, const fpvos_rx_stats *st, uint64_t last[2]) {
+    uint64_t all = 0u, bad = 0u;
+    for (int i = 0; i < 5; i++) {
+        all += st->coded_blocks[i];
+        bad += st->coded_bad[i];
+    }
+    const uint64_t n = all - last[0], b = bad - last[1];
+    last[0] = all;
+    last[1] = bad;
+    if (c->ring_waits && n >= 100u && b * 100u >= n * (uint64_t)c->ring_bad) {
+        printf("join: %llu of %llu blocks failed in the last second: recording\n", (unsigned long long)b, (unsigned long long)n);
+        c->ring_waits = 0;
+        c->ring_runs = 1;
+        pthread_mutex_lock(&c->rx_mu);
+        fpvos_rx_use_bins(c->rx, 0);
+        pthread_mutex_unlock(&c->rx_mu);
+        __atomic_store_n(&c->ring_on, 1u, __ATOMIC_RELEASE);
+    } else if (c->ring_runs == 1 && __atomic_load_n(&c->ring_head, __ATOMIC_ACQUIRE) >= c->ring_n) {
+        c->ring_runs = 2;
+        printf("join: recorded %u slots, to be written at the end\n", c->ring_n);
+        pthread_mutex_lock(&c->rx_mu);
+        fpvos_rx_use_bins(c->rx, c->use_bins);
+        pthread_mutex_unlock(&c->rx_mu);
+    }
+}
+
 static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
     join_enqueue(c, slot);
@@ -420,7 +451,10 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     memcpy(&c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, sizeof c->gain_tlm);
     jp_frame(slot);
     jp_tlm(&c->tlm);
-    if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE)) {
+    uint32_t len;
+    memcpy(&len, slot + 28u, 4u);
+    if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES &&
+        !(c->ring_runs && c->ring_head >= c->ring_n)) {
         uint32_t h = c->ring_head;
         memcpy(c->iqring + (size_t)(h % c->ring_n) * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
         __atomic_store_n(&c->ring_head, h + 1u, __ATOMIC_RELEASE);
@@ -795,6 +829,7 @@ typedef struct {
     uint64_t           t_gain, gain_n, gain_sum;
     float              peak;
     uint64_t           last_vbytes, last_key, last_ask;
+    uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
 } join_ctl;
 
@@ -930,6 +965,7 @@ static void *join_ctl_worker(void *arg) {
             pthread_mutex_lock(&c->rx_mu);
             fpvos_rx_get_stats(c->rx, &st);
             pthread_mutex_unlock(&c->rx_mu);
+            join_ring_when_bad(c, &st, k->last_coded);
             /* Never keep transmitting blind: stop once no bursts arrive on the air unit's rhythm.
              * Decoded blocks are not required (the air unit may send something we cannot read). Our
              * own leakage can look like bursts, but not on rhythm, so demand a tight lock. */
@@ -1027,7 +1063,12 @@ int cmd_join(int argc, char **argv) {
         if (c->ring_n < 16u) c->ring_n = 16u;
         if (c->ring_n > 1000u) c->ring_n = 1000u;
         c->iqring = malloc((size_t)c->ring_n * S2_FIQ_SLOT_BYTES);
-        if (c->iqring) {
+        const char *rb = getenv("FPVOS_JOIN_RING_BAD");
+        if (rb && c->iqring) {
+            c->ring_bad = atoi(rb);
+            c->ring_waits = 1;
+            printf("join: ring: %u slots for %s once %d %% of the blocks fail\n", c->ring_n, c->ring_path, c->ring_bad);
+        } else if (c->iqring) {
             c->ring_on = 1u;
             printf("join: ring: keeping the last %u FIQ slots (%u MB) for %s\n", c->ring_n,
                    (unsigned)(((size_t)c->ring_n * S2_FIQ_SLOT_BYTES) >> 20), c->ring_path);
@@ -1333,7 +1374,8 @@ int cmd_join(int argc, char **argv) {
         pthread_mutex_lock(&c->rx_mu);
         const uint32_t ddc_f = stream_f && !(de && de[0] == '0') && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
         const char *be = getenv("FPVOS_BINS"); /* 0: the DSP only resamples */
-        fpvos_rx_use_bins(c->rx, ddc_f && !(be && be[0] == '0'));
+        c->use_bins = ddc_f && !(be && be[0] == '0');
+        fpvos_rx_use_bins(c->rx, c->use_bins);
         pthread_mutex_unlock(&c->rx_mu);
         int sr = s2_bridge_stream_duplex(ant | stream_f | ddc_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
                                          &g_stop, &got, (int)(epoch_frames * 2u + 5000u));

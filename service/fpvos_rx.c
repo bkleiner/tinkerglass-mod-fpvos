@@ -1529,7 +1529,7 @@ static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start) {
 /* Tell the DSP where the symbols are, or to go back to samples. `start` as above, of slot `seq`. */
 static void bins_manage(fpvos_rx *rx, uint32_t seq, int64_t start) {
     rx->bins_since++;
-    if (!rx->gate_on || !rx->rhythm.locked) {
+    if (!rx->bins_wanted || !rx->gate_on || !rx->rhythm.locked) {
         if (rx->bins_ordered || (rx->bins_live && rx->bins_since >= FPVOS_BINS_REORDER)) {
             rx->want_turn = 0;
             rx->want_plan = 1;
@@ -1911,7 +1911,7 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     }
     if (rx->resampled) slot_start -= AR8030_SLOT_DDC_DELAY * 8;
     if (rx->bins_live) { /* the DSP missed this one, or is back at samples */
-        if (rx->gate_on && ++rx->bins_silent < FPVOS_BINS_SILENT) return 0;
+        if (rx->gate_on && rx->bins_ordered && ++rx->bins_silent < FPVOS_BINS_SILENT) return 0;
         rx->bins_live = rx->bins_open = rx->bins_ordered = 0;
     }
     if (rx->bins_wanted && resampled) bins_manage(rx, seq, slot_start);
