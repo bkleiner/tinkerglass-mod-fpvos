@@ -1145,9 +1145,13 @@ int cmd_join(int argc, char **argv) {
     int locked = 0, bind_mode = 0;
     fpvos_rx_stats bst;
     memset(&bst, 0, sizeof bst);
+    uint32_t lock_slots = 0u;
+    int lock_err = 0;
     for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < 25; tries++) {
         uint32_t got = 0u;
-        if (s2_bridge_stream_fiq_cb(ant | stream_f, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000) != 0) break;
+        lock_err = s2_bridge_stream_fiq_cb(ant | stream_f, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000);
+        lock_slots += got;
+        if (lock_err != 0) break;
         while (!g_stop) { /* let the decoder drain */
             pthread_mutex_lock(&c->q_mu);
             int empty = (c->rxq_head == c->rxq_tail);
@@ -1179,6 +1183,15 @@ int cmd_join(int argc, char **argv) {
            ch, freq_mhz, live ? "LIVE-TX Band-4" : "DRYRUN (RF OFF)", gain,
            c->join_f.count, c->top, c->join_f.count, c->have_bind ? " + bind" : "",
            locked ? "LOCKED" : "NOT locked");
+    if (!locked && !bind_mode && !g_stop) {
+        fpvos_rx_stats ls;
+        memset(&ls, 0, sizeof ls);
+        if (c->rx) fpvos_rx_get_stats(c->rx, &ls);
+        printf("join: no air unit heard: radio %s, receiver %s, stream %s, %u ms received, %llu bursts, strongest %d of 2047\n",
+               loaded ? "loaded" : "NOT loaded", rx_thr_ok ? "running" : "NOT running", lock_err ? "BROKEN" : "ok", lock_slots,
+               (unsigned long long)ls.bursts_detected, ls.peak_iq);
+        if (loaded) s2_dsp_image_report();
+    }
     fflush(stdout);
 
     /* 2. Configure the L1C scheduler. */
