@@ -944,7 +944,8 @@ static int burst_finish(fpvos_rx *rx, burst_job *job) {
     if (!job->locked) return 0;
 
     rx->stats.bursts_locked++;
-    rx->stats.bursts_clipped += (uint64_t)(job->ddc.peak >= 2047);
+    rx->stats.peak_sum += (uint64_t)job->ddc.peak_mid;
+    rx->stats.bursts_clipped += (uint64_t)(job->ddc.peak_mid >= 2047);
     rx->last_kcfo = job->kcfo;
 
     /* Update 122.88 MHz TDD rhythm tracker using burst energy onset

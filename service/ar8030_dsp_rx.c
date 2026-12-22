@@ -321,6 +321,13 @@ size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, doubl
     }
     int peak = -lo > hi ? -lo : hi, sh = 0;
     d->peak = peak;
+    int mlo = 0, mhi = 0;
+    for (size_t k = 2u * (in_len / 4u); k < 2u * (in_len - in_len / 4u); k++) {
+        int v = raw[k];
+        if (v < mlo) mlo = v;
+        if (v > mhi) mhi = v;
+    }
+    d->peak_mid = -mlo > mhi ? -mlo : mhi;
     while (sh < 6 && (peak << (sh + 1)) < 23000) sh++;
     const float scale = 1.0f / (32767.0f * (float)(1 << sh));
 

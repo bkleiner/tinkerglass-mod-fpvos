@@ -84,6 +84,9 @@
     "fiq_payload_bytes": 61440,
     "record_chain_base": 1931476992,
     "boot_stub_base": 1932787712,
+    "rfc_spi_base": 1375766528,
+    "l1c_rx_gain_word": 1898364968,
+    "l1c_rx_gain_table_ptr": 1898365152,
     "shareram_ring_base": 1932001280,
     "rxdfe_ping_base": 1932132352,
     "rxdfe_pong_base": 1932263424

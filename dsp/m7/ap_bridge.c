@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "../../include/fpvos_tx_sched.h"
+#include "../../gen/tg_fpvos_contract.h"
 
 typedef int      (*omc_init_fn)(void);
 typedef int      (*kal_task_create_fn)(void **handle, const void *attr);
@@ -177,6 +178,7 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 #define DUPLEX_OP_READY     2u /* a0 = slot, a1 = seq */
 #define DUPLEX_OP_HB        3u
 #define DUPLEX_OP_ANCHOR    4u /* a0 = anchor_tx, a1 = anchor_frac */
+#define DUPLEX_OP_RXGAIN    6u /* a0 = antenna (0/1), a1 = 2 dB steps below the gain the stock L1C set */
 #define DUPLEX_OP_END       5u /* host is done: leave the stream loop now (clean early stop) */
 #define DUPLEX_MAX_CHUNK    16384u
 #define FIQ_TLM_OFF         61504u /* 16 scheduler telemetry words inside each streamed FIQ1 slot */
@@ -516,6 +518,56 @@ static int duplex_begin_write(uint32_t addr, uint32_t len) {
     return 1;
 }
 
+/* ---- RX gain ----
+ * A direct write of the RFIC's gain register takes effect within two samples and without a new receive
+ * window (method: tinkerglass mods/analog/hook/hook.c). Antennas 0 and 1 only: their RFIC hangs on SPI
+ * port 0, whereas the timed 5.8 GHz TX programs use port 1. Touches RX gain registers, never TX ones. */
+#define RXGAIN_STEPS        44u
+#define RFSPI_PORT0         ((uint32_t)TG_S2DSP_RFC_SPI_BASE)
+#define RXGAIN_WORD(i)      REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_WORD + 4u * (i)) /* [24:17] = gain byte */
+#define RXGAIN_EVERY        8u /* frames (1 ms) between rewrites */
+static uint32_t g_rxg_on, g_rxg_ant, g_rxg_down, g_rxg_base, g_rxg_n, g_rxg_err, g_rxg_tlm;
+
+__attribute__((noinline, minsize))
+static uint32_t rfspi0_write(uint32_t word) {
+    REG32(RFSPI_PORT0 + 0x50u) = 2u;
+    REG32(RFSPI_PORT0 + 0x14u) = word;
+    REG32(RFSPI_PORT0 + 0x1cu) = ((0x52100000u >> 8) << 1) | 1u;
+    for (uint32_t k = 0u; k < 2000u; k++) {
+        if (REG32(RFSPI_PORT0 + 0x44u) & 2u) {
+            REG32(RFSPI_PORT0 + 0x50u) = 2u;
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* g_rxg_down steps below the gain the stock L1C had set when this was first used */
+__attribute__((noinline, minsize))
+static void rxgain_apply(void) {
+    uint32_t t = REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR), k = g_rxg_base;
+    if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }
+    if (!g_rxg_on) {
+        uint32_t byte = (RXGAIN_WORD(g_rxg_ant) >> 17) & 0xffu;
+        for (k = 0u; k < RXGAIN_STEPS && (REG32(t + 4u * k) & 0xffu) != byte; k++) { }
+        if (k == RXGAIN_STEPS) { g_rxg_err++; return; }
+        g_rxg_base = k;
+        g_rxg_on = 1u;
+    }
+    k += g_rxg_down;
+    if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
+    uint32_t byte = REG32(t + 4u * k) & 0xffu;
+    uint32_t bad = rfspi0_write(0x7c00u); /* register bank 0, as the stock lists do */
+    if (!bad) bad = rfspi0_write(((g_rxg_ant & 1u) ? 0x2d00u : 0x2500u) | byte);
+    g_rxg_err += bad;
+    g_rxg_tlm = 0x80000000u | ((g_rxg_err & 0xffu) << 16) | (k << 8) | byte;
+}
+
+/* Once a frame. The stock L1C now and then writes its own gain back, without a trace in RXGAIN_WORD. */
+static void rxgain_keep(void) {
+    if (g_rxg_on && g_rxg_err < 16u && ++g_rxg_n % RXGAIN_EVERY == 0u) rxgain_apply();
+}
+
 /* Handle host packets already waiting on bulk-OUT (non-blocking); at most `max_pkts` headers
  * and ~112 KiB of payload per call. Returns nonzero if anything was consumed. */
 __attribute__((noinline, minsize))
@@ -557,6 +609,12 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
             if (sched_set_ready(h->a0, h->a1) != 0) g_duplex_rejects++;
         } else if (h->cmd == DUPLEX_OP_ANCHOR) {
             sched_anchor(h->a0, h->a1);
+        } else if (h->cmd == DUPLEX_OP_RXGAIN) {
+            if (h->a0 < 2u && h->a1 < RXGAIN_STEPS) {
+                g_rxg_ant = h->a0;
+                g_rxg_down = h->a1;
+                rxgain_apply();
+            }
         } else if (h->cmd == DUPLEX_OP_END) {
             g_duplex_end = 1u;
             break;
@@ -575,6 +633,7 @@ static void async_pkt_free_cb(void *raw_hdr) {
     __asm__ volatile("dmb sy" ::: "memory");
 }
 
+__attribute__((noinline, minsize))
 static void async_pool_init(void) {
     struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
     for (uint32_t i = 0u; i < AP_ASYNC_NUM_DESCS; i++) {
@@ -583,6 +642,7 @@ static void async_pool_init(void) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+__attribute__((noinline, minsize))
 static int async_pool_drain(void) {
     struct ap_async_desc *pool = (struct ap_async_desc *)(uintptr_t)AP_ASYNC_DESC_BASE;
     for (uint32_t wait = 0u; wait < 50u; wait++) {
@@ -1390,6 +1450,8 @@ static void fpvos_ap_task(void *arg) {
                     sched_tlm(tw);
                     g_dx_prof[7]++;
                     for (uint32_t i = 0u; i < 8u; i++) tw[16u + i] = g_dx_prof[i]; /* S2_FIQ_DXPROF_OFF (pad) */
+                    rxgain_keep();
+                    tw[24] = g_rxg_tlm; /* S2_FIQ_RXGAIN_OFF */
                 }
                 if (async_submit_32k(opened, i0, b0) != 0 ||
                     async_submit_32k(opened, i1, b1) != 0) {

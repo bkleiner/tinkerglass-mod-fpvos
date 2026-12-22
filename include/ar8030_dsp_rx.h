@@ -81,6 +81,7 @@ typedef struct {
     int    up, down, taps, half;
     int16_t *h;    /* [up * taps] Q15, each phase in input order */
     int peak;      /* largest |I| or |Q| of the last input */
+    int peak_mid;  /* the same over its middle half: our own reply, far louder, can reach into the ends */
     int16_t *work; /* mixed input, one piece at a time: I, then Q */
 } ar8030_ddc;
 

@@ -63,6 +63,10 @@ Start the bind at least 8 s after the air unit's `pairing: start`.
   next one with parameter sets after a damaged one.
 - **Hidden pictures.** The decoder leaves the plane sizes of a damaged picture at zero; they were taken for empty
   buffers and never shown.
+- **Receive gain.** Next to the air unit the stock gain compresses its bursts. `join` now sets the RFIC gain itself
+  (antennas 0 and 1; `fpvos_rx_gain.h`, `DUPLEX_OP_RXGAIN`): it settled at -12 dB within the first second. The stock
+  firmware writes its own gain back now and then, so ours is rewritten every 8 ms. The level is taken from the middle
+  of a burst only: our own reply saturates the antenna at any gain, and earlier "overdriven" counts included it.
 - **Damaged pictures** keep the hardware decoder busy for ~50 ms each; they are queued on a thread of their own.
 
 The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons:
@@ -70,9 +74,8 @@ it sent none while linked (600 slots) and about 0.3 a slot when idle.
 
 ## Open items, in order
 
-1. Clean video. In the best 14 s run about 70 % of the slice records arrived intact, 5 % of the slots were dropped for
-   lack of CPU and 6 % of the bursts were missing. Bursts that arrive whole decode almost without errors (99 of 101
-   records in the cleanest recording), and lost ones are never sent again.
+1. Clean video. With the gain control, 95 % of the slice records arrived intact in a 13 s run (70 % before); 1 % of
+   the slots were dropped for lack of CPU and 4 % of the bursts were missing. Lost ones are never sent again.
 2. Every ~11..100 ms a slot comes about 8 ms late, before it reaches the goggles' CPU. Suspected: the stock search
    state machine's 6 ms cutouts.
 3. The bind run's new policy (handshake once) is not tried live yet.
