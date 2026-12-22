@@ -917,9 +917,21 @@ void s2_dsp_image_report(void) {
     usleep(20000);
     (void)s2_bridge_dsp_status(w2, 1000);
     (void)s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_FLAG_SHM, &flag, 4u, 1000);
-    printf("dsp: %s, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us, L1C %s (assert %08x)\n",
-           st[w[0] & 3u], w[1] / 122.88, w[2], w[3], w[4], w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0,
+    printf("dsp: %s, failed starts %u, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us, L1C %s (assert %08x)\n",
+           st[w[0] & 3u], w[0] >> 8 & 0xffu, w[1] / 122.88, w[2], w[3], w[4], w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0,
            w2[14] != w[14] && w2[15] != w[15] ? "runs" : "STOPPED", flag);
+}
+
+int s2_bridge_dsp_last_block(uint32_t *in, uint32_t *out) {
+    const uint32_t base = (uint32_t)TG_S2DSP_DSP_DMEM_AXI;
+    const struct { uint32_t at, n; uint32_t *to; } part[2] = { { 0x40000u - 256u, 256u + S2_FIQ_PAYLOAD_BYTES, in }, { 0x10000u, S2_FIQ_DDC_BYTES, out } };
+    for (int p = 0; p < 2; p++) {
+        for (uint32_t o = 0u; o < part[p].n; o += 4096u) {
+            uint32_t n = part[p].n - o < 4096u ? part[p].n - o : 4096u;
+            if (s2_bridge_read_shm(base + part[p].at + o, part[p].to + o / 4u, n, 1000) != 0) return -1;
+        }
+    }
+    return 0;
 }
 
 static int write_shm_all(uint32_t addr, const uint8_t *p, size_t len) {
@@ -1166,8 +1178,6 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
               rsp.len == (uint32_t)((uint64_t)n_frames * S2_FIQ_SLOT_BYTES));
     }
 
-    size_t want_bytes = (size_t)n_frames * S2_FIQ_SLOT_BYTES;
-    size_t got_bytes = 0u;
     size_t slot_fill = 0u;
     uint32_t got_frames = 0u;
     if (ok) {
@@ -1211,7 +1221,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
         int aborted = 0;
         int draining = 0, end_sent = 0;
         uint64_t drain_until = 0;
-        while (ok && !aborted && got_bytes < want_bytes && inflight > 0) {
+        while (ok && !aborted && got_frames < n_frames && inflight > 0) {
             if (pull && !draining && mono_us() - last_in_us > 1500000u) { ok = 0; break; }
             if (stop && *stop) {
                 /* Clean early stop: let queued host packets reach the AP in-stream, then send
@@ -1237,7 +1247,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 }
             }
             /* Stop sending 4 frames before the end so the AP consumes every packet in-stream. */
-            while (ok && pull && !draining && want_bytes - got_bytes > 4u * (size_t)S2_FIQ_SLOT_BYTES) {
+            while (ok && pull && !draining && n_frames - got_frames > 4u) {
                 int q = -1;
                 for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
                 if (q < 0) break;
@@ -1275,7 +1285,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
             /* Keep one HB queued behind the real packets: the AP stops its OUT poll at an HB, so it
              * never issues a DEV_READ on an empty bulk-OUT (which stalls the stream for 10 ms). */
             if (ok && pull && !draining && filler_q < 0 &&
-                want_bytes - got_bytes > 4u * (size_t)S2_FIQ_SLOT_BYTES) {
+                n_frames - got_frames > 4u) {
                 for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { filler_q = i; break; }
                 if (filler_q >= 0) {
                     uint8_t *b = obuf + (size_t)filler_q * (16u + S2_DUPLEX_MAX_CHUNK);
@@ -1304,7 +1314,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 break;
             }
             if (pr == 0) continue;
-            while (inflight > 0 && got_bytes < want_bytes && !aborted) {
+            while (inflight > 0 && got_frames < n_frames && !aborted) {
                 struct usbdevfs_urb *u = NULL;
                 if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &u) < 0) {
                     if (errno == EAGAIN || errno == EINTR) break;
@@ -1323,16 +1333,20 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 last_in_us = mono_us();
                 const uint8_t *src = (const uint8_t *)u->buffer;
                 size_t rem = (size_t)u->actual_length;
-                if (rem > want_bytes - got_bytes) rem = want_bytes - got_bytes;
-                got_bytes += rem;
                 size_t copy_len = rem;
-                while (copy_len > 0u) {
+                while (copy_len > 0u && got_frames < n_frames) {
                     size_t need = S2_FIQ_SLOT_BYTES - slot_fill;
                     size_t take = (copy_len < need) ? copy_len : need;
                     memcpy(slot_buf + slot_fill, src, take);
                     src += take;
                     slot_fill += take;
                     copy_len -= take;
+                    if (slot_fill == URB_CHUNK && slot_buf[28] == (S2_FIQ_DDC_BYTES & 0xffu) &&
+                        slot_buf[29] == (S2_FIQ_DDC_BYTES >> 8) && slot_buf[30] == 0u && slot_buf[31] == 0u) {
+                        /* resampled: all in one chunk, the telemetry at its place in the second */
+                        memcpy(slot_buf + S2_FIQ_TLM_OFF, slot_buf + S2_FIQ_TLM_OFF - URB_CHUNK, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
+                        slot_fill = S2_FIQ_SLOT_BYTES;
+                    }
                     if (slot_fill == S2_FIQ_SLOT_BYTES) {
                         slot_fill = 0u;
                         got_frames++;
@@ -1342,7 +1356,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                         }
                     }
                 }
-                if (!aborted && got_bytes < want_bytes && !(stop && *stop)) {
+                if (!aborted && got_frames < n_frames && !(stop && *stop)) {
                     u->actual_length = 0;
                     u->status = 0;
                     if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { ok = 0; break; }
@@ -1521,6 +1535,11 @@ int s2_bridge_query_ping(s2_bridge_ping *out, int timeout_ms) {
     return -1;
 }
 
+int s2_bridge_dsp_last_block(uint32_t *in, uint32_t *out) {
+    (void)in; (void)out;
+    return -1;
+}
+
 int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms) {
     (void)addr; (void)out; (void)len; (void)timeout_ms;
     return -1;
@@ -1689,4 +1708,15 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
     uint32_t w[16] = { 0 };
     if (slot) memcpy(w, slot + S2_FIQ_TLM_OFF, sizeof w);
     sched_tlm_parse(w, slot ? 16u : 0u, out);
+}
+
+void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_SLOT_BYTES]) {
+    uint32_t n;
+    memcpy(&n, src + 28u, 4u);
+    if (n != S2_FIQ_DDC_BYTES) {
+        memcpy(dst, src, S2_FIQ_SLOT_BYTES);
+        return;
+    }
+    memcpy(dst, src, 64u + S2_FIQ_DDC_BYTES);
+    memcpy(dst + S2_FIQ_TLM_OFF, src + S2_FIQ_TLM_OFF, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
 }

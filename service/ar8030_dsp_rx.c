@@ -378,6 +378,50 @@ size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, doubl
     return n_out;
 }
 
+void ar8030_slot_ddc_init(ar8030_slot_ddc *d) {
+    enum { UP = AR8030_SLOT_PHASES, DOWN = 96, NT = AR8030_SLOT_TAPS, HALF = UP * NT / 2 };
+    const double beta = 4.5, i0b = bessel_i0(beta);
+    for (int p = 0; p < UP; p++) {
+        const int newest = (HALF + p * DOWN) / UP, phase = (HALF + p * DOWN) % UP;
+        double v[NT], sum = 0.0;
+        for (int k = 0; k < NT; k++) {
+            double m = (double)(k * UP + phase - HALF), a = PI_D * m / (double)DOWN, u = 2.0 * m / (double)(UP * NT);
+            double arg = 1.0 - u * u;
+            v[k] = (m == 0.0 ? 1.0 : sin(a) / a) * bessel_i0(beta * sqrt(arg > 0.0 ? arg : 0.0)) / i0b;
+            sum += v[k];
+        }
+        for (int k = 0; k < NT; k++) { /* times exp(-j 2 pi k / 32), conjugated */
+            double w = 2.0 * PI_D * (double)k / 32.0, g = 32767.0 * v[k] / sum;
+            d->c_re[p][NT - 1 - k] = (int16_t)floor(g * cos(w) + 0.5);
+            d->c_im[p][NT - 1 - k] = (int16_t)floor(g * sin(w) + 0.5);
+        }
+        const int at = newest - AR8030_SLOT_DDC_DELAY;
+        d->first[p] = at - (NT - 1);
+        d->rot_re[p] = (float)cos(2.0 * PI_D * (double)(at & 31) / 32.0);
+        d->rot_im[p] = (float)sin(2.0 * PI_D * (double)(at & 31) / 32.0);
+    }
+}
+
+void ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar8030_ci16 out[AR8030_SLOT_OUT]) {
+    for (int t = 0; t < AR8030_SLOT_IN / AR8030_SLOT_PIECE; t++) {
+        for (int p = 0; p < AR8030_SLOT_PHASES; p++) {
+            for (int n = 0; n < AR8030_SLOT_LANES; n++) {
+                const ar8030_ci16 *x = in + t * AR8030_SLOT_PIECE + n * 96 + d->first[p];
+                int sr = 0, si = 0;
+                for (int k = 0; k < AR8030_SLOT_TAPS; k++) {
+                    int xr = x[k].i * AR8030_SLOT_DDC_GAIN, xi = x[k].q * AR8030_SLOT_DDC_GAIN;
+                    int cr = d->c_re[p][k], ci = d->c_im[p][k];
+                    sr += (xr * cr + xi * ci) >> 15;
+                    si += (xi * cr - xr * ci) >> 15;
+                }
+                out->i = (int16_t)sr;
+                out->q = (int16_t)si;
+                out++;
+            }
+        }
+    }
+}
+
 void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]) {
@@ -577,10 +621,56 @@ static float qam_level(float x, int four, float inner, float border) {
     return (x < 0.0f) ? -a : a;
 }
 
-static int8_t clamp_i8(float v) {
-    if (v > 127.0f) return 127;
-    if (v < -127.0f) return -127;
-    return (int8_t)lroundf(v);
+static inline int8_t clamp_i8(float v) { /* written so that a loop of it vectorizes */
+    v = v > 127.0f ? 127.0f : (v < -127.0f ? -127.0f : v);
+    return (int8_t)(int)(v + (v < 0.0f ? -0.5f : 0.5f));
+}
+
+/* One symbol's equalised tones to hard bits (first bit = MSB) and soft values (> 0: bit 1). Returns the number of
+ * tones close to a decision border. */
+static int demap_16qam(const float *restrict re, const float *restrict im, const float *restrict scale,
+                       float border, float margin, uint8_t *restrict bits, int8_t *restrict soft) {
+    uint8_t nib[AR8030_WIDE_DATA_TONES];
+    int bad = 0;
+    for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+        float ar = fabsf(re[j]), ai = fabsf(im[j]);
+        bad += (ar < margin) | (fabsf(ar - border) < margin) | (ai < margin) | (fabsf(ai - border) < margin);
+    }
+    for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+        nib[j] = (uint8_t)((re[j] > 0.0f ? 8 : 0) | (fabsf(re[j]) < border ? 4 : 0) |
+                           (im[j] > 0.0f ? 2 : 0) | (fabsf(im[j]) < border ? 1 : 0));
+    }
+    if (bits) {
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES / 2; j++) bits[j] = (uint8_t)(nib[2 * j] << 4 | nib[2 * j + 1]);
+    }
+    if (soft) {
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            soft[4 * j]     = clamp_i8(re[j] * scale[j]);
+            soft[4 * j + 1] = clamp_i8((border - fabsf(re[j])) * scale[j]);
+            soft[4 * j + 2] = clamp_i8(im[j] * scale[j]);
+            soft[4 * j + 3] = clamp_i8((border - fabsf(im[j])) * scale[j]);
+        }
+    }
+    return bad;
+}
+
+static int demap_qpsk(const float *restrict re, const float *restrict im, const float *restrict scale,
+                      float margin, uint8_t *restrict bits, int8_t *restrict soft) {
+    uint8_t two[AR8030_WIDE_DATA_TONES];
+    int bad = 0;
+    for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) bad += (fabsf(re[j]) < margin) | (fabsf(im[j]) < margin);
+    for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) two[j] = (uint8_t)((re[j] > 0.0f ? 2 : 0) | (im[j] > 0.0f ? 1 : 0));
+    if (bits) {
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES / 4; j++)
+            bits[j] = (uint8_t)(two[4 * j] << 6 | two[4 * j + 1] << 4 | two[4 * j + 2] << 2 | two[4 * j + 3]);
+    }
+    if (soft) {
+        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
+            soft[2 * j]     = clamp_i8(re[j] * scale[j]);
+            soft[2 * j + 1] = clamp_i8(im[j] * scale[j]);
+        }
+    }
+    return bad;
 }
 
 void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
@@ -599,8 +689,9 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
     const float border = four ? (2.0f * inner) : 0.0f;
     const float margin = inner / 6.0f;
 
-    ar8030_cf *z = calloc((size_t)AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES, sizeof(ar8030_cf));
-    if (!z) return;
+    const size_t n_data = (size_t)AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES;
+    float *zr = malloc(2u * n_data * sizeof *zr), *zi = zr ? zr + n_data : NULL;
+    if (!zr) return;
     float sym_power[AR8030_DL_DATA_SYMBOLS];
     int near_k = -1, best_k = 200;
 
@@ -653,7 +744,8 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
 
         /* I and Q of the data tones in separate rows, so that each step below vectorizes. */
         const uint16_t *tlist = data_tones + (size_t)s * AR8030_WIDE_DATA_TONES;
-        float dr[AR8030_WIDE_DATA_TONES], di[AR8030_WIDE_DATA_TONES], x[AR8030_WIDE_DATA_TONES];
+        float *restrict dr = zr + (size_t)s * AR8030_WIDE_DATA_TONES, *restrict di = zi + (size_t)s * AR8030_WIDE_DATA_TONES;
+        float x[AR8030_WIDE_DATA_TONES];
         float power = 1e-20f;
         for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
             x[j] = (float)ar8030_tone_5m((int)tlist[j]);
@@ -722,11 +814,6 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
                 }
             }
         }
-        ar8030_cf *d = z + (size_t)s * AR8030_WIDE_DATA_TONES;
-        for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
-            d[j].re = dr[j];
-            d[j].im = di[j];
-        }
     }
 
     float mean_sure = 1.0f;
@@ -747,49 +834,30 @@ void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_
     }
     float usual_power = sp_sorted[AR8030_DL_DATA_SYMBOLS / 2];
 
-    const size_t blk_tones = (AR8030_DL_DATA_SYMBOLS / 2u) * AR8030_WIDE_DATA_TONES;
-    const size_t blk_bytes = (blk_tones * (size_t)bits_per_tone) / 8u;
+    const size_t sym_bytes = (size_t)AR8030_WIDE_DATA_TONES * (size_t)bits_per_tone / 8u;
+    float weight[AR8030_TONES_5M];
+    for (int i = 0; i < (int)AR8030_TONES_5M; i++) {
+        float w = sure ? sure[i] / mean_sure : 1.0f;
+        weight[i] = (w > 2.0f ? 2.0f : w) * (32.0f / inner);
+    }
 
     for (int h = 0; h < 2; h++) {
-        uint8_t *bits = block_bits_out ? block_bits_out[h] : NULL;
-        int8_t  *soft = soft_out ? soft_out[h] : NULL;
-        if (bits) memset(bits, 0, blk_bytes);
+        const int half = (int)AR8030_DL_DATA_SYMBOLS / 2;
         int bad = 0;
-        size_t nb = 0;
-
-        for (size_t k = 0; k < blk_tones; k++) {
-            size_t idx = (size_t)h * blk_tones + k;
-            float re = z[idx].re;
-            float im = z[idx].im;
-            int d_re = fabsf(re) < margin || (four && fabsf(fabsf(re) - border) < margin);
-            int d_im = fabsf(im) < margin || (four && fabsf(fabsf(im) - border) < margin);
-            if (d_re || d_im) bad++;
-
-            float snr_w = sure ? (sure[data_tones[idx]] / mean_sure) : 1.0f;
-            if (snr_w > 2.0f) snr_w = 2.0f;
-            int sym_idx = (int)(idx / AR8030_WIDE_DATA_TONES);
-            float scale = (sym_power[sym_idx] < 0.6f * usual_power) ? 0.0f : (snr_w * (32.0f / inner));
-
-            if (bits && re > 0.0f) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
-            if (soft) soft[nb] = clamp_i8(re * scale);
-            nb++;
-            if (four) {
-                if (bits && fabsf(re) < border) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
-                if (soft) soft[nb] = clamp_i8((border - fabsf(re)) * scale);
-                nb++;
-            }
-            if (bits && im > 0.0f) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
-            if (soft) soft[nb] = clamp_i8(im * scale);
-            nb++;
-            if (four) {
-                if (bits && fabsf(im) < border) bits[nb >> 3] |= (uint8_t)(0x80u >> (nb & 7u));
-                if (soft) soft[nb] = clamp_i8((border - fabsf(im)) * scale);
-                nb++;
-            }
+        for (int k = 0; k < half; k++) {
+            const int s = h * half + k;
+            const size_t at = (size_t)s * AR8030_WIDE_DATA_TONES;
+            uint8_t *bits = block_bits_out && block_bits_out[h] ? block_bits_out[h] + (size_t)k * sym_bytes : NULL;
+            int8_t  *soft = soft_out && soft_out[h] ? soft_out[h] + (size_t)k * sym_bytes * 8u : NULL;
+            const float keep = sym_power[s] < 0.6f * usual_power ? 0.0f : 1.0f;
+            float scale[AR8030_WIDE_DATA_TONES];
+            for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) scale[j] = keep * weight[data_tones[at + (size_t)j]];
+            bad += four ? demap_16qam(zr + at, zi + at, scale, border, margin, bits, soft)
+                        : demap_qpsk(zr + at, zi + at, scale, margin, bits, soft);
         }
         if (bad_out) bad_out[h] = bad;
     }
-    free(z);
+    free(zr);
 }
 
 static void fft_core(ar8030_cf *x, int n, int inverse) {

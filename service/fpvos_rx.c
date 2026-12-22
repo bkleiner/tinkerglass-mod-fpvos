@@ -37,11 +37,14 @@
  * transmit, the receiver never goes quiet between the air unit's burst and our own, louder one. */
 #define FPVOS_GATE_LEAD_US    40.0   /* window start ahead of the expected onset */
 #define FPVOS_GATE_WINDOW_US  2900u  /* 2803 us burst + lead + tail */
+#define GRID_SLOT             122880 /* ticks in a slot */
+#define GATE_TICKS            ((int64_t)FPVOS_GATE_WINDOW_US * GRID_SLOT / 1000)
 #define FPVOS_GATE_SYNC       64     /* timing search, +/- samples at 5.6 MS/s (11 us) */
 #define FPVOS_GATE_MISSES     12u    /* consecutive misses that hand back to the energy detector */
 #define FPVOS_BURST_SYMS      32
 #define FPVOS_JOBS            6u     /* bursts in flight (one filling, the rest being demodulated) */
 #define FPVOS_MAX_WORKERS     3
+#define FPVOS_RAW_RUN         200u   /* raw slots in a row after which the DSP is taken to be gone */
 
 static const int k_wide_mcs[FPVOS_WIDE_RATE_COUNT] = { 3, 5, 6 };
 
@@ -77,6 +80,8 @@ typedef struct {
     size_t       n_in;
     int          gated;
     int64_t      tick;      /* of the first sample */
+    int          resampled; /* iq is at 5.6 MS/s already (ar8030_slot_ddc), not yet turned */
+    int          rot0;      /* the first sample's turn */
     uint32_t     seq;
     double       nco_hz;
     int          kcfo;      /* integer carrier offset to try first */
@@ -163,6 +168,15 @@ struct fpvos_rx {
     uint32_t              bank_addr[8];
     uint8_t               bank_sig[8][32];
     int                   bank_cnt;
+
+    /* Samples come at 15.36 MS/s, or resampled to 5.6 by our DSP image (S2_FIQ_DDC_BYTES). Once they do, a raw slot
+     * in between is resampled here. */
+    int                   resampled;
+    unsigned              raw_run;      /* raw slots in a row since */
+    size_t                per_slot, per_sub; /* samples in 1 ms and in 100 us */
+    ar8030_slot_ddc       sddc;
+    ar8030_ci16           ordered[AR8030_SLOT_OUT], packed[AR8030_SLOT_OUT];
+    ar8030_ci16           raw_hist[AR8030_SLOT_HIST + AR8030_SLOT_IN];
 
     /* Scratch copy of one 1.000 ms slot after optional DC removal */
     ar8030_ci16           slot_iq[FIQ_SAMPLES_PER_SLOT];
@@ -321,6 +335,15 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
     for (size_t i = 0u; i < n_checks; i++) job->target[i] = votes[i] > 0;
     pthread_mutex_unlock((pthread_mutex_t *)&rx->ldpc_mu);
 
+    /* One byte a bit while the code words are gathered from all over the block; the last one stands for bits outside */
+    uint8_t ub[AR8030_DL_DATA_SYMBOLS / 2u * AR8030_WIDE_DATA_TONES * 4u + 1u];
+    if (bbits_len > sizeof ub - 1u) return -1;
+    for (size_t i = 0u; i < bbits_len / 8u; i++) {
+        for (int b = 0; b < 8; b++) ub[8u * i + (size_t)b] = (uint8_t)((bb[i] >> (7 - b)) & 1u);
+    }
+    ub[bbits_len] = 0u;
+    int changed = 0;
+
     for (int w = 0; w < map->words; w++) {
         const uint16_t *wmap = map->map + (size_t)w * AR8030_LDPC_N;
         const uint8_t *target = job->target + (size_t)w * AR8030_LDPC_CHECKS;
@@ -328,7 +351,7 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
         uint8_t was[AR8030_LDPC_N];
         for (int k = 0; k < AR8030_LDPC_N; k++) {
             uint16_t bi = wmap[k];
-            was[k] = (bi < bbits_len) ? (uint8_t)((bb[bi >> 3] >> (7 - (bi & 7))) & 1u) : 0u;
+            was[k] = ub[bi < bbits_len ? bi : bbits_len];
         }
         int off = ar8030_ldpc_syndrome(was, target, sum);
         if (!learned || off == 0) continue;
@@ -347,13 +370,17 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
         if (ar8030_ldpc_decode_word(llr, target, 0, dec, NULL) == 0) {
             for (int k = 0; k < AR8030_LDPC_N; k++) {
                 uint16_t bi = wmap[k];
-                if (bi >= bbits_len) continue;
-                if (dec[k]) bb[bi >> 3] |= (uint8_t)(0x80u >> (bi & 7));
-                else        bb[bi >> 3] &= (uint8_t)~(0x80u >> (bi & 7));
+                if (bi < bbits_len) ub[bi] = dec[k];
             }
+            changed = 1;
         } else {
             broken++;
         }
+    }
+    for (size_t i = 0u; changed && i < bbits_len / 8u; i++) {
+        unsigned v = 0u;
+        for (int b = 0; b < 8; b++) v = v << 1 | (ub[8u * i + (size_t)b] & 1u);
+        bb[i] = (uint8_t)v;
     }
     return learned ? broken : -1;
 }
@@ -807,6 +834,33 @@ static void settle_sign(const fpvos_rx *rx, ar8030_cf *y, int shift) {
     }
 }
 
+/* Samples the DSP has resampled: take the last turn, find the peak. */
+static size_t load_resampled(const ar8030_slot_ddc *d, burst_job *job) {
+    const float scale = 1.0f / (float)AR8030_SLOT_DDC_GAIN;
+    const size_t n = job->n_in < job->cf_cap ? job->n_in : job->cf_cap;
+    int lo = 0, hi = 0;
+    for (size_t at = 0u, p = (size_t)job->rot0; at < n; p = 0u) {
+        size_t run = AR8030_SLOT_PHASES - p < n - at ? AR8030_SLOT_PHASES - p : n - at;
+        const ar8030_ci16 *restrict v = job->iq + at;
+        const float *restrict rr = d->rot_re + p, *restrict ri = d->rot_im + p;
+        ar8030_cf *restrict o = job->cf_buf + at;
+        for (size_t k = 0u; k < run; k++) {
+            float re = (float)v[k].i * scale, im = (float)v[k].q * scale;
+            o[k].re = re * rr[k] - im * ri[k];
+            o[k].im = re * ri[k] + im * rr[k];
+        }
+        at += run;
+    }
+    const int16_t *raw = &job->iq[0].i;
+    for (size_t k = 2u * (n / 4u); k < 2u * (n - n / 4u); k++) {
+        int v = raw[k];
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    job->ddc.peak_mid = (-lo > hi ? -lo : hi) / AR8030_SLOT_DDC_GAIN;
+    return n;
+}
+
 /* Demodulate one burst. `gated`: it was cut out on the rhythm, so symbol 0 is where the window says;
  * otherwise it is found by its energy. Only reads `rx` (tables and layouts). */
 static void burst_demod(const fpvos_rx *rx, burst_job *job) {
@@ -821,7 +875,8 @@ static void burst_demod(const fpvos_rx *rx, burst_job *job) {
     job->kind = JOB_NONE;
 
 retry_nco:
-    n_out = ar8030_ddc_run(&job->ddc, job->iq, job->n_in, job->nco_hz, 15.36e6, job->cf_buf, job->cf_cap);
+    if (job->resampled) n_out = load_resampled(&rx->sddc, job);
+    else n_out = ar8030_ddc_run(&job->ddc, job->iq, job->n_in, job->nco_hz, 15.36e6, job->cf_buf, job->cf_cap);
     best_kcfo = 0;
     best_dsoff = 0;
     best_pcoh = 0.0f;
@@ -1070,7 +1125,8 @@ static void burst_prepare(fpvos_rx *rx, burst_job *job, int gated) {
     job->seq     = rx->burst_seq;
     job->nco_hz  = rx->nco_hz;
     job->kcfo    = rx->last_kcfo;
-    job->try_alt = !gated && !rx->cfg.offset_override && !rx->cfg.mode_2m5 &&
+    job->resampled = rx->resampled;
+    job->try_alt = !gated && !rx->resampled && !rx->cfg.offset_override && !rx->cfg.mode_2m5 &&
                    !rx->nco_fallback_tried && rx->stats.bursts_locked == 0u;
 }
 
@@ -1117,7 +1173,7 @@ static int dispatch_burst(fpvos_rx *rx, int gated) {
     rx->in_burst = 0;
     rx->quiet_blks = 0;
 
-    size_t min_in = rx->cfg.mode_2m5 ? (30u * FIQ_SUBBLK_SAMPLES) : (18u * FIQ_SUBBLK_SAMPLES);
+    size_t min_in = rx->cfg.mode_2m5 ? (30u * rx->per_sub) : (18u * rx->per_sub);
     if (job->n_in < min_in) return 0;
 
     if (!gated || rx->n_workers == 0) {
@@ -1144,6 +1200,14 @@ static void reset_burst_accum(fpvos_rx *rx) {
     rx->have_preroll = 0;
 }
 
+static int64_t gate_window(const fpvos_rx *rx) { /* in samples */
+    return (int64_t)FPVOS_GATE_WINDOW_US * (int64_t)rx->per_slot / 1000;
+}
+
+static int64_t sample_ticks(const fpvos_rx *rx, int64_t n) {
+    return llround((double)n * (double)GRID_SLOT / (double)rx->per_slot);
+}
+
 /* First expected burst window starting at or after `from`. */
 static int64_t gate_window_after(const fpvos_rx *rx, int64_t from) {
     const ar8030_rhythm_tracker *rt = &rx->rhythm;
@@ -1155,9 +1219,9 @@ static int64_t gate_window_after(const fpvos_rx *rx, int64_t from) {
 
 /* Decode the current window, unless too little of it arrived. */
 static void gate_close(fpvos_rx *rx) {
-    const size_t win = (size_t)FPVOS_GATE_WINDOW_US * 15360u / 1000u;
+    const size_t win = (size_t)gate_window(rx);
     rx->gate_open = 0;
-    rx->gate_next = rx->gate_tick + (int64_t)win * 8;
+    rx->gate_next = rx->gate_tick + GATE_TICKS;
     if (rx->gate_filled * 4u < win * 3u) {
         rx->stats.bursts_missing++;
         return;
@@ -1173,36 +1237,73 @@ static void gate_close(fpvos_rx *rx) {
     }
 }
 
+static void copy_less_dc(ar8030_ci16 *restrict out, const ar8030_ci16 *restrict in, size_t n, int dc_i, int dc_q) {
+    if (dc_i <= 2 && dc_i >= -2 && dc_q <= 2 && dc_q >= -2) {
+        memcpy(out, in, n * sizeof *out);
+        return;
+    }
+    for (size_t k = 0u; k < n; k++) {
+        int ii = in[k].i - dc_i, qq = in[k].q - dc_q;
+        out[k].i = (int16_t)(ii > 32767 ? 32767 : (ii < -32768 ? -32768 : ii));
+        out[k].q = (int16_t)(qq > 32767 ? 32767 : (qq < -32768 ? -32768 : qq));
+    }
+}
+
 /* Copy the parts of a slot that fall into the expected burst windows; decode each window once the
  * slots have moved past its end. Slots the radio never delivered stay zero (erased symbols). */
-static void gate_slot(fpvos_rx *rx, const ar8030_ci16 *iq, int64_t start, int fresh) {
-    const int64_t win = (int64_t)FPVOS_GATE_WINDOW_US * 15360 / 1000;
-    int64_t at = start;
-    const int64_t end = start + (int64_t)FIQ_SAMPLES_PER_SLOT * 8;
+static void gate_slot(fpvos_rx *rx, const ar8030_ci16 *iq, int dc_i, int dc_q, int64_t start, int fresh) {
+    const int64_t n_slot = (int64_t)rx->per_slot, win = gate_window(rx);
     for (;;) {
         if (!rx->gate_open) {
-            int64_t from = rx->gate_next > at - win * 8 ? rx->gate_next : at - win * 8 + 8;
-            rx->gate_tick = gate_window_after(rx, from);
-            if (rx->gate_tick >= end) return;
-            rx->gate_tick = start + ((rx->gate_tick - start) >> 3) * 8; /* on this slot's samples */
+            int64_t from = rx->gate_next > start - GATE_TICKS ? rx->gate_next : start - GATE_TICKS + 8;
+            int64_t due = gate_window_after(rx, from) - start;
+            if (due >= GRID_SLOT) return;
+            due = due >= 0 ? due * n_slot / GRID_SLOT : -((-due * n_slot + GRID_SLOT - 1) / GRID_SLOT);
+            rx->gate_tick = start + sample_ticks(rx, due); /* on this slot's samples */
+            rx->cur->rot0 = (int)(((due % AR8030_SLOT_PHASES) + AR8030_SLOT_PHASES) % AR8030_SLOT_PHASES);
             memset(rx->cur->iq, 0, (size_t)win * sizeof(ar8030_ci16));
             rx->gate_open = 1;
             rx->gate_filled = 0u;
         }
-        int64_t lo = rx->gate_tick > at ? rx->gate_tick : at;
-        int64_t hi = rx->gate_tick + win * 8 < end ? rx->gate_tick + win * 8 : end;
+        const int64_t first = llround((double)(rx->gate_tick - start) * (double)n_slot / (double)GRID_SLOT);
+        const int64_t lo = first > 0 ? first : 0, hi = first + win < n_slot ? first + win : n_slot;
         if (fresh && hi > lo) {
-            int64_t src = (lo - start) / 8, dst = (lo - rx->gate_tick) / 8, n = (hi - lo) / 8;
-            if (n > 0) {
-                memcpy(rx->cur->iq + dst, iq + src, (size_t)n * sizeof(ar8030_ci16));
-                rx->gate_filled += (size_t)n;
-            }
+            copy_less_dc(rx->cur->iq + (lo - first), iq + lo, (size_t)(hi - lo), dc_i, dc_q);
+            rx->gate_filled += (size_t)(hi - lo);
         }
-        if (rx->gate_tick + win * 8 > end) return; /* the rest is in the next slot */
+        if (first + win > n_slot) return; /* the rest is in the next slot */
 
         gate_close(rx);
         if (!rx->gate_on) return;
     }
+}
+
+/* Samples resampled by the DSP, or not. What was collected at the other rate is of no use. */
+static void set_rate(fpvos_rx *rx, int resampled) {
+    rx->resampled = resampled;
+    rx->per_slot = resampled ? AR8030_SLOT_OUT : FIQ_SAMPLES_PER_SLOT;
+    rx->per_sub = rx->per_slot / FIQ_SUBBLKS_PER_SLOT;
+    rx->gate_open = 0;
+    rx->noise_init = 0;
+    rx->bank_cnt = 0;
+    reset_burst_accum(rx);
+}
+
+/* A slot from the DSP into time order (`done`), or a raw one resampled here first. */
+static const ar8030_ci16 *unpack_resampled(fpvos_rx *rx, const ar8030_ci16 *in, int done) {
+    enum { P = AR8030_SLOT_PHASES, N = AR8030_SLOT_LANES };
+    if (!done) {
+        memset(rx->raw_hist, 0, AR8030_SLOT_HIST * sizeof *rx->raw_hist);
+        memcpy(rx->raw_hist + AR8030_SLOT_HIST, in, AR8030_SLOT_IN * sizeof *in);
+        ar8030_slot_ddc_run(&rx->sddc, rx->raw_hist + AR8030_SLOT_HIST, rx->packed);
+        in = rx->packed;
+    }
+    for (int t = 0; t < AR8030_SLOT_OUT; t += P * N) {
+        for (int n = 0; n < N; n++) {
+            for (int p = 0; p < P; p++) rx->ordered[t + n * P + p] = in[t + p * N + n];
+        }
+    }
+    return rx->ordered;
 }
 
 static void job_free(burst_job *j) {
@@ -1258,6 +1359,8 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
     int up = 35;
     int down = cfg->mode_2m5 ? 192 : 96;
     rx->fs_out = 15.36e6 * (double)up / (double)down;
+    ar8030_slot_ddc_init(&rx->sddc);
+    set_rate(rx, 0);
     rx->nco_hz = cfg->offset_override ? cfg->offset_hz : (cfg->mode_2m5 ? 240000.0 : 480062.5);
 
     ar8030_gen_pilots_5m(rx->u_pilots, rx->u_signs, NULL);
@@ -1370,7 +1473,6 @@ int fpvos_rx_unwrap_now(const fpvos_rx *rx, uint32_t lin, int64_t *tick64) {
     return 0;
 }
 
-#define GRID_SLOT  122880      /* ticks */
 #define GRID_TOL   2500        /* ~20 us */
 
 /* Place a slot stamped `stamp` (tick after its last sample) on the slot grid. Returns the slots
@@ -1418,7 +1520,7 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     uint32_t seq_tail = rd_le32(slot + (S2_FIQ_SLOT_BYTES - 4u));
 
     if (magic != S2_FIQ_MAGIC || seq_head == 0u || seq_head != seq ||
-        seq_tail != seq || pay_len != S2_FIQ_PAYLOAD_BYTES) {
+        seq_tail != seq || (pay_len != S2_FIQ_PAYLOAD_BYTES && (pay_len != S2_FIQ_DDC_BYTES || rx->cfg.mode_2m5))) {
         rx->stats.slots_bad++;
         reset_burst_accum(rx);
         return -1;
@@ -1479,60 +1581,57 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
      * of this slot starts at slot_tick122 - 122,880 ticks.
      * Subtract any slot DC offset (measured past the 32-sample RXDFE DCOC transient). */
     const ar8030_ci16 *raw_iq = (const ar8030_ci16 *)(const void *)(slot + 64u);
+    const int resampled = pay_len == S2_FIQ_DDC_BYTES;
+    rx->raw_run = resampled ? 0u : rx->raw_run + 1u;
+    if (resampled != rx->resampled && (resampled || rx->raw_run >= FPVOS_RAW_RUN)) set_rate(rx, resampled);
+    if (rx->resampled) raw_iq = unpack_resampled(rx, raw_iq, resampled);
+    const int raw_scale = rx->resampled ? AR8030_SLOT_DDC_GAIN : 1;
     int64_t sum_i = 0, sum_q = 0;
-    for (size_t k = 128u; k < FIQ_SAMPLES_PER_SLOT; k += 8u) {
+    for (size_t k = 128u; k < rx->per_slot; k += 8u) {
         sum_i += raw_iq[k].i;
         sum_q += raw_iq[k].q;
     }
-    const int64_t dc_n = (int64_t)((FIQ_SAMPLES_PER_SLOT - 128u) / 8u);
+    const int64_t dc_n = (int64_t)((rx->per_slot - 128u) / 8u);
     int32_t dc_i = (int32_t)(sum_i / dc_n);
     int32_t dc_q = (int32_t)(sum_q / dc_n);
-    const ar8030_ci16 *iq = raw_iq;
-    if (dc_i > 2 || dc_i < -2 || dc_q > 2 || dc_q < -2) {
-        for (size_t k = 0u; k < FIQ_SAMPLES_PER_SLOT; k++) {
-            int32_t ii = (int32_t)raw_iq[k].i - dc_i;
-            int32_t qq = (int32_t)raw_iq[k].q - dc_q;
-            rx->slot_iq[k].i = (int16_t)(ii > 32767 ? 32767 : (ii < -32768 ? -32768 : ii));
-            rx->slot_iq[k].q = (int16_t)(qq > 32767 ? 32767 : (qq < -32768 ? -32768 : qq));
-        }
-        iq = rx->slot_iq;
-    }
     int64_t slot_start = 0;
     int64_t step = grid_place(rx, slot_tick122, &slot_start);
     if (step == 0) {
         reset_burst_accum(rx);
         return 0;
     }
+    if (rx->resampled) slot_start -= AR8030_SLOT_DDC_DELAY * 8;
     if (rx->gate_on) {
-        for (size_t k = 0; k < FIQ_SAMPLES_PER_SLOT; k += 16u) {
-            int32_t ai = iq[k].i < 0 ? -iq[k].i : iq[k].i;
-            int32_t aq = iq[k].q < 0 ? -iq[k].q : iq[k].q;
+        for (size_t k = 0; k < rx->per_slot; k += 16u) {
+            int32_t ai = abs(raw_iq[k].i - dc_i) / raw_scale, aq = abs(raw_iq[k].q - dc_q) / raw_scale;
             if (ai > rx->stats.peak_iq) rx->stats.peak_iq = ai;
             if (aq > rx->stats.peak_iq) rx->stats.peak_iq = aq;
         }
         jobs_reap(rx, FPVOS_JOBS);
-        gate_slot(rx, iq, slot_start, fresh);
+        gate_slot(rx, raw_iq, dc_i, dc_q, slot_start, fresh); /* takes the DC off what it copies */
         return 0;
     }
     if (step != 1) reset_burst_accum(rx);
-    const size_t max_burst = rx->cfg.mode_2m5 ? (72u * FIQ_SUBBLK_SAMPLES)
-                                              : (42u * FIQ_SUBBLK_SAMPLES);
+    copy_less_dc(rx->slot_iq, raw_iq, rx->per_slot, dc_i, dc_q);
+    const ar8030_ci16 *iq = rx->slot_iq;
+    const size_t per_sub = rx->per_sub;
+    const size_t max_burst = rx->cfg.mode_2m5 ? (72u * per_sub) : (42u * per_sub);
 
     for (size_t b = 0; b < FIQ_SUBBLKS_PER_SLOT; b++) {
-        const ar8030_ci16 *blk = iq + b * FIQ_SUBBLK_SAMPLES;
+        const ar8030_ci16 *blk = iq + b * per_sub;
         int64_t blk_tick = slot_start + (int64_t)(b * 12288u);
 
         /* Fast stride-4 power & peak scan (384 complex samples per 100 us) */
         double psum = 0.0;
-        for (size_t k = 0; k < FIQ_SUBBLK_SAMPLES; k += 4u) {
-            int32_t ii = blk[k].i, qq = blk[k].q;
+        for (size_t k = 0; k < per_sub; k += 4u) {
+            int32_t ii = blk[k].i / raw_scale, qq = blk[k].q / raw_scale;
             int32_t ai = ii < 0 ? -ii : ii;
             int32_t aq = qq < 0 ? -qq : qq;
             if (ai > rx->stats.peak_iq) rx->stats.peak_iq = ai;
             if (aq > rx->stats.peak_iq) rx->stats.peak_iq = aq;
             psum += (double)ii * (double)ii + (double)qq * (double)qq;
         }
-        double blk_pwr = psum / (double)(FIQ_SUBBLK_SAMPLES / 4u);
+        double blk_pwr = psum / (double)(per_sub / 4u);
 
         if (!rx->noise_init) {
             rx->noise_pwr = blk_pwr;
@@ -1557,23 +1656,23 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
                 rx->burst_len = 0u;
                 rx->burst_seq = seq;
                 if (rx->have_preroll) {
-                    memcpy(rx->cur->iq, rx->preroll, FIQ_SUBBLK_SAMPLES * sizeof(ar8030_ci16));
-                    rx->burst_len = FIQ_SUBBLK_SAMPLES;
+                    memcpy(rx->cur->iq, rx->preroll, per_sub * sizeof(ar8030_ci16));
+                    rx->burst_len = per_sub;
                     rx->burst_tick122 = rx->preroll_tick122;
                 } else {
                     rx->burst_tick122 = blk_tick;
                 }
-                memcpy(rx->cur->iq + rx->burst_len, blk, FIQ_SUBBLK_SAMPLES * sizeof(ar8030_ci16));
-                rx->burst_len += FIQ_SUBBLK_SAMPLES;
+                memcpy(rx->cur->iq + rx->burst_len, blk, per_sub * sizeof(ar8030_ci16));
+                rx->burst_len += per_sub;
             } else {
-                memcpy(rx->preroll, blk, FIQ_SUBBLK_SAMPLES * sizeof(ar8030_ci16));
+                memcpy(rx->preroll, blk, per_sub * sizeof(ar8030_ci16));
                 rx->preroll_tick122 = blk_tick;
                 rx->have_preroll = 1;
             }
         } else {
-            if (rx->burst_len + FIQ_SUBBLK_SAMPLES <= FIQ_MAX_BURST_SAMPLES) {
-                memcpy(rx->cur->iq + rx->burst_len, blk, FIQ_SUBBLK_SAMPLES * sizeof(ar8030_ci16));
-                rx->burst_len += FIQ_SUBBLK_SAMPLES;
+            if (rx->burst_len + per_sub <= FIQ_MAX_BURST_SAMPLES) {
+                memcpy(rx->cur->iq + rx->burst_len, blk, per_sub * sizeof(ar8030_ci16));
+                rx->burst_len += per_sub;
             }
             if (blk_pwr < off_thr) {
                 rx->quiet_blks++;
@@ -1590,7 +1689,7 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
                     reset_burst_accum(rx);
                     return 0;
                 }
-                memcpy(rx->preroll, blk, FIQ_SUBBLK_SAMPLES * sizeof(ar8030_ci16));
+                memcpy(rx->preroll, blk, per_sub * sizeof(ar8030_ci16));
                 rx->preroll_tick122 = blk_tick;
                 rx->have_preroll = 1;
             }
@@ -1613,6 +1712,10 @@ void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out) {
     if (!rx || !out) return;
     *out = rx->stats;
     if (out->bb_dt_count == 0u) out->bb_dt_min_us = 0.0;
+}
+
+int fpvos_rx_takes_resampled(const fpvos_rx *rx) {
+    return rx && !rx->cfg.mode_2m5 && fabs(rx->nco_hz - 480e3) < 1e3;
 }
 
 const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx) {

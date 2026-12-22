@@ -226,6 +226,40 @@ static void test_s2_dsp_record_chain(void) {
     assert(end2 == 44 + 52 && recs == 2);
 }
 
+/* The DSP's slot resampler against the floating-point down-converter, on a tone 700 kHz above the mixer's 480 kHz below
+ * the centre, and with an interferer the filter must remove */
+static void test_slot_resampler(void) {
+    static ar8030_ci16 in[AR8030_SLOT_HIST + 2 * AR8030_SLOT_IN], out[AR8030_SLOT_OUT];
+    static ar8030_slot_ddc d;
+    for (int n = 0; n < AR8030_SLOT_HIST + 2 * AR8030_SLOT_IN; n++) {
+        double t = (double)(n - AR8030_SLOT_HIST) / 15.36e6, a = 2.0 * PI_D * 220e3 * t, b = 2.0 * PI_D * 6.0e6 * t;
+        in[n].i = (int16_t)lround(900.0 * cos(a) + 900.0 * cos(b));
+        in[n].q = (int16_t)lround(900.0 * sin(a) + 900.0 * sin(b));
+    }
+    ar8030_slot_ddc_init(&d);
+    double worst = 0.0;
+    for (int slot = 0; slot < 2; slot++) {
+        ar8030_slot_ddc_run(&d, in + AR8030_SLOT_HIST + slot * AR8030_SLOT_IN, out);
+        for (int t = 0; t < 10; t++) {
+            for (int p = 0; p < AR8030_SLOT_PHASES; p++) {
+                for (int n = 0; n < AR8030_SLOT_LANES; n++) {
+                    ar8030_ci16 v = out[(t * AR8030_SLOT_PHASES + p) * AR8030_SLOT_LANES + n];
+                    int m = t * AR8030_SLOT_PHASES * AR8030_SLOT_LANES + p + n * AR8030_SLOT_PHASES;
+                    double re = (v.i * d.rot_re[p] - v.q * d.rot_im[p]) / AR8030_SLOT_DDC_GAIN;
+                    double im = (v.i * d.rot_im[p] + v.q * d.rot_re[p]) / AR8030_SLOT_DDC_GAIN;
+                    /* sample time on the input's clock, less the delay; the mixer's phase starts with each slot */
+                    double at = (double)m * 96.0 / 35.0 - AR8030_SLOT_DDC_DELAY;
+                    double ph = 2.0 * PI_D * (220e3 * (at + slot * AR8030_SLOT_IN) + 480e3 * at) / 15.36e6;
+                    double e = hypot(re - 900.0 * cos(ph), im - 900.0 * sin(ph));
+                    if (e > worst) worst = e;
+                }
+            }
+        }
+    }
+    printf("slot resampler: largest error %.1f of 900\n", worst);
+    assert(worst < 9.0);
+}
+
 static void test_nco_and_2m5_resampler(void) {
     /* Generate a complex tone at -240 kHz sampled at 15.36 MS/s, mix by +240 kHz to DC,
      * and resample 35/192 -> 2.8 MS/s (exact 2.5 MHz bind mode rate). */
@@ -1008,6 +1042,7 @@ int main(void) {
     test_4ant_15m36_rx_chain();
     test_uplink_ifft_synthesis();
     test_s2_dsp_record_chain();
+    test_slot_resampler();
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();
     test_demod_wide_qpsk_and_16qam();

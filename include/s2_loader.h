@@ -161,6 +161,8 @@ int s2_bridge_tx_arm(uint32_t flags, uint32_t gain_idx, uint32_t ant_mask,
                      s2_tx_arm_res *out, int timeout_ms);
 int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 
+#define S2_STREAM_F_DDC      0x800u      /* with RING: our DSP image resamples to 5.6 MS/s (S2_FIQ_DDC_BYTES). A slot it has
+                                          * missed still comes as raw samples */
 #define S2_FIQ_MAGIC         0x31514946u /* 'FIQ1' */
 #define S2_L1C_STAT_MAGIC    0x43314c46u /* 'FL1C' */
 /* Added to the antenna of a stream: */
@@ -169,6 +171,7 @@ int s2_bridge_rf_probe(uint32_t out[32], int timeout_ms);
 #define S2_STREAM_F_CAL      0x400u      /* bench: header words 8..15 compare the ring with the L1C's copy */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
+#define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */
 #define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */
 
 typedef struct {
@@ -284,6 +287,11 @@ int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int ti
 /* Write IQ into a configured TX slot (any length, chunked; slot must not be PLAYING). */
 int s2_bridge_tx_stage_at(uint32_t addr, const void *data, size_t len, int timeout_ms);
 /* Parse the telemetry the AP stamps into each CMD_STREAM_DUPLEX slot. */
+/* A slot without the unused part of a resampled one */
+void s2_fiq_slot_copy(uint8_t dst[S2_FIQ_SLOT_BYTES], const uint8_t src[S2_FIQ_SLOT_BYTES]);
+/* Bench, right after a stream with S2_STREAM_F_DDC: the last block's samples and their resampled form out of the DSP's
+ * memory. in: 64 + 15,360 samples, out: 5,600 */
+int s2_bridge_dsp_last_block(uint32_t *in, uint32_t *out);
 void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm *out);
 
 #define S2_DUPLEX_OP_WRITE   1u /* a0 = slot addr, a1 = len (<= S2_DUPLEX_MAX_CHUNK), data */

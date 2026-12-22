@@ -578,6 +578,8 @@ static void rxgain_keep(void) {
 #define STREAM_F_RING       0x100u
 #define STREAM_F_HOLD       0x200u
 #define STREAM_F_CAL        0x400u
+#define STREAM_F_DDC        0x800u /* with the ring: our DSP image resamples; such a slot is one chunk */
+#define DDC_BYTES           22400u
 #define RING_BLOCK          IQ_RING_SUBFRAME
 #define RING_BLOCKS         (IQ_RING_LEN / RING_BLOCK)
 #define RING_BEHIND_MAX     (RING_BLOCKS - 2u)
@@ -654,23 +656,20 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_MB              0x100u      /* in DMEM: magic, op, a0..a4, jobs done (dsp/ceva/build_fpvos_dsp.py) */
 #define DSP_MB_MAGIC        ((uint32_t)TG_S2DSP_DSP_MAGIC)
 #define DSP_OP_RING_BLOCK   1u
+#define DSP_OP_RESAMPLE     2u          /* a0 = block, a1 = where the 5,600 samples go */
+#define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
 #define DSP_JOB_MAX         187200u     /* 300 us at 624 MHz */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
-                g_dsp_c44b, g_dsp_at_bb, g_dsp_t0;
+                g_dsp_c44b, g_dsp_at_bb, g_dsp_t0, g_dsp_tries;
 
 static uint32_t bb_since(uint32_t t0) {
     return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
 }
 
 __attribute__((noinline, minsize))
-static void dsp_swap(const volatile uint32_t *l1c) {
-    uint32_t t0;
-    g_dsp_c44b = l1c[6];
-    REG32(L1C_CTRL_BASE + 0x88u) = FIQ_MAGIC; /* dsp_ours: no more messages to the stock DSP; let it finish the last one */
-    __asm__ volatile("dsb sy" ::: "memory");
-    VTASK_DELAY(2u);
-    t0 = fpvos_sched_lin(REG32(BB_TIMER_0));
+static void dsp_boot(void) {
+    uint32_t t0 = fpvos_sched_lin(REG32(BB_TIMER_0));
     g_dsp_at_bb = t0;
     DSP_CTL(8u) = 1u;               /* hold */
     DSP_CRG(0x18u) = 0x40u;
@@ -695,29 +694,46 @@ static void dsp_swap(const volatile uint32_t *l1c) {
     g_dsp_state = DSP_DMEM(DSP_MB) == DSP_MB_MAGIC ? DSP_RUNS : DSP_FAILED;
 }
 
-/* The DSP brings a block of the ring to the two USB buffers. 0 = it is still busy with the one before. */
 __attribute__((noinline, minsize))
-static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1) {
+static void dsp_swap(const volatile uint32_t *l1c) {
+    g_dsp_c44b = l1c[6];
+    REG32(L1C_CTRL_BASE + 0x88u) = FIQ_MAGIC; /* dsp_ours: no more messages to the stock DSP; let it finish the last one */
+    __asm__ volatile("dsb sy" ::: "memory");
+    VTASK_DELAY(2u);
+    /* Seen once in eight starts: no sign of life (cause unknown) */
+    g_dsp_tries = 0u;
+    do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
+}
+
+/* The DSP brings a block of the ring to the two USB buffers, or its resampled form to the first. 0 = it is still busy with the one before. */
+__attribute__((noinline, minsize))
+static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t ddc) {
     if (g_dsp_state != DSP_RUNS) return 0u;
     if (DSP_DMEM(DSP_MB + 4u) != 0u) { g_dsp_late++; return 0u; }
+    if (ddc) REG32(dst0) = REG32(dst0 + DDC_BYTES - 4u) = DSP_UNTOUCHED;
     g_dsp_t0 = REG32(DWT_CYCCNT);
     DSP_DMEM(DSP_MB + 0x08u) = src;
     DSP_DMEM(DSP_MB + 0x0cu) = dst0;
     DSP_DMEM(DSP_MB + 0x10u) = dst1;
     __asm__ volatile("dsb sy" ::: "memory");
-    DSP_DMEM(DSP_MB + 0x04u) = DSP_OP_RING_BLOCK;
+    DSP_DMEM(DSP_MB + 0x04u) = ddc ? DSP_OP_RESAMPLE : DSP_OP_RING_BLOCK;
     __asm__ volatile("dsb sy" ::: "memory");
     return 1u;
 }
 
 __attribute__((noinline, minsize))
-static uint32_t dsp_done(uint32_t src, uint32_t dst0) {
+static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc) {
     uint32_t dt;
     do dt = REG32(DWT_CYCCNT) - g_dsp_t0; while (DSP_DMEM(DSP_MB + 4u) != 0u && dt < DSP_JOB_MAX);
     if (dt >= DSP_JOB_MAX) { g_dsp_late++; return 0u; }
     g_dsp_jobs++;
     g_dsp_ticks += dt >> 3;
     if (dt > g_dsp_max) g_dsp_max = dt;
+    if (ddc) {
+        if (REG32(dst0) != DSP_UNTOUCHED && REG32(dst0 + DDC_BYTES - 4u) != DSP_UNTOUCHED) return 1u;
+        g_dsp_bad++;
+        return 0u;
+    }
     for (uint32_t o = 0u; o < FIQ_CHUNK_BYTES - 64u; o += 8172u) {
         if (REG32(dst0 + o) != REG32(src + 2u * o)) { g_dsp_bad++; return 0u; }
     }
@@ -746,11 +762,12 @@ static void ring_copy(uint32_t dst, uint32_t src, uint32_t n) {
     );
 }
 
+/* Returns the chunks filled: 1 if the DSP has resampled the block, else 2 with the samples as they are */
 __attribute__((noinline, minsize))
-static void ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28,
-                           const volatile uint32_t *l1c, uint32_t cal) {
+static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28,
+                           const volatile uint32_t *l1c, uint32_t cal, uint32_t ddc) {
     volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
-    uint32_t by_dsp = dsp_start(src, b0 + 64u, b1);
+    uint32_t by_dsp = dsp_start(src, b0 + 64u, b1, ddc);
     h[0] = h[2] = g_rr_seq;
     h[1] = FIQ_MAGIC;
     h[3] = end_bb28;
@@ -771,13 +788,20 @@ static void ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant,
         h[11] = p[3];
         for (uint32_t i = 0u; i < 4u; i++) h[12u + i] = p[16u + 1000u + i];
     }
-    uint32_t n0 = FIQ_CHUNK_BYTES - 64u;
-    if (!by_dsp || !dsp_done(src, b0 + 64u)) {
+    uint32_t n0 = FIQ_CHUNK_BYTES - 64u, chunks = 2u;
+    if (by_dsp && dsp_done(src, b0 + 64u, ddc)) {
+        if (ddc) {
+            h[7] = DDC_BYTES;
+            b1 = b0;
+            chunks = 1u;
+        }
+    } else {
         ring_copy(b0 + 64u, src, n0);
         ring_copy(b1, src + 2u * n0, RING_BLOCK / 2u - n0);
     }
     REG32(b1 + (FIQ_CHUNK_BYTES - 4u)) = g_rr_seq;
     __asm__ volatile("dmb sy" ::: "memory");
+    return chunks;
 }
 
 /* Handle host packets already waiting on bulk-OUT (non-blocking); at most `max_pkts` headers
@@ -1120,8 +1144,9 @@ static void fpvos_ap_task(void *arg) {
             int in_afe  = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
             /* read-only: stock L1C assert flag/file/line in cross-core SHM */
             int in_asrt = (addr >= 0x61000400u && addr <= 0x61000600u - len);
+            int in_dmem = (addr >= (uint32_t)TG_S2DSP_DSP_DMEM_AXI && addr <= (uint32_t)TG_S2DSP_DSP_DMEM_AXI + 0x80000u - len);
             if (len == 0u || len > MAX_SHM_XFER ||
-                (!in_shm && !in_itcm && !in_l1c && !in_rf && !in_afe && !in_asrt)) {
+                (!in_shm && !in_itcm && !in_l1c && !in_rf && !in_afe && !in_asrt && !in_dmem)) {
                 send_rsp(opened, CMD_READ_SHM, 0xe0000001u, NULL, 0u);
                 break;
             }
@@ -1544,7 +1569,7 @@ static void fpvos_ap_task(void *arg) {
                 g_dsp_boot = req->a1;
                 g_dsp_state = DSP_ARMED;
             }
-            uint32_t w[16] = { g_dsp_state, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
+            uint32_t w[16] = { g_dsp_state | g_dsp_tries << 8, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                                g_dsp_c44b, g_dsp_at_bb, DSP_DMEM(DSP_MB), DSP_DMEM(DSP_MB + 4u), DSP_DMEM(DSP_MB + 0x1cu),
                                DSP_CTL(4u), DSP_CTL(8u), REG32(L1C_CTRL_BASE + 0x18u), REG32(BB_TIMER_0) };
             send_rsp(opened, CMD_DSP_CTL, 0u, w, (uint32_t)sizeof(w));
@@ -1602,14 +1627,15 @@ static void fpvos_ap_task(void *arg) {
             }
             volatile uint32_t *l1c = (volatile uint32_t *)(uintptr_t)L1C_CTRL_BASE;
             /* Clear FIQ1 ring headers and arm L1C 1 kHz copy */
-            for (uint32_t s = 0u; s < FIQ_RING_SLOTS; s++) {
+            uint32_t ring = req->a0 & STREAM_F_RING, hold = req->a0 & STREAM_F_HOLD, cal = req->a0 & STREAM_F_CAL;
+            uint32_t ddc = req->a0 & STREAM_F_DDC;
+            for (uint32_t s = 0u; (!ring || cal) && s < FIQ_RING_SLOTS; s++) { /* else our DSP image may be staged there */
                 REG32(FIQ_RING_BASE + s * FIQ_SLOT_BYTES) = 0u;
             }
             async_pool_init();
             uint32_t last_seq = l1c[8u]; /* st->last_seq at +0x20 */
             l1c[1u] = ant_sel;
             __asm__ volatile("dsb sy" ::: "memory");
-            uint32_t ring = req->a0 & STREAM_F_RING, hold = req->a0 & STREAM_F_HOLD, cal = req->a0 & STREAM_F_CAL;
             uint32_t dump = get_live_dump_base();
             if (ring) {
                 if (ant_sel > 3u) ant_sel = 1u;
@@ -1681,7 +1707,7 @@ static void fpvos_ap_task(void *arg) {
                 if (ring) {
                     if (hold) search_hold_poll(l1c);
                     if (g_dsp_state == DSP_ARMED && SEARCH_IS_HELD()) dsp_swap(l1c);
-                    ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal);
+                    if (ring_fill_slot(b0, b1, best_base, ant_sel, end_bb28, l1c, cal, ddc) == 1u) b1 = b0; /* telemetry and all */
                     goto filled;
                 }
                 /* Copy active 64 B header + 61,440 B IQ (61,504 B = 32,768 + 28,736; multiple of 128 B) + seq_tail */
@@ -1712,7 +1738,7 @@ static void fpvos_ap_task(void *arg) {
                     tw[24] = g_rxg_tlm; /* S2_FIQ_RXGAIN_OFF */
                 }
                 if (async_submit_32k(opened, i0, b0) != 0 ||
-                    async_submit_32k(opened, i1, b1) != 0) {
+                    (b1 != b0 && async_submit_32k(opened, i1, b1) != 0)) {
                     g_stream_tx_err++;
                     exit_why = 6u;
                     break;

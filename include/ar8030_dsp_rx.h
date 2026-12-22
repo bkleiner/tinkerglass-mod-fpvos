@@ -87,6 +87,30 @@ typedef struct {
 
 int    ar8030_ddc_init(ar8030_ddc *d, int up, int down, int taps);
 void   ar8030_ddc_free(ar8030_ddc *d);
+
+/* The same down-converter for whole 1 ms slots, as the Sparrow2 DSP runs it (dsp/ceva/build_fpvos_dsp.py; this is its
+ * bit-exact reference). 15,360 samples give 5,600 at 5.6 MS/s, eight times the input's scale, AR8030_SLOT_DDC_DELAY
+ * input samples late. The mixer's 480 kHz is folded into the filter: what is left is a turn by one of 35 fixed angles
+ * (rot_re/rot_im, by output index mod 35), done by whoever reads the samples. Before it, DC is still DC.
+ * Output order: 10 pieces of 560; in each, output p + 35 n is at [16 p + n]. */
+#define AR8030_SLOT_IN        15360
+#define AR8030_SLOT_OUT       5600
+#define AR8030_SLOT_HIST      64    /* input samples needed ahead of the slot */
+#define AR8030_SLOT_TAPS      48
+#define AR8030_SLOT_PHASES    35
+#define AR8030_SLOT_LANES     16
+#define AR8030_SLOT_PIECE     1536
+#define AR8030_SLOT_DDC_DELAY 24
+#define AR8030_SLOT_DDC_GAIN  8
+typedef struct {
+    int16_t c_re[AR8030_SLOT_PHASES][AR8030_SLOT_TAPS]; /* conjugated, oldest sample first */
+    int16_t c_im[AR8030_SLOT_PHASES][AR8030_SLOT_TAPS];
+    int     first[AR8030_SLOT_PHASES];                  /* the oldest sample's place in the piece (can be negative) */
+    float   rot_re[AR8030_SLOT_PHASES], rot_im[AR8030_SLOT_PHASES];
+} ar8030_slot_ddc;
+void   ar8030_slot_ddc_init(ar8030_slot_ddc *d);
+/* `in` has AR8030_SLOT_HIST samples of the slot before in front of it. */
+void   ar8030_slot_ddc_run(const ar8030_slot_ddc *d, const ar8030_ci16 *in, ar8030_ci16 out[AR8030_SLOT_OUT]);
 /* Output m is centred on input m * down / up. Returns the number of samples written. */
 size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, double nco_hz, double fs_hz,
                       ar8030_cf *out, size_t out_cap);

@@ -112,6 +112,8 @@ void fpvos_rx_flush(fpvos_rx *rx);
 
 /* Query cumulative RX pipeline statistics and latest OSD/air telemetry. */
 void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out);
+/* Whether slots may come resampled (S2_FIQ_DDC_BYTES): the DSP's mixer is fixed at the usual 480 kHz. */
+int fpvos_rx_takes_resampled(const fpvos_rx *rx);
 const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);
 /* Unwrap a linear baseband tick close to now (+-0.5 s) into the rhythm tracker's 64-bit time line,
  * also after a pause longer than the timer's 1.024 s wrap. Returns 0, or -1 before the first slot. */

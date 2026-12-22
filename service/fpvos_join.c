@@ -370,7 +370,7 @@ static void join_enqueue(join_ctx *c, const uint8_t *slot) {
     if (c->rxq_skip) {
         c->rxq_ovf++;
     } else {
-        memcpy(c->rxq + (size_t)(c->rxq_head % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
+        s2_fiq_slot_copy(c->rxq + (size_t)(c->rxq_head % JOIN_RXQ_SLOTS) * S2_FIQ_SLOT_BYTES, slot);
         c->rxq_ns[c->rxq_head % JOIN_RXQ_SLOTS] = fpvos_rx_host_ns();
         c->rxq_head++;
         pthread_cond_signal(&c->q_cv);
@@ -1262,7 +1262,12 @@ int cmd_join(int argc, char **argv) {
         struct sched_param rt = { .sched_priority = 2 };
         if (sched_setscheduler(0, SCHED_FIFO, &rt) != 0) (void)setpriority(PRIO_PROCESS, 0, -10);
         uint32_t got = 0u;
-        int sr = s2_bridge_stream_duplex(ant | stream_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
+        /* Locked: let the DSP resample. The lock phase needs raw samples, it also looks for bind mode. */
+        const char *de = getenv("FPVOS_DDC");
+        pthread_mutex_lock(&c->rx_mu);
+        const uint32_t ddc_f = stream_f && !(de && de[0] == '0') && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
+        pthread_mutex_unlock(&c->rx_mu);
+        int sr = s2_bridge_stream_duplex(ant | stream_f | ddc_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
                                          &g_stop, &got, (int)(epoch_frames * 2u + 5000u));
         rt.sched_priority = 0;
         (void)sched_setscheduler(0, SCHED_OTHER, &rt);

@@ -87,6 +87,10 @@ Start the bind at least 8 s after the air unit's `pairing: start`.
   2 ms (`0x232:0x24df`). The M7 compares a few words of every block and copies it itself if they differ or the DSP is
   late: 2 of 1,620 blocks in the very first run, not explained, none in ~40,000 since. The swap takes 0.73 ms plus 2 ms
   of waiting; the stock DSP comes back with the stock radio.
+- **Resampling on the DSP.** Once linked, the image also mixes (480 kHz) and resamples to 5.6 MS/s: 130..136 us per ms, bit
+  for bit what `ar8030_slot_ddc_run()` computes in C (`rx-live --ddc` compares the last block; 0 of 5,600 values differed
+  in six runs). A block is then one 32 KB USB chunk instead of two. A block the DSP misses still comes raw and is
+  resampled on the ARM. The lock phase stays raw, because it also looks for bind mode. `FPVOS_DDC=0` switches it off.
 
 The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons:
 it sent none while linked (600 slots) and about 0.3 a slot when idle.
@@ -96,16 +100,14 @@ it sent none while linked (600 slots) and about 0.3 a slot when idle.
 1. Clean video. In two 14 s runs of the same build, ring against RXDFE banks: bursts missed 0.1 % / 5.0 %, replies sent
    98.6 % / 93.7 %, slice records intact 91 % / 86 %, pictures complete 85 % / 74 %. One run each, and runs differ.
    Lost records are never sent again.
-2. With our DSP image the AP bridge drops 0..3 blocks in 14 s (354 with the M7 copying, same build) and 92.9..99.9 % of
-   the replies are sent (90.5 %; four runs against one). Complete pictures did not improve (74..84 % against 85 %): what
-   is left is the ARM decoder. Its queue overflows at load peaks and then loses ~50 blocks at once, and most damaged
-   pictures fall into the first ~5 s. In between, stretches of 200 pictures and more arrive without a loss. Next: move
-   the demodulator to the DSP (item 7).
+2. The first ~4 s. With the DSP resampling, one 34 s run had no receive overflow (134..598 blocks lost per 14 s before) and
+   missed 1 of 6,197 bursts. Of the first 250 pictures about half were damaged, of the ~1,800 after them 7.
+   One start of our DSP image in eight gave no sign of life; the bridge now tries up to three times. Cause unknown.
 3. The bind run's new policy (handshake once) is not tried live yet.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. Move the demodulator into our DSP image: mixer and 35/96 resampler, then FFT. The toolchain and tinkerglass-mod-open-
+7. Move more of the demodulator into our DSP image: the FFT next. The toolchain and tinkerglass-mod-open-
    ofdm's kernels are in `dsp/ceva/sdk/`; `build_fpvos_dsp.py` simulates every job before it writes the image.
 
 The air unit's SoC reached 104 C on the bench without airflow and throttles until it is below 87 C.

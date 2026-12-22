@@ -2853,6 +2853,29 @@ static int rx_live_enqueue_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx
     return g_stop ? 1 : 0;
 }
 
+/* What the DSP made of the last block, against the same in C */
+static void check_last_ddc_block(void) {
+    enum { N_IN = AR8030_SLOT_HIST + AR8030_SLOT_IN };
+    ar8030_slot_ddc *d = malloc(sizeof *d);
+    ar8030_ci16 *in = malloc((size_t)N_IN * 4u), *got = malloc(S2_FIQ_DDC_BYTES), *want = malloc(S2_FIQ_DDC_BYTES);
+    if (d && in && got && want && s2_bridge_dsp_last_block((uint32_t *)(void *)in, (uint32_t *)(void *)got) == 0) {
+        int bad = 0, first = -1, peak = 0;
+        ar8030_slot_ddc_init(d);
+        ar8030_slot_ddc_run(d, in + AR8030_SLOT_HIST, want);
+        for (int k = 0; k < AR8030_SLOT_OUT; k++) {
+            if (abs(got[k].i) > peak) peak = abs(got[k].i);
+            if (got[k].i == want[k].i && got[k].q == want[k].q) continue;
+            if (first < 0) first = k;
+            bad++;
+        }
+        printf("rx-live: resampled block: %d of %d values differ from the reference (first %d, peak %d)\n",
+               bad, AR8030_SLOT_OUT, first, peak);
+    } else {
+        printf("rx-live: resampled block: not readable\n");
+    }
+    free(d); free(in); free(got); free(want);
+}
+
 static int cmd_rx_live(int argc, char **argv) {
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
     uint32_t ant_select = 0xffu; /* auto strongest */
@@ -2916,6 +2939,8 @@ static int cmd_rx_live(int argc, char **argv) {
             stream_f |= S2_STREAM_F_RING;
         } else if (!strcmp(argv[i], "--ring-hold")) {
             stream_f |= S2_STREAM_F_RING | S2_STREAM_F_HOLD;
+        } else if (!strcmp(argv[i], "--ddc")) {
+            stream_f |= S2_STREAM_F_RING | S2_STREAM_F_HOLD | S2_STREAM_F_DDC;
         } else if (!strcmp(argv[i], "--ring-cal")) {
             stream_f |= S2_STREAM_F_RING | S2_STREAM_F_CAL;
         }
@@ -3042,6 +3067,7 @@ static int cmd_rx_live(int argc, char **argv) {
                            st.cycle_us, st.rms_us);
                 }
                 s2_dsp_image_report();
+                if (stream_f & S2_STREAM_F_DDC) check_last_ddc_block();
                 s2_l1c_stat lst;
                 if (s2_bridge_l1c_stat(&lst, 2000) == 0) {
                     printf("rx-live: L1C post-stream ipc=%u c44b=%u iq=%u bad=%u rxdfe=%u(cfg=%08x d1c=%08x frc=%u) ap_tx=%u/%u\n",

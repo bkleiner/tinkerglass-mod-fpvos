@@ -48,6 +48,7 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - Replaces the stock DSP firmware at run time while the stock L1C runs on; built with the MIT toolchain in
      `dsp/ceva/sdk/`. The build simulates every job with the timing checks on; `--check` compares with `assets/`.
    - Mailbox in DMEM `0x100`: magic, op, a0..a4, jobs done. Job 1 brings one block of the IQ dump ring to the USB buffers.
+     Job 2 also resamples it to 5.6 MS/s (54,156 packets, 130..136 us with the DMA); `ar8030_slot_ddc_run()` is the same in C.
 3. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 11,216 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
