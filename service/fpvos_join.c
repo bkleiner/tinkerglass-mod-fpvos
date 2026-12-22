@@ -104,6 +104,7 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_LOCK_FRAMES    200u
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
 #define JOIN_ANCHOR_LEAD_US 30000.0
+#define JOIN_STUCK_US       30000u  /* five cycles */
 #define JOIN_HB_US          40000u
 
 enum { JOIN_PH_BIND = 0, JOIN_PH_JOIN = 1, JOIN_PH_LOOP = 2 };
@@ -178,6 +179,8 @@ typedef struct {
     uint32_t         slot_bytes;
     uint64_t         last_pkt_us;
     uint32_t         writes, readies;
+    uint64_t         stuck_us;     /* since when the radio waits for a reply that was sent, 0: it does not */
+    uint32_t         stuck;        /* how often that took too long */
     pthread_mutex_t  a_mu;
     int              anchor_req;
     uint32_t         anchor_tx, anchor_frac;
@@ -605,6 +608,23 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
             c->pend_off = 0u;
             c->pend_addr = c->slot_addr[s & 1u];
         }
+    }
+    /* A READY that got lost: the radio waits for that reply, and no other is taken until it has fired. Say it again; the
+     * samples are in the slot (at worst those of the reply before: also a valid one). */
+    const uint32_t due = c->tlm.consume_seq;
+    if (!c->tlm_valid || (int32_t)(due - c->next_seq) >= 0 || c->tlm.slot_state[due & 1u] != FPVOS_SLOT_FREE) {
+        c->stuck_us = 0u;
+    } else if (c->stuck_us == 0u) {
+        c->stuck_us = now;
+    } else if (now - c->stuck_us >= JOIN_STUCK_US && !c->pend_active) {
+        c->stuck_us = 0u;
+        if (c->stuck++ < 5u)
+            printf("join: reply %u is not ready on the radio: told again\n", due);
+        pk->op = S2_DUPLEX_OP_READY;
+        pk->a0 = due & 1u;
+        pk->a1 = due;
+        c->last_pkt_us = now;
+        return 1;
     }
     if (c->pend_active) {
         if (c->pend_off < c->slot_bytes) {
