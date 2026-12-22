@@ -155,7 +155,7 @@ typedef struct {
     fpvdroid_reply_cache key_c;          /* optional keyframe.s2iq: JOIN_KEY_MSGS connected replies asking for a keyframe */
     uint32_t         key_left;           /* s_mu: replies still to be replaced by it */
     uint32_t         key_runs;           /* s_mu: requests made */
-    fpvos_rate       rate;               /* --mcs; stepped by the control thread, max and on never change */
+    fpvos_rate       rate;               /* automatic, or --mcs=; stepped by the control thread, max and on never change */
     int              rate_ask;           /* s_mu: index of the rate to request */
     uint32_t         rate_left;          /* s_mu: replies of that request still to be played */
     fpvdroid_reply_cfg rcfg;
@@ -1129,6 +1129,7 @@ int cmd_join(int argc, char **argv) {
     if (!c) return 1;
     fpvdroid_reply_default_cfg(&c->rcfg);
     c->ul_us = 3298.0 - FPVDROID_OUT_LEAD_US;
+    (void)fpvos_rate_parse(&c->rate, "auto"); /* --mcs= is for the bench */
     join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->rcfg, &lat, &c->ul_us, slots, &secs, &fe, &c->rate);
     /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. One antenna only. */
     const char *re = getenv("FPVOS_RING");
@@ -1226,7 +1227,7 @@ int cmd_join(int argc, char **argv) {
     c->top = (c->join_f.count == 960u) ? 830u : (uint32_t)((c->join_f.count * 830u) / 960u);
     if (c->top >= c->join_f.count) c->top = 0u;
     if (c->rate.on && c->join_f.count != FPVOS_RATE_JOIN_COUNT) {
-        printf("join: --mcs needs the join.bin with %u replies: the air unit's rate is left alone\n", FPVOS_RATE_JOIN_COUNT);
+        printf("join: no rate control: that needs the join.bin with %u replies\n", FPVOS_RATE_JOIN_COUNT);
         c->rate.on = 0;
     }
 

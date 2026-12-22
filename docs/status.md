@@ -39,13 +39,13 @@ Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring
 stops after the FFT), `FPVOS_WORDS=0` (the DSP stops at soft values). The status line's `words=A+B` counts the code words
 that came out right on the DSP and on the ARM.
 
-`--mcs=3` (or -1, 0, 5, 6) keeps the air unit at one rate, `--mcs=auto` follows the failed blocks, `--mcs=auto:3` with a
-maximum. Without it the air unit goes to MCS 6, because the recording asks for it. **Not tried on the goggles yet**, nor
-is the video rate and signal strength in DJI's own OSD elements. To check there:
+`join` chooses the air unit's rate by the failed blocks. For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
+-1, 0, 5, 6) keeps one rate; `--mcs=6` is what the recording alone did. **Not tried on the goggles yet**,
+nor is the video rate and signal strength in DJI's own OSD elements. To check there:
 
 1. `--mcs=0`, `3`, `6`: the status line counts blocks only at that rate, and `ask=` stops rising. The recording only goes
    up; that the air unit also goes down on request is from the protocol, not seen yet.
-2. `--mcs=auto` from close to far and back: `join: rate:` lines, no hunting.
+2. Without `--mcs=`, from close to far and back: `join: rate:` lines, no hunting.
 3. `osd-test`: DJI's bitrate shows 1.0 Mbps and rises by 0.1 a second, the signal bars fall by 5 % a second. Whether
    55 % and less brings up a DJI warning. Both are gone or stock again after it ends.
 

@@ -172,8 +172,8 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   stays. `join.bin` asks for MCS -1, 0, 3, 5 and 6 in replies 28, 312, 578, 702 and 845, three replies each, the last
   one also in every pass of the loop. In a logged run the received rate changed at 312, 578 and 702.
   About half of the connected headers carry something else there that is not understood.
-- **Choosing the rate** (`fpvos_rate.h`, `join --mcs=`): these replies are played again when another rate is wanted, and
-  left out otherwise. They are ordinary status replies apart from the request. Automatic mode goes by failed blocks.
+- **Choosing the rate** (`fpvos_rate.h`): these replies are played again when another rate is wanted, and
+  left out otherwise. They are ordinary status replies apart from the request. It goes by failed blocks; `join --mcs=` can hold one rate or set a maximum.
 - **Two phases:** a login handshake (report state 1), then connected replies (state 2). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link.
 
