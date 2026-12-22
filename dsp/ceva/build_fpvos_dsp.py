@@ -68,9 +68,9 @@ OUT_BYTES = PIECE * 10 // 96 * PHASES * 4
 # host writes it). TURN has one entry a sample, from the first window's place in the resampler's cycle of 35 on.
 SYMBOL, BINS_MAX = 544, 11
 TAB = 0x1E000                   # the host's table (include/fpvos_bins_sched.h, FPVOS_TAB_*)
-TAB_WORDS = 1115
+TAB_WORDS, MARKS = 1126, 12
 TURN = TAB                      # 35 + 512 + 15 words
-TAB_SYM0, TAB_LEAD, TAB_MAPS, TAB_RATE = (TAB + 4 * i for i in (576, 1008, 1113, 1114))
+TAB_SYM0, TAB_LEAD, TAB_MAPS, TAB_MARKS = (TAB + 4 * i for i in (576, 1008, 1113, 1114))
 TIME = 0x2000                   # samples in time order, TIME_HIST of the block before ahead of them
 TIME_HIST = 576
 BINS = 0x9000
@@ -97,14 +97,14 @@ FFT512 = dataclasses.replace(next(sp for sp in kern.FFT_SPECS if sp.n == 512), s
 FFT_TABLES = kern.build_fft_tables(base_dmem=0x15780, specs=(FFT512,))
 
 # Error correction, of half a burst as soon as it is there (words_kernel.py): its rows are kept from block to block
-KEEP, INFO, HALF_ROWS = 0x16B00, 0x200, 0x264    # ..., how many of them there are
+KEEP, INFO, HALF_ROWS, RATE_AT = 0x16B00, 0x200, 0x264, 0x268    # ..., how many of them there are, the burst's rate
 WORDS = words_kernel.Where(keep=KEEP, info=INFO, chan=CHAN, consts=0x8100, cells=0x280, big=0x29000, more=IQ + RING_BLOCK // 2)
 WORDS_AT, WORDS_BYTES = 26240, 64 + 20 * 64      # where the result goes in the payload: FPVOS_WORDS_*
 WORDS_BUDGET = 20               # passes, for a job to end in time
 COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
 assert SOFT + SOFT_ROWS + BINS_MAX * ROW + 64 <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
 
-DMEM_USE = [(0x100, 0x190), (INFO, HALF_ROWS + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+DMEM_USE = [(0x100, 0x190), (INFO, RATE_AT + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
             (WORDS.signs, WORDS.signs + len(WORDS.blob)),
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
@@ -704,6 +704,9 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.nop(4)
     a.label("head0")
     product("signs", HEAD, TAB_SYM0, HEAD)
+    a.mov32_d(0, 2)
+    a.nop(5)
+    store(a, 2, RATE_AT)
     a.br("symbol_done")
     a.nop(4)
 
@@ -741,6 +744,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     rows(a, "chan_out", [CHAN], SOFT + SOFT_HEAD, copy)
     for sym in range(3):
         product(f"head_out{sym}", HEAD + sym * HEAD_STEP, CHAN, SOFT + SOFT_HEAD + (sym + 1) * ROW)
+    emit_rate(a)
     a.br("symbol_done")
     a.nop(4)
 
@@ -889,7 +893,7 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.sub_imm(2, 12, 2)
     a.nop(5)
     a.cmp_eq_zero(2, pr=0)
-    load(a, TAB_RATE, 2)
+    load(a, RATE_AT, 2)
     load(a, TAB_MAPS, 3)
     a.br("half_done", cc="pr0")
     a.nop(4)
@@ -897,8 +901,11 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.nop(4)
     a.label("half_done")
     a.cmp_eq_zero(2, pr=0)
+    a.cmp_eq_zero(3, pr=1)
     a.nop(3)
     a.br("symbol_done", cc="pr0")
+    a.nop(4)
+    a.br("symbol_done", cc="pr1")
     a.nop(4)
     store(a, 2, WORDS.rate)
     store(a, 3, WORDS.maps)
@@ -915,6 +922,70 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
         a.add(2, 3, 2)
         a.nop(5)
         store(a, 2, cell)
+
+
+def emit_rate(a: ca.CevaAsm) -> None:
+    """The burst's rate from its header: the one whose signs the marked tones follow best, by the sum of their sizes."""
+    a.mov32_r(TAB_MARKS, 0)
+    a.mov32_d(SOFT + SOFT_HEAD + 2 * ROW, 7)
+    a.mov32_d(0xFFFF, 15)
+    for d in (4, 5, 6):
+        a.mov32_d(0, d)
+    a.mov32_d(MARKS - 1, 1)
+    a.nop(8)
+    a.mov_lci0(1)
+    a.nop(3)
+    a.bkrep("marks_end")
+    a.ldw(0, 8, post_inc=True)
+    a.nop(5)
+    a.mov_a_to_a(10, 8)
+    a.nop(5)
+    a.band(15, 10)
+    a.nop(5)
+    a.add(7, 10, 10)
+    a.nop(5)
+    a.mov_d_to_r(1, 10)
+    a.nop(4)
+    a.ldw(1, 11)
+    a.nop(5)
+    a.shift(11, 16, 11)
+    a.nop(5)
+    a.shift(11, -16, 11)
+    a.nop(5)
+    for i in range(3):                  # the sum + x, or - x where the rate's bit is set
+        a.shift(8, 15 - i, 12)
+        a.mov_a_to_a(13, 11)
+        a.nop(5)
+        a.shift(12, -31, 12)
+        a.nop(5)
+        a.band(12, 13)
+        a.add(4 + i, 11, 4 + i)
+        a.nop(5)
+        a.sub(4 + i, 13, 4 + i)
+        a.nop(5)
+        a.sub(4 + i, 13, 4 + i)
+        a.nop(4)
+    a.label("marks_end")
+    a.nop(1)
+    a.nop(5)
+    # a4 = the best so far, a2 = its number
+    a.mov32_d(1, 2)
+    a.nop(5)
+    for i in (1, 2):
+        a.sub(4, 4 + i, 8)
+        a.mov32_d(1 + i, 9)
+        a.nop(5)
+        a.mov_a_to_a(10, 8)
+        a.shift(8, -31, 8)              # all ones: this one is better
+        a.sub(9, 2, 9)
+        a.nop(5)
+        a.band(8, 10)
+        a.band(8, 9)
+        a.nop(5)
+        a.sub(4, 10, 4)
+        a.add(2, 9, 2)
+        a.nop(5)
+    store(a, 2, RATE_AT)
 
 
 def load_arg(a: ca.CevaAsm, i: int, areg: int) -> None:
@@ -1434,14 +1505,17 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
         places, idx = words_kernel.made_up_table(lib, rnd, rate)
         for i, v in enumerate(idx):
             s.write_u32(K["dsp_maps_base"] + 4 * (at + i), v)
+        for i, at in enumerate(rnd.sample(range(2 * n), MARKS)):   # any two rates differ in 4 to 8 of them, one mark is wrong
+            signs = (0, 0b110, 0b101, 0b011)[i % 4] ^ (7 if i % 3 else 0)
+            s.write_u32(TAB_MARKS + 4 * i, at * 4 | signs << 16)
+            sent[1 + at // n][at % n] = -1 if (signs >> (rate - 1) & 1) ^ (i == 5) else 1
         for half in (0, 1):
             words, points = words_kernel.coded_half(lib, rnd, rate, half, places, encode)
             coded.append(words)
             for i, row in enumerate(points):
                 for t, v in row.items():
                     sent[3 + 12 * half + i][t] = v
-    s.write_u32(TAB_RATE, rate)
-    s.write_u32(TAB_MAPS, K["dsp_maps_base"])
+    s.write_u32(TAB_MAPS, K["dsp_maps_base"] if rate else 0)
     chan = [0.8 * cmath.exp(1j * (0.7 + t / 90)) * (1 + 0.3 * math.cos(t / 60)) for t in range(n)]
     start, blocks = 700, 3
     fs, fs2 = 15.36e6, 5.6e6

@@ -60,8 +60,6 @@ enum { FPVOS_LDPC_BASE = FPVOS_WIDE_RATE_COUNT, FPVOS_LDPC_SLOW, FPVOS_LDPC_SETS
 static const int k_ldpc_mcs[FPVOS_LDPC_SETS] = { 3, 5, 6, 0, -1 };
 static const ar8030_ldpc_rate k_ldpc_code[FPVOS_LDPC_SETS] = {
     AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R12, AR8030_LDPC_R12, AR8030_LDPC_R12 };
-/* The same above for the DSP's soft values, where the DSP gives up too (words_kernel.py) */
-static const int k_ldpc_hopeless[] = { [AR8030_LDPC_R12] = 440, [AR8030_LDPC_R34] = 260 };
 #define FPVOS_PART_HEADER     5u     /* a block's parts (two at MCS 6, else one): this, contents, CRC-16 */
 #define FPVOS_PART_CRC        2u
 #define FPVOS_DATA_MAX        (8 * AR8030_LDPC_K)  /* data bits in a block, MCS 6 */
@@ -118,7 +116,6 @@ typedef struct {
     float        soft_scale;                  /* its shift, undone */
     int          soft_place[AR8030_DL_SYMBOLS]; /* the windows' places in the table of turns */
     ar8030_cf    soft_c[AR8030_DL_SYMBOLS]; /* the pilots' sums, the table's turns taken out */
-    int          soft_twice[AR8030_DL_SYMBOLS]; /* how often the DSP doubled what it multiplied by */
     struct {
         uint32_t rate;                      /* 1 + its index, 0: nothing came */
         uint32_t failing[AR8030_PAIRS_MAX]; /* checks, a pair's later word << 16 */
@@ -142,7 +139,6 @@ typedef struct {
     int8_t      *ss[2];     /* soft bits */
     float        soft_x[2][FPVOS_BASE_CODED]; /* base rate: each code bit's soft value */
     int          broken[2]; /* code words left wrong; -1: not known */
-    unsigned     words_dsp, words_arm; /* corrected (or found right) by either */
     uint8_t      data[2][FPVOS_DATA_MAX]; /* the code words' data bits, corrected, a byte a bit */
     ar8030_cf   *Z_l1, *all_l1;
 
@@ -179,8 +175,7 @@ struct fpvos_rx {
     int                   ldpc_ok[FPVOS_LDPC_SETS];
     uint8_t              *ldpc_flip[FPVOS_LDPC_SETS]; /* [2 blocks][the map's bits]: is it received inverted? */
     ar8030_words_tab     *words_tab[FPVOS_WIDE_RATE_COUNT]; /* for soft values from the DSP */
-    uint32_t              maps_at;        /* where the DSP finds them, 0: it does not correct */
-    uint32_t              rate_seen, turn_rate[4]; /* 1 + the last burst's, 0: none yet; as the DSP was told */
+    uint32_t              maps_at;        /* where the DSP finds them, 0: they are not there */
     uint8_t               scrambler[FPVOS_DATA_MAX];
 
     /* Base rate: where in its half of the burst (symbol * AR8030_TONES_5M + tone) each of the 4608 code bits is, by data
@@ -903,9 +898,6 @@ static void decode_l1_partial(fpvos_rx *rx,
 /* Route both blocks of a demodulated and corrected faster-rate (MCS 3/5/6) burst. */
 static void decode_wide_burst(fpvos_rx *rx, burst_job *job, int *mac_cnt_out) {
     const size_t rate_idx = job->rate;
-    rx->rate_seen = (uint32_t)rate_idx + 1u;
-    rx->stats.words_dsp += job->words_dsp;
-    rx->stats.words_arm += job->words_arm;
     const ar8030_wide_layout *w = &rx->wide[rate_idx];
     for (int blk = 0; blk < 2; blk++) {
         rx->stats.coded_blocks[rate_idx]++;
@@ -1127,42 +1119,21 @@ static void base_soft(const fpvos_rx *rx, burst_job *job, int tilt) {
     }
 }
 
-/* A faster rate's blocks: what the DSP has corrected already, the rest here from its soft values. Returns the words left wrong. */
-static int words_correct(const fpvos_rx *rx, burst_job *job) {
-    const ar8030_ci16 (*z)[AR8030_TONES_5M] = (const ar8030_ci16 (*)[AR8030_TONES_5M])(const void *)job->bins;
+/* A faster rate's blocks, as the DSP has corrected them: its soft values need no second try here. */
+static void words_take(const fpvos_rx *rx, burst_job *job) {
     const ar8030_words_tab *tab = rx->words_tab[job->rate];
-    const ar8030_ldpc_rate code = k_ldpc_code[job->rate];
-    const int words = 2 * tab->pairs, data = AR8030_LDPC_N - ar8030_ldpc_checks(code);
     for (int blk = 0; blk < 2; blk++) {
-        unsigned left = (1u << words) - 1u;
-        if (job->dsp_words[blk].rate == job->rate + 1u) {
-            ar8030_words_bits(job->dsp_words[blk].bits, code, tab->pairs, job->data[blk]);
-            for (int p = 0; p < tab->pairs; p++) {
-                const uint32_t f = job->dsp_words[blk].failing[p];
-                if (!(f & 0xffffu)) left &= ~(1u << p);
-                if (!(f >> 16)) left &= ~(1u << (p + tab->pairs));
-            }
-            job->words_dsp += (unsigned)(words - __builtin_popcount(left));
+        job->broken[blk] = 2 * tab->pairs;
+        if (job->dsp_words[blk].rate != job->rate + 1u) { /* a block of its symbols went missing */
+            memset(job->data[blk], 0, sizeof job->data[blk]);
+            continue;
         }
-        if (left) {
-            int16_t llr[2 * AR8030_PAIRS_MAX][AR8030_LDPC_N];
-            const int first = 3 + blk * AR8030_HALF_SYMS;
-            ar8030_soft_words(tab, blk, z + first, job->soft_by + first, job->soft_twice + first, job->soft_h, llr);
-            for (int w = 0; w < words; w++) {
-                uint8_t bits[AR8030_LDPC_N];
-                if (!(left >> w & 1u)) continue;
-                for (int i = 0; i < AR8030_LDPC_N; i++) bits[i] = llr[w][i] < 0;
-                const int off = ar8030_ldpc_syndrome_at(code, bits, NULL, NULL);
-                if (off == 0 || (off <= k_ldpc_hopeless[code] && ar8030_ldpc_decode_word_at(code, llr[w], NULL, 0, bits, NULL) == 0)) {
-                    left &= ~(1u << w);
-                    job->words_arm++;
-                }
-                memcpy(job->data[blk] + w * data, bits, (size_t)data);
-            }
+        ar8030_words_bits(job->dsp_words[blk].bits, k_ldpc_code[job->rate], tab->pairs, job->data[blk]);
+        for (int p = 0; p < tab->pairs; p++) {
+            const uint32_t f = job->dsp_words[blk].failing[p];
+            job->broken[blk] -= !(f & 0xffffu) + !(f >> 16);
         }
-        job->broken[blk] = __builtin_popcount(left);
     }
-    return job->broken[0] + job->broken[1];
 }
 
 /* Back to bins: the DSP's channel was wrong, as symbol 0 was not the one it had been told of (the air unit has one for
@@ -1264,26 +1235,11 @@ static int soft_demod(const fpvos_rx *rx, burst_job *job) {
     if (on > 2 * off) {
         job->kind = JOB_BASE;
     } else {
-        const ar8030_wide_layout *cand[FPVOS_WIDE_RATE_COUNT];
-        size_t cand_idx[FPVOS_WIDE_RATE_COUNT], n_cand = 0u;
-        ar8030_cf head[2 * N];
-        int sign = 1;
-        for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
-            if (!rx->wide_ok[r]) continue;
-            cand[n_cand] = &rx->wide[r];
-            cand_idx[n_cand++] = r;
-        }
-        for (int t = 0; t < 2 * N; t++) {
-            head[t].re = (float)z[1 + t / N][t % N].i;
-            head[t].im = 0.0f;
-        }
-        const int sel = n_cand ? ar8030_select_wide_layout(cand, n_cand, head, 1, &sign) : -1;
-        if (sel < 0 || !rx->ldpc_ok[cand_idx[sel]]) return 0;
+        const uint32_t rate = job->dsp_words[0].rate ? job->dsp_words[0].rate : job->dsp_words[1].rate;
+        if (!rate) return 1; /* neither half came */
         job->kind = JOB_WIDE;
-        job->rate = cand_idx[sel];
-    }
-    if (job->kind == JOB_WIDE) {
-        (void)words_correct(rx, job);
+        job->rate = rate - 1u;
+        words_take(rx, job);
         return 1;
     }
     for (int tilt = 0; tilt < 2; tilt++) {
@@ -1306,7 +1262,6 @@ static void burst_demod(const fpvos_rx *rx, burst_job *job) {
     job->detected = !gated;
     job->locked = job->used_alt = job->full = 0;
     job->kind = JOB_NONE;
-    job->words_dsp = job->words_arm = 0u;
 
     job->delay = job->drift = 0.0f;
     if (job->from_soft) {
@@ -1807,15 +1762,11 @@ static double soft_take(const fpvos_rx *rx, burst_job *job, const uint8_t *in, u
         if (s < 3) continue;
         /* The table starts anew with each symbol; what it leaves turns the pilots' sum */
         const double a = -2.0 * FIQ_PI * e * (s * (int)AR8030_SYM_5M - job->soft_place[s]) / AR8030_FFT_5M;
-        const int32_t c0 = (int32_t)rd_le32(in + 12u * n), c1 = (int32_t)rd_le32(in + 12u * n + 4u);
-        const float re = (float)c0, im = (float)c1;
+        const float re = (float)(int32_t)rd_le32(in + 12u * n), im = (float)(int32_t)rd_le32(in + 12u * n + 4u);
         const float c = (float)cos(a), i = (float)sin(a);
         job->soft_c[s].re = re * c - im * i;
         job->soft_c[s].im = re * i + im * c;
         memcpy(&job->soft_by[s], in + 12u * n + 8u, sizeof job->soft_by[s]);
-        int twice = 0;
-        while (twice < 6 && ((c0 >> 4) * (1 << twice) != job->soft_by[s].i || (c1 >> 4) * (1 << twice) != job->soft_by[s].q)) twice++;
-        job->soft_twice[s] = twice;
         memcpy(z[s], in + FPVOS_SOFT_ROWS + n * FPVOS_SOFT_ROW, FPVOS_SOFT_ROW);
     }
     const uint8_t *w = in + FPVOS_WORDS_AT;
@@ -1898,15 +1849,13 @@ static void bins_manage(fpvos_rx *rx, uint32_t seq, int64_t start) {
     }
     if (rx->cfo_n < FPVOS_BINS_CFO_BURSTS || rx->bins_open) return;
     const uint32_t t = rx->turn_tag & 3u;
-    const int soft = rx->bins_wanted == FPVOS_RX_SOFT && rx->sym0_known && rx->l1_ok && rx->ldpc_ok[FPVOS_LDPC_BASE];
-    const uint32_t rate = soft && rx->maps_at ? rx->rate_seen : 0u;
-    if (!rx->bins_ordered || soft != rx->turn_soft[t] || rate != rx->turn_rate[t] || (soft && rx->sym0_ver != rx->turn_ver[t]) ||
+    const int soft = rx->bins_wanted == FPVOS_RX_SOFT && rx->maps_at && rx->sym0_known && rx->l1_ok && rx->ldpc_ok[FPVOS_LDPC_BASE];
+    if (!rx->bins_ordered || soft != rx->turn_soft[t] || (soft && rx->sym0_ver != rx->turn_ver[t]) ||
         fabs(rx->cfo - (double)rx->turn_eps[t] - rx->turn_kcfo[t]) > FPVOS_BINS_CFO_TOL) {
         const uint32_t n = ++rx->turn_tag & 3u;
         rx->turn_kcfo[n] = (int)lround(rx->cfo);
         rx->turn_eps[n] = (float)(rx->cfo - rx->turn_kcfo[n]);
         rx->turn_soft[n] = soft;
-        rx->turn_rate[n] = rate;
         rx->turn_ver[n] = rx->sym0_ver;
         memcpy(rx->turn_signs[n], rx->sym0_sign, sizeof rx->turn_signs[n]);
         rx->want_turn = 1;
@@ -1925,9 +1874,24 @@ void fpvos_rx_use_bins(fpvos_rx *rx, int how) {
     if (rx) rx->bins_wanted = fpvos_rx_takes_resampled(rx) ? how : FPVOS_RX_SAMPLES;
 }
 
+/* The header tones that tell the faster rates apart, for the DSP: every layout names the same ones. -1 if not. */
+static int rate_marks(const fpvos_rx *rx, uint32_t out[FPVOS_MARKS]) {
+    for (size_t m = 0u; m < FPVOS_MARKS; m++) {
+        out[m] = 0u;
+        for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
+            const ar8030_wide_layout *w = &rx->wide[r];
+            if (!rx->wide_ok[r] || w->header_count != FPVOS_MARKS || w->header[m].at != rx->wide[0].header[m].at) return -1;
+            out[m] |= w->header[m].at * 4u | (w->header[m].bit ? 0u : 1u << (16u + r));
+        }
+    }
+    return 0;
+}
+
 int fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]) {
     size_t n = 0u;
-    for (size_t r = 0u; rx && r < FPVOS_WIDE_RATE_COUNT; r++) {
+    uint32_t marks[FPVOS_MARKS];
+    if (!rx || rate_marks(rx, marks) != 0) return -1;
+    for (size_t r = 0u; r < FPVOS_WIDE_RATE_COUNT; r++) {
         const size_t words = (size_t)rx->wide[r].bits_per_tone * AR8030_PAIR_IDX;
         if (!rx->ldpc_ok[r] || n + words > FPVOS_MAPS_WORDS) return -1;
         memcpy(out + n, rx->words_tab[r]->idx, words * 4u);
@@ -1953,8 +1917,8 @@ int fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o) {
         memset(o->data, 0, sizeof o->data);
         ar8030_slot_turn(&rx->sddc, eps, o->data);
         if (rx->turn_soft[t]) ar8030_soft_table(eps, rx->turn_signs[t], o->data);
-        o->data[FPVOS_TAB_MAPS] = rx->maps_at;
-        o->data[FPVOS_TAB_RATE] = rx->turn_rate[t];
+        o->data[FPVOS_TAB_MAPS] = rx->turn_soft[t] ? rx->maps_at : 0u;
+        if (rx->turn_soft[t]) (void)rate_marks(rx, &o->data[FPVOS_TAB_MARKS]);
         o->data[FPVOS_TAB_PERIOD] = (uint32_t)lround(256.0 * rx->rhythm.cycle_ticks * AR8030_SLOT_OUT / (double)GRID_SLOT);
         return 1;
     }

@@ -127,6 +127,8 @@ void   ar8030_slot_bins(const uint32_t turn[FPVOS_BINS_TURN], ar8030_ci16 time[F
 typedef struct {
     ar8030_ci16 head[3][AR8030_TONES_5M], h[AR8030_TONES_5M];
     int         up;
+    ar8030_ci16 kept[12][AR8030_TONES_5M], by[12]; /* for ar8030_slot_words() */
+    int         twice[12], rate;
 } ar8030_soft_state;
 void   ar8030_soft_table(float eps, const int8_t sym0[AR8030_TONES_5M], uint32_t tab[FPVOS_TAB_WORDS]);
 void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const ar8030_ci16 *bins,
@@ -153,6 +155,10 @@ int    ar8030_words_table(ar8030_words_tab *w, const uint16_t *map, int words, i
  * llr: [word][bit], > 0: a 0. */
 void   ar8030_soft_words(const ar8030_words_tab *w, int half, const ar8030_ci16 (*z)[AR8030_TONES_5M], const ar8030_ci16 *by,
                          const int *twice, const ar8030_ci16 h[AR8030_TONES_5M], int16_t (*llr)[AR8030_LDPC_N]);
+/* What the DSP does behind ar8030_slot_soft(), with the same arguments and its output: find the rate, and if half a burst is
+ * complete put its corrected data bits at out + FPVOS_WORDS_AT. `maps`: fpvos_rx_maps(). (No limit to a block's work here.) */
+void   ar8030_slot_words(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const uint32_t maps[FPVOS_MAPS_WORDS],
+                         int k, int count, uint8_t *out);
 /* The data bits as the DSP packs them (behind FPVOS_WORDS_HEAD): 2 * pairs words one after the other, a byte a bit. */
 void   ar8030_words_bits(const uint8_t *packed, int rate, int pairs, uint8_t *data);
 /* A burst's delay (samples, > 0: it is late) and leftover carrier offset (tones) by its pilots. */

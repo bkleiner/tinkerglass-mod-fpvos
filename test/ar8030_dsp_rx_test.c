@@ -1262,6 +1262,31 @@ static void test_unwrap_after_pause(void) {
     assert(fabs(slip / 122.88 + 1380.7) < 1.0);
 }
 
+/* The rate comes from the 12 marks in the header's soft values, also with some of them wrong */
+static void test_slot_words_rate(void) {
+    static const uint8_t neg[FPVOS_MARKS] = { 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 5, 6 }; /* bit i: negative at rate i + 1 */
+    static uint32_t tab[FPVOS_TAB_WORDS];
+    static uint8_t out[FPVOS_WORDS_AT + FPVOS_WORDS_BYTES];
+    static ar8030_soft_state st;
+    for (int m = 0; m < FPVOS_MARKS; m++) tab[FPVOS_TAB_MARKS + m] = (uint32_t)(4 * (71 * m + 5)) | (uint32_t)neg[m] << 16;
+    for (int rate = 1; rate <= FPVOS_WORDS_RATES; rate++) {
+        for (int wrong = -1; wrong < FPVOS_MARKS; wrong++) {
+            memset(out, 0, sizeof out);
+            for (int m = 0; m < FPVOS_MARKS; m++) {
+                const int16_t v = (neg[m] >> (rate - 1) & 1) != (m == wrong) ? -900 : 900;
+                memcpy(out + FPVOS_SOFT_HEAD + 2 * FPVOS_SOFT_ROW + (tab[FPVOS_TAB_MARKS + m] & 0xffffu), &v, sizeof v);
+            }
+            st.rate = 0;
+            ar8030_slot_words(&st, tab, NULL, 0, 2, out);
+            assert(st.rate == 0); /* symbol 2 is still to come */
+            ar8030_slot_words(&st, tab, NULL, 2, 1, out);
+            assert(st.rate == rate);
+            ar8030_slot_words(&st, tab, NULL, 0, 1, out);
+            assert(st.rate == 0); /* a new burst */
+        }
+    }
+}
+
 int main(void) {
     test_unwrap_after_pause();
     test_4ant_15m36_rx_chain();
@@ -1274,6 +1299,7 @@ int main(void) {
     test_slot_soft(60.0, 6);
     test_slot_soft(9000.0, -2);
     for (int k = 0; k < 4; k++) test_soft_words(k & 1, k >> 1);
+    test_slot_words_rate();
     test_nco_and_2m5_resampler();
     test_universal_pilots_and_pilot_mrc();
     test_demod_wide_qpsk_and_16qam();

@@ -14,15 +14,17 @@
 #define FPVOS_BINS_TURN     562   /* the DSP's table: one word a sample, for a window starting anywhere in the cycle of 35 */
 
 /* What the host tells the DSP, in words: the samples' turns, symbol 0's signs, the header symbols' turns by the window's place
- * in the cycle of 35, where in SHARERAM the code words' tables are (ar8030_words_table(), rate after rate) and which rate to
- * expect (0: do not correct). For the bridge: whether to go on to soft values, and the bursts' period. */
+ * in the cycle of 35, where in SHARERAM the code words' tables are (ar8030_words_table(), rate after rate; 0: do not correct)
+ * and the header tones that tell the rate: each one's place (symbol 1's 432 tones, then symbol 2's) * 4, and bit 16 + i if it is
+ * negative at the rate i. For the bridge: whether to go on to soft values, and the bursts' period. */
 #define FPVOS_TAB_SYM0      576
 #define FPVOS_TAB_LEAD      1008  /* [3][35] */
 #define FPVOS_TAB_MAPS      1113
-#define FPVOS_TAB_RATE      1114
-#define FPVOS_TAB_SOFT      1115
-#define FPVOS_TAB_PERIOD    1116
-#define FPVOS_TAB_WORDS     1117
+#define FPVOS_TAB_MARKS     1114
+#define FPVOS_MARKS         12
+#define FPVOS_TAB_SOFT      (FPVOS_TAB_MARKS + FPVOS_MARKS)
+#define FPVOS_TAB_PERIOD    (FPVOS_TAB_SOFT + 1)
+#define FPVOS_TAB_WORDS     (FPVOS_TAB_SOFT + 2)
 
 /* A soft slot's payload: for each symbol its pilots' sum (2 words) and that as used (one more), the channel, the three header
  * symbols, then a row of tones a symbol; all complex int16. */

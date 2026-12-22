@@ -675,6 +675,67 @@ void ar8030_words_bits(const uint8_t *packed, int rate, int pairs, uint8_t *data
     }
 }
 
+void ar8030_slot_words(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const uint32_t maps[FPVOS_MAPS_WORDS],
+                       int k, int count, uint8_t *out) {
+    enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, L = AR8030_LDPC_N };
+    static const struct { int pairs, four, rate, hopeless; } kind[FPVOS_WORDS_RATES] = {
+        { 2, 0, AR8030_LDPC_R12, 440 }, { 2, 0, AR8030_LDPC_R34, 260 }, { 4, 1, AR8030_LDPC_R12, 440 } };
+    uint32_t head[FPVOS_WORDS_HEAD / 4] = { 0 };
+    memset(out + FPVOS_WORDS_AT, 0, FPVOS_WORDS_BYTES);
+    if (k == 0) st->rate = 0;
+    if (k <= 2 && k + count > 2) {
+        int64_t sum[FPVOS_WORDS_RATES] = { 0 };
+        for (int m = 0; m < FPVOS_MARKS; m++) {
+            const uint32_t w = tab[FPVOS_TAB_MARKS + m];
+            ar8030_ci16 z;
+            memcpy(&z, out + FPVOS_SOFT_HEAD + 2 * FPVOS_SOFT_ROW + (w & 0xffffu), sizeof z);
+            for (int r = 0; r < FPVOS_WORDS_RATES; r++) sum[r] += w >> (16 + r) & 1 ? -z.i : z.i;
+        }
+        st->rate = 1;
+        for (int r = 1; r < FPVOS_WORDS_RATES; r++) if (sum[r] > sum[st->rate - 1]) st->rate = r + 1;
+    }
+    for (int n = 0; n < count; n++) {
+        const int s = k + n - 3, half = s / S;
+        int32_t c[2];
+        if (s < 0) continue;
+        memcpy(st->kept[s % S], out + FPVOS_SOFT_ROWS + n * FPVOS_SOFT_ROW, FPVOS_SOFT_ROW);
+        memcpy(c, out + 12 * n, sizeof c);
+        memcpy(&st->by[s % S], out + 12 * n + 8, sizeof st->by[0]);
+        int32_t seen = ((c[0] >> 4) ^ (c[0] >> 31)) | ((c[1] >> 4) ^ (c[1] >> 31));
+        for (st->twice[s % S] = 0; st->twice[s % S] < 6 && seen < 8192; seen *= 2) st->twice[s % S]++;
+        if (s % S != S - 1 || !tab[FPVOS_TAB_MAPS] || !st->rate) continue;
+
+        const int r = st->rate - 1, pairs = kind[r].pairs, bits = L - ar8030_ldpc_checks((ar8030_ldpc_rate)kind[r].rate);
+        const int from = bits / 16, to = (from + 15) / 16;
+        static ar8030_words_tab w;
+        int16_t llr[2 * AR8030_PAIRS_MAX][L];
+        uint16_t (*packed)[32] = (uint16_t (*)[32])(void *)(out + FPVOS_WORDS_AT + FPVOS_WORDS_HEAD);
+        w.pairs = pairs;
+        w.four = kind[r].four;
+        w.rate = kind[r].rate;
+        memcpy(w.idx, maps + r * 2 * AR8030_PAIR_IDX, (size_t)pairs * AR8030_PAIR_IDX * sizeof *maps);
+        ar8030_soft_words(&w, half, (const ar8030_ci16 (*)[N])(const void *)st->kept, st->by, st->twice, st->h, llr);
+        for (int v = 0; v < 2 * pairs; v++) {
+            uint8_t word[L];
+            for (int i = 0; i < L; i++) word[i] = llr[v][i] < 0;
+            int off = ar8030_ldpc_syndrome_at((ar8030_ldpc_rate)w.rate, word, NULL, NULL);
+            if (off && off <= kind[r].hopeless) {
+                (void)ar8030_ldpc_decode_word_at((ar8030_ldpc_rate)w.rate, llr[v], NULL, 6, word, NULL);
+                off = ar8030_ldpc_syndrome_at((ar8030_ldpc_rate)w.rate, word, NULL, NULL);
+            }
+            head[4 + v % pairs] |= (uint32_t)off << (v < pairs ? 0 : 16);
+            for (int i = 0; i < bits; i++) {
+                uint16_t *p = &packed[v % pairs * to + i / 16 % to][2 * (i % 16) + v / pairs];
+                *p = (uint16_t)(*p >> 1 | word[i] << 15);
+            }
+        }
+        head[0] = (uint32_t)st->rate;
+        head[1] = (uint32_t)half;
+        head[2] = (uint32_t)pairs;
+        memcpy(out + FPVOS_WORDS_AT, head, sizeof head);
+    }
+}
+
 void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           int8_t   signs_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                           uint16_t data_out[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES]) {

@@ -19,8 +19,7 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
   fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); LDPC
-                      at the base rates and where the DSP fails; all of the
-                      demodulation until the DSP does it
+                      at the base rates; all of the demodulation until the DSP does it
   fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
@@ -50,7 +49,7 @@ stop coming the receiver orders samples again.
 in C). Symbol 0 gives a first channel, that tells the signs of the two header symbols, and all three, smoothed over 11
 tones, give the channel used for the burst. A data symbol is multiplied by its conjugate, then by that of the pilots' sum.
 There is no division: the products are already the right soft values up to one factor a burst, and a symbol that fades
-counts less by itself. The DSP knows no rates. It sends I and Q of all 432 tones, and the ARM picks the bits: at the faster
+counts less by itself. The DSP sends I and Q of all 432 tones, whatever the rate, and the bits are picked from them: at the faster
 rates I and Q are a bit each (16-QAM: another by their size), at the base rate a bit is on I or on Q alone, by the tone's
 place in the pattern.
 
@@ -59,14 +58,24 @@ learns them from bursts it has decoded. When the signs were the wrong ones, it t
 (`soft_undo()`), demodulates the burst itself, learns the new signs and sends the DSP a new table.
 
 **Corrected bits from the DSP.** At MCS 3, 5 and 6 the DSP also corrects a block as soon as its 12 symbols are there
-(`words_kernel.py`; `ar8030_soft_words()` is the first part in C, bit for bit). It needs to know which soft value belongs
+(`words_kernel.py`; `ar8030_slot_words()` is the step in C). It needs to know which soft value belongs
 where in a code word. Word `w` and word `w + words/2` use the same tones and bits, six symbols apart, so one table serves
 such a pair and the decoder works on both at once. The tables come from the interleavers in the assets, so the host writes
-them to the radio's RAM at start (`fpvos_rx_maps()`) and tells the DSP the rate of the last burst with the table of turns.
+them to the radio's RAM at start (`fpvos_rx_maps()`).
 A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
 
-The result, with the failing checks of each code word, follows the soft values in the slot. The ARM corrects only words
-the DSP did not get right, or all of them when the rate has just changed. The soft values are still sent every time.
+The DSP reads the rate from each burst's header: 12 of its bits differ between the three faster rates. It adds up their
+soft values with each rate's signs and takes the largest sum (`rate_marks()`, sent with the table of turns). With noise
+added it never chose wrongly while any data still got through. So a change of rate costs no block.
+
+The result, with the failing checks of each code word, follows the soft values in the slot. The ARM does not try again: a
+word the DSP did not get right is lost. At the base rates the ARM still corrects, from the soft values, which are therefore
+sent every time. Both are to go: the modem does all of the correction, and USB carries only bytes.
+
+**Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
+for a reply's data takes up to 2.7 ms, so it has to count back over blocks it did not see. When it cannot tell the time it
+must look again at once. It must not sleep: a tick is as long as a block and locked to it, so the pointer is at the same
+place each time.
 
 ### OSD
 

@@ -134,7 +134,6 @@ typedef struct {
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
     int              use_bins;
-    uint32_t         maps_at;     /* the code words' tables, for the DSP; 0: it does not correct */
     uint32_t         gain_ant, gain_down, gain_tlm;
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
@@ -1077,7 +1076,7 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu soft=%llu/%llu words=%llu+%llu link=%dkbps/%d%% ask=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu soft=%llu/%llu link=%dkbps/%d%% ask=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1092,7 +1091,6 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.coded_bad[4], (unsigned long long)st.coded_blocks[4],
                    (unsigned long long)st.mac_missing, (unsigned long long)st.mac_late, (unsigned long long)st.mac_resent,
                    (unsigned long long)st.slots_bins, (unsigned long long)st.slots_soft, (unsigned long long)st.slots_ok,
-                   (unsigned long long)st.words_dsp, (unsigned long long)st.words_arm,
                    kbps, quality, c->rate.requests);
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
@@ -1285,7 +1283,7 @@ int cmd_join(int argc, char **argv) {
         else au_thr_ok = pthread_create(&au_thr, NULL, join_au_worker, c) == 0;
         c->rx = fpvos_rx_create(&rcfg);
         static uint32_t maps[FPVOS_MAPS_WORDS];
-        c->maps_at = own_dsp && fpvos_rx_maps(c->rx, maps) == 0 ? s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS) : 0u;
+        if (own_dsp && fpvos_rx_maps(c->rx, maps) == 0) fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
          * docs/architecture.md), which the 5 MHz receiver never locks to. Probe for them
          * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */
@@ -1467,8 +1465,6 @@ int cmd_join(int argc, char **argv) {
         const char *be = getenv("FPVOS_BINS"), *se = getenv("FPVOS_SOFT"); /* 0: the DSP only resamples; stops at symbols */
         c->use_bins = !ddc_f || (be && be[0] == '0') ? FPVOS_RX_SAMPLES : se && se[0] == '0' ? FPVOS_RX_BINS : FPVOS_RX_SOFT;
         fpvos_rx_use_bins(c->rx, c->use_bins);
-        const char *we = getenv("FPVOS_WORDS"); /* 0: the DSP stops at soft values */
-        fpvos_rx_use_maps(c->rx, we && we[0] == '0' ? 0u : c->maps_at);
         pthread_mutex_unlock(&c->rx_mu);
         int sr = s2_bridge_stream_duplex(ant | stream_f | ddc_f, epoch_frames, join_fiq_cb, c, join_pull_cb, c,
                                          &g_stop, &got, (int)(epoch_frames * 2u + 5000u));
