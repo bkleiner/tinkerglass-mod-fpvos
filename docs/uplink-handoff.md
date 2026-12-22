@@ -80,6 +80,14 @@ Start the bind at least 8 s after the air unit's `pairing: start`.
   that prepares the replies ran at normal priority and was starved; it now goes first.
 - **Damaged pictures** keep the hardware decoder busy for ~50 ms each; they are queued on a thread of their own.
 
+- **Our own DSP image.** While the search is held the stock L1C needs nothing from its DSP, so `join` and `rx-live` now
+  replace the DSP firmware with ours (`dsp/ceva/build_fpvos_dsp.py`, `assets/fpvos_dsp*.bin`; `FPVOS_DSP=0` keeps the
+  stock one). It fetches each block from the ring, picks out the antenna and writes both USB buffers: 80 us instead of
+  the M7's 380. The L1C hook drops the messages to the stock DSP from then on; otherwise the L1C stops the radio within
+  2 ms (`0x232:0x24df`). The M7 compares a few words of every block and copies it itself if they differ or the DSP is
+  late: 2 of 1,620 blocks in the very first run, not explained, none in ~40,000 since. The swap takes 0.73 ms plus 2 ms
+  of waiting; the stock DSP comes back with the stock radio.
+
 The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons:
 it sent none while linked (600 slots) and about 0.3 a slot when idle.
 
@@ -88,14 +96,17 @@ it sent none while linked (600 slots) and about 0.3 a slot when idle.
 1. Clean video. In two 14 s runs of the same build, ring against RXDFE banks: bursts missed 0.1 % / 5.0 %, replies sent
    98.6 % / 93.7 %, slice records intact 91 % / 86 %, pictures complete 85 % / 74 %. One run each, and runs differ.
    Lost records are never sent again.
-2. What still damages pictures is processing time: the AP bridge drops ~1 % of the 1 ms blocks (it copies 120 KB per
-   block with the CPU, ~0.38 ms, and an empty bulk-OUT read blocks it), and the receive queue on the ARM overflows.
-   Moving the demodulator to the DSP (item 7), which could read the ring itself, would remove both.
+2. With our DSP image the AP bridge drops 0..3 blocks in 14 s (354 with the M7 copying, same build) and 92.9..99.9 % of
+   the replies are sent (90.5 %; four runs against one). Complete pictures did not improve (74..84 % against 85 %): what
+   is left is the ARM decoder. Its queue overflows at load peaks and then loses ~50 blocks at once, and most damaged
+   pictures fall into the first ~5 s. In between, stretches of 200 pictures and more arrive without a loss. Next: move
+   the demodulator to the DSP (item 7).
 3. The bind run's new policy (handshake once) is not tried live yet.
 4. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 5. About 5 % of replies are late; some stock RFC programs still overlap a reply (`stock_mid`).
 6. Generate the training symbols from an identity instead of a recording.
-7. Move the demodulator to the Sparrow2 DSP; tinkerglass-mod-open-ofdm's kernels are the likely base.
+7. Move the demodulator into our DSP image: mixer and 35/96 resampler, then FFT. The toolchain and tinkerglass-mod-open-
+   ofdm's kernels are in `dsp/ceva/sdk/`; `build_fpvos_dsp.py` simulates every job before it writes the image.
 
 The air unit's SoC reached 104 C on the bench without airflow and throttles until it is below 87 C.
 

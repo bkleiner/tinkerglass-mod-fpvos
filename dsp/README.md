@@ -44,7 +44,11 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
        fold + unrolled 4-word scalar sum), verified on 350 output samples in
        **`22,937` packets (`~28.7 µs` @ 800 MHz vs `62.5 µs` RT — 2.18× faster
        than real-time)**, `62.99 dB` SNR (`max_err = 7.16 LSB`).
-2. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
+2. **Our own DSP image (`dsp/ceva/build_fpvos_dsp.py` -> `assets/fpvos_dsp_boot.bin`, `assets/fpvos_dsp.bin`):**
+   - Replaces the stock DSP firmware at run time while the stock L1C runs on; built with the MIT toolchain in
+     `dsp/ceva/sdk/`. The build simulates every job with the timing checks on; `--check` compares with `assets/`.
+   - Mailbox in DMEM `0x100`: magic, op, a0..a4, jobs done. Job 1 brings one block of the IQ dump ring to the USB buffers.
+3. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, 11,216 B
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
    - Maps SHARERAM `0x73000000..0x733fffff` RW Non-Cacheable via MPU Region 12,
@@ -69,7 +73,7 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
        continuous IQ ring via 8-word AXI burst copy + 4-descriptor 32 KiB async USB3 DMA
        (`IOCTL_USB_BULK_IN_Z = 0x1061000d`, bounce pool `0x732c0000..0x732dffff`,
        descriptors `0x73072400`) and queues subframe-targeted RFC descriptor splices.
-3. **Cortex-M7 L1C 3-vector 1 kHz bridge (`dsp/m7/l1c_bridge.c`):**
+4. **Cortex-M7 L1C 3-vector 1 kHz bridge (`dsp/m7/l1c_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_l1c_hook.bin`, 2,330 B
      linked at `0x73069000` inside L1C MPU Region 8 RWX, zero `.data`/`.bss`,
      control/telemetry at `0x733f8100`, RFC splice mailbox at `0x733f8200`).
