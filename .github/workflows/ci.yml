@@ -52,6 +52,8 @@ jobs:
           /tmp/fpvos_osd_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rate_test.c -o /tmp/fpvos_rate_test
           /tmp/fpvos_rate_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_combine_test.c -o /tmp/fpvos_combine_test -lm
+          /tmp/fpvos_combine_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rxdfe_test.c -o /tmp/fpvos_rxdfe_test
           /tmp/fpvos_rxdfe_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Itinkerglass/device/sdk \
