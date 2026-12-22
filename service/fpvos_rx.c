@@ -246,6 +246,7 @@ static int recent_seen_resent(fpvos_rx *rx, const uint8_t *data, size_t len) {
 static void push_video_bytes(fpvos_rx *rx, const uint8_t *data, size_t len) {
     if (!rx->vstream_ok || !data || len == 0u) return;
     rx->stats.video_bytes += len;
+    if (rx->cfg.video_save) (void)fwrite(data, 1, len, rx->cfg.video_save);
     uint64_t before = rx->vstream.frames_out;
     ar8030_stream_push(&rx->vstream, data, len);
     if (rx->vstream.frames_out > before) {

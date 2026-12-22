@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "ar8030_dsp_rx.h"
 #include "ar8030_osd.h"
@@ -57,6 +58,7 @@ typedef struct {
     double             offset_hz;       /* custom RX NCO shift in Hz */
     const char        *assets_dir;      /* optional dir with wifi.layout / wide layouts */
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
+    FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
     fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
     fpvos_rx_beacon_cb on_beacon;       /* optional AR8030L1 beacon payload callback */

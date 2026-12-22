@@ -1013,6 +1013,7 @@ int cmd_join(int argc, char **argv) {
         rcfg.workers = JOIN_RX_WORKERS;
         rcfg.worker_nice = JOIN_RX_NICE;
         rcfg.on_au = join_on_au;
+        if (getenv("FPVOS_VIDEO_SAVE")) rcfg.video_save = fopen(getenv("FPVOS_VIDEO_SAVE"), "wb");
         rcfg.on_beacon = join_on_beacon;
         rcfg.on_mac = join_on_mac;
         rcfg.cb_ctx = c;
