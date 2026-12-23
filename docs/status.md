@@ -42,7 +42,10 @@ fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=
 ```
 
 - Start the pairing run at least 8 s after the air unit's `pairing: start`.
-- `--ant=1`: on the bench antennas 0 and 2 clip the converter.
+- `--ant=1`: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
+  the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
+- The modem looks for the air unit itself, and again after a loss, once `sym0.signs` is there and unless pairing. An air unit switched
+  on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
 - `--ul-us=3285` puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
   because the latency constant (125740 ticks) was calibrated on leakage.
 - It logs in only while the air unit broadcasts that it has no link.
@@ -133,6 +136,7 @@ keeps the first slots from there; the DSP then goes on as before.
 | receivers of antennas 0 and 1 off during our reply, three 14 s runs each way, strong signal | correction passes per half burst 0.73 and 0.69 (first and second half) against 0.84..0.89 and 1.06..1.43 |
 | `--seek`: the modem finds the air unit itself | 12 of 12 starts, after 8..16 blocks. After 12 simulated losses of 0.1..1 s found again in 4..9 ms. After 1 s the air unit has dropped the link |
 | one simulated loss a run (the DSP gets other samples, replies as usual) | 1 s with `--seek`: the air unit drops the link, its login is seen 0.08 s after the signal is back and it takes us at 0.28 s; 852 of 852 pictures. 3 s with `--both --seek`: linked again after 0.26 s, one decoder error. 1 s without `--seek`: the replies go on blind and the link holds, but the rate then stayed at MCS -1 for about 5 s |
+| both the default, 8 s runs | every picture complete with a known air unit (463 and 464), with an unknown one (461) and with both off (457). Air unit found from samples first (made up), then 1 s lost: linked again 0.22 s after the signal was back, twice, one decoder error each |
 | `--both` on a weak signal, MCS 6 kept, both antennas' gain turned down until they are about equally weak; combined, antenna 0 and antenna 1 in turn every four bursts, 24 s | failed half bursts 0 of 1,644, 0 of 1,638 and 52 of 1,638; correction passes at the steps from strong to weak antenna 1: 0.96, 1.51, 0.96 at first, 1.22, 1.38, 1.69 in the middle, 1.43, 1.43, 4.01 at the end. With antenna 1 much worse 0 of 1,689 against 0 of 1,686. Before the two fixes below 15 % failed combined and none on antenna 0 |
 | the antennas' DC offsets (found 2026-12-23) | at low gain up to ten times the noise. Weights that change within a block made them jump: they are now taken off each antenna. And our reply's end, where the receivers come back with a click, was in the mean the DSP takes off each block, one antenna or two: a step at the block's end, which spoilt a burst when it fell into its header. Those parts are left out now. What that alone wins with one antenna was not measured |
 | the ring reader slept past finished blocks (found 2026-12-23, there since the ring is used) | about one start in five lost 5 to 60 % of its bursts, in steps of 6 ms and without a gap in the block numbers. It hung on how far the radio had written when the reader woke. Since the fix none of 52 |
@@ -144,17 +148,17 @@ keeps the first slots from there; the DSP then goes on as before.
 2. Once in some 190 starts the bridge on the radio stopped answering after 3 blocks, about where our DSP image is started.
    The stock radio came back and the next start was fine. The ring reader could then retry without limit, which would look
    like this; it is limited now and the 31 starts since were fine, too few to tell. Cause open.
-3. Make `--seek` the default: a lost signal is found again with it (above, simulated losses of up to 3 s). Untried: the air
-   unit really off and on again, and the session's other open cases above.
+3. Losing the signal: found again by the modem, simulated losses of up to 3 s (above). Untried: the air unit really off and on
+   again, and the session's other open cases above.
 4. **Honest answers.** The air unit repeats packets we already have (3 a second) and never learns which one is missing.
    How a receiver says so is not known (architecture.md). To find out: record a real receiver while it loses bursts, or turn over
    one constant bit of our header at a time and count repeats. The second needs the places of those bits, which no recording shows.
    Then **soft combining**: keep a failed block's soft values by its number and add the repeat's, 3 dB for two equal copies.
-5. **Combining antennas 0 and 1** (`join --both`, off by default). On four recordings of both antennas with noise added: 2.9 dB
+5. **Combining antennas 0 and 1** (the default since 2026-12-23, `--no-both` for one). On four recordings of both antennas with noise added: 2.9 dB
    over one antenna when both are equally good (3.0 is the most there is), 1.5..2.1 dB with the bench's 2..4 dB between them.
    Live on a weak signal never worse than the better antenna, and fewer correction passes when both are alike (above). DSP jobs
-   avg 268 us and at most 460 on a strong signal, 740 on a weak one (one antenna: 185 and 362), none late. Can become the
-   default; then antennas 2 and 3. `sum=` in the status line is each antenna's share.
+   avg 268 us and at most 460 on a strong signal, 740 on a weak one (one antenna: 185 and 362), none late. Next:
+   antennas 2 and 3. `sum=` in the status line is each antenna's share.
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
 7. Remove what only the stock DSP firmware's path needs, and the probe image (`fpvos_dsp_phy.s`, `fpvos_dsp_probe.*`,

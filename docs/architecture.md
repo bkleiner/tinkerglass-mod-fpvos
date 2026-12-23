@@ -12,8 +12,8 @@ What works today, how to run it and what is open: [status.md](status.md).
 Sparrow2 radio (volatile RAM, stock O4 restored on exit)
   stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
                       (ant 0/1 are off while our reply is on air)
-  our DSP image       fetches each 1 ms block of the IQ dump ring, picks the antenna
-                      (or adds up antennas 0 and 1, `--both`),
+  our DSP image       fetches each 1 ms block of the IQ dump ring, finds the air unit in it, adds up
+                      antennas 0 and 1 (`--no-both`: takes the one of `--ant=`),
                       mixes and resamples 11.2 -> 5.6 MS/s; once linked, also cuts out
                       the burst's symbols, transforms (FFT) and equalises them, and corrects
                       the errors (LDPC) at every rate

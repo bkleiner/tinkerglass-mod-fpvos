@@ -56,6 +56,7 @@
 #define JOIN_LOCK_FRAMES    200u
 #define JOIN_SEEK_FRAMES    100u    /* the modem needs some 20 */
 #define JOIN_SEEK_TRIES     10
+#define JOIN_SEEK_AGAIN     3
 #define JOIN_LOCK_TRIES     25      /* 5 s */
 #define JOIN_LOCK_TRIES_SESSION 150 /* 30 s, then the radio is loaded anew: some starts hear nothing */
 #define JOIN_LEVEL_US       5000000u /* the status is on flash: new signal bars at most this often */
@@ -111,7 +112,7 @@ typedef struct {
     /* duplex refill state (USB thread only, except anchor_req) */
     s2_sched_tlm     tlm;
     int              tlm_valid;
-    int              seek;            /* --seek: the modem finds the bursts */
+    int              seek;            /* the modem finds the bursts */
     uint32_t         track;           /* S2_FIQ_TRACK_*: bursts the bridge has followed, and whether it times the replies */
     uint32_t         next_seq;
     uint32_t         slot_addr[2];
@@ -799,7 +800,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--seek") || !strcmp(a, "--both")) { /* handled by cmd_join */ }
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
@@ -1110,9 +1111,46 @@ fail:
     printf("join: rxdfe report: read failed\n");
 }
 
+/* A few rounds in which the modem looks for the air unit by itself, if its symbols 0 are known. 1: it follows the bursts, and
+ * will find them again after a loss. Else the receiver is back at samples; -1: they are not known. */
+static int join_seek(join_ctx *c, uint32_t sel, int tries, int *err, uint32_t *slots) {
+    const uint64_t t0 = join_now_us();
+    fpvos_rx_stats was, st;
+    int found = 0;
+    pthread_mutex_lock(&c->rx_mu);
+    const int known = fpvos_rx_takes_resampled(c->rx) && fpvos_rx_use_search(c->rx, 1);
+    if (known) fpvos_rx_use_bins(c->rx, FPVOS_RX_WORDS);
+    fpvos_rx_get_stats(c->rx, &was);
+    pthread_mutex_unlock(&c->rx_mu);
+    if (!known) {
+        printf("join: this air unit is not known yet, starting from samples\n");
+        return -1;
+    }
+    for (int i = 0; !found && !g_stop && i < tries; i++) {
+        uint32_t got = 0u;
+        *err = s2_bridge_stream_duplex(sel | S2_STREAM_F_DDC, JOIN_SEEK_FRAMES, join_lock_cb, c, join_order_cb, c, &g_stop, &got, 3000);
+        *slots += got;
+        if (*err != 0) break;
+        usleep(5000);
+        pthread_mutex_lock(&c->rx_mu);
+        fpvos_rx_get_stats(c->rx, &st);
+        found = fpvos_rx_rhythm(c->rx)->locked && st.bursts_locked > was.bursts_locked;
+        fpvos_rx_use_bins(c->rx, FPVOS_RX_WORDS); /* every stream needs its order */
+        pthread_mutex_unlock(&c->rx_mu);
+    }
+    pthread_mutex_lock(&c->rx_mu);
+    fpvos_rx_get_stats(c->rx, &st);
+    if (!found) (void)fpvos_rx_use_search(c->rx, 0), fpvos_rx_use_bins(c->rx, FPVOS_RX_SAMPLES);
+    pthread_mutex_unlock(&c->rx_mu);
+    printf("join: the modem %s after %.0f ms: %llu blocks of searching, %llu with data, %llu bursts\n", found ? "has the air unit" : "found nothing",
+           (double)(join_now_us() - t0) / 1000.0, (unsigned long long)(st.slots_seek - was.slots_seek),
+           (unsigned long long)(st.slots_words - was.slots_words), (unsigned long long)(st.bursts_locked - was.bursts_locked));
+    return found;
+}
+
 /* join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx] [--ant=auto|N]
  *      [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS] [--ul-us=US]
- *      [--slots=A,B] [--seconds=N] [--mcs=N|auto[:MAX]]
+ *      [--slots=A,B] [--seconds=N] [--mcs=N|auto[:MAX]] [--no-seek] [--no-both]
  * Without --live-tx (DRYRUN) the scheduler splices a benign no-op RFC program and never enables
  * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
 int cmd_join(int argc, char **argv) {
@@ -1140,11 +1178,12 @@ int cmd_join(int argc, char **argv) {
     /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. */
     const char *re = getenv("FPVOS_RING");
     uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
-    int both = 0;
+    int both = 1;
+    c->seek = !bind; /* what is known is the air unit from before */
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
-        if (!strcmp(argv[i], "--seek")) c->seek = 1;
-        if (!strcmp(argv[i], "--both")) both = 1;
+        if (!strcmp(argv[i], "--no-seek")) c->seek = 0;
+        if (!strcmp(argv[i], "--no-both")) both = 0;
     }
     c->secs = secs;
     c->live_tx = live;
@@ -1179,17 +1218,11 @@ int cmd_join(int argc, char **argv) {
         ok = 0;
     }
     if (ant == 2u || ant == 3u || g_join_spi_port == AR8030_S2_RX_5G_SPI_PORT) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
-    if (both) {
-        if (!stream_f || ant > 1u || !fe.rx_mute) {
-            fprintf(stderr, "join: --both needs --ant=0 or 1, the dump ring and the receivers off during our reply\n");
-            ok = 0;
-        }
-        stream_f |= S2_STREAM_F_BOTH;
-    }
+    if (both && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|auto[:MAX]] [--no-rx-mute] [--both] [--rxdfe-report]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|auto[:MAX]] [--no-rx-mute] [--no-seek] [--no-both] [--rxdfe-report]\n");
         free(c);
         return 2;
     }
@@ -1290,34 +1323,10 @@ int cmd_join(int argc, char **argv) {
         join_status(c, "amber", "Waiting for the air unit", "Waiting", -1);
     }
     int lock_err = 0;
-    /* The modem finds the bursts itself, if it is to and this air unit is known. Else, or if it finds none: samples, as below. */
-    const uint64_t seek_t0 = join_now_us();
-    pthread_mutex_lock(&c->rx_mu);
-    int seek = rx_thr_ok && c->seek && stream_f && fpvos_rx_takes_resampled(c->rx) && fpvos_rx_use_search(c->rx, 1);
-    if (seek) fpvos_rx_use_bins(c->rx, FPVOS_RX_WORDS);
-    pthread_mutex_unlock(&c->rx_mu);
-    if (c->seek && !seek) printf("join: --seek: this air unit is not known yet, starting from samples\n");
-    for (int tries = 0; seek && !locked && !g_stop && tries < JOIN_SEEK_TRIES; tries++) {
-        uint32_t got = 0u;
-        lock_err = s2_bridge_stream_duplex(ant | stream_f | S2_STREAM_F_DDC, JOIN_SEEK_FRAMES, join_lock_cb, c, join_order_cb, c, &g_stop, &got, 3000);
-        lock_slots += got;
-        if (lock_err != 0) break;
-        usleep(5000);
-        pthread_mutex_lock(&c->rx_mu);
-        locked = fpvos_rx_rhythm(c->rx)->locked;
-        fpvos_rx_use_bins(c->rx, FPVOS_RX_WORDS); /* every stream needs its order */
-        pthread_mutex_unlock(&c->rx_mu);
-    }
-    if (seek) {
-        fpvos_rx_stats ks;
-        pthread_mutex_lock(&c->rx_mu);
-        fpvos_rx_get_stats(c->rx, &ks);
-        if (!locked) (void)fpvos_rx_use_search(c->rx, 0), fpvos_rx_use_bins(c->rx, FPVOS_RX_SAMPLES);
-        pthread_mutex_unlock(&c->rx_mu);
-        printf("join: the modem %s after %.0f ms: %llu blocks of searching, %llu with data, %llu bursts\n", locked ? "has the air unit" : "found nothing",
-               (double)(join_now_us() - seek_t0) / 1000.0, (unsigned long long)ks.slots_seek, (unsigned long long)ks.slots_words,
-               (unsigned long long)ks.bursts_locked);
-    }
+    /* The modem finds the bursts itself, if this air unit is known. Else, or if it finds none: samples, as below. */
+    const int seek = c->seek && rx_thr_ok && stream_f;
+    int asked = seek ? join_seek(c, ant | stream_f, JOIN_SEEK_TRIES, &lock_err, &lock_slots) : -1;
+    locked = asked > 0;
     for (int tries = 0; rx_thr_ok && !locked && !bind_mode && !g_stop && tries < lock_tries; tries++) {
         uint32_t got = 0u;
         lock_err = s2_bridge_stream_fiq_cb(ant | stream_f, JOIN_LOCK_FRAMES, join_lock_cb, c, &g_stop, &got, 5000);
@@ -1338,6 +1347,13 @@ int cmd_join(int argc, char **argv) {
             bind_mode = bst.rhythm_locked;
         }
         pthread_mutex_unlock(&c->rx_mu);
+        /* Switched on after us? Then the modem can take over now. If not, once more from samples: the rhythm has aged. */
+        if (locked && asked == 0) {
+            asked = 1;
+            locked = join_seek(c, ant | stream_f, JOIN_SEEK_AGAIN, &lock_err, &lock_slots) > 0;
+            if (lock_err != 0) break;
+            if (!locked) tries = 0;
+        }
     }
     pthread_mutex_lock(&c->rx_mu); /* the probe is for the lock phase only */
     if (c->rx_bind) fpvos_rx_destroy(c->rx_bind);
