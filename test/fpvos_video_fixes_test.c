@@ -1,10 +1,9 @@
 /*
  * fpvos_video_fixes_test.c — Host unit tests for the four fpvOS video fixes:
  *   1. Burst energy onset timing (preamble + 3 header symbols) in 5 MHz and 2.5 MHz modes.
- *   2. Video (non-0x58) routing to on_au, FE A5 routing to OSD/telemetry, 0x58 MAC routing,
- *      wide/base FE A5 layout apply, and resend duplicate suppression.
- *   3. Multi-rate wide layout loading (wifi3/wifi5/wifi6) and per-burst rate selection
- *      using synthetic layouts (no private assets).
+ *   2. Video routing to on_au, FE A5 routing to OSD/telemetry, MAC routing, and dropping what is sent again.
+ *   3. Every rate, told apart by the burst itself, and a burst whose beginning is missing.
+ * The bursts are complete: checksums, scrambling, error correction, interleaving.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -15,8 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "ar8030_dsp_rx.h"
 #include "ar8030_osd.h"
@@ -27,116 +24,86 @@
 
 #define TEST_PI 3.14159265358979323846
 
-static void wr_u16_le(FILE *f, uint16_t v) {
-    uint8_t b[2] = { (uint8_t)(v & 0xffu), (uint8_t)(v >> 8) };
-    assert(fwrite(b, 1, 2, f) == 2);
+enum { D = AR8030_WIDE_DATA_TONES, L = AR8030_LDPC_N, NO_DATA = -2 };
+
+/* The parity bits of a code word: the sum of all rows' checks gives the first block of them, each row then the next one. */
+static void encode_word(ar8030_ldpc_rate code, uint8_t word[L]) {
+    static uint8_t sum[AR8030_LDPC_CHECKS];
+    const int checks = ar8030_ldpc_checks(code), data = L - checks, Z = AR8030_LDPC_Z;
+    memset(word + data, 0, (size_t)checks);
+    (void)ar8030_ldpc_syndrome_at(code, word, NULL, sum);
+    const int turn = code == AR8030_LDPC_R34 ? 80 : 0; /* of the one of its three uses that the other two do not cancel */
+    for (int i = 0; i < checks; i++) word[data + (i + turn) % Z] ^= sum[i];
+    for (int r = 0; r < checks / Z - 1; r++) {
+        (void)ar8030_ldpc_syndrome_at(code, word, NULL, sum);
+        memcpy(word + data + (r + 1) * Z, sum + r * Z, (size_t)Z);
+    }
+    assert(ar8030_ldpc_syndrome_at(code, word, NULL, NULL) == 0);
 }
 
-/* Write a synthetic AR8030W2 layout file (no private assets). */
-static void write_synth_wide_layout(const char *path, int mcs, int bits_per_tone,
-                                    int payload_bytes, uint32_t hdr_pattern) {
-    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-    int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-    uint16_t tones[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES];
-    ar8030_gen_pilots_5m(pilots, signs, tones);
-
-    const uint16_t hdr_cnt = 32u;
-    FILE *f = fopen(path, "wb");
-    assert(f != NULL);
-    assert(fwrite("AR8030W2", 1, 8, f) == 8);
-    wr_u16_le(f, (uint16_t)mcs);
-    wr_u16_le(f, (uint16_t)bits_per_tone);
-    wr_u16_le(f, (uint16_t)payload_bytes);
-
-    for (size_t i = 0; i < AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES; i++)
-        wr_u16_le(f, tones[i]);
-    for (size_t i = 0; i < AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS; i++)
-        wr_u16_le(f, pilots[i]);
-    assert(fwrite(signs, 1, sizeof signs, f) == sizeof signs);
-
-    /* 32 distinct BPSK marks spread across header symbols 1..2 (indices 0..863). */
-    wr_u16_le(f, hdr_cnt);
-    for (uint16_t i = 0; i < hdr_cnt; i++) {
-        uint16_t at = (uint16_t)(16u + i * 25u);
-        uint8_t bit = (uint8_t)((hdr_pattern >> i) & 1u);
-        wr_u16_le(f, at);
-        assert(fwrite(&bit, 1, 1, f) == 1);
+/* A MAC packet as one of a burst's two blocks: the bits on air, a byte each, by tone (the 4 of a 16-QAM tone in a row). */
+static void encode_block(int mcs, int blk, const uint8_t *packet, size_t len, uint8_t air[12 * D * 4]) {
+    static uint16_t tones[AR8030_DL_DATA_SYMBOLS * D], map[AR8030_LDPC_MAX_WORDS * L];
+    static uint8_t sign[2][AR8030_DL_DATA_SYMBOLS * D], scrambler[AR8030_LDPC_MAX_WORDS * L];
+    ar8030_gen_pilots_5m(NULL, NULL, tones);
+    ar8030_tone_signs(tones, D, sign[0], sign[1]);
+    ar8030_data_scrambler(scrambler, sizeof scrambler);
+    const ar8030_ldpc_rate code = mcs == 5 ? AR8030_LDPC_R34 : AR8030_LDPC_R12;
+    const int words = ar8030_interleaver(mcs, map), data = L - ar8030_ldpc_checks(code), per_tone = mcs == 6 ? 4 : mcs > 0 ? 2 : 1;
+    const size_t parts = mcs == 6 ? 2u : 1u, part = (size_t)(words * data) / 8u / parts, body = part - 7u;
+    uint8_t raw[1152] = { 0 };
+    assert(words > 0 && len <= parts * body);
+    for (size_t k = 0u, from = 0u; k < parts; k++, from += body) { /* length and so on, contents, CRC-16 */
+        uint8_t *q = raw + k * part;
+        q[0] = (uint8_t)(len >> 8);
+        q[1] = (uint8_t)len;
+        if (from < len) memcpy(q + 5, packet + from, len - from < body ? len - from : body);
+        const uint16_t crc = open8030_crc16(q, part - 2u);
+        q[part - 2u] = (uint8_t)(crc >> 8);
+        q[part - 1u] = (uint8_t)crc;
     }
-
-    size_t nbits = (size_t)payload_bytes * 8u;
-    size_t cap_bits = (size_t)12u * AR8030_WIDE_DATA_TONES * (size_t)bits_per_tone;
-    assert(nbits <= cap_bits);
-    for (size_t i = 0; i < nbits; i++)
-        wr_u16_le(f, (uint16_t)i);
-    for (int blk = 0; blk < 2; blk++) {
-        uint32_t scr = 0x9e3779b9u ^ ((uint32_t)mcs << 16) ^ ((uint32_t)blk << 8);
-        for (size_t i = 0; i < nbits; i++) {
-            scr = scr * 1664525u + 1013904223u;
-            uint8_t inv = (uint8_t)((scr >> 24) & 1u);
-            assert(fwrite(&inv, 1, 1, f) == 1);
+    for (int w = 0; w < words; w++) {
+        uint8_t word[L];
+        for (int i = 0; i < data; i++) word[i] = (uint8_t)(raw[(w * data + i) / 8] >> (7 - (w * data + i) % 8) & 1) ^ scrambler[w * data + i];
+        encode_word(code, word);
+        for (int i = 0; i < L; i++) {
+            const int at = map[w * L + i], bit = at % per_tone, half = D / 2;
+            const uint8_t v = word[i] ^ (i < data);
+            if (mcs == -1) { /* on two tones */
+                const int tone = at / half * D + at % half;
+                air[tone] = v ^ sign[0][blk * 12 * D + tone];
+                air[tone + half] = v ^ sign[0][blk * 12 * D + tone + half];
+            } else {
+                air[at] = per_tone == 4 && bit % 2 ? v : v ^ sign[bit > 0][blk * 12 * D + at / per_tone];
+            }
         }
-    }
-    fclose(f);
-}
-
-/* Pack a payload into block_bits matching ar8030_wide_layout_apply(). */
-static void encode_wide_block_bits(const ar8030_wide_layout *l, int blk,
-                                   const uint8_t *pay, size_t pay_len,
-                                   uint8_t *block_bits, size_t bbytes) {
-    /* Fill non-payload (parity) bit positions with pseudo-random white bits to keep OFDM PAPR normal. */
-    uint32_t rng = 0x517cc1b7u ^ ((uint32_t)blk << 12) ^ (uint32_t)l->mcs;
-    for (size_t i = 0; i < bbytes; i++) {
-        rng = rng * 1664525u + 1013904223u;
-        block_bits[i] = (uint8_t)(rng >> 24);
-    }
-    size_t nbits = (size_t)l->payload_bytes * 8u;
-    for (size_t i = 0; i < nbits; i++) {
-        size_t bi = i >> 3;
-        uint8_t b = 0u;
-        if (pay && bi < pay_len)
-            b = (uint8_t)((pay[bi] >> (7u - (i & 7u))) & 1u);
-        b ^= l->bit_inv[blk][i];
-        uint16_t pos = l->bit_at[i];
-        uint8_t mask = (uint8_t)(0x80u >> (pos & 7u));
-        if (b) block_bits[pos >> 3] |= mask;
-        else   block_bits[pos >> 3] &= (uint8_t)~mask;
     }
 }
 
 /* Synthesize one complete downlink burst (1010-sample preamble + 27 OFDM symbols)
  * at 15.36 MS/s ci16. Returns number of 15.36 MS/s samples written. */
 static size_t synth_dl_burst_15m(int mode_2m5,
-                                 const ar8030_wide_layout *lay,
+                                 int mcs, /* NO_DATA: noise */
                                  const uint8_t *pay0, size_t len0,
                                  const uint8_t *pay1, size_t len1,
                                  int flip_hdr_marks,
                                  float global_sign,
                                  ar8030_ci16 *out_15m, size_t out_cap) {
-    uint16_t u_pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-    int8_t   u_signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-    uint16_t u_tones[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES];
-    ar8030_gen_pilots_5m(u_pilots, u_signs, u_tones);
+    uint16_t pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
+    uint16_t tones[AR8030_DL_DATA_SYMBOLS * D];
+    ar8030_gen_pilots_5m(pilots, signs, tones);
 
-    const uint16_t *pilots = lay ? lay->pilots : u_pilots;
-    const int8_t   *signs  = lay ? lay->signs  : u_signs;
-    const uint16_t *tones  = lay ? lay->tones  : u_tones;
-    int bits_per_tone      = lay ? lay->bits_per_tone : 2;
-
-    size_t bbits_len = (size_t)12u * AR8030_WIDE_DATA_TONES * (size_t)bits_per_tone;
-    size_t bbytes = (bbits_len + 7u) / 8u;
-    uint8_t *bb[2] = { calloc(bbytes, 1u), calloc(bbytes, 1u) };
-    assert(bb[0] && bb[1]);
-    if (lay) {
-        encode_wide_block_bits(lay, 0, pay0, len0, bb[0], bbytes);
-        encode_wide_block_bits(lay, 1, pay1, len1, bb[1], bbytes);
-    } else {
-        uint32_t rng = 0x12345678u;
-        for (int h = 0; h < 2; h++) {
-            for (size_t i = 0; i < bbytes; i++) {
-                rng = rng * 1664525u + 1013904223u;
-                bb[h][i] = (uint8_t)(rng >> 24);
-            }
-        }
+    static uint8_t bb[2][12 * D * 4];
+    const int bits_per_tone = mcs == 6 ? 4 : mcs == 0 || mcs == -1 ? 1 : 2;
+    uint32_t rng = 0x12345678u;
+    for (size_t i = 0; i < sizeof bb; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        bb[i / sizeof bb[0]][i % sizeof bb[0]] = (uint8_t)(rng >> 31);
+    }
+    if (mcs != NO_DATA) {
+        if (pay0) encode_block(mcs, 0, pay0, len0, bb[0]);
+        if (pay1) encode_block(mcs, 1, pay1, len1, bb[1]);
     }
 
     const size_t n_bb = (size_t)AR8030_DL_PREAMBLE_5M +
@@ -160,15 +127,9 @@ static size_t synth_dl_burst_15m(int mode_2m5,
         hrng = hrng * 1664525u + 1013904223u;
         hdr_bpsk[i] = ((hrng >> 24) & 1u) ? 1.0f : -1.0f;
     }
-    if (lay) {
-        for (size_t k = 0; k < lay->header_count; k++) {
-            uint16_t at = lay->header[k].at;
-            if (at < 2 * AR8030_TONES_5M) {
-                float v = lay->header[k].bit ? 1.0f : -1.0f;
-                if ((int)k < flip_hdr_marks) v = -v;
-                hdr_bpsk[at] = v;
-            }
-        }
+    for (int k = 0; k < FPVOS_MARKS && mcs > 0; k++) {
+        const float v = ar8030_rate_marks[k].positive >> (mcs == 3 ? 0 : mcs == 5 ? 1 : 2) & 1 ? 1.0f : -1.0f;
+        hdr_bpsk[ar8030_rate_marks[k].at] = k < flip_hdr_marks ? -v : v;
     }
 
     /* Build 27 OFDM symbols in W2 coordinates */
@@ -205,20 +166,16 @@ static size_t synth_dl_burst_15m(int mode_2m5,
             for (int j = 0; j < AR8030_WIDE_DATA_TONES; j++) {
                 uint16_t ti = tones[ds * AR8030_WIDE_DATA_TONES + j];
                 int bin = (ar8030_tone_5m((int)ti) + (int)AR8030_FFT_5M) & 511;
-                size_t nb = ((size_t)ds_in_h * AR8030_WIDE_DATA_TONES + (size_t)j) * (size_t)bits_per_tone;
-                float re, im;
-                if (bits_per_tone == 2) {
-                    int b0 = (bb[h][nb >> 3] >> (7u - (nb & 7u))) & 1; nb++;
-                    int b1 = (bb[h][nb >> 3] >> (7u - (nb & 7u))) & 1;
-                    re = b0 ? qpsk_v : -qpsk_v;
-                    im = b1 ? qpsk_v : -qpsk_v;
+                const uint8_t *b = &bb[h][(ds_in_h * D + j) * bits_per_tone];
+                float re, im = 0.0f;
+                if (bits_per_tone == 1) {
+                    re = b[0] ? 1.0f : -1.0f;
+                } else if (bits_per_tone == 2) {
+                    re = b[0] ? qpsk_v : -qpsk_v;
+                    im = b[1] ? qpsk_v : -qpsk_v;
                 } else {
-                    int b0 = (bb[h][nb >> 3] >> (7u - (nb & 7u))) & 1; nb++;
-                    int b1 = (bb[h][nb >> 3] >> (7u - (nb & 7u))) & 1; nb++;
-                    int b2 = (bb[h][nb >> 3] >> (7u - (nb & 7u))) & 1; nb++;
-                    int b3 = (bb[h][nb >> 3] >> (7u - (nb & 7u))) & 1;
-                    re = (b0 ? 1.0f : -1.0f) * (b1 ? qam16_in : qam16_out);
-                    im = (b2 ? 1.0f : -1.0f) * (b3 ? qam16_in : qam16_out);
+                    re = (b[0] ? 1.0f : -1.0f) * (b[1] ? qam16_in : qam16_out);
+                    im = (b[2] ? 1.0f : -1.0f) * (b[3] ? qam16_in : qam16_out);
                 }
                 X[bin].re = global_sign * re;
                 X[bin].im = global_sign * im;
@@ -238,8 +195,6 @@ static size_t synth_dl_burst_15m(int mode_2m5,
     ar8030_nco_shift_ci16(out_15m, got, mode_2m5 ? -240000.0 : -480062.5, 15.36e6);
 
     free(bb_sig);
-    free(bb[0]);
-    free(bb[1]);
     return got;
 }
 
@@ -287,7 +242,7 @@ static void test_burst_energy_onset_mode(int mode_2m5) {
     ar8030_ci16 *tl = calloc(total_samp, sizeof(ar8030_ci16));
     assert(burst && tl);
 
-    size_t blen = synth_dl_burst_15m(mode_2m5, NULL, NULL, 0, NULL, 0, 0, 1.0f, burst, burst_cap);
+    size_t blen = synth_dl_burst_15m(mode_2m5, NO_DATA, NULL, 0, NULL, 0, 0, 1.0f, burst, burst_cap);
     assert(blen > 20000u && onset_samp + blen + 15360u <= total_samp);
     memcpy(tl + onset_samp, burst, blen * sizeof(ar8030_ci16));
 
@@ -317,7 +272,7 @@ static void test_burst_energy_onset_mode(int mode_2m5) {
 }
 
 /* ===================================================================================== *
- * Test 2: Video (non-0x58) -> on_au, FE A5 -> OSD/telemetry, 0x58 -> MAC, dedup
+ * Test 2: Video -> on_au, FE A5 -> OSD/telemetry, all of it by MAC packets, each taken once
  * ===================================================================================== */
 static size_t build_h265_record(uint8_t *dst, uint16_t pic, const uint8_t *pay, size_t pay_len) {
     dst[0] = 0x00; dst[1] = 0x00; dst[2] = 0x01;
@@ -374,6 +329,8 @@ typedef struct {
     int    mac_count;
     int    burst_count;
     int    last_mcs;
+    int    last_syms;
+    uint8_t last_seq;
 } route_capture;
 
 static void route_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void *ctx) {
@@ -386,7 +343,7 @@ static void route_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void
 
 static void route_on_mac(const open8030_mac_packet *pkt, void *ctx) {
     route_capture *c = (route_capture *)ctx;
-    (void)pkt;
+    c->last_seq = pkt->seq;
     c->mac_count++;
 }
 
@@ -394,40 +351,49 @@ static void route_on_burst(const fpvos_rx_burst_info *info, void *ctx) {
     route_capture *c = (route_capture *)ctx;
     c->burst_count++;
     c->last_mcs = info->mcs;
+    c->last_syms = info->n_syms;
 }
 
-static void feed_single_burst(fpvos_rx *rx, const ar8030_wide_layout *lay,
-                              const uint8_t *p0, size_t l0,
-                              const uint8_t *p1, size_t l1,
-                              int flip_hdr_marks, float global_sign,
-                              uint32_t *seq_io, uint32_t *slot_idx_io) {
+/* A MAC packet with `n` bytes for a port */
+typedef struct {
+    uint8_t bytes[512];
+    size_t  len;
+} packet;
+
+static packet make_packet(uint8_t seq, uint8_t port, const uint8_t *data, size_t n) {
+    packet p;
+    open8030_dev_report rep;
+    memset(&rep, 0, sizeof rep);
+    rep.state = 2u;
+    rep.slot = 1u;
+    rep.rx_channel = 10u;
+    const int len = open8030_encode_dev_packet(seq, &rep, port, data, n, p.bytes, sizeof p.bytes);
+    assert(len >= 10);
+    p.len = (size_t)len;
+    return p;
+}
+
+/* `late`: so many symbols of it are missing at the beginning */
+static void feed_burst(fpvos_rx *rx, int mcs, const packet *p0, const packet *p1, int flip_hdr_marks, float global_sign, int late,
+                       uint32_t *seq_io, uint32_t *slot_idx_io) {
     const size_t total_samp = 7u * 15360u;
     const size_t onset_samp = 2u * 15360u;
     ar8030_ci16 *burst = calloc(55000u, sizeof(ar8030_ci16));
     ar8030_ci16 *tl = calloc(total_samp, sizeof(ar8030_ci16));
     assert(burst && tl);
-    size_t blen = synth_dl_burst_15m(0, lay, p0, l0, p1, l1, flip_hdr_marks, global_sign, burst, 55000u);
+    size_t blen = synth_dl_burst_15m(0, mcs, p0 ? p0->bytes : NULL, p0 ? p0->len : 0u, p1 ? p1->bytes : NULL, p1 ? p1->len : 0u,
+                                     flip_hdr_marks, global_sign, burst, 55000u);
     assert(onset_samp + blen + 15360u <= total_samp);
+    if (late) memset(burst, 0, (AR8030_DL_PREAMBLE_5M + (size_t)late * AR8030_SYM_5M) * 96u / 35u * sizeof *burst);
     memcpy(tl + onset_samp, burst, blen * sizeof(ar8030_ci16));
     push_timeline_to_rx(rx, tl, total_samp, seq_io, slot_idx_io);
     free(burst);
     free(tl);
 }
 
+enum { PORT_OSD = 3, PORT_VIDEO = 4 };
+
 static void test_video_osd_mac_routing_and_dedup(void) {
-    char dir[128];
-    snprintf(dir, sizeof dir, "/tmp/fpvos_test_route_%ld", (long)getpid());
-    (void)rmdir(dir);
-    assert(mkdir(dir, 0700) == 0);
-
-    char w3_path[256];
-    snprintf(w3_path, sizeof w3_path, "%s/wifi3.layout", dir);
-    write_synth_wide_layout(w3_path, 3, 2, 548, 0xA5A53333u);
-
-    ar8030_wide_layout w3;
-    assert(ar8030_wide_layout_load(&w3, w3_path) == 0);
-
-    /* Direct check: ar8030_wide_layout_apply() MUST preserve FE A5 blocks (not return 0). */
     uint8_t fea5_air[48];
     memset(fea5_air, 0, sizeof fea5_air);
     fea5_air[0] = 0xfe; fea5_air[1] = 0xa5;
@@ -440,35 +406,10 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     fea5_air[35] = 0;   /* normal power */
     fea5_air[36] = 80;  /* 20.0 dBm */
 
-    size_t bbytes = (12u * AR8030_WIDE_DATA_TONES * 2u) / 8u;
-    uint8_t *bb = calloc(bbytes, 1u);
-    assert(bb != NULL);
-    encode_wide_block_bits(&w3, 0, fea5_air, sizeof fea5_air, bb, bbytes);
-    uint8_t out_pay[AR8030_WIDE_MAX_PAYLOAD];
-    size_t plen = ar8030_wide_layout_apply(&w3, 0, bb, out_pay);
-    assert(plen == (size_t)w3.payload_bytes);
-    assert(out_pay[0] == 0xfe && out_pay[1] == 0xa5 && out_pay[7] == 54);
-    free(bb);
-
-    /* Direct check: ar8030_base_layout_apply() MUST preserve FE A5 blocks even when require_video_checks=1. */
-    ar8030_base_layout b_lay;
-    memset(&b_lay, 0, sizeof b_lay);
-    for (size_t i = 0; i < AR8030_BASE_PAYLOAD * 8u; i++) b_lay.bit_at[i] = (uint16_t)i;
-    uint8_t base_bits[AR8030_BASE_BLOCK_BITS / 8u];
-    memset(base_bits, 0, sizeof base_bits);
-    memcpy(base_bits, fea5_air, sizeof fea5_air);
-    uint8_t base_pay[AR8030_BASE_PAYLOAD];
-    size_t bplen = ar8030_base_layout_apply(&b_lay, 0, base_bits, 1, base_pay);
-    assert(bplen == AR8030_BASE_PAYLOAD);
-    assert(base_pay[0] == 0xfe && base_pay[1] == 0xa5 && base_pay[7] == 54);
-
-    /* End-to-end fpvos_rx routing test */
     route_capture cap;
     memset(&cap, 0, sizeof cap);
     fpvos_rx_config cfg;
     memset(&cfg, 0, sizeof cfg);
-    cfg.assets_dir = dir;
-    cfg.uncoded = 1;
     cfg.on_au = route_on_au;
     cfg.on_mac = route_on_mac;
     cfg.on_burst = route_on_burst;
@@ -478,7 +419,7 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     assert(rx != NULL);
     uint32_t seq = 1u, slot_idx = 0u;
 
-    /* 1. Non-0x58 video payloads: keyframe record (pic=1) in block 0, P-frame record (pic=2) in block 1,
+    /* 1. Video: keyframe record (pic=1) in block 0, P-frame record (pic=2) in block 1,
      *    plus pic=3 in next burst to flush pic=1 and pic=2 out to on_au. */
     uint8_t key_nal[40];
     size_t kp = 0;
@@ -495,18 +436,15 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     memcpy(p_nal2, p_nal, sizeof p_nal);
     memset(p_nal2 + 7, 0x3c, 20);
 
-    uint8_t rec1[256], rec1_noisy[256], rec2[256], rec3[256];
+    uint8_t rec1[256], rec2[256], rec3[256];
     size_t l1 = build_h265_record(rec1, 1, key_nal, kp);
-    memcpy(rec1_noisy, rec1, l1);
-    rec1_noisy[l1 - 6] ^= 0x01u; /* 1-byte noisy resend (<= l1/16 diffs) */
     size_t l2 = build_h265_record(rec2, 2, p_nal, sizeof p_nal);
     size_t l3 = build_h265_record(rec3, 3, p_nal2, sizeof p_nal2);
-    assert(rec1[0] != OPEN8030_MAC_MAGIC && rec2[0] != OPEN8030_MAC_MAGIC);
+    const packet v1 = make_packet(1, PORT_VIDEO, rec1, l1), v2 = make_packet(2, PORT_VIDEO, rec2, l2);
 
-    feed_single_burst(rx, &w3, rec1, l1, rec2, l2, 0, 1.0f, &seq, &slot_idx);
+    feed_burst(rx, 3, &v1, &v2, 0, 1.0f, 0, &seq, &slot_idx);
     assert(cap.last_mcs == 3);
-    /* Resend the exact same video block and a 1-byte-perturbed resend -> both must be skipped. */
-    feed_single_burst(rx, &w3, rec1_noisy, l1, rec2, l2, 0, 1.0f, &seq, &slot_idx);
+    feed_burst(rx, 3, &v1, &v2, 0, 1.0f, 0, &seq, &slot_idx); /* sent again: skipped */
 
     /* 2. Send FE A5 air report + FE A5 MSP DisplayPort OSD screen ("OK" at row=1, col=3). */
     uint8_t msp[32];
@@ -530,23 +468,15 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     fea5_osd[6] = 2;
     memcpy(fea5_osd + 7, msp, mp);
 
-    feed_single_burst(rx, &w3, fea5_air, sizeof fea5_air, fea5_osd, 7u + mp + 4u, 0, 1.0f, &seq, &slot_idx);
-    /* Resend identical FE A5 air report -> must be exact-deduplicated (air.count stays 1). */
-    feed_single_burst(rx, &w3, fea5_air, sizeof fea5_air, rec3, l3, 0, 1.0f, &seq, &slot_idx);
+    const packet a3 = make_packet(3, PORT_OSD, fea5_air, sizeof fea5_air), o4 = make_packet(4, PORT_OSD, fea5_osd, 7u + mp + 4u);
+    const packet v5 = make_packet(5, PORT_VIDEO, rec3, l3);
+    feed_burst(rx, 3, &a3, &o4, 0, 1.0f, 0, &seq, &slot_idx);
+    feed_burst(rx, 3, &a3, &v5, 0, 1.0f, 0, &seq, &slot_idx); /* the air report again: counted once */
 
-    /* 3. Valid 0x58 Open8030 MAC packet -> must stay on MAC path. */
-    uint8_t mac_wire[64];
-    uint8_t mac_body[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
-    open8030_dev_report rep;
-    memset(&rep, 0, sizeof rep);
-    rep.state = 2u;
-    rep.slot = 1u;
-    rep.rx_channel = 10u;
-    rep.local_id[0] = 0xaa; rep.local_id[1] = 0xbb; rep.local_id[2] = 0xcc; rep.local_id[3] = 0xdd;
-    int mac_len = open8030_encode_dev_packet(7u, &rep, 1u, mac_body, sizeof mac_body,
-                                             mac_wire, sizeof mac_wire);
-    assert(mac_len >= 10);
-    feed_single_burst(rx, &w3, mac_wire, (size_t)mac_len, NULL, 0, 0, 1.0f, &seq, &slot_idx);
+    /* 3. A packet for another port goes to on_mac only; the other block is noise. */
+    const uint8_t body[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    const packet m6 = make_packet(6, 1, body, sizeof body);
+    feed_burst(rx, 3, &m6, NULL, 0, 1.0f, 0, &seq, &slot_idx);
 
     fpvos_rx_flush(rx);
 
@@ -568,117 +498,70 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     assert(osd->screen.count == 1u);
     assert(osd->screen.cell[1][3] == 'O' && osd->screen.cell[1][4] == 'K');
     assert(st.osd_screens == 1u);
-    assert(cap.mac_count == 1);
-    assert(st.mac_pkts == 1u);
+    assert(cap.mac_count == 9 && st.mac_pkts == 9u);
+    assert(st.mac_resent == 3u && st.mac_missing == 0u);
+    assert(st.coded_blocks[0] == 10u && st.coded_bad[0] == 1u);
 
     fpvos_rx_destroy(rx);
-    ar8030_wide_layout_free(&w3);
-    unlink(w3_path);
-    rmdir(dir);
 }
 
 /* ===================================================================================== *
- * Test 3: Multi-rate loading (wifi3/wifi5/wifi6) & per-burst rate selection
+ * Test 3: every rate, and what is left of a burst
  * ===================================================================================== */
-static void test_multi_rate_layout_selection(void) {
-    char dir[128];
-    snprintf(dir, sizeof dir, "/tmp/fpvos_test_rates_%ld", (long)getpid());
-    (void)rmdir(dir);
-    assert(mkdir(dir, 0700) == 0);
-
-    char p3[256], p5[256], p6[256];
-    snprintf(p3, sizeof p3, "%s/wifi3.layout", dir);
-    snprintf(p5, sizeof p5, "%s/wifi5.layout", dir);
-    snprintf(p6, sizeof p6, "%s/wifi6.layout", dir);
-
-    /* Three synthetic layouts with well-separated 32-bit header mark signatures. */
-    write_synth_wide_layout(p3, 3, 2, 548,  0x0000FFFFu);
-    write_synth_wide_layout(p5, 5, 2, 836,  0x00FF00FFu);
-    write_synth_wide_layout(p6, 6, 4, 1116, 0x0F0F0F0Fu);
-
-    ar8030_wide_layout w3, w5, w6;
-    assert(ar8030_wide_layout_load(&w3, p3) == 0);
-    assert(ar8030_wide_layout_load(&w5, p5) == 0);
-    assert(ar8030_wide_layout_load(&w6, p6) == 0);
-
-    /* Direct unit test on ar8030_select_wide_layout() including sign=-1 and 1-bit error. */
-    const ar8030_wide_layout *cands[3] = { &w3, &w5, &w6 };
-    ar8030_cf hdr[2 * AR8030_TONES_5M];
-    memset(hdr, 0, sizeof hdr);
-    for (size_t k = 0; k < w5.header_count; k++) {
-        float v = w5.header[k].bit ? 1.0f : -1.0f;
-        if (k == 0u) v = -v; /* 1 mark error (allowed: wrong <= 1) */
-        hdr[w5.header[k].at].re = -v; /* global sign = -1 */
+static void test_rates(void) {
+    /* The header names the rate with one mark wrong, whichever way round it is, but not with two. */
+    static ar8030_cf hdr[2 * AR8030_TONES_5M];
+    for (int r = 0; r < 3; r++) {
+        int sign = 0;
+        for (int m = 0; m < FPVOS_MARKS; m++) hdr[ar8030_rate_marks[m].at].re = (ar8030_rate_marks[m].positive >> r & 1) ^ (m == 0) ? -1.0f : 1.0f;
+        assert(ar8030_header_rate(hdr, 0, &sign) == r && sign == -1);
+        hdr[ar8030_rate_marks[1].at].re *= -1.0f;
+        assert(ar8030_header_rate(hdr, 0, &sign) == -1);
     }
-    int sign_out = 0;
-    int sel = ar8030_select_wide_layout(cands, 3u, hdr, 0, &sign_out);
-    assert(sel == 1 && sign_out == -1);
-    /* Flip a second mark -> wrong == 2 -> must reject (-1). */
-    hdr[w5.header[1].at].re = -hdr[w5.header[1].at].re;
-    assert(ar8030_select_wide_layout(cands, 3u, hdr, 0, &sign_out) == -1);
 
-    /* End-to-end test: fpvos_rx loads wifi3, wifi5, wifi6 and picks the right rate per burst. */
     route_capture cap;
     memset(&cap, 0, sizeof cap);
     fpvos_rx_config cfg;
     memset(&cfg, 0, sizeof cfg);
-    cfg.assets_dir = dir;
-    cfg.uncoded = 1;
     cfg.on_burst = route_on_burst;
     cfg.on_mac = route_on_mac;
     cfg.cb_ctx = &cap;
-
     fpvos_rx *rx = fpvos_rx_create(&cfg);
     assert(rx != NULL);
     uint32_t seq = 1u, slot_idx = 0u;
 
-    /* Distinct 0x58 MAC payloads so we verify each rate actually demodulates its bits cleanly. */
-    uint8_t mac_w[3][64];
-    int mac_l[3];
-    for (int r = 0; r < 3; r++) {
-        open8030_dev_report rep;
-        memset(&rep, 0, sizeof rep);
-        rep.state = 2u;
-        rep.slot = (uint8_t)r;
-        rep.rx_channel = 10u;
-        rep.local_id[0] = (uint8_t)(0x10 + r);
-        uint8_t body[8];
-        for (int i = 0; i < 8; i++) body[i] = (uint8_t)(0x30 + r * 16 + i);
-        mac_l[r] = open8030_encode_dev_packet((uint8_t)(100 + r), &rep, 1u, body, sizeof body,
-                                              mac_w[r], sizeof mac_w[r]);
-        assert(mac_l[r] >= 10);
+    static const struct { int mcs, set, wrong_marks, late; float sign; } k_burst[] = {
+        { 3, 0, 0, 0, 1.0f }, { 5, 1, 1, 0, -1.0f }, { 6, 2, 0, 0, 1.0f }, { 0, 3, 0, 0, 1.0f }, { 0, 3, 0, 0, -1.0f },
+        { -1, 4, 0, 0, 1.0f }, { -1, 4, 0, 0, -1.0f },
+        { 0, 3, 0, 10, 1.0f }, { 0, 3, 0, 10, -1.0f }, { -1, 4, 0, 10, 1.0f }, { 3, 0, 0, 10, 1.0f } };
+    int macs = 0;
+    fpvos_rx_stats before, st;
+    for (int i = 0; i < (int)(sizeof k_burst / sizeof *k_burst); i++) {
+        const int late = k_burst[i].late, base = k_burst[i].mcs <= 0;
+        const uint8_t body[8] = { (uint8_t)i, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37 };
+        const packet p0 = make_packet((uint8_t)(2 * i), 1, body, sizeof body), p1 = make_packet((uint8_t)(2 * i + 1), 1, body, sizeof body);
+        fpvos_rx_get_stats(rx, &before);
+        feed_burst(rx, k_burst[i].mcs, &p0, &p1, k_burst[i].wrong_marks, k_burst[i].sign, late, &seq, &slot_idx);
+        fpvos_rx_flush(rx);
+        fpvos_rx_get_stats(rx, &st);
+        const int blocks = !late ? 2 : base ? 1 : 0; /* of the first half symbols are missing; the faster rates need the header */
+        macs += blocks;
+        printf("fpvos_video_fixes_test: MCS %d%s%s: reported %d, %d symbols, %d packets\n", k_burst[i].mcs, k_burst[i].sign < 0.0f ? " inverted" : "",
+               late ? " cut off" : "", cap.last_mcs, cap.last_syms, cap.mac_count);
+        assert(cap.burst_count == i + 1 && cap.mac_count == macs);
+        assert(cap.last_mcs == (blocks == 0 ? -1 : base ? 0 : k_burst[i].mcs) && cap.last_syms == (late ? 27 - late : 24));
+        assert(blocks == 0 || cap.last_seq == p1.bytes[4]);
+        const int set = k_burst[i].set;
+        assert(st.coded_blocks[set] - before.coded_blocks[set] == (uint64_t)blocks && st.coded_bad[set] == 0u);
     }
-
-    /* MCS 3 burst */
-    feed_single_burst(rx, &w3, mac_w[0], (size_t)mac_l[0], NULL, 0, 0, 1.0f, &seq, &slot_idx);
-    assert(cap.last_mcs == 3);
-    assert(cap.mac_count == 1);
-
-    /* MCS 5 burst (with 1 header mark bit flipped and global sign = -1) */
-    feed_single_burst(rx, &w5, mac_w[1], (size_t)mac_l[1], NULL, 0, 1, -1.0f, &seq, &slot_idx);
-    assert(cap.last_mcs == 5);
-    assert(cap.mac_count == 2);
-
-    /* MCS 6 (16-QAM) burst */
-    feed_single_burst(rx, &w6, mac_w[2], (size_t)mac_l[2], NULL, 0, 0, 1.0f, &seq, &slot_idx);
-    assert(cap.last_mcs == 6);
-    assert(cap.mac_count == 3);
-
-    printf("fpvos_video_fixes_test: multi-rate selection MCS 3 -> MCS 5 (-sign, 1-err) -> MCS 6 (16-QAM) OK\n");
-
     fpvos_rx_destroy(rx);
-    ar8030_wide_layout_free(&w3);
-    ar8030_wide_layout_free(&w5);
-    ar8030_wide_layout_free(&w6);
-    unlink(p3); unlink(p5); unlink(p6);
-    rmdir(dir);
 }
 
 int main(void) {
     test_burst_energy_onset_mode(0);
     test_burst_energy_onset_mode(1);
     test_video_osd_mac_routing_and_dedup();
-    test_multi_rate_layout_selection();
+    test_rates();
     printf("fpvos_video_fixes_test: all tests passed\n");
     return 0;
 }

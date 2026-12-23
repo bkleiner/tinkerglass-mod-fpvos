@@ -41,7 +41,7 @@ typedef struct {
     int      rhythm_locked; /* nonzero once TDD rhythm tracker is locked */
     double   cycle_us;      /* regressed TDD cycle period (us) */
     double   rms_us;        /* rhythm lock residual RMS (us) */
-    int      beacon_ok;     /* nonzero if AR8030L1 payload extracted */
+    int      beacon_ok;     /* nonzero if a base-rate block was right */
     int      mac_pkts;      /* valid 0x58 MAC packets parsed in this burst */
     int      mcs;           /* decoded MCS (0, 3, 5, 6), or -1 if none / unread */
 } fpvos_rx_burst_info;
@@ -57,13 +57,12 @@ typedef struct {
     int                mode_2m5;        /* 0 = 5 MHz (5.6 MS/s), 1 = 2.5 MHz bind (2.8 MS/s) */
     int                offset_override; /* nonzero: use offset_hz instead of mode default */
     double             offset_hz;       /* custom RX NCO shift in Hz */
-    const char        *assets_dir;      /* optional dir with wifi.layout / wide layouts */
-    int                uncoded;         /* tests only: the blocks have no code words, take the bits as they come */
+    const char        *assets_dir;      /* optional: where the air unit's symbols 0 are kept between runs */
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
     FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
     fpvos_rx_burst_cb  on_burst;        /* optional decoded burst telemetry callback */
-    fpvos_rx_beacon_cb on_beacon;       /* optional AR8030L1 beacon payload callback */
+    fpvos_rx_beacon_cb on_beacon;       /* optional: the base rate's idle beacons */
     fpvos_rx_mac_cb    on_mac;          /* optional decoded 0x58 MAC packet callback */
     fpvos_rx_osd_cb    on_osd;          /* optional complete OSD screen callback */
     void              *cb_ctx;          /* opaque user pointer passed to callbacks */
@@ -135,9 +134,9 @@ void fpvos_rx_use_bins(fpvos_rx *rx, int how);
  * they are there. */
 int  fpvos_rx_use_search(fpvos_rx *rx, int on);
 /* FPVOS_RX_WORDS: the DSP goes on to the corrected data bits, and nothing here does it for it. It needs the code words' tables,
- * for the host to put where the DSP finds them (s2_bridge_dsp_maps()); -1 if a rate's is missing. `at`: that address; without
+ * for the host to put where the DSP finds them (s2_bridge_dsp_maps()). `at`: that address; without
  * it (0) the DSP stops at the symbols, as with FPVOS_RX_BINS. */
-int  fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]);
+void fpvos_rx_maps(const fpvos_rx *rx, uint32_t out[FPVOS_MAPS_WORDS]);
 void fpvos_rx_use_maps(fpvos_rx *rx, uint32_t at);
 int  fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o);
 const ar8030_rhythm_tracker *fpvos_rx_rhythm(const fpvos_rx *rx);

@@ -1703,293 +1703,35 @@ void ar8030_mrc_equalize_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT],
     }
 }
 
-int ar8030_wide_layout_load(ar8030_wide_layout *l, const char *path) {
-    if (!l || !path) return -1;
-    memset(l, 0, sizeof *l);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -2;
+/* In header symbols 1 and 2: the tones that differ between the faster rates, and at which of them (bit 0: MCS 3, 1: 5, 2: 6)
+ * each is positive. */
+const ar8030_rate_mark ar8030_rate_marks[FPVOS_MARKS] = {
+    { 58, 5 }, { 79, 0 }, { 247, 5 }, { 272, 0 }, { 299, 5 }, { 334, 2 },
+    { 337, 3 }, { 338, 2 }, { 466, 3 }, { 641, 4 }, { 710, 2 }, { 730, 4 },
+};
 
-    char magic[8];
-    uint16_t hdr[3] = { 0 };
-    int ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, "AR8030W2", 8) == 0 &&
-             fread(hdr, 2, 3, f) == 3;
-    ok = ok && (hdr[1] == 2 || hdr[1] == 4) && hdr[2] > 4 && hdr[2] <= AR8030_WIDE_MAX_PAYLOAD;
-    if (!ok) {
-        fclose(f);
-        return -3;
-    }
-
-    l->mcs = hdr[0];
-    l->bits_per_tone = hdr[1];
-    l->payload_bytes = hdr[2];
-
-    size_t nbits = (size_t)l->payload_bytes * 8u;
-    ok = fread(l->tones, 2, sizeof(l->tones) / 2, f) == sizeof(l->tones) / 2 &&
-         fread(l->pilots, 2, sizeof(l->pilots) / 2, f) == sizeof(l->pilots) / 2 &&
-         fread(l->signs, 1, sizeof(l->signs), f) == sizeof(l->signs);
-
-    uint16_t marks = 0;
-    ok = ok && fread(&marks, 2, 1, f) == 1 && marks > 0 && marks <= 2u * AR8030_TONES_5M;
-    if (ok) {
-        l->header_count = marks;
-        l->header = calloc(marks, sizeof(*l->header));
-        l->bit_at = calloc(nbits, sizeof(uint16_t));
-        l->bit_inv[0] = calloc(nbits, sizeof(uint8_t));
-        l->bit_inv[1] = calloc(nbits, sizeof(uint8_t));
-        if (!l->header || !l->bit_at || !l->bit_inv[0] || !l->bit_inv[1]) ok = 0;
-    }
-    for (size_t i = 0; ok && i < l->header_count; i++) {
-        ok = fread(&l->header[i].at, 2, 1, f) == 1 &&
-             fread(&l->header[i].bit, 1, 1, f) == 1 &&
-             l->header[i].at < 2u * AR8030_TONES_5M;
-    }
-    if (ok) {
-        ok = fread(l->bit_at, 2, nbits, f) == nbits &&
-             fread(l->bit_inv[0], 1, nbits, f) == nbits &&
-             fread(l->bit_inv[1], 1, nbits, f) == nbits;
-    }
-    fclose(f);
-
-    size_t max_block_bit = (size_t)(AR8030_DL_DATA_SYMBOLS / 2u) * AR8030_WIDE_DATA_TONES * (size_t)l->bits_per_tone;
-    for (size_t i = 0; ok && i < sizeof(l->tones) / 2; i++) ok = l->tones[i] < AR8030_TONES_5M;
-    for (size_t i = 0; ok && i < sizeof(l->pilots) / 2; i++) ok = l->pilots[i] < AR8030_TONES_5M;
-    for (size_t i = 0; ok && i < nbits; i++) ok = l->bit_at[i] < max_block_bit;
-
-    if (!ok) {
-        ar8030_wide_layout_free(l);
-        return -4;
-    }
-    return 0;
-}
-
-void ar8030_wide_layout_free(ar8030_wide_layout *l) {
-    if (!l) return;
-    free(l->header);
-    free(l->bit_at);
-    free(l->bit_inv[0]);
-    free(l->bit_inv[1]);
-    memset(l, 0, sizeof *l);
-}
-
-size_t ar8030_wide_layout_apply(const ar8030_wide_layout *l, int block,
-                                const uint8_t *block_bits,
-                                uint8_t payload[AR8030_WIDE_MAX_PAYLOAD]) {
-    if (!l || !block_bits || !payload || (block != 0 && block != 1) || l->payload_bytes <= 0) return 0;
-    memset(payload, 0, (size_t)l->payload_bytes);
-    int nbits = l->payload_bytes * 8;
-    for (int i = 0; i < nbits; i++) {
-        uint16_t at = l->bit_at[i];
-        uint8_t v = (uint8_t)(((block_bits[at >> 3] >> (7 - (at & 7))) & 1u) ^ l->bit_inv[block][i]);
-        if (v) payload[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
-    }
-    if (payload[0] == 0xfeu && payload[1] == 0xa5u) return (size_t)l->payload_bytes; /* telemetry packet */
-    int len = l->payload_bytes;
-    while (len > 0 && payload[len - 1] == 0u) len--;
-    if (len == 0) return 0;
-    return (l->payload_bytes - len >= 4) ? (size_t)len : (size_t)l->payload_bytes;
-}
-
-int ar8030_select_wide_layout(const ar8030_wide_layout *const *layouts,
-                              size_t count,
-                              const ar8030_cf hdr_syms[2 * AR8030_TONES_5M],
-                              int sign_known,
-                              int *out_sign) {
-    if (!layouts || count == 0u || !hdr_syms) return -1;
-    int best_idx = -1;
-    int best_sign = 1;
+int ar8030_header_rate(const ar8030_cf hdr_syms[2 * AR8030_TONES_5M], int sign_known, int *out_sign) {
+    int best = -1, best_sign = 1;
     float best_score = 0.0f;
-    const int n_signs = sign_known ? 1 : 2;
-    for (size_t i = 0u; i < count; i++) {
-        const ar8030_wide_layout *w = layouts[i];
-        if (!w || w->header_count == 0u || !w->header) continue;
-        for (int si = 0; si < n_signs; si++) {
-            int sg = (si == 0) ? 1 : -1;
+    for (int r = 0; r < 3; r++) {
+        for (int sign = 1; sign >= (sign_known ? 1 : -1); sign -= 2) {
             float score = 0.0f;
             int wrong = 0;
-            for (size_t m = 0u; m < w->header_count; m++) {
-                uint16_t at = w->header[m].at;
-                if (at >= 2u * AR8030_TONES_5M) {
-                    wrong += 2;
-                    break;
-                }
-                float expect = w->header[m].bit ? 1.0f : -1.0f;
-                float v = hdr_syms[at].re * expect * (float)sg;
+            for (int m = 0; m < FPVOS_MARKS; m++) {
+                const ar8030_rate_mark *k = &ar8030_rate_marks[m];
+                const float v = hdr_syms[k->at].re * (float)(k->positive >> r & 1 ? sign : -sign);
                 score += v;
-                if (v < 0.0f) wrong++;
+                wrong += v < 0.0f;
             }
-            if (wrong <= 1 && (best_idx < 0 || score > best_score)) {
-                best_idx = (int)i;
+            if (wrong <= 1 && (best < 0 || score > best_score)) {
+                best = r;
                 best_score = score;
-                best_sign = sg;
+                best_sign = sign;
             }
         }
     }
     if (out_sign) *out_sign = best_sign;
-    return best_idx;
-}
-
-static int read_l1_check(FILE *f, ar8030_l1_check *c) {
-    uint16_t n = 0;
-    if (fread(&n, 2, 1, f) != 1 || n > AR8030_BASE_BLOCK_BITS) return -1;
-    c->len = n;
-    c->at = n ? malloc((size_t)n * sizeof(uint16_t)) : NULL;
-    if (n && !c->at) return -2;
-    if ((n && fread(c->at, 2, n, f) != n) || fread(c->parity, 1, 2, f) != 2) {
-        free(c->at);
-        c->at = NULL;
-        c->len = 0;
-        return -3;
-    }
-    for (size_t i = 0; i < c->len; i++) {
-        if (c->at[i] >= AR8030_BASE_BLOCK_BITS) {
-            free(c->at);
-            c->at = NULL;
-            c->len = 0;
-            return -4;
-        }
-    }
-    return 0;
-}
-
-int ar8030_base_layout_load(ar8030_base_layout *l, const char *path) {
-    if (!l || !path) return -1;
-    memset(l, 0, sizeof *l);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -2;
-
-    char magic[8];
-    int ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, "AR8030L1", 8) == 0 &&
-             fread(l->reference, sizeof(ar8030_cf), AR8030_TONES_5M, f) == AR8030_TONES_5M &&
-             fread(l->pattern, 1, sizeof l->pattern, f) == sizeof l->pattern &&
-             fread(l->tones, 2, sizeof(l->tones) / 2, f) == sizeof(l->tones) / 2 &&
-             fread(l->bit_at, 2, AR8030_BASE_PAYLOAD * 8, f) == AR8030_BASE_PAYLOAD * 8 &&
-             fread(l->bit_inv[0], 1, AR8030_BASE_PAYLOAD * 8, f) == AR8030_BASE_PAYLOAD * 8 &&
-             fread(l->bit_inv[1], 1, AR8030_BASE_PAYLOAD * 8, f) == AR8030_BASE_PAYLOAD * 8;
-
-    uint16_t n_unsent = 0;
-    ok = ok && fread(&n_unsent, 2, 1, f) == 1 && n_unsent <= AR8030_BASE_PAYLOAD * 8;
-    if (ok && n_unsent > 0) {
-        l->unsent = calloc(n_unsent, sizeof(*l->unsent));
-        if (!l->unsent) ok = 0;
-        else l->unsent_count = n_unsent;
-    }
-    for (size_t i = 0; ok && i < l->unsent_count; i++) {
-        uint8_t nc = 0;
-        ok = fread(&l->unsent[i].bit, 2, 1, f) == 1 &&
-             fread(&nc, 1, 1, f) == 1 &&
-             l->unsent[i].bit < AR8030_BASE_PAYLOAD * 8;
-        if (ok && nc > 0) {
-            l->unsent[i].checks = calloc(nc, sizeof(ar8030_l1_check));
-            if (!l->unsent[i].checks) ok = 0;
-            else l->unsent[i].check_count = nc;
-            for (size_t j = 0; ok && j < l->unsent[i].check_count; j++) {
-                if (read_l1_check(f, &l->unsent[i].checks[j]) != 0) ok = 0;
-            }
-        }
-    }
-
-    uint16_t n_video = 0;
-    ok = ok && fread(&n_video, 2, 1, f) == 1 && n_video < 1000;
-    if (ok && n_video > 0) {
-        l->video = calloc(n_video, sizeof(ar8030_l1_check));
-        if (!l->video) ok = 0;
-        else l->video_count = n_video;
-        for (size_t i = 0; ok && i < l->video_count; i++) {
-            if (read_l1_check(f, &l->video[i]) != 0) ok = 0;
-        }
-    }
-    fclose(f);
-
-    for (size_t i = 0; ok && i < sizeof(l->tones) / 2; i++) ok = l->tones[i] < AR8030_TONES_5M;
-    for (size_t i = 0; ok && i < AR8030_BASE_PAYLOAD * 8; i++) ok = l->bit_at[i] < AR8030_BASE_BLOCK_BITS;
-
-    if (!ok) {
-        ar8030_base_layout_free(l);
-        return -3;
-    }
-    return 0;
-}
-
-void ar8030_base_layout_free(ar8030_base_layout *l) {
-    if (!l) return;
-    for (size_t i = 0; i < l->unsent_count; i++) {
-        for (size_t j = 0; j < l->unsent[i].check_count; j++) free(l->unsent[i].checks[j].at);
-        free(l->unsent[i].checks);
-    }
-    free(l->unsent);
-    for (size_t i = 0; i < l->video_count; i++) free(l->video[i].at);
-    free(l->video);
-    memset(l, 0, sizeof *l);
-}
-
-static inline int l1_bit_of(const uint8_t *bits, uint16_t i) {
-    return (bits[i >> 3] >> (7 - (i & 7))) & 1;
-}
-
-static int l1_check_parity(const ar8030_l1_check *c, const uint8_t *bits, int block) {
-    int p = 0;
-    for (size_t i = 0; i < c->len; i++) p ^= l1_bit_of(bits, c->at[i]);
-    return p ^ (int)c->parity[block];
-}
-
-size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
-                                const uint8_t block_bits[AR8030_BASE_BLOCK_BITS / 8],
-                                int require_video_checks,
-                                uint8_t payload[AR8030_BASE_PAYLOAD]) {
-    if (!l || !block_bits || !payload || (block != 0 && block != 1)) return 0;
-
-    int failed[8] = { 0 };
-    int shorter = 0;
-    for (size_t i = 0; i < l->video_count; i++) {
-        int f = l1_check_parity(&l->video[i], block_bits, block);
-        if (i < 8) {
-            failed[i] = f;
-            shorter |= f;
-        } else if (f && require_video_checks) {
-            return 0;
-        }
-    }
-    if (!require_video_checks) shorter = 1;
-
-    memset(payload, 0, AR8030_BASE_PAYLOAD);
-    for (int i = 0; i < AR8030_BASE_PAYLOAD * 8; i++) {
-        int v = l1_bit_of(block_bits, l->bit_at[i]) ^ (int)l->bit_inv[block][i];
-        if (v) payload[i >> 3] |= (uint8_t)(0x80u >> (i & 7));
-    }
-
-    for (size_t i = 0; i < l->unsent_count; i++) {
-        const ar8030_l1_unsent *u = &l->unsent[i];
-        size_t ones = 0;
-        for (size_t j = 0; j < u->check_count; j++) {
-            ones += (size_t)l1_check_parity(&u->checks[j], block_bits, block);
-        }
-        int v = (ones * 2u > u->check_count) ? 1 : 0;
-        if (shorter) {
-            if (u->bit == 63 * 8 + 7 && u->check_count > 3) v = l1_check_parity(&u->checks[3], block_bits, block);
-            if (u->bit == 82 * 8 + 7 && u->check_count > 1) v = l1_check_parity(&u->checks[1], block_bits, block) ^ failed[2];
-            if (u->bit == 117 * 8 + 3 && u->check_count > 0) v = l1_check_parity(&u->checks[0], block_bits, block);
-        }
-        uint8_t mask = (uint8_t)(0x80u >> (u->bit & 7));
-        if (v) payload[u->bit >> 3] |= mask;
-        else payload[u->bit >> 3] &= (uint8_t)(~mask);
-    }
-
-    size_t len = AR8030_BASE_PAYLOAD;
-    if (shorter) {
-        for (size_t i = 0; i < l->unsent_count; i++) {
-            uint16_t b = l->unsent[i].bit;
-            size_t byte = b >> 3;
-            uint8_t mask = (uint8_t)(0x80u >> (b & 7));
-            if (byte >= 3 && payload[byte] == mask &&
-                !payload[byte - 1] && !payload[byte - 2] && !payload[byte - 3]) {
-                payload[byte] = 0;
-            }
-        }
-        while (len > 0 && payload[len - 1] == 0) len--;
-    }
-    if (len == 0) return 0;
-    if (payload[0] == 0xfeu && payload[1] == 0xa5u) return AR8030_BASE_PAYLOAD;
-    return len;
+    return best;
 }
 
 int ar8030_ldpc_map_make(ar8030_ldpc_map *m, int mcs) {

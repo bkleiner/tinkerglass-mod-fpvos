@@ -110,11 +110,8 @@ int main(int argc, char **argv) {
 
     setenv("TEST_CHANNEL", "--channel=15", 1);
     assert(end(start("S")) == 1 && !strcmp(events(), "") && has("status")); /* no files: the radio is not touched */
-    static const char *const files[] = { "wifi.layout", "uplink.tab" };
-    for (int i = 0; i < 2; i++) {
-        snprintf(p, sizeof p, "%s/%s", root, files[i]);
-        close(open(p, O_WRONLY | O_CREAT, 0644));
-    }
+    snprintf(p, sizeof p, "%s/uplink.tab", root);
+    close(open(p, O_WRONLY | O_CREAT, 0644));
 
     pid_t pid = start("LLS"); /* the air unit goes away twice, then the user ends it */
     until("jlsjlsjl");

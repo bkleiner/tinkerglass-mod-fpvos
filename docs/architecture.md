@@ -97,7 +97,7 @@ them to the radio's RAM at start (`fpvos_rx_maps()`).
 A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
 
 The DSP reads the rate from each burst's header: 12 of its bits differ between the three faster rates. It adds up their
-soft values with each rate's signs and takes the largest sum (`rate_marks()`, sent with the order). With noise
+soft values with each rate's signs and takes the largest sum (`ar8030_rate_marks`, sent with the order). With noise
 added it never chose wrongly while any data still got through. So a change of rate costs no block.
 
 The base rates differ from MCS 6 in only 2 of those bits, and from each other in 2 more, too few for the weak signals they
@@ -220,6 +220,11 @@ bit within the third comes from one list of 768, the same for all rates, entered
 48 for each bit of a tone. At MCS -1 `start = u + 24 * (u % 3 + 1)` and `T` counts half steps. The list was taken from recordings;
 no rule for it was found (not a quadratic, not linear over GF(2), not a shift register), except that the last 4 of its 16
 rows by `T % 16` hold all bits with `(bit / 4) % 4 == 3`.
+
+**Tones.** Each of the 24 data symbols has 384 data tones, 24 pilots and 24 empty tones, the same at every rate
+(`ar8030_gen_pilots_5m()`). The base rates put one bit on each data tone, on the pilots' axis. The ARM receives them one
+carrier lower and turned by 45 degrees, so that I is the bit and Q its inverse, which also tells them from the other rates.
+The ARM decodes a base-rate burst whose beginning is missing if one of its halves is whole; a faster one needs its header.
 
 **Block contents**, big-endian unless noted. MCS 6 has two parts of 576 bytes, every other rate one:
 

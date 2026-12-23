@@ -10,7 +10,7 @@
  *   2. Cyclic-prefix autocorrelation timing + fractional CFO estimation
  *   3. Radix-2 512-pt / 1024-pt complex FFT & IFFT
  *   4. Up to 4-antenna MRC channel estimation & equalization (header symbols 1..2)
- *   5. AR8030W2 layout loader & QPSK/16-QAM soft demod
+ *   5. Header rate marks & QPSK/16-QAM soft demod
  *   6. Direct 512-pt IFFT uplink burst synthesizer (14 x 216 tones, CP=32)
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -32,10 +32,6 @@ extern "C" {
 #define AR8030_MAX_ANT          4
 #define AR8030_WIDE_DATA_TONES  384
 #define AR8030_WIDE_PILOTS      24
-#define AR8030_WIDE_MAX_PAYLOAD 1116
-#define AR8030_BASE_DATA_TONES  400
-#define AR8030_BASE_BLOCK_BITS  (12 * 432)
-#define AR8030_BASE_PAYLOAD     260
 
 typedef struct {
     float re;
@@ -177,7 +173,7 @@ size_t ar8030_ddc_run(ar8030_ddc *d, const ar8030_ci16 *in, size_t in_len, doubl
 
 /* Transform `n_sym` consecutive symbols starting at `sym0` (fractional CFO `eps` removed) into all
  * 512 bins each. A carrier offset of whole tones is then only a shift of the bins, so one pass
- * serves every candidate offset and both layouts' frames. */
+ * serves every candidate offset and both rates' frames. */
 void ar8030_symbol_bins_5m(const ar8030_cf *in, int sym0, int n_sym, float eps, ar8030_cf *bins);
 /* The 432 used tones of each symbol, for a carrier `k` tones away. */
 void ar8030_tones_from_bins_5m(const ar8030_cf *bins, int n_sym, int k, ar8030_cf *tones);
@@ -195,7 +191,7 @@ void ar8030_gen_pilots_5m(uint16_t pilots_out[AR8030_DL_DATA_SYMBOLS * AR8030_WI
 
 /* Pilot-interpolated multi-antenna (1..4) MRC equalization of a single extracted 432-tone symbol.
  * Works without header symbols (e.g., partial 2.5 MHz bind bursts) and tracks per-symbol CPE/slope.
- * `tone_shift`: 0 for standard W2/W3 frame, -1 for L1 (wifi.layout) frame. */
+ * `tone_shift`: 0 for the faster rates, -1 for the base rate, which is received one carrier lower. */
 void ar8030_pilot_equalize_symbol_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT], int n_ant,
                                      const uint16_t pilots[AR8030_WIDE_PILOTS],
                                      const int8_t   signs[AR8030_WIDE_PILOTS],
@@ -218,7 +214,7 @@ float ar8030_pilot_score_5m(const ar8030_cf *sym_ant0, int avail_syms,
 
 /* Track and demodulate 24 equalized data symbols (Y[3..26]) for QPSK (bits=2) or 16-QAM (bits=4).
  * Outputs packed hard bits (`block_bits[2][...]`) and soft int8 LLRs (`soft_out[2][...]`, positive = 1)
- * matching ar8030_wide_layout_apply and ar8030_ldpc_decode_word. */
+ * matching ar8030_ldpc_decode_word. */
 void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
                           const float sure[AR8030_TONES_5M],
                           const uint16_t data_tones[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES],
@@ -258,78 +254,16 @@ void ar8030_mrc_equalize_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT],
                             ar8030_cf y_out[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
                             float sure_out[AR8030_TONES_5M]);
 
-/* AR8030W2 layout (5 MHz MCS 3/5/6) */
+/* What tells the faster rates apart: BPSK tones of header symbols 1 and 2 */
 typedef struct {
-    uint16_t at;
-    uint8_t  bit;
-} ar8030_hdr_mark;
+    uint16_t at;       /* tone, + 432 in symbol 2 */
+    uint8_t  positive; /* at MCS 3 (bit 0), 5 (bit 1), 6 (bit 2) */
+} ar8030_rate_mark;
+extern const ar8030_rate_mark ar8030_rate_marks[FPVOS_MARKS];
 
-typedef struct {
-    int              mcs;
-    int              bits_per_tone; /* 2 = QPSK, 4 = 16-QAM */
-    int              payload_bytes;
-    uint16_t         tones[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_DATA_TONES];
-    uint16_t         pilots[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-    int8_t           signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS];
-    ar8030_hdr_mark *header;
-    size_t           header_count;
-    uint16_t        *bit_at;        /* [payload_bytes * 8] */
-    uint8_t         *bit_inv[2];    /* [2][payload_bytes * 8] */
-} ar8030_wide_layout;
-
-int  ar8030_wide_layout_load(ar8030_wide_layout *l, const char *path);
-void ar8030_wide_layout_free(ar8030_wide_layout *l);
-/* Decode a wide-rate block into payload bytes. Preserves full block length for FE A5
- * telemetry packets; trims trailing zeros (when >= 4) for shorter video packets; returns 0
- * only for all-zero filler or invalid inputs. */
-size_t ar8030_wide_layout_apply(const ar8030_wide_layout *l, int block,
-                                const uint8_t *block_bits,
-                                uint8_t payload[AR8030_WIDE_MAX_PAYLOAD]);
-
-/* Select the matching wide layout (MCS 3/5/6) from equalized BPSK header symbols 1..2
- * (`hdr_syms` = Y[1..2], 2 * 432 tones). When `sign_known` is 0, tests both +1 and -1 global
- * sign and writes the winning sign (+1 or -1) to `out_sign` if non-NULL.
- * Returns index in [0..count-1], or -1 if no layout matches (<= 1 wrong header mark). */
-int ar8030_select_wide_layout(const ar8030_wide_layout *const *layouts,
-                              size_t count,
-                              const ar8030_cf hdr_syms[2 * AR8030_TONES_5M],
-                              int sign_known,
-                              int *out_sign);
-
-/* AR8030L1 layout (5 MHz / 2.5 MHz MCS 0/2 base rate, 260-byte payload blocks) */
-typedef struct {
-    uint16_t *at;
-    size_t    len;
-    uint8_t   parity[2];
-} ar8030_l1_check;
-
-typedef struct {
-    uint16_t         bit;
-    ar8030_l1_check *checks;
-    size_t           check_count;
-} ar8030_l1_unsent;
-
-typedef struct {
-    ar8030_cf         reference[AR8030_TONES_5M];
-    uint8_t           pattern[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES];
-    uint16_t          tones[AR8030_DL_DATA_SYMBOLS * AR8030_BASE_DATA_TONES];
-    uint16_t          bit_at[AR8030_BASE_PAYLOAD * 8];
-    uint8_t           bit_inv[2][AR8030_BASE_PAYLOAD * 8];
-    ar8030_l1_unsent *unsent;
-    size_t            unsent_count;
-    ar8030_l1_check  *video;
-    size_t            video_count;
-} ar8030_base_layout;
-
-int  ar8030_base_layout_load(ar8030_base_layout *l, const char *path);
-void ar8030_base_layout_free(ar8030_base_layout *l);
-/* Decode a 5,184-bit (648-byte) MCS 0/2 block into a 260-byte payload.
- * If `require_video_checks` is 0, extracts raw MAC/beacon payload even when video checks do not match.
- * Returns payload length in bytes (0 if filtered out or all-zero). */
-size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
-                                const uint8_t block_bits[AR8030_BASE_BLOCK_BITS / 8],
-                                int require_video_checks,
-                                uint8_t payload[AR8030_BASE_PAYLOAD]);
+/* The rate the equalized header symbols (`hdr_syms` = Y[1..2]) name: 0, 1, 2 for MCS 3, 5, 6, or -1 if more than one mark
+ * is wrong for each. When `sign_known` is 0, both signs are tried and the right one (+1 or -1) goes to `out_sign`. */
+int ar8030_header_rate(const ar8030_cf hdr_syms[2 * AR8030_TONES_5M], int sign_known, int *out_sign);
 
 /* Where a rate's code bits are on air (ar8030_interleaver), for ar8030_ldpc_decode_word. */
 typedef struct {

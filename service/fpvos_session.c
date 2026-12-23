@@ -250,13 +250,9 @@ static const char *end_text(int code) {
 
 /* Files `join` cannot do without. */
 static const char *missing_file(const char *assets) {
-    static const char *const need[] = { "wifi.layout", "uplink.tab" };
     char p[400];
-    for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
-        snprintf(p, sizeof p, "%s/%s", assets, need[i]);
-        if (access(p, R_OK) != 0) return need[i];
-    }
-    return NULL;
+    snprintf(p, sizeof p, "%s/uplink.tab", assets);
+    return access(p, R_OK) != 0 ? "uplink.tab" : NULL;
 }
 
 int cmd_session(int argc, char **argv) {

@@ -51,9 +51,9 @@ The assets directory is made at run time and **never committed**:
 
 | File | Content |
 |---|---|
-| `uplink.tab` | the reply's header places and first pattern (1,268 bytes) |
+| `uplink.tab` | the reply's header places and first pattern (1,268 bytes); `join` refuses to start without it |
 | `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it `join` makes up an address, and the air unit has to be paired again |
-| `wifi.layout`, `wifi3/5/6.layout` | receive tables; `join` refuses to start without `wifi.layout` and `uplink.tab` |
+| `sym0.signs` | written by the receiver: the air unit's two symbols 0, so that the modem can look for it at once |
 
 ## Replies
 

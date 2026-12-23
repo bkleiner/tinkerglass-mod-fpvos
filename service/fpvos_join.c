@@ -1198,14 +1198,6 @@ int cmd_join(int argc, char **argv) {
     c->slot_addr[1] = slots[1];
     c->slot_for = -1;
 
-    char path[512];
-    snprintf(path, sizeof path, "%s/wifi.layout", assets);
-    if (access(path, R_OK) != 0) { /* would link, and never show a picture */
-        fprintf(stderr, "join: no %s: nothing the air unit sends could be decoded\n", path);
-        const int files = c->session;
-        free(c);
-        return files ? FPVOS_END_FILES : 1;
-    }
     const char *bad = NULL;
     if (fpvos_reply_load(&c->tab, assets, &bad) != 0) {
         fprintf(stderr, "join: %s/%s is missing or wrong: no reply without it\n", assets, bad);
@@ -1281,8 +1273,10 @@ int cmd_join(int argc, char **argv) {
         if (c->session && !c->vout) c->end = FPVOS_END_SCREEN;
         c->rx = c->end == FPVOS_END_STOPPED ? fpvos_rx_create(&rcfg) : NULL;
         static uint32_t maps[FPVOS_MAPS_WORDS];
-        if (c->rx && own_dsp && fpvos_rx_maps(c->rx, maps) == 0) fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
-        else if (c->rx && own_dsp) fprintf(stderr, "join: receive tables missing or incomplete: the DSP stops at the symbols, the rest runs here\n");
+        if (c->rx && own_dsp) {
+            fpvos_rx_maps(c->rx, maps);
+            fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
+        }
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
          * docs/architecture.md), which the 5 MHz receiver never locks to. Probe for them
          * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */
