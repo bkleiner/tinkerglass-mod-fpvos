@@ -133,12 +133,12 @@ static inline size_t fpvos_link_next(fpvos_link *l, uint8_t *seq, uint8_t packet
 }
 
 /* The next reply for the DSP, with this packet number. 0, or -1: nothing to say yet. */
-static inline int fpvos_link_message(fpvos_link *l, const fpvos_reply_tab *tab, uint8_t seq, double carrier_hz, float rms,
+static inline int fpvos_link_message(fpvos_link *l, uint8_t seq, double carrier_hz, float rms,
                                      uint32_t msg[FPVOS_SLOT_MSG_WORDS * FPVOS_SLOT_SYMBOLS]) {
     uint8_t packet[FPVOS_REPLY_PACKET_MAX], ctl[7], bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES];
     l->seq = seq;
     const size_t len = fpvos_link_next(l, &seq, packet, ctl);
-    if (!len || fpvos_reply_bits(tab, seq, ctl, packet, len, bits) != 0) return -1;
+    if (!len || fpvos_reply_bits(seq, ctl, packet, len, bits) != 0) return -1;
     fpvos_reply_message(bits, carrier_hz, rms, msg);
     return 0;
 }

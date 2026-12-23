@@ -83,7 +83,7 @@ static double g_txcal_tone_hz = 250e3;
 static double g_txcal_amp = 1800.0;
 static const char *g_txcal_wave = NULL; /* --wave=FILE: raw complex int16 samples at FPVOS_REPLY_TX_HZ to play instead */
 
-/* Test waveform: a reply to address 0 (if --assets has its tables), else a +g_txcal_tone_hz tone burst. */
+/* Test waveform: with --assets a reply to address 0, else a +g_txcal_tone_hz tone burst. */
 static size_t build_waveform(const char *assets_dir, ar8030_ci16 *out, size_t cap, double *energy_lead_us,
                              const char **what) {
     size_t n = cap < FPVOS_REPLY_OUT_SAMPLES ? cap : FPVOS_REPLY_OUT_SAMPLES;
@@ -103,21 +103,17 @@ static size_t build_waveform(const char *assets_dir, ar8030_ci16 *out, size_t ca
         fprintf(stderr, "tx-cal: cannot read --wave=%s, using the default waveform\n", g_txcal_wave);
     }
     if (assets_dir && *assets_dir) {
-        fpvos_reply_tab *tab = calloc(1, sizeof *tab);
         ar8030_ci16 *full = calloc(FPVOS_REPLY_OUT_SAMPLES, sizeof *full);
         const uint8_t none[4] = { 0 };
         uint8_t seq = 0u, packet[FPVOS_REPLY_PACKET_MAX], ctl[7], bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES];
-        const char *bad = NULL;
         fpvos_link link;
         fpvos_link_init(&link, none, 0u, 0, 0u);
         link.have_air = 1;
         const size_t len = fpvos_link_next(&link, &seq, packet, ctl);
-        const int ok = tab && full && fpvos_reply_load(tab, assets_dir, &bad) == 0 &&
-                       fpvos_reply_bits(tab, seq, ctl, packet, len, bits) == 0 &&
-                       fpvos_reply_wave(tab, 0u, bits, -493312.5, 500.0f, full, FPVOS_REPLY_OUT_SAMPLES) != 0u;
+        const int ok = full && fpvos_reply_bits(seq, ctl, packet, len, bits) == 0 &&
+                       fpvos_reply_wave(0u, bits, -493312.5, 500.0f, full, FPVOS_REPLY_OUT_SAMPLES) != 0u;
         if (ok) memcpy(out, full, n * sizeof *out);
         free(full);
-        free(tab);
         if (ok) {
             *energy_lead_us = FPVOS_REPLY_LEAD_US;
             *what = "a reply to nobody";

@@ -1,9 +1,6 @@
 /*
  * fpvos_reply_test.c — the uplink burst made from its contents, taken apart again, and what the replies say.
  *
- * The header's bit places used here are made up: the real ones are not in the repository. With FPVOS_ASSETS=DIR
- * (uplink.tab) the same runs with those too.
- *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include <assert.h>
@@ -20,16 +17,6 @@
 #define PI 3.14159265358979323846
 
 static const uint8_t k_ground[4] = { 1, 2, 3, 4 }, k_air[4] = { 0x11, 0x22, 0x33, 0x0f };
-
-static void made_up(fpvos_reply_tab *t) {
-    memset(t, 0, sizeof *t);
-    for (unsigned i = 0; i < FPVOS_REPLY_HEADER_BITS; i++) t->header_at[i] = (uint16_t)(i * 5u % FPVOS_REPLY_HEADER_BITS);
-    for (unsigned i = 0; i < FPVOS_REPLY_DATA_BITS; i++) t->data_at[i] = (uint16_t)(i * 7u % FPVOS_REPLY_DATA_BITS);
-    for (int i = 0; i < FPVOS_REPLY_SHORT_TONES; i++) {
-        t->short_tones[i].re = 2.0f * (float)cos(PI * i * i / 57.0);
-        t->short_tones[i].im = 2.0f * (float)sin(PI * i * i / 57.0);
-    }
-}
 
 /* Tone `f` (carriers from the centre) of the 512 samples of 5.6 MS/s from burst sample `at` on, straight from the output. */
 static double tone(const ar8030_ci16 *w, double at, int f, double carrier, double *im) {
@@ -51,12 +38,12 @@ static uint32_t order(fpvos_reply_loop *l, uint32_t head) {
 }
 
 /* The modem's loop makes the same replies of the orders as we would */
-static void test_loop(const fpvos_reply_tab *t) {
+static void test_loop(void) {
     static fpvos_reply_loop l;
     uint32_t want[FPVOS_LOOP_WORDS], got[FPVOS_LOOP_WORDS], no = 0u;
     fpvos_link k, a;
     fpvos_link_init(&k, k_ground, 15u, 0, 7u);
-    assert(fpvos_link_message(&k, t, 0u, -493312.5, 500.0f, want) == -1);
+    assert(fpvos_link_message(&k, 0u, -493312.5, 500.0f, want) == -1);
     memcpy(k.air, k_air, 4u);
     k.have_air = k.login = 1;
     fpvos_loop_reset(&l);
@@ -64,19 +51,19 @@ static void test_loop(const fpvos_reply_tab *t) {
         fpvos_link x = k, y;
         if (b >= 8u) x.login = 0, x.start_left = 1u;
         y = x;
-        assert(fpvos_link_message(&y, t, 0u, -493312.5, 500.0f, want) == 0);
-        assert(fpvos_link_message(&x, t, (uint8_t)(1u << b % 8u), -493312.5, 500.0f, l.in) == 0);
+        assert(fpvos_link_message(&y, 0u, -493312.5, 500.0f, want) == 0);
+        assert(fpvos_link_message(&x, (uint8_t)(1u << b % 8u), -493312.5, 500.0f, l.in) == 0);
         for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) l.in[i] ^= want[i];
         assert(order(&l, FPVOS_SAY_HEAD(b, 0u, ++no)) == 1u);
     }
     assert(order(&l, FPVOS_SAY_HEAD(0u, 0u, no)) == 0u && order(&l, FPVOS_SAY_HEAD(0u, 0u, no + 2u)) == 0u);
     k.login = 0;                /* the patterns are of the login, these replies are others */
     a = k;
-    assert(fpvos_link_message(&a, t, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(fpvos_link_message(&a, 0u, -493312.5, 500.0f, l.in) == 0);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_ALWAYS, 0u, ++no)) == 1u);
     assert(!l.on && order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_GO, 250u, ++no)) == 1u && l.on);
     for (uint32_t n = 250u; n < 250u + 270u; n++) {
-        assert(fpvos_link_message(&a, t, (uint8_t)n, -493312.5, 500.0f, want) == 0);
+        assert(fpvos_link_message(&a, (uint8_t)n, -493312.5, 500.0f, want) == 0);
         fpvos_loop_next(&l, got);
         assert(memcmp(got, want, sizeof got) == 0);
     }
@@ -86,13 +73,13 @@ static void test_loop(const fpvos_reply_tab *t) {
     rate.mcs_left = 100u;
     key.key_left = 100u;
     fpvos_link r = rate, q = key;
-    assert(fpvos_link_message(&r, t, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(fpvos_link_message(&r, 0u, -493312.5, 500.0f, l.in) == 0);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_TIMES, 3u, ++no)) == 1u);
-    assert(fpvos_link_message(&q, t, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(fpvos_link_message(&q, 0u, -493312.5, 500.0f, l.in) == 0);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_COMMAND, 2u, ++no)) == 1u);
     for (uint32_t i = 0u; i < 8u; i++) {
         const uint8_t n = (uint8_t)l.packet;
-        assert(fpvos_link_message(i < 3u ? &rate : i < 5u ? &key : &a, t, n, -493312.5, 500.0f, want) == 0);
+        assert(fpvos_link_message(i < 3u ? &rate : i < 5u ? &key : &a, n, -493312.5, 500.0f, want) == 0);
         fpvos_loop_next(&l, got);
         assert(memcmp(got, want, sizeof got) == 0);
     }
@@ -108,7 +95,7 @@ static void test_loop(const fpvos_reply_tab *t) {
     assert(fpvos_loop_order(&l, head) == 1u);
 }
 
-static void test_wave(const fpvos_reply_tab *t) {
+static void test_wave(void) {
     static ar8030_ci16 w[FPVOS_REPLY_OUT_SAMPLES];
     static uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES];
     const double carrier = -493312.5;
@@ -121,12 +108,12 @@ static void test_wave(const fpvos_reply_tab *t) {
     l.seq = 0x5bu;
     const size_t len = fpvos_link_next(&l, &seq, packet, ctl);
     assert(len == 24u && seq == 0x5bu && packet[4] == 0x5bu && packet[12] == 2u);
-    assert(fpvos_reply_bits(t, seq, ctl, packet, FPVOS_REPLY_PACKET_MAX + 1u, bits) == -1);
-    assert(fpvos_reply_bits(t, seq, ctl, packet, len, bits) == 0);
+    assert(fpvos_reply_bits(seq, ctl, packet, FPVOS_REPLY_PACKET_MAX + 1u, bits) == -1);
+    assert(fpvos_reply_bits(seq, ctl, packet, len, bits) == 0);
     const uint8_t id = fpvos_reply_identity(k_air);
     assert(id == 0x0fu);
-    assert(fpvos_reply_wave(t, id, bits, carrier, 500.0f, w, FPVOS_REPLY_OUT_SAMPLES - 1u) == 0u);
-    assert(fpvos_reply_wave(t, id, bits, carrier, 500.0f, w, FPVOS_REPLY_OUT_SAMPLES) == FPVOS_REPLY_OUT_SAMPLES);
+    assert(fpvos_reply_wave(id, bits, carrier, 500.0f, w, FPVOS_REPLY_OUT_SAMPLES - 1u) == 0u);
+    assert(fpvos_reply_wave(id, bits, carrier, 500.0f, w, FPVOS_REPLY_OUT_SAMPLES) == FPVOS_REPLY_OUT_SAMPLES);
 
     double e = 0.0;
     for (int i = 100; i < 9100; i++) e += (double)w[i].i * w[i].i + (double)w[i].q * w[i].q;
@@ -181,7 +168,9 @@ static void test_wave(const fpvos_reply_tab *t) {
             else if (s >= 2) flat[n++] = signs[s * 216 + k];
         }
     assert(n == FPVOS_REPLY_DATA_BITS);
-    for (unsigned i = 0; i < AR8030_LDPC_N; i++) word[i] = flat[t->data_at[i]] ^ (i >= AR8030_LDPC_K);
+    static uint16_t at[AR8030_LDPC_N];
+    assert(ar8030_interleaver(-1, at) == 1);
+    for (unsigned i = 0; i < AR8030_LDPC_N; i++) word[i] = flat[at[i]] ^ (i >= AR8030_LDPC_K);
     assert(ar8030_ldpc_syndrome(word, NULL, NULL) == 0);
     ar8030_data_scrambler(white, sizeof white);
     uint8_t block[144] = { 0 };
@@ -294,21 +283,30 @@ static void test_command_layout(void) {
     assert(!memcmp(out, want, sizeof want) && !memcmp(out + 28, body, sizeof body));
 }
 
+/* Every header we send, against the ones made with the table that recordings gave */
+static void test_headers(void) {
+    static const int k_mcs[5] = { -1, 0, 3, 5, 6 };
+    static uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES];
+    uint64_t sum = 0xcbf29ce484222325ull; /* FNV-1a */
+    for (int k = 0; k < 11; k++) {
+        uint8_t ctl[7];
+        if (!k) fpvos_reply_ctl_none(ctl);
+        else fpvos_reply_ctl_rate(ctl, k_mcs[(k - 1) / 2], (k - 1) % 2);
+        for (int seq = 0; seq < 16; seq++) {
+            assert(fpvos_reply_bits((uint8_t)seq, ctl, ctl, 1u, bits) == 0);
+            for (unsigned i = 0; i < 2u * FPVOS_REPLY_TONES; i++) sum = (sum ^ bits[i]) * 0x100000001b3ull;
+        }
+    }
+    assert(sum == 0x307a24fb7a16c5b5ull);
+}
+
 int main(void) {
-    static fpvos_reply_tab t;
     test_short_code();
-    made_up(&t);
-    test_wave(&t);
-    test_loop(&t);
+    test_headers();
+    test_wave();
+    test_loop();
     test_link();
     test_command_layout();
-    const char *dir = getenv("FPVOS_ASSETS"), *bad = NULL;
-    assert(fpvos_reply_load(&t, "/nonexistent", &bad) == -1 && bad);
-    if (dir) {
-        if (fpvos_reply_load(&t, dir, &bad) != 0) { printf("cannot read %s\n", bad); return 1; }
-        test_wave(&t);
-        test_loop(&t);
-    }
-    printf("fpvos_reply_test: ok%s\n", dir ? ", also with the real tables" : "");
+    printf("fpvos_reply_test: ok\n");
     return 0;
 }

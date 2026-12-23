@@ -1,7 +1,7 @@
 /*
  * fpvos_reply.h — makes the uplink burst (5 MHz mode, connected rate) from its contents.
  *
- * Nothing of a recorded reply is used. The preamble is the same for every air unit; the training symbol follows from the
+ * Nothing of a recorded reply is played, nor any file read. The preamble is the same for every air unit; the training symbol follows from the
  * air unit's address, header and data from the packet. Air format: docs/architecture.md.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -29,16 +29,6 @@ extern "C" {
 #define FPVOS_REPLY_LEAD_US      5.0
 #define FPVOS_REPLY_TX_HZ        5.6e6  /* the air interface's rate; the transmitter resamples it */
 
-typedef struct {
-    uint16_t  header_at[FPVOS_REPLY_HEADER_BITS];    /* code bit -> place among the non-pilot tones of the header symbols */
-    uint8_t   header_parity[FPVOS_REPLY_HEADER_BITS - 96u]; /* turned over on top of the code */
-    uint16_t  data_at[FPVOS_REPLY_DATA_BITS];        /* the same for the data: the order of downlink MCS -1 */
-    ar8030_cf short_tones[FPVOS_REPLY_SHORT_TONES];
-} fpvos_reply_tab;
-
-/* Reads uplink.tab. Returns 0, or -1 with the file's name in *bad. */
-int fpvos_reply_load(fpvos_reply_tab *tab, const char *assets_dir, const char **bad);
-
 /* The identity in the training symbol (and in the downlink's symbol 0 once linked; 0 there while idle). */
 uint8_t fpvos_reply_identity(const uint8_t air_address[4]);
 /* Bit `at` of the sequence both are made of. Downlink symbol 0: its tones, inverted; uplink: from 216 on. */
@@ -50,14 +40,13 @@ void fpvos_reply_ctl_none(uint8_t msg[7]);
 void fpvos_reply_ctl_rate(uint8_t msg[7], int mcs, int ask);
 
 /* Code bits as sent, 1 = turned over. `seq` is the packet's number, also in `packet` (open8030_encode_dev_packet).
- * Returns 0, or -1 if the packet is too long. */
-int fpvos_reply_bits(const fpvos_reply_tab *tab, uint8_t seq, const uint8_t ctl[7], const uint8_t *packet, size_t len,
+ * Returns 0, or -1 if the packet is too long. Makes its tables on first use, as fpvos_reply_wave() does. */
+int fpvos_reply_bits(uint8_t seq, const uint8_t ctl[7], const uint8_t *packet, size_t len,
                      uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES]);
 
 /* The burst with its centre `carrier_hz` from the radio's. Returns the samples written (0: no room). Keeps no state but a
  * filter table made on first use, so the first call must not race with another. */
-size_t fpvos_reply_wave(const fpvos_reply_tab *tab, uint8_t identity,
-                        const uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES],
+size_t fpvos_reply_wave(uint8_t identity, const uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES],
                         double carrier_hz, float rms, ar8030_ci16 *out, size_t cap);
 
 /* The same for the DSP: the carrier's turns (once), and a reply's message. It makes the 14 symbols of them, the rest of the

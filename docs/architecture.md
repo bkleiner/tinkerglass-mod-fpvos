@@ -253,10 +253,14 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   scrambler, and the parity bits are sent inverted.
 - **Layout (5 MHz).** 14 BPSK symbols of 216 tones: 2 header, 12 data. Counting tones with the DC gap, the pilots are at
   `tone % 9 == 8 - 3 * (symbol % 3)`. The data is one rate-1/2 word (`n = 2304`) with the interleaver of downlink MCS -1.
-  The header is a rate-1/2 word of `n = 576` shortened to 96 information bits: 28 PHY bits (4 of them the low bits of the packet number),
-  a 52-bit control message and CRC-16/XMODEM. The CRC is right on all 159 distinct headers recorded.
-  Which place of the word goes to which tone is known only as far as recorded headers differ. That covers all we send, but
+  The header is a rate-1/2 word of `n = 576` with 96 information bits: 28 PHY bits (4 of them the low bits of the packet number),
+  a 52-bit control message and CRC-16/XMODEM. The other 192 data bits are not sent; for the parity they count as 0, 1, 0, 1, ...
+  The parity is sent inverted, as the data's. All 159 distinct headers recorded fit. Of the PHY bits, 9 and 10 are set in
+  connected replies.
+- **Header order** (`k_header_at`). Taken from recordings, no rule found but `code bit % 4 == 3 - place % 4`, which the data's list
+  of 768 follows too. 256 of the 384 places are certain; the others hold bits that were alike in every header recorded. So
   **a PHY bit that never changed in a recording cannot be sent the other way yet**.
+- **First pattern** (`k_short`). 57 complex tones from recordings of two receivers; no sequence behind them was found.
 - **Rate request.** The receiver chooses the downlink rate. The control message is 7 bytes (low nibble of the last only):
   checksum, `command | ttl << 4`, `length << 1`, payload. Command 3 with TTL 31 and payload `00, 0xc0 | (MCS + 2)` asks
   for a rate, `f3 05 00 c8` for MCS 6. It is repeated until the rate arrives; then the command goes to 0 and the rest

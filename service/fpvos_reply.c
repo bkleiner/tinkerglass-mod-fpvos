@@ -6,7 +6,6 @@
 #include "fpvos_reply.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "ar8030_phy.h"
@@ -25,7 +24,7 @@ _Static_assert(LEAD + N_BURST <= (int)FPVOS_REPLY_OUT_SAMPLES, "room for the bur
 #define SIGN_AT    218                   /* where the uplink's tone signs start in the downlink's sequence */
 #define GOLD_AT    1627
 #define HDR_Z      24
-#define HDR_CRC    0x8235u
+#define HDR_SENT   96                    /* of the header code's 288 data bits */
 #define PI         3.14159265358979323846
 
 /* ---- sequences ---- */
@@ -55,6 +54,45 @@ void fpvos_reply_gold(uint8_t identity, uint32_t at, uint8_t *bits, size_t n) {
 static int carrier_of(int tone) { return tone + (tone >= (int)FPVOS_REPLY_TONES / 2); } /* DC counted */
 static int is_pilot(int symbol, int tone) { return carrier_of(tone) % 9 == 8 - 3 * (symbol % 3); }
 
+/* ---- what recordings show and no rule is known for ---- */
+
+/* The header's code bits without those not sent -> place among the non-pilot tones of the header symbols. A third of them
+ * are interchangeable as far as recordings tell: they have the same value in every header we can send. */
+static const uint16_t k_header_at[FPVOS_REPLY_HEADER_BITS] = {
+     39,  22,  17,  44,  47,  58,  53,  52, 235, 258,  93,  64, 319,  86, 277,  88, 295, 146,  89,  72, 143, 122, 185, 148,
+    159, 226, 193, 200, 207, 118,  81, 116, 311, 166, 189, 180, 155, 342, 161, 268,  55, 198, 245, 256, 371, 362, 297,  16,
+    167, 310, 225, 212, 107, 110,  65, 280, 363, 206, 249, 336, 379,  70,  85, 184, 187, 290, 365, 284, 275, 314, 117, 300,
+     23, 354, 353, 308, 171, 374, 281,  28, 227, 230, 345, 120, 339, 250, 137, 376, 243, 106,  77, 136, 123,  66, 301, 100,
+    211, 326,  45,  56,   7,  94, 317, 316,  51,  46, 321, 304, 239,  54, 177,  40, 231, 318, 381, 244, 307, 134,  97,  12,
+    287, 182, 105, 144,  59, 114, 233, 172, 383, 202, 217, 340, 303, 142, 165,  68, 199,  98,  37, 108, 195,  42, 337, 188,
+     15, 294, 241, 348, 315, 210,  13, 228, 103, 370, 141,  24, 359, 322, 205, 236, 375, 358, 149, 204, 259, 186, 201, 112,
+    291, 306, 377, 356,  91, 130,  57,  36,  95, 242,  25, 128, 251, 162,   9,  20,  67,  78,  69, 264, 279, 238, 293, 344,
+    175, 350, 125, 252, 139, 214,   5,  76,  83, 246, 369,   4, 347, 178, 221, 232, 215,  26,  21, 240, 327,  50, 357, 380,
+    111, 298, 181, 288,  31,   6, 257, 168, 223, 138, 313, 156, 219, 334, 341, 364, 323,  30, 329, 324, 335,  14, 229, 196,
+    247, 174, 121, 372,  75, 382, 173, 360, 255, 150, 285, 152, 131, 330, 305, 332,  87,  74,  41,  96,  35, 282, 129, 208,
+    183, 270, 237, 140, 283, 262, 153, 224,  79,  62, 373, 104,  99, 126,  33,  48, 151, 366, 333, 220, 115, 378, 169,   8,
+     43,  90,  29, 176,  19, 154, 157, 248,  11, 218, 213, 216, 163,  82, 265, 124,   3,  10, 101, 192, 191, 170,   1,   0,
+    127, 194,  61, 272,  71, 266,  49,  92, 135, 158, 269,  60,  27, 274,  73, 132, 267, 222, 133, 276, 331, 254, 309, 260,
+    299, 346, 113, 320, 179, 286, 197, 164, 263, 234, 325, 160, 271, 278, 145, 368, 367, 302, 253, 312, 343, 338, 361, 296,
+     63,   2, 209, 352, 119, 102, 273, 292, 355,  38, 261, 328, 147,  34, 109,  84, 203, 190, 289,  80, 351,  18, 349,  32,
+};
+
+/* The preamble's tones, every fourth. The same for every air unit. */
+static const float k_short[FPVOS_REPLY_SHORT_TONES][2] = {
+    {-0.3327f, -0.1208f}, {-2.2325f, -1.0048f}, {-1.0054f,  0.1890f}, { 1.7178f, -2.3490f}, {-0.9002f,  1.9835f},
+    { 1.7926f,  0.7471f}, {-0.9293f,  0.1691f}, {-0.8180f,  1.6556f}, {-3.0644f, -0.2628f}, { 1.1211f, -2.3384f},
+    {-0.3925f,  1.7218f}, {-0.8988f, -0.6302f}, { 2.8590f, -1.1642f}, { 0.6536f, -0.6782f}, { 0.9092f,  0.8701f},
+    {-0.7880f,  0.4833f}, { 1.7404f,  1.9592f}, { 0.7637f, -1.9592f}, { 0.3111f,  0.4252f}, { 0.0219f,  0.0255f},
+    { 1.1938f, -1.1748f}, { 0.7624f,  2.1144f}, { 0.6699f,  0.2540f}, { 0.1765f,  2.6376f}, {-1.0833f, -0.0762f},
+    { 2.7179f,  0.5824f}, { 0.9108f,  1.5517f}, {-0.2540f, -0.3122f}, {-0.4804f, -2.6412f}, { 0.0730f, -0.9229f},
+    {-1.7694f, -0.7276f}, {-0.1772f, -1.5344f}, {-2.4301f,  1.3376f}, { 1.2969f, -1.5743f}, { 0.9374f,  1.4408f},
+    { 1.0061f,  1.0510f}, {-2.6431f, -0.4176f}, {-1.1433f, -2.3713f}, {-0.3822f, -0.2727f}, { 0.5021f,  0.3329f},
+    { 1.0046f, -0.2455f}, { 1.5156f, -0.7482f}, {-1.5877f,  0.9127f}, {-0.2888f,  0.6594f}, {-1.0385f, -3.5525f},
+    {-0.9710f,  1.0309f}, { 0.0413f, -0.3383f}, {-0.5375f,  0.9455f}, { 2.5323f, -0.4109f}, {-0.2385f, -2.3061f},
+    {-2.0693f, -0.4905f}, {-2.3104f,  1.5542f}, { 0.7584f,  0.8454f}, {-1.2584f, -0.5304f}, { 0.0473f, -1.0804f},
+    { 0.4234f,  1.7307f}, {-0.0882f,  0.5298f},
+};
+
 /* ---- header ---- */
 
 void fpvos_reply_ctl_none(uint8_t msg[7]) {
@@ -68,18 +106,17 @@ void fpvos_reply_ctl_rate(uint8_t msg[7], int mcs, int ask) {
     msg[0] = open8030_phy_ctrl_check(msg);
 }
 
-static void header_info(uint8_t seq, const uint8_t ctl[7], uint8_t info[96]) {
-    memset(info, 0, 96u);
-    info[10] = 1u;                       /* the connected rate */
+/* 28 PHY bits, the control message, CRC-16; then 0, 1, 0, 1, ... instead of zeros, which are not sent */
+static void header_info(uint8_t seq, const uint8_t ctl[7], uint8_t info[12 * HDR_Z]) {
+    for (int i = 0; i < 12 * HDR_Z; i++) info[i] = i >= HDR_SENT ? i & 1 : 0;
+    info[9] = info[10] = 1u;             /* the connected rate */
     for (int i = 0; i < 4; i++) info[14 + i] = (seq >> i) & 1u;
-    info[25] = 1u;
     for (int i = 0; i < 52; i++) info[28 + i] = (ctl[i >> 3] >> (i & 7)) & 1u;
     uint16_t crc = 0u;
     for (int i = 0; i < 80; i++) {
         const int fb = (crc >> 15) ^ info[i];
         crc = (uint16_t)((crc << 1) ^ (fb ? 0x1021 : 0));
     }
-    crc ^= HDR_CRC;
     for (int i = 0; i < 16; i++) info[80 + i] = (crc >> (15 - i)) & 1u;
 }
 
@@ -87,8 +124,9 @@ static void header_info(uint8_t seq, const uint8_t ctl[7], uint8_t info[96]) {
 
 static uint8_t g_sign[SIGN_AT + FPVOS_REPLY_TONES + 1];
 static uint8_t g_white[AR8030_LDPC_K];
+static uint16_t g_data_at[FPVOS_REPLY_DATA_BITS]; /* as at downlink MCS -1 */
 
-static void signs_make(void) {
+static void tables_make(void) {
     uint8_t sign[SIGN_LEN];
     static const int k_sign[] = { 2, 11 };
     lfsr11(sign, k_sign, 2);
@@ -100,20 +138,21 @@ static void signs_make(void) {
         if (i == 11) { shift = k; break; }
     }
     ar8030_data_scrambler(g_white, sizeof g_white);
+    (void)ar8030_interleaver(-1, g_data_at);
     for (int i = 0; i < (int)sizeof g_sign; i++) g_sign[i] = sign[(shift + i) % SIGN_LEN];
 }
 
-int fpvos_reply_bits(const fpvos_reply_tab *tab, uint8_t seq, const uint8_t ctl[7], const uint8_t *packet, size_t len,
+int fpvos_reply_bits(uint8_t seq, const uint8_t ctl[7], const uint8_t *packet, size_t len,
                      uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES]) {
     uint8_t flat[FPVOS_REPLY_SYMBOLS * DATA_TONES];
 
-    if (!tab || !ctl || !packet || len > FPVOS_REPLY_PACKET_MAX) return -1;
+    if (!ctl || !packet || len > FPVOS_REPLY_PACKET_MAX) return -1;
 
-    uint8_t info[96], parity[12 * HDR_Z];
+    uint8_t info[12 * HDR_Z], parity[12 * HDR_Z]; /* both blocks' parity is sent inverted */
     header_info(seq, ctl, info);
     ar8030_ldpc_encode_short(info, sizeof info, HDR_Z, parity);
-    for (int i = 0; i < 96; i++) flat[tab->header_at[i]] = info[i];
-    for (int i = 0; i < 12 * HDR_Z; i++) flat[tab->header_at[96 + i]] = parity[i] ^ tab->header_parity[i];
+    for (int i = 0; i < HDR_SENT; i++) flat[k_header_at[i]] = info[i];
+    for (int i = 0; i < 12 * HDR_Z; i++) flat[k_header_at[HDR_SENT + i]] = parity[i] ^ 1u;
 
     uint8_t block[AR8030_LDPC_K / 8] = { 0 }, word[AR8030_LDPC_N], raw[AR8030_LDPC_K];
     block[0] = (uint8_t)(len >> 8);
@@ -123,10 +162,10 @@ int fpvos_reply_bits(const fpvos_reply_tab *tab, uint8_t seq, const uint8_t ctl[
     const uint16_t crc = open8030_crc16(block, sizeof block - 2u);
     block[sizeof block - 2u] = (uint8_t)(crc >> 8);
     block[sizeof block - 1u] = (uint8_t)crc;
-    if (!g_sign[3]) signs_make();        /* the sequence starts 0, 0, 0, 1 */
+    if (!g_sign[3]) tables_make();        /* the sequence starts 0, 0, 0, 1 */
     for (size_t i = 0; i < sizeof raw; i++) raw[i] = ((block[i >> 3] >> (7u - (i & 7u))) & 1u) ^ g_white[i];
     ar8030_ldpc_encode_word(raw, word);
-    for (size_t i = 0; i < AR8030_LDPC_N; i++) flat[2 * DATA_TONES + tab->data_at[i]] = word[i] ^ (i >= AR8030_LDPC_K);
+    for (size_t i = 0; i < AR8030_LDPC_N; i++) flat[2 * DATA_TONES + g_data_at[i]] = word[i] ^ (i >= AR8030_LDPC_K);
 
     const uint8_t *next = flat;
     for (int s = 0; s < (int)FPVOS_REPLY_SYMBOLS; s++) {
@@ -237,10 +276,9 @@ static void put(carrier *c, const rails *restrict x, int from, int n) {
     }
 }
 
-size_t fpvos_reply_wave(const fpvos_reply_tab *tab, uint8_t identity,
-                        const uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES],
+size_t fpvos_reply_wave(uint8_t identity, const uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES],
                         double carrier_hz, float rms, ar8030_ci16 *out, size_t cap) {
-    if (!tab || !bits || !out || cap < FPVOS_REPLY_OUT_SAMPLES) return 0u;
+    if (!bits || !out || cap < FPVOS_REPLY_OUT_SAMPLES) return 0u;
     if (g_cos[1] == 0.0f) turns_make();
 
     /* a symbol's mean power is its tones' */
@@ -253,8 +291,8 @@ size_t fpvos_reply_wave(const fpvos_reply_tab *tab, uint8_t identity,
     memset(&x, 0, sizeof x);
     for (int k = 0; k < FPVOS_REPLY_SHORT_TONES; k++) {
         const int at = g_at[(4 * (k - FPVOS_REPLY_SHORT_TONES / 2)) & (N_FFT - 1)];
-        x.re[at] = tab->short_tones[k].re;
-        x.im[at] = tab->short_tones[k].im;
+        x.re[at] = k_short[k][0];
+        x.im[at] = k_short[k][1];
     }
     ifft(&x);
     put(&c, &x, 0, N_SHORT);
@@ -303,45 +341,4 @@ void fpvos_reply_message(const uint8_t bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TO
         for (int i = 0; i < 2 * half; i++)
             msg[2 + i / 27] |= (uint32_t)(bits[i < half ? half - 1 - i : 3 * half - 1 - i] & 1u) << (31 - i % 27);
     }
-}
-
-/* ---- tables ---- */
-
-static int read_file(const char *dir, const char *name, void *to, size_t n) {
-    char path[512];
-    snprintf(path, sizeof path, "%s/%s", dir, name);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    const int ok = fread(to, 1u, n, f) == n && fgetc(f) == EOF;
-    fclose(f);
-    return ok ? 0 : -1;
-}
-
-/* Every place once? */
-static int is_order(const uint16_t *at, size_t n) {
-    uint8_t seen[FPVOS_REPLY_DATA_BITS] = { 0 };
-    for (size_t i = 0; i < n; i++) {
-        if (at[i] >= n || seen[at[i]]) return 0;
-        seen[at[i]] = 1u;
-    }
-    return 1;
-}
-
-int fpvos_reply_load(fpvos_reply_tab *tab, const char *assets_dir, const char **bad) {
-    struct { uint8_t magic[8]; uint16_t at[FPVOS_REPLY_HEADER_BITS]; uint8_t parity[36];
-             float tones[FPVOS_REPLY_SHORT_TONES][2]; } u;
-    _Static_assert(sizeof u == 1268u, "file layout");
-
-    *bad = "uplink.tab";
-    if (read_file(assets_dir, *bad, &u, sizeof u) != 0 || memcmp(u.magic, "FPUL\1\0\0\0", 8u) != 0 ||
-        !is_order(u.at, FPVOS_REPLY_HEADER_BITS)) return -1;
-    *bad = NULL;
-    memcpy(tab->header_at, u.at, sizeof u.at);
-    (void)ar8030_interleaver(-1, tab->data_at);
-    for (size_t i = 0; i < sizeof tab->header_parity; i++) tab->header_parity[i] = (u.parity[i >> 3] >> (7u - (i & 7u))) & 1u;
-    for (int i = 0; i < FPVOS_REPLY_SHORT_TONES; i++) {
-        tab->short_tones[i].re = u.tones[i][0];
-        tab->short_tones[i].im = u.tones[i][1];
-    }
-    return 0;
 }

@@ -99,7 +99,6 @@ typedef struct {
     volatile uint32_t ap_peer;       /* first allowed peer id in the last idle beacon (0 = none seen) */
 
     /* what to say and how; the modem makes the replies */
-    fpvos_reply_tab  tab;
     fpvos_link       link;               /* s_mu */
     int              refused;            /* said that the air unit serves another ground */
     char             pair_path[512];
@@ -449,7 +448,7 @@ static int join_lock_cb(const uint8_t *slot, void *ctx) {
 /* All of a burst, made here: the slots need its preamble and training symbol, which are the air unit's own */
 static void join_burst(join_ctx *c, int identity, const uint8_t *bits) {
     ar8030_ci16 *iq = (ar8030_ci16 *)(void *)c->burst;
-    if (identity < 0 || !fpvos_reply_wave(&c->tab, (uint8_t)identity, bits, c->carrier_hz, c->tx_rms, iq, FPVOS_REPLY_OUT_SAMPLES))
+    if (identity < 0 || !fpvos_reply_wave((uint8_t)identity, bits, c->carrier_hz, c->tx_rms, iq, FPVOS_REPLY_OUT_SAMPLES))
         memset(iq, 0, FPVOS_REPLY_OUT_SAMPLES * sizeof *iq); /* whose air unit is not known yet: silence */
     fpvos_reply_turns(c->carrier_hz, (uint32_t *)(void *)(c->burst + FPVOS_SLOT_TURNS_AT));
 }
@@ -461,7 +460,7 @@ static void join_first(join_ctx *c) {
     c->link.seq = c->packet;
     const size_t len = fpvos_link_next(&c->link, &seq, packet, ctl);
     c->packet = c->link.seq;
-    c->slot_for = len && fpvos_reply_bits(&c->tab, seq, ctl, packet, len, bits) == 0 ? fpvos_reply_identity(c->link.air) : -1;
+    c->slot_for = len && fpvos_reply_bits(seq, ctl, packet, len, bits) == 0 ? fpvos_reply_identity(c->link.air) : -1;
     pthread_mutex_unlock(&c->s_mu);
     join_burst(c, c->slot_for, bits);
 }
@@ -490,7 +489,7 @@ static int join_say_next(join_ctx *c, uint64_t now) {
             for (;;) { /* the same message in a row is one order */
                 fpvos_link was = *l;
                 const int ok = (l->start_left || l->key_left || l->mcs_left) &&
-                               fpvos_link_message(l, &c->tab, 0u, c->carrier_hz, c->tx_rms, next) == 0;
+                               fpvos_link_message(l, 0u, c->carrier_hz, c->tx_rms, next) == 0;
                 if (!ok || (count && memcmp(next, c->say_msg, sizeof next) != 0) || count == 255u) {
                     if (count) *l = was;
                     break;
@@ -502,7 +501,7 @@ static int join_say_next(join_ctx *c, uint64_t now) {
             join_say_order(c, kind, count);
             return 1;
         } else if (l->mcs != c->say_mcs) {
-            if (fpvos_link_message(&a, &c->tab, 1u, c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
+            if (fpvos_link_message(&a, 1u, c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
             for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) if (i % FPVOS_SLOT_MSG_WORDS >= 2u) c->say_msg[i] ^= c->say_one[i];
             c->say_mcs = l->mcs;
             join_say_order(c, FPVOS_SAY_ODD, 0u);
@@ -526,8 +525,8 @@ static int join_say_next(join_ctx *c, uint64_t now) {
             a.key_left = 1u;
         }
         fpvos_link b = a;
-        if (fpvos_link_message(&a, &c->tab, 0u, c->carrier_hz, c->tx_rms, zero) != 0 ||
-            fpvos_link_message(&b, &c->tab, (uint8_t)(1u << c->say_at % 8u), c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
+        if (fpvos_link_message(&a, 0u, c->carrier_hz, c->tx_rms, zero) != 0 ||
+            fpvos_link_message(&b, (uint8_t)(1u << c->say_at % 8u), c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
         for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) c->say_msg[i] ^= zero[i];
         if (c->say_at == 0u) memcpy(c->say_one, c->say_msg, sizeof c->say_one);
         join_say_order(c, c->say_at, 0u);
@@ -537,7 +536,7 @@ static int join_say_next(join_ctx *c, uint64_t now) {
     case SAY_ALWAYS:
     case SAY_ALWAYS_GOES_ON:
         a.mcs = FPVOS_LINK_NO_MCS;
-        if (fpvos_link_message(&a, &c->tab, 0u, c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
+        if (fpvos_link_message(&a, 0u, c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
         c->say_login = l->login;
         c->say_mcs = FPVOS_LINK_NO_MCS;
         c->say_step = c->say_step == SAY_ALWAYS ? SAY_GO : SAY_NEWS;
@@ -1198,13 +1197,6 @@ int cmd_join(int argc, char **argv) {
     c->slot_addr[1] = slots[1];
     c->slot_for = -1;
 
-    const char *bad = NULL;
-    if (fpvos_reply_load(&c->tab, assets, &bad) != 0) {
-        fprintf(stderr, "join: %s/%s is missing or wrong: no reply without it\n", assets, bad);
-        const int files = c->session;
-        free(c);
-        return files ? FPVOS_END_FILES : 1;
-    }
     uint8_t ground[4] = { 0 }, air[4] = { 0 };
     int have_ground = 0, have_air = 0;
     snprintf(c->pair_path, sizeof c->pair_path, "%s/pair", assets);

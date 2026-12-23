@@ -237,7 +237,6 @@ static int child_wait(pid_t pid, int keys) {
 
 static const char *end_text(int code) {
     switch (code) {
-    case FPVOS_END_FILES:       return "Receiver files missing";
     case FPVOS_END_RADIO:       return "The radio did not start";
     case FPVOS_END_STREAM:      return "The radio stopped";
     case FPVOS_END_NO_AIR_UNIT: return "No air unit heard";
@@ -246,13 +245,6 @@ static const char *end_text(int code) {
     case FPVOS_END_SCREEN:      return "The screen is in use";
     default:                    return "The receiver crashed";
     }
-}
-
-/* Files `join` cannot do without. */
-static const char *missing_file(const char *assets) {
-    char p[400];
-    snprintf(p, sizeof p, "%s/uplink.tab", assets);
-    return access(p, R_OK) != 0 ? "uplink.tab" : NULL;
 }
 
 int cmd_session(int argc, char **argv) {
@@ -269,13 +261,6 @@ int cmd_session(int argc, char **argv) {
     }
     log_open();
     fpvos_session_status_on();
-
-    const char *miss = missing_file(assets);
-    if (miss) {
-        printf("session: no %s in %s\n", miss, assets);
-        status_write(0, "red", "Files missing", miss, "Failed", -1);
-        return 1;
-    }
 
     (void)left(); /* meant for an earlier one */
     const int ch = fpvos_ch_load(assets);

@@ -25,8 +25,7 @@
 /* Exit codes of `join --session`: why it ended. */
 enum {
     FPVOS_END_STOPPED = 0,
-    FPVOS_END_FILES = 20,   /* receive tables or replies missing */
-    FPVOS_END_RADIO,        /* the radio could not be loaded or tuned */
+    FPVOS_END_RADIO = 20,   /* the radio could not be loaded or tuned */
     FPVOS_END_STREAM,       /* the radio stopped working */
     FPVOS_END_NO_AIR_UNIT,
     FPVOS_END_PAIRING,      /* the air unit is in pairing mode */
@@ -43,7 +42,6 @@ typedef struct { int fails; } fpvos_session_policy;
 static inline int fpvos_session_again(fpvos_session_policy *p, int code, int64_t ran_ms) {
     switch (code) {
     case FPVOS_END_STOPPED:
-    case FPVOS_END_FILES:
     case FPVOS_END_SCREEN:
         return 0;
     case FPVOS_END_NO_AIR_UNIT:

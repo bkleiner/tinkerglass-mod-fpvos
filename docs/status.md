@@ -47,11 +47,10 @@ fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=
   because the latency constant (125740 ticks) was calibrated on leakage.
 - It logs in only while the air unit broadcasts that it has no link.
 
-The assets directory is made at run time and **never committed**:
+The assets directory is made at run time and **never committed**. `join` needs no file in it; all tables are in the source:
 
 | File | Content |
 |---|---|
-| `uplink.tab` | the reply's header places and first pattern (1,268 bytes); `join` refuses to start without it |
 | `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it `join` makes up an address, and the air unit has to be paired again |
 | `sym0.signs` | written by the receiver: the air unit's two symbols 0, so that the modem can look for it at once |
 

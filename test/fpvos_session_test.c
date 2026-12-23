@@ -49,7 +49,6 @@ static const char *claim(void) {
 static void policy(void) {
     fpvos_session_policy p = { 0 };
     assert(!fpvos_session_again(&p, FPVOS_END_STOPPED, 1000));
-    assert(!fpvos_session_again(&p, FPVOS_END_FILES, 1000));
     assert(!fpvos_session_again(&p, FPVOS_END_SCREEN, 1000));
     for (int i = 0; i < 100; i++) { /* an air unit that is away is waited for */
         assert(fpvos_session_again(&p, FPVOS_END_NO_AIR_UNIT, 30000));
