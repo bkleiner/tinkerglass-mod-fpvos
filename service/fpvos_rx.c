@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
+#define _DEFAULT_SOURCE
 #include "fpvos_rx.h"
 #include "ar8030_fastmath.h"
 #include "open8030_dev.h"

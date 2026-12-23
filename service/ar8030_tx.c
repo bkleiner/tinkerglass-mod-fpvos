@@ -369,7 +369,8 @@ static size_t build_tx_on_spi_ex(uint8_t chain_mask, uint8_t gain_code, const ar
 }
 
 int ar8030_s2_tx_gain_is_safe(uint8_t gain_code) {
-    return (gain_code >= AR8030_S2_TX_GAIN_SAFE_MIN && gain_code <= AR8030_S2_TX_GAIN_SAFE_MAX) ? 1 : 0;
+    _Static_assert(AR8030_S2_TX_GAIN_SAFE_MIN == 0u, "check the lower limit here too");
+    return gain_code <= AR8030_S2_TX_GAIN_SAFE_MAX ? 1 : 0;
 }
 
 size_t ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,

@@ -324,7 +324,7 @@ static void test_slot_bins(void) {
         for (int s = 0; s < count; s++) {
             const int at = first + s * 544, pl = ((at % 35) + 35) % 35;
             ar8030_symbol_bins_5m(x + AR8030_SLOT_OUT + at - 16, 0, 1, eps, ref);
-            const double a = -2.0 * M_PI * (double)eps * (16 - pl) / 512.0; /* counted from another sample */
+            const double a = -2.0 * PI_D * (double)eps * (16 - pl) / 512.0; /* counted from another sample */
             for (int k = 0; k < 512; k++) {
                 const double re = 4.0 * bins[s * 512 + k].i, im = 4.0 * bins[s * 512 + k].q;
                 const double dr = re * cos(a) - im * sin(a) - (double)ref[k].re, di = re * sin(a) + im * cos(a) - (double)ref[k].im;
@@ -362,7 +362,7 @@ static void test_slot_soft(double size, int up, int other_first) {
     for (int k = 0, count = 5; k < 27; k += count, count = 11) {
         for (int n = 0; n < count; n++) {
             const int s = k + n, r = (place + n * 544) % 35;
-            const double turn = 2.0 * M_PI * ((double)eps + 0.002) * (s * 544 - r) / 512.0, fade = 1.0 - 0.02 * s;
+            const double turn = 2.0 * PI_D * ((double)eps + 0.002) * (s * 544 - r) / 512.0, fade = 1.0 - 0.02 * s;
             for (int t = 0; t < N; t++) {
                 double re, im = 0.0;
                 rng = rng * 1664525u + 1013904223u;
@@ -407,8 +407,8 @@ static void test_slot_soft(double size, int up, int other_first) {
     assert(st.up == up);
     const fpvos_burst_found f = fpvos_burst_end(&burst, step);
     assert(f.whole && f.ours);
-    printf("burst: %.3f samples late, tilted by %.3f\n", (double)f.late / FPVOS_BINS_ONE, -0.01 * 512.0 / (2.0 * M_PI));
-    assert(fabs((double)f.late / FPVOS_BINS_ONE + 0.01 * 512.0 / (2.0 * M_PI)) < 0.12); /* (products rounded down) */
+    printf("burst: %.3f samples late, tilted by %.3f\n", (double)f.late / FPVOS_BINS_ONE, -0.01 * 512.0 / (2.0 * PI_D));
+    assert(fabs((double)f.late / FPVOS_BINS_ONE + 0.01 * 512.0 / (2.0 * PI_D)) < 0.12); /* (products rounded down) */
     assert(fabs((double)f.step / FPVOS_STEP_TONE - 0.002) < 0.0001);
 }
 
@@ -419,7 +419,7 @@ static void test_track(void) {
         const uint32_t p = i * 1073807u * 4u;
         int32_t c, s;
         fpvos_turn(p, &c, &s);
-        const double a = 2.0 * M_PI * p / 4294967296.0;
+        const double a = 2.0 * PI_D * p / 4294967296.0;
         assert(fabs(c / 1073741824.0 - cos(a)) < 5e-7 && fabs(s / 1073741824.0 - sin(a)) < 5e-7);
         const double size = i % 3 ? 3e5 : 4e13;
         const int32_t d = (int32_t)((uint32_t)fpvos_angle((int64_t)(size * cos(a)), (int64_t)(size * sin(a))) - p);
@@ -448,12 +448,12 @@ static void test_track(void) {
             const int lost = o.burst % 50u > 45u;
             for (uint32_t n = 0u; n < o.count; n++) {
                 const uint32_t sy = o.k + n, place = (o.place + n * 544u) % 35u;
-                const double a = 2.0 * M_PI * (left * sy * 544.0 + (double)tr.table / FPVOS_STEP_TONE * (sy * 544.0 - place)) / 512.0 + 0.2;
+                const double a = 2.0 * PI_D * (left * sy * 544.0 + (double)tr.table / FPVOS_STEP_TONE * (sy * 544.0 - place)) / 512.0 + 0.2;
                 num[3u * n] = (uint32_t)(int32_t)(lost ? (int)(xorshift32() % 60000u) - 30000 : 200000.0 * cos(a));
                 num[3u * n + 1u] = (uint32_t)(int32_t)(lost ? (int)(xorshift32() % 60000u) - 30000 : 200000.0 * sin(a));
             }
-            num[FPVOS_NUM_SLOPE] = (uint32_t)(int32_t)(400000.0 * cos(-2.0 * M_PI * late / 512.0));
-            num[FPVOS_NUM_SLOPE + 1] = (uint32_t)(int32_t)(400000.0 * sin(-2.0 * M_PI * late / 512.0));
+            num[FPVOS_NUM_SLOPE] = (uint32_t)(int32_t)(400000.0 * cos(-2.0 * PI_D * late / 512.0));
+            num[FPVOS_NUM_SLOPE + 1] = (uint32_t)(int32_t)(400000.0 * sin(-2.0 * PI_D * late / 512.0));
             num[FPVOS_NUM_ALONG] = 90000u;
             num[FPVOS_NUM_ALL] = 100000u;
             fpvos_burst_add(&tr.b, num, o.k, o.count, o.place);
@@ -503,7 +503,10 @@ static void test_seek(double eps, double noise, int stranger) {
     int8_t signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS], sym0[2][N];
     double turn[512][2], last[N][2]; /* the last symbol's tones */
     ar8030_gen_pilots_5m(pilots, signs, NULL);
-    for (int i = 0; i < 512; i++) turn[i][0] = cos(2.0 * M_PI * i / 512.0), turn[i][1] = sin(2.0 * M_PI * i / 512.0);
+    for (int i = 0; i < 512; i++) {
+        turn[i][0] = cos(2.0 * PI_D * i / 512.0);
+        turn[i][1] = sin(2.0 * PI_D * i / 512.0);
+    }
     memset(&st, 0, sizeof st);
     memset(&seek, 0, sizeof seek);
     memset(&track, 0, sizeof track);
@@ -552,8 +555,8 @@ static void test_seek(double eps, double noise, int stranger) {
             const double now = b * 5600.0 + n;
             if (now >= floor(at) + LONG) at += period;
             const int on = now >= floor(at) && (b < 300 || b >= 500), i = (int)(now - floor(at));
-            const double g = size * noise * sqrt(-log((xorshift32() + 1.0) / 4294967297.0)), h = 2.0 * M_PI * rand_uniform();
-            const double a = 2.0 * M_PI * (eps * fmod(now, 512.0 * 100000.0) / 512.0 - 3.0 * (n % 35) / 35.0), c = cos(a), s = sin(a);
+            const double g = size * noise * sqrt(-log((xorshift32() + 1.0) / 4294967297.0)), h = 2.0 * PI_D * rand_uniform();
+            const double a = 2.0 * PI_D * (eps * fmod(now, 512.0 * 100000.0) / 512.0 - 3.0 * (n % 35) / 35.0), c = cos(a), s = sin(a);
             const double re = on ? size * wave[i][0] : 0.0, im = on ? size * wave[i][1] : 0.0;
             const int part = n % 560;
             ar8030_ci16 *p = &packed[n - part + part % 35 * 16 + part / 35];
@@ -633,7 +636,7 @@ static void test_soft_words(int bits, int half) {
     for (int t = 0; t < N; t++) mean += (h[t].i * h[t].i + h[t].q * h[t].q) / 32768.0 / N;
     for (int s = 0; s < S; s++) {           /* by = what the pilots add up to, 24 of them / 16, doubled */
         twice[s] = s % 3;
-        by[s] = (ar8030_ci16){ (int16_t)(2500 << twice[s]), (int16_t)(-1500 << twice[s]) };
+        by[s] = (ar8030_ci16){ (int16_t)(2500 * (1 << twice[s])), (int16_t)(-1500 * (1 << twice[s])) };
     }
     const int k = AR8030_LDPC_N / 2;
     for (int w = 0; w < words; w++) {
