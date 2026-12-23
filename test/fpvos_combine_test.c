@@ -22,6 +22,7 @@ typedef struct {
     double level[4];   /* dB: antennas are not alike */
     double nf[4];      /* dB: nor is their noise */
     double dc;         /* counts */
+    double wander;     /* counts more, others in every block */
     int    known;      /* where the bursts are */
     int    muted;      /* our reply, after which the receivers read next to nothing for a while */
     double gain;       /* dB more of antenna 1, noise and all, from the middle on */
@@ -59,6 +60,8 @@ static result run(const scene *sc, int blocks) {
     for (int b = 0; b < blocks; b++) {
         const double t0 = (double)b * IN;
         static double hs[IN / 64][4][2], bb[IN][5][2];
+        double dc[2][2];
+        for (int a = 0; a < 2; a++) for (int i = 0; i < 2; i++) dc[a][i] = (i ? -sc->dc : sc->dc * (1 + a)) + sc->wander * (2 * (sc->wander != 0 ? uni() : 0) - 1);
         for (int k = 0; k < IN / 64; k++) for (uint32_t a = 0; a < 4; a++) {
             hs[k][a][0] = hs[k][a][1] = 0;
             for (int p = 0; p < PATHS; p++) {
@@ -82,19 +85,18 @@ static result run(const scene *sc, int blocks) {
                 bb[k][a][0] = re, bb[k][a][1] = im;
                 const double since = fmod(t0 + k - due + 10 * cycle - len, cycle), more = a == 1u && b >= blocks / 2 ? pow(10, sc->gain / 20) : 1.0;
                 const double open = sc->muted && since > 5000 && since < 20000 ? 0.0 : more;
-                ring[k][2 * a] = (int16_t)clamp((re + sc->dc * (1 + a)) * open + 0.3 * gauss(), -2048, 2047);
-                ring[k][2 * a + 1] = (int16_t)clamp((im - sc->dc) * open + 0.3 * gauss(), -2048, 2047);
+                ring[k][2 * a] = (int16_t)clamp((re + dc[a][0]) * open + 0.3 * gauss(), -2048, 2047);
+                ring[k][2 * a + 1] = (int16_t)clamp((im + dc[a][1]) * open + 0.3 * gauss(), -2048, 2047);
             }
             /* the best sum, with the channel made whole: fit it with a power of the channel that changes */
             bb[k][4][0] = sum[0], bb[k][4][1] = sum[1];
         }
         fpvos_comb_cov r[4];
-        int32_t w[4][2][2];
+        int32_t w[4][2][2], raw[4][FPVOS_COMB_RAW_WORDS], less[4][2];
         uint32_t deaf = 0u;
         for (uint32_t k = 0u; k < 4u; k++) {
-            int32_t raw[FPVOS_COMB_RAW_WORDS];
-            fpvos_comb_measure((const int16_t (*)[4])ring + k * FPVOS_COMB_IN, raw);
-            fpvos_comb_read(raw, &r[k]);
+            fpvos_comb_measure((const int16_t (*)[4])ring + k * FPVOS_COMB_IN, raw[k]);
+            fpvos_comb_read(raw[k], &r[k]);
             const double a = fmod(t0 + k * 2800 - due + 10 * cycle - len, cycle);
             if (sc->muted && a > 2200 && a < 20000) deaf |= 1u << k;
         }
@@ -103,6 +105,7 @@ static result run(const scene *sc, int blocks) {
         if (sc->known) from = (int32_t)((due - t0) / 2), to = from + 27 * 544;
         if (sc->known && from >= 5600) from = to = 6000;
         fpvos_comb_block(&c, r, from, to, deaf, w);
+        fpvos_comb_offset((const int32_t (*)[FPVOS_COMB_RAW_WORDS])raw, deaf, (const int32_t (*)[2][2])w, less);
         for (int k = 0; k < 4; k++) {
             const uint32_t size = (uint32_t)fpvos_comb_size((const int32_t (*)[2])w[k]);
             if (size > res.worst_size) res.worst_size = size;
@@ -110,7 +113,7 @@ static result run(const scene *sc, int blocks) {
         for (int k = 0; k < IN; k++) {
             if (t0 + k < due || t0 + k >= due + len) continue;
             int16_t y[2];
-            fpvos_comb_add(ring[k], (const int32_t (*)[2])w[k / 2800], y);
+            fpvos_comb_add(ring[k], (const int32_t (*)[2])w[k / 2800], less[k / 2800], y);
             const double sr = sig[k][0], si = sig[k][1];
             mean[0] += y[0], mean[1] += y[1], count++; /* the receiver takes DC off */
             xx += sr * sr + si * si;
@@ -159,7 +162,7 @@ static void check(const char *name, scene sc, double lose, double win) {
 
 int main(int argc, char **argv) {
     if (argc > 1) g_only = atoi(argv[1]);
-    const scene two = { 5, 8, 40, { 0 }, { 0 }, 0, 1, 1, 0 };
+    const scene two = { 5, 8, 40, { 0 }, { 0 }, 0, 0, 1, 1, 0 };
     scene s;
     check("5 dB", two, 1.0, 0.5);
     s = two, s.snr = 0; check("0 dB", s, 1.2, 0.5);
@@ -173,6 +176,8 @@ int main(int argc, char **argv) {
     s = two, s.level[0] = -25; check("one next to dead", s, 1.0, -0.3);
     s = two, s.nf[0] = 12; check("one with 12 dB more noise", s, 1.0, 0.0);
     s = two, s.dc = 5; check("DC offset", s, 1.5, 0.3);
+    s = two, s.noise = 1.3, s.wander = 18; check("DC offsets that wander", s, 1.0, 0.5);
+    s.snr = 15, s.level[1] = -11; check("the same, 15 dB, one 11 dB weaker", s, 1.2, -0.2);
     s = two, s.gain = 8; check("one 8 dB more gain halfway", s, 1.0, 0.5);
     return g_bad;
 }

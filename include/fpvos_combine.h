@@ -3,8 +3,11 @@
  * with these. Whole numbers only, and no 64-bit division: the weights are made on the bridge; the host tests run the same code, and
  * fpvos_comb_measure() and fpvos_comb_add() are the DSP's part in C, bit for bit.
  *
- * What the quarter has more than the quietest one of late is the signal: that takes the noise, a DC offset and a steady
- * interferer out of the measurement. The weights are for the most signal over noise, and they are turned and sized so that the
+ * Each antenna has a DC offset of its own, up to ten times the noise at low gain and different from block to block. It is taken
+ * out of the measurement and of the sum: with weights that change within a block it would jump, and spread over all tones.
+ *
+ * What the quarter has more than the quietest one of late is the signal: that takes the noise and a steady interferer out of
+ * the measurement. The weights are for the most signal over noise, and they are turned and sized so that the
  * signal goes on through the change as it was: the receiver learns the channel once a burst.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later */
@@ -24,8 +27,9 @@
 #define FPVOS_COMB_MOST     24000     /* and at most. Below 2^15 nothing can overflow */
 #define FPVOS_COMB_FLOOR    48        /* the least noise believed in */
 
-/* A part as the DSP measures it: samples times 2^up, products / 2^15, summed; x: of x0 conj(x1) */
-#define FPVOS_COMB_RAW_WORDS 5        /* up, p0, p1, x */
+/* A part as the DSP measures it: samples times 2^up, products / 2^15, summed; x: of x0 conj(x1); and the samples' own sums */
+#define FPVOS_COMB_RAW_WORDS 9        /* up, p0, p1, x, sum0, sum1 */
+#define FPVOS_COMB_TAKEN     1408     /* samples in these sums */
 typedef struct {
     int32_t p[2], x[2];               /* the same in counts^2 / 16, whatever `up` was */
 } fpvos_comb_cov;
@@ -55,6 +59,39 @@ FPVOS_COMB_FN void fpvos_comb_read(const volatile int32_t raw[FPVOS_COMB_RAW_WOR
         const int32_t v = raw[1u + i], u = s >= 0 ? v * (1 << s) : v >> -s;
         if (i < 2u) r->p[i] = u;
         else r->x[i - 2u] = u;
+    }
+    /* less the offset's share. The means times 1024 */
+    int32_t m[4];
+    for (uint32_t i = 0u; i < 4u; i++) m[i] = raw[5u + i] * 8 / (FPVOS_COMB_TAKEN / 128);
+    const int64_t dc[4] = { (int64_t)m[0] * m[0] + (int64_t)m[1] * m[1], (int64_t)m[2] * m[2] + (int64_t)m[3] * m[3],
+                            (int64_t)m[0] * m[2] + (int64_t)m[1] * m[3], (int64_t)m[1] * m[2] - (int64_t)m[0] * m[3] };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const int32_t u = (int32_t)((dc[i] * (FPVOS_COMB_TAKEN / 16)) >> 20);
+        if (i < 2u) r->p[i] = r->p[i] > u ? r->p[i] - u : 0;
+        else r->x[i - 2u] -= u;
+    }
+}
+
+/* What a block's offsets come to in each part of the sum, for fpvos_comb_add() */
+FPVOS_COMB_FN void fpvos_comb_offset(const volatile int32_t raw[FPVOS_COMB_PARTS][FPVOS_COMB_RAW_WORDS], uint32_t deaf,
+                                     const int32_t w[FPVOS_COMB_PARTS][2][2], int32_t less[FPVOS_COMB_PARTS][2]) {
+    const uint32_t all = (1u << FPVOS_COMB_PARTS) - 1u;
+    int32_t m[4] = { 0, 0, 0, 0 }, n = 0;
+    if ((deaf & all) == all) deaf = 0u;
+    for (uint32_t k = 0u; k < FPVOS_COMB_PARTS; k++) {
+        if (deaf >> k & 1u) continue;
+        for (uint32_t i = 0u; i < 4u; i++) m[i] += raw[k][5u + i];
+        n++;
+    }
+    for (uint32_t i = 0u; i < 4u; i++) m[i] = m[i] * 8 / (n * (FPVOS_COMB_TAKEN / 128));
+    for (uint32_t k = 0u; k < FPVOS_COMB_PARTS; k++) {
+        int64_t re = 1 << 20, im = 1 << 20; /* rounded */
+        for (uint32_t i = 0u; i < 2u; i++) {
+            re += (int64_t)m[2u * i] * w[k][i][0] - (int64_t)m[2u * i + 1u] * w[k][i][1];
+            im += (int64_t)m[2u * i] * w[k][i][1] + (int64_t)m[2u * i + 1u] * w[k][i][0];
+        }
+        less[k][0] = (int32_t)(re >> 21);
+        less[k][1] = (int32_t)(im >> 21);
     }
 }
 
@@ -201,7 +238,7 @@ static inline void fpvos_comb_measure(const int16_t (*s)[4], int32_t raw[FPVOS_C
     for (uint32_t k = 0u; k < FPVOS_COMB_IN; k++) {
         if (k % 32u >= 16u) continue;
         int32_t x[4];
-        for (uint32_t i = 0u; i < 4u; i++) x[i] = s[k][i] * (1 << up);
+        for (uint32_t i = 0u; i < 4u; i++) x[i] = s[k][i] * (1 << up), raw[5u + i] += s[k][i];
         raw[1] += (x[0] * x[0] + x[1] * x[1]) >> 15;
         raw[2] += (x[2] * x[2] + x[3] * x[3]) >> 15;
         raw[3] += (x[0] * x[2] + x[1] * x[3]) >> 15;
@@ -210,8 +247,8 @@ static inline void fpvos_comb_measure(const int16_t (*s)[4], int32_t raw[FPVOS_C
 }
 
 /* One of the block's 11,200 samples, at eight times the counts for a weight of a half */
-static inline void fpvos_comb_add(const int16_t s[4], const int32_t w[2][2], int16_t out[2]) {
-    int32_t re = 0, im = 0;
+static inline void fpvos_comb_add(const int16_t s[4], const int32_t w[2][2], const int32_t less[2], int16_t out[2]) {
+    int32_t re = -less[0], im = -less[1];
     for (uint32_t i = 0u; i < 2u; i++) {
         const int32_t a = s[2u * i] * 16, b = s[2u * i + 1u] * 16;
         re += (int32_t)(((int64_t)a * w[i][0] - (int64_t)b * w[i][1]) >> 15);

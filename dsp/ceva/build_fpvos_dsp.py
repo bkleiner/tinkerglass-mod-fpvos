@@ -49,8 +49,10 @@ OP_REPLY = 6
 REPLY_IN, REPLY_SYM, REPLY_TURNS, REPLY_MSG = 0x20000, 0x20800, 0x21200, 0x21C00     # in RAW
 REPLY_CP, REPLY_TONES, REPLY_WORDS = 32, 216, 12
 MB_COMB = 0x138                 # not 0: take what op 5 gathered. The same in C, bit for bit: include/fpvos_combine.h
-COV, WEIGHTS = 0x190, 0x1E0     # of each quarter of a block 5 words, FPVOS_COMB_RAW_WORDS; and 2
-PARTS = 4
+MB_MEAN_OF, MB_MEAN_BY = 0x13C, 0x140    # a bit for each tenth of the block the mean is made of, and 2^26 / their samples
+MEAN_BY = (1 << 26) // 560
+COV, WEIGHTS = 0x3C0, 0x450     # of each quarter of a block 9 words, FPVOS_COMB_RAW_WORDS; and 3: two weights, the offset
+PARTS, COV_BYTES, WEIGHTS_BYTES = 4, 36, 12
 UP, NUM_AT = 0x12C, 0x134        # the burst's shift; where the next symbol's pilots' sum goes
 FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
 OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
@@ -120,7 +122,7 @@ SEEK_UP, SEEK_AT, SEEK_RE, SEEK_IM, SEEK_BEST, SEEK_ALL, SEEK_POWERS, SEEK_WORDS
 COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
 assert SAID + 3 * ROW <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
 
-DMEM_USE = [(0x100, 0x190), (COV, WEIGHTS), (WEIGHTS, WEIGHTS + PARTS * 8), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW + 4), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+DMEM_USE = [(0x100, 0x190), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (COV, WEIGHTS), (WEIGHTS, WEIGHTS + PARTS * WEIGHTS_BYTES), (CHAN, CHAN + ROW + 4), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
             (WORDS.signs, WORDS.signs + len(WORDS.blob)),
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
@@ -315,7 +317,8 @@ def emit_sub_pick_even(a: ca.CevaAsm, label: str, src: int, dst: int, nbytes: in
 
 
 def emit_sub_less_mean(a: ca.CevaAsm, label: str) -> None:
-    """Take the mean of the 5,600 samples at OUT off them; it also goes to MB_DC."""
+    """Take the mean of the 5,600 samples at OUT off them; it also goes to MB_DC. MB_MEAN_OF leaves tenths out of it: the receivers
+    come back after our reply with a click, whose share would make a step at the block's end, in the middle of a burst's header."""
     n = OUT_BYTES // 64
     a.label(label)
     a.mov32_r(OUT, 0)
@@ -325,22 +328,29 @@ def emit_sub_less_mean(a: ca.CevaAsm, label: str) -> None:
     a.vmovi(-16, 1)
     a.vxor("vi4", "vi4", "vi4")
     a.vxor("vi5", "vi5", "vi5")
-    a.mov32_d(n - 1, 1)
-    a.nop(7)
-    a.mov_lci0(1)
-    a.nop(3)
-    a.bkrep(f"{label}_sum")
-    a.vlddw(0, "vi0", mode="s0")
-    a.nop(1)
-    a.vshift("vi0", 0, "vi1")           # I alone
-    a.vshift("vi0", 1, "vi2")           # Q
-    a.nop(1)
-    a.vshift("vi1", 1, "vi1")
-    a.vadd32("vi5", "vi2", "vi5")
-    a.nop(1)
-    a.label(f"{label}_sum")
-    a.vadd32("vi4", "vi1", "vi4")
-    a.nop(3)
+    load(a, MB_MEAN_OF, 7)
+    for p in range(n // PHASES):
+        a.mov32_d(1 << p, 8)
+        a.nop(5)
+        a.band(7, 8)
+        a.nop(5)
+        if_zero(a, 8, f"{label}_not{p}")
+        a.mov32_r(OUT + p * PHASES * 64, 0)
+        a.nop(3)
+        repeat(a, PHASES, f"{label}_sum{p}")
+        a.vlddw(0, "vi0", mode="s0")
+        a.nop(1)
+        a.vshift("vi0", 0, "vi1")           # I alone
+        a.vshift("vi0", 1, "vi2")           # Q
+        a.nop(1)
+        a.vshift("vi1", 1, "vi1")
+        a.vadd32("vi5", "vi2", "vi5")
+        a.nop(1)
+        a.label(f"{label}_sum{p}")
+        a.vadd32("vi4", "vi1", "vi4")
+        a.nop(3)
+        a.label(f"{label}_not{p}")
+        a.nop(2)
     a.vstdw("vi4", 1, mode="s0")
     a.vstdw("vi5", 1, mode="s0")
     a.nop(2)
@@ -357,15 +367,15 @@ def emit_sub_less_mean(a: ca.CevaAsm, label: str) -> None:
         a.label(f"{label}_lanes{d}")
         a.add(d, 2, d)
         a.nop(4)
-    a.mov32_d(23967, 6)                 # 2^27 / 5600
+    load(a, MB_MEAN_BY, 6)
     a.shift(4, -12, 4)
     a.shift(5, -12, 5)
     a.nop(4)
     a.mpy(4, False, 6, False, 7)
     a.mpy(5, False, 6, False, 8)
     a.nop(6)
-    a.shift(7, -15, 7)
-    a.shift(8, -15, 8)
+    a.shift(7, -14, 7)
+    a.shift(8, -14, 8)
     a.mov32_d(0xFFFF, 9)
     a.nop(4)
     a.band(9, 7)
@@ -665,7 +675,7 @@ def emit_measure(a: ca.CevaAsm) -> None:
         emit_highest_of(a, 1024, 0)
         a.add_imm(7, 3, 7)
         a.nop(5)
-        store(a, 7, COV + 20 * p)
+        store(a, 7, COV + COV_BYTES * p)
         a.mov_a_to_a(0, 7)
         a.nop(5)
         a.vmova_a0_vc0()
@@ -702,23 +712,54 @@ def emit_measure(a: ca.CevaAsm) -> None:
                     a.label(f"comb_add{p}")
                 a.vadd32(f"vi{8 + m}", v, f"vi{8 + m}")
         a.nop(3)
-        a.mov32_r(SUMS, 1)
-        a.mov32_r(64, "s0")
+
+        def lanes(first: int) -> None:              # vi8..vi11, each its 16 lanes together, to the words from `first` on
+            a.mov32_r(SUMS, 1)
+            a.mov32_r(64, "s0")
+            a.nop(3)
+            for k in range(4):
+                a.vstdw(f"vi{8 + k}", 1, mode="s0")
+            a.nop(2)
+            a.mov32_r(SUMS, 1)
+            a.nop(3)
+            for k in range(first, first + 4):
+                a.mov32_d(0, 5)
+                repeat(a, 16, f"comb_lanes{p}_{k}")
+                a.ldw(1, 2, post_inc=True)
+                a.nop(4)
+                a.label(f"comb_lanes{p}_{k}")
+                a.add(5, 2, 5)
+                a.nop(4)
+                store(a, 5, COV + COV_BYTES * p + 4 * k)
+
+        lanes(1)
+        # The samples themselves, for the antennas' offsets
+        for k in range(4):
+            a.vxor(f"vi{8 + k}", f"vi{8 + k}", f"vi{8 + k}")
+        for i, at in enumerate(src):
+            a.mov32_r(at, i)
+        a.nop(3)
+        a.mov32_r(step, "s0")
+        repeat(a, n // 2, f"comb_mean{p}")
+        for k in (0, 2):
+            a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{k + 1}", mode="s0", unit=1))
+        a.nop(1)
+        for i in range(2):                          # 12 bits: two fit
+            a.vadd16(f"vi{i}", f"vi{2 + i}", f"vi{i}")
+        a.nop(3)
+        for i in range(2):
+            a.vshift(f"vi{i}", 1, f"vi{4 + 2 * i}")
+            a.vshift(f"vi{i}", 2, f"vi{5 + 2 * i}")
+        a.nop(3)
+        for i in range(2):
+            a.vshift(f"vi{4 + 2 * i}", 2, f"vi{4 + 2 * i}")
         a.nop(3)
         for k in range(4):
-            a.vstdw(f"vi{8 + k}", 1, mode="s0")
-        a.nop(2)
-        a.mov32_r(SUMS, 1)
+            if k == 3:
+                a.label(f"comb_mean{p}")
+            a.vadd32(f"vi{8 + k}", f"vi{4 + k}", f"vi{8 + k}")
         a.nop(3)
-        for k in range(4):
-            a.mov32_d(0, 5)
-            repeat(a, 16, f"comb_lanes{p}_{k}")
-            a.ldw(1, 2, post_inc=True)
-            a.nop(4)
-            a.label(f"comb_lanes{p}_{k}")
-            a.add(5, 2, 5)
-            a.nop(4)
-            store(a, 5, COV + 20 * p + 4 + 4 * k)
+        lanes(5)
 
 
 def emit_combine(a: ca.CevaAsm) -> None:
@@ -731,8 +772,14 @@ def emit_combine(a: ca.CevaAsm) -> None:
     assert size % (64 * at_once) == 0
     for p in range(PARTS):
         for i in range(2):
-            load(a, WEIGHTS + 8 * p + 4 * i, 0)
+            load(a, WEIGHTS + WEIGHTS_BYTES * p + 4 * i, 0)
             fill(a, 0, f"vi{10 + i}")
+        load(a, WEIGHTS + WEIGHTS_BYTES * p + 8, 0)     # the offset waits in memory: all twelve vectors are taken
+        fill(a, 0, "vi0")
+        a.mov32_r(SUMS, 3)
+        a.nop(3)
+        a.vstdw("vi0", 3)
+        a.nop(2)
         a.vmovi(4, 0)
         for r, at in enumerate((IQ, RAW, X8)):
             a.mov32_r(at + p * size, r)
@@ -750,6 +797,10 @@ def emit_combine(a: ca.CevaAsm) -> None:
         a.nop(4)
         for k in range(at_once):
             a.vadd16(f"vi{k}", f"vi{5 + k}", f"vi{k}")
+        a.vlddw(3, "vi5")
+        a.nop(2)
+        for k in range(at_once):
+            a.vsub16(f"vi{k}", "vi5", f"vi{k}")
         a.nop(2)
         for k in range(at_once):
             if k == at_once - 1:
@@ -1537,6 +1588,11 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(2)
     store(a, 0, SIGNS)
     store(a, 0, MB_COMB)
+    for v, cell in ((0x3FF, MB_MEAN_OF), (MEAN_BY // 10, MB_MEAN_BY)):
+        a.mov32_d(v, 0)
+        store(a, 0, cell)
+    a.mov32_d(0, 0)
+    a.nop(2)
     a.mov32_r(MB_MAGIC, 2)
     a.nop(2)
     a.stw(1, 2)
@@ -1989,28 +2045,29 @@ def verify_combine(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
                     seen |= c ^ c >> 31
             while up < 9 and seen < 1024:
                 up, seen = up + 1, seen * 2
-            want = [up, 0, 0, 0, 0]
+            want = [up, 0, 0, 0, 0] + [sum(c) for c in zip(*part)]
             for v in part:
                 a, b, c, d = (u << up for u in v)
                 for m, y in enumerate((a * a + b * b, c * c + d * d, a * c + b * d, b * c - a * d)):
                     want[1 + m] += y >> 15
-            got = [s.read_u32(COV + 20 * p + 4 * m) for m in range(5)]
+            got = [s.read_u32(COV + COV_BYTES * p + 4 * m) for m in range(9)]
             assert got == [w & 0xFFFFFFFF for w in want], (p, got, want)
         w = []
         for p in range(PARTS):
             r = [rnd.uniform(-1, 1) for _ in range(4)]
             size = 32000 / sum(abs(v) for v in r)
-            w.append([int(v * size) for v in r])
-            for m in range(2):
-                s.write_u32(WEIGHTS + 8 * p + 4 * m, w[p][2 * m] & 0xFFFF | (w[p][2 * m + 1] & 0xFFFF) << 16)
+            w.append([int(v * size) for v in r] + [rnd.randint(-700, 700) for _ in range(2)])
+            for m in range(3):
+                s.write_u32(WEIGHTS + WEIGHTS_BYTES * p + 4 * m, w[p][2 * m] & 0xFFFF | (w[p][2 * m + 1] & 0xFFFF) << 16)
         s.write_u32(MB_COMB, 1)
         more = job(OP_RESAMPLE, src, dst)
         s.write_u32(MB_COMB, 0)
         y = []
         for k, v in enumerate(x):
-            a, b, c, d = w[k * PARTS // n]
+            a, b, c, d, *less = w[k * PARTS // n]
             i0, q0, i1, q1 = (16 * u for u in v)
-            y.append((((i0 * a - q0 * b) >> 15) + ((i1 * c - q1 * d) >> 15), ((i0 * b + q0 * a) >> 15) + ((i1 * d + q1 * c) >> 15)))
+            y.append((((i0 * a - q0 * b) >> 15) + ((i1 * c - q1 * d) >> 15) - less[0],
+                      ((i0 * b + q0 * a) >> 15) + ((i1 * d + q1 * c) >> 15) - less[1]))
         if before:
             z = before[-HIST:] + y
             for o in range(5600):
@@ -2067,14 +2124,17 @@ def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> No
     s16 = lambda v: v - 0x10000 if v & 0x8000 else v
     word = lambda v: complex(s16(v & 0xFFFF), s16(v >> 16))
     time: list[complex] = []
-    for first, count, place in ((300, 9, 11), (300 + 9 * 544 - 5600, 11, (11 + 9 * 19) % 35), (0, 0, 0)):
+    for first, count, place, left_out in ((300, 9, 11, 0), (300 + 9 * 544 - 5600, 11, (11 + 9 * 19) % 35, 0x1C), (0, 0, 0, 0x3F)):
         iq = block(1748, 598)
         rows = resampled(before[-HIST:] + iq)
         before = iq
         x = [complex(*rows[t * PHASES + p][lane]) for t in range(10) for lane in range(LANES) for p in range(PHASES)]
+        taken = [v for k, v in enumerate(x) if not left_out >> k // 560 & 1]
+        s.write_u32(MB_MEAN_OF, 0x3FF & ~left_out)
+        s.write_u32(MB_MEAN_BY, MEAN_BY * 560 // len(taken))
         n = job(OP_BINS, src, dst, first & 0xFFFFFFFF, count, place)
         dc = word(s.read_u32(MB_DC))
-        want_dc = complex(*(((int(v) >> 12) * 23967) >> 15 for v in (sum(x).real, sum(x).imag)))
+        want_dc = complex(*(((int(v) >> 12) * (MEAN_BY * 560 // len(taken))) >> 14 for v in (sum(taken).real, sum(taken).imag)))
         assert dc == want_dc, f"mean: {dc}, not {want_dc}; {sum(x) / 5600}"
         assert s.read_u32(MB_A0 + 8) == first & 0xFFFFFFFF
         time = time[-TIME_HIST:] + [v - dc for v in x]

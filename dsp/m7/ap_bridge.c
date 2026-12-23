@@ -699,9 +699,11 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_OP_GATHER       5u          /* both antennas of a block and COV; then WEIGHTS from us, and an op with COMB set */
 #define DSP_OP_REPLY        6u          /* a symbol of a reply: a0 = its message, a1 = where it goes, a2 = the carrier's turns */
 #define DSP_COMB            0x138u
-#define DSP_COV             0x190u      /* FPVOS_COMB_RAW_WORDS for each of FPVOS_COMB_PARTS */
-#define DSP_WEIGHTS         0x1e0u      /* two for each */
-#define COMB_DEAF           24576u      /* 200 us: half a part, and the receivers' settling */
+#define DSP_MEAN_OF         0x13cu      /* a bit for each tenth of a block the DSP takes the mean of, and 2^26 / their samples */
+#define DSP_MEAN_BY         0x140u
+#define DSP_COV             0x3c0u      /* FPVOS_COMB_RAW_WORDS for each of FPVOS_COMB_PARTS */
+#define DSP_WEIGHTS         0x450u      /* two for each, and what the offsets come to */
+#define RX_SETTLES          9216u       /* 75 us before and after our reply in which the receivers may click */
 #define DSP_TAB             0x1e000u    /* in DMEM: op 3's table, FPVOS_TAB_* */
 #define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
@@ -798,6 +800,14 @@ static void dsp_swap(const volatile uint32_t *l1c) {
     do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
 }
 
+/* Whether our reply is in this part of the block at hand, or the receivers' going off and coming back around it */
+__attribute__((noinline, minsize))
+static uint32_t block_has_reply(uint32_t from, uint32_t ticks) {
+    return SCHED->enable == FPVOS_SCHED_MAGIC &&
+           !fpvos_sched_clear((g_block_lin + from + ticks / 2u) % FPVOS_SCHED_WRAP, SCHED->next_tx, SCHED->period_q8,
+                              SCHED->burst_ticks, ticks / 2u + RX_SETTLES);
+}
+
 /* Both antennas' samples of a block to the DSP, and the weights for them. 0 = no luck. */
 __attribute__((noinline, minsize))
 static uint32_t comb_block(uint32_t src) {
@@ -809,13 +819,13 @@ static uint32_t comb_block(uint32_t src) {
     __asm__ volatile("dsb sy" ::: "memory");
     while (DSP_DMEM(DSP_MB + 4u) != 0u) if (REG32(DWT_CYCCNT) - t0 >= DSP_JOB_MAX / 2u) return 0u;
     fpvos_comb_cov r[FPVOS_COMB_PARTS];
-    int32_t w[FPVOS_COMB_PARTS][2][2], from = 1, to = 0;
+    const volatile int32_t (*raw)[FPVOS_COMB_RAW_WORDS] =
+        (const volatile int32_t (*)[FPVOS_COMB_RAW_WORDS])(uintptr_t)((uint32_t)TG_S2DSP_DSP_DMEM_AXI + DSP_COV);
+    int32_t w[FPVOS_COMB_PARTS][2][2], less[FPVOS_COMB_PARTS][2], from = 1, to = 0;
     uint32_t deaf = 0u;
     for (uint32_t k = 0u; k < FPVOS_COMB_PARTS; k++) {
-        const uint32_t mid = (g_block_lin + k * 30720u + 15360u) % FPVOS_SCHED_WRAP;
-        fpvos_comb_read((const volatile int32_t *)(uintptr_t)((uint32_t)TG_S2DSP_DSP_DMEM_AXI + DSP_COV + 4u * FPVOS_COMB_RAW_WORDS * k), &r[k]);
-        if (SCHED->enable == FPVOS_SCHED_MAGIC &&
-            !fpvos_sched_clear(mid, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks, COMB_DEAF)) deaf |= 1u << k;
+        fpvos_comb_read(raw[k], &r[k]);
+        if (block_has_reply(k * 30720u, 30720u)) deaf |= 1u << k;
     }
     if (g_bins_words && g_bins.on && g_track.taken && !g_track.missed) {
         const int32_t period = g_bins.period / FPVOS_BINS_ONE;
@@ -825,8 +835,9 @@ static uint32_t comb_block(uint32_t src) {
     }
     if (g_comb_new && --g_comb_new == 0u) fpvos_comb_forget(&g_comb);
     fpvos_comb_block(&g_comb, r, from, to, deaf, w);
-    for (uint32_t k = 0u; k < 2u * FPVOS_COMB_PARTS; k++) {
-        const int32_t *v = w[k >> 1][k & 1u];
+    fpvos_comb_offset(raw, deaf, (const int32_t (*)[2][2])w, less);
+    for (uint32_t k = 0u; k < 3u * FPVOS_COMB_PARTS; k++) {
+        const int32_t *v = k % 3u < 2u ? w[k / 3u][k % 3u] : less[k / 3u];
         DSP_DMEM(DSP_WEIGHTS + 4u * k) = ((uint32_t)v[0] & 0xffffu) | (uint32_t)v[1] << 16;
     }
     if (g_comb.in_burst) {
@@ -847,6 +858,11 @@ static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t d
     if (len) REG32(dst0) = REG32(dst0 + len - 4u) = DSP_UNTOUCHED;
     g_dsp_t0 = REG32(DWT_CYCCNT) - g_comb_took; /* all of the block's work counts */
     DSP_DMEM(DSP_COMB) = g_comb_took != 0u;
+    uint32_t of = 0u, n = 0u;
+    for (uint32_t k = 0u; k < 10u; k++) if (!block_has_reply(k * 12288u, 12288u)) of |= 1u << k, n++;
+    if (n < 4u) of = 0x3ffu, n = 10u; /* next to nothing of a burst in there */
+    DSP_DMEM(DSP_MEAN_OF) = of;
+    DSP_DMEM(DSP_MEAN_BY) = (1u << 26) / 560u / n;
     DSP_DMEM(DSP_MB + 0x08u) = src;
     DSP_DMEM(DSP_MB + 0x0cu) = dst0;
     DSP_DMEM(DSP_MB + 0x10u) = dst1;
