@@ -8,7 +8,8 @@
  *   and the goggles' own parts
  *   two notifications           dropped by their number: "Connecting to DJI O4 …", "Connection failed …";
  *                               all others pass: overheating, the goggles' battery …
- *   bitrate, downlink signal    stay, and get our link's values the way an O4 link's arrive
+ *   bitrate, downlink signal    stay, and get our link's values the way an O4 link's arrive; those of DJI's
+ *                               own modem, zeros without an O4 link, are dropped meanwhile
  *   sleep, screensaver          are put off, as with a connected aircraft
  *   REC sign                    shows while the goggles record (record.c); the card of an aircraft is hidden
  *
@@ -60,8 +61,8 @@ static struct {
 /* DJI's elements for the link. Optional: without them the OSD works as before. */
 static struct {
     int (*push_kbps)(int), (*push_signal)(int); /* they copy the value into the UI's message queue */
-    void (*debug_visible)(void *, void *);      /* the UI's own decision about the bitrate */
-    void *bitrate, *signal;
+    void *bitrate, *signal;     /* the bitrate next to the signal, not DuOSDFPVBitRate: that is a debug display.
+                                 * The signal is the downlink's ("HD"); the uplink's ("RC") is of the parent class. */
 } L;
 
 /* The aircraft's state. Optional too. */
@@ -113,6 +114,18 @@ EXPORT void DuOSDRecordIndicators_hideBothRec(void *self) {
     if (real && !g_rec) real(self);
 }
 
+/* DJI's modem service goes on reporting its own link, with zeros, and the UI would show those and ours in turn */
+#define LINK_PUSH(name) \
+    EXPORT int name(int value) { \
+        REAL(int, #name, int); \
+        if (is_on() && __atomic_load_n(&g_link, __ATOMIC_RELAXED)) return 0; /* as if it went well */ \
+        return real ? real(value) : -1; \
+    }
+LINK_PUSH(DeviceVTDebugBitRate_Push)
+LINK_PUSH(DeviceVTDebugBitRate_PushData)
+LINK_PUSH(DeviceVTSignalQualityDown_Push)
+LINK_PUSH(DeviceVTSignalQualityDown_PushData)
+
 /* ---- UI thread ---- */
 
 static const char *const KEEP[] = {
@@ -142,14 +155,8 @@ static void *child(void *group, void *vmt) {
     return NULL;
 }
 
-/* The OSD has two signal elements, for the uplink and the downlink; we know the downlink only. */
-static void *signal_down(void *osd) {
-    void *v = osd ? (char *)osd + TG_OSD_UI_SIGNAL_DOWN : NULL;
-    return v && vmt_of(v) == L.signal ? v : NULL;
-}
-
-static int is_link(void *osd, void *v) {
-    return __atomic_load_n(&g_link, __ATOMIC_RELAXED) && (vmt_of(v) == L.bitrate || v == signal_down(osd));
+static int is_link(void *v) {
+    return __atomic_load_n(&g_link, __ATOMIC_RELAXED) && (vmt_of(v) == L.bitrate || vmt_of(v) == L.signal);
 }
 
 static void hide(void *v, int on) {
@@ -193,7 +200,7 @@ static void hide_all(void *root, void *osd, int on) {
     for (int g = 0; g < 2; g++)
         for (int i = 0, n = groups[g] ? U.count(groups[g]) : 0; i < n; i++) {
             void *v = U.at(groups[g], i);
-            hide(v, on && !is_link(osd, v));
+            hide(v, on && !is_link(v));
         }
     recorder(osd, on);
     if (!on) g_ngone = 0;
@@ -226,9 +233,6 @@ static void apply(void *arg) {
     stay_awake(on);
     if (osd) {
         if (on || g_ngone) hide_all(root, osd, on);
-        void *rate = __atomic_load_n(&g_link, __ATOMIC_RELAXED) ? child(osd, L.bitrate) : NULL;
-        if (rate && on) U.set_visible(rate, 1);  /* normally a debug element */
-        if (rate && !on && was) L.debug_visible(osd, osd);
         if (on != was) { /* those shown now came before: let them look again */
             void *notes = child(root, U.notes), *c = child(notes, U.capsule), *t = child(notes, U.toast);
             if (c) U.capsule_event(c, c);
@@ -303,6 +307,7 @@ static int start(const tg_host *host) {
     if (g_ready) return 0;
     int ok = 1;
 #define S(f, n) (ok &= (*(void **)&(f) = dlsym(RTLD_DEFAULT, n)) != NULL)
+#define N(f, n) (ok &= (*(void **)&(f) = dlsym(RTLD_NEXT, n)) != NULL) /* the stock one: we export that name too */
     S(U.count, "CoreGroup_CountViews"); S(U.at, "CoreGroup_GetViewAtIndex");
     S(U.get_opacity, "CoreGroup_OnGetOpacity"); S(U.set_opacity, "CoreGroup__OnSetOpacity");
     S(U.set_visible, "CoreGroup__OnSetVisible"); S(U.image_opacity, "ViewsImage_OnSetOpacity");
@@ -320,9 +325,8 @@ static int start(const tg_host *host) {
     S(U.leave_busy, "MxPowerManagementIdleManager_onLeaveBusy");
     S(U.become_busy, "MxPowerManagementIdleManager_onBecomeBusy");
     if (ok) {
-        S(L.push_signal, "DeviceVTSignalQualityDown_Push"); S(L.debug_visible, "DuOSDView_onConfirmDebugVisibleState");
-        S(L.bitrate, "__vmt_DuOSDFPVBitRate"); S(L.signal, "__vmt_DuOSDSignalStrengthGroup");
-        S(L.push_kbps, "DeviceVTDebugBitRate_Push");
+        S(L.bitrate, "__vmt_DuOSDFPVBitRateVertical"); S(L.signal, "__vmt_DuOSDHDSignalStrengthGroup");
+        N(L.push_signal, "DeviceVTSignalQualityDown_Push"); N(L.push_kbps, "DeviceVTDebugBitRate_Push");
         if (!ok) L.push_kbps = NULL;
         ok = 1;
         S(A.status, "DuOSDgCommonStatus"); S(A.status_class, "__vmt_DuOSDCommonStatus");
@@ -336,6 +340,7 @@ static int start(const tg_host *host) {
         ok = 1;
     }
 #undef S
+#undef N
     g_display = host->service_get(TG_SERVICE_DISPLAY, 2);
     g_ready = ok && g_display;
     return g_ready ? 0 : -1;

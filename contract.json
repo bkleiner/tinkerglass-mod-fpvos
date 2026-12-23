@@ -49,8 +49,7 @@
     "vmt_ancestor": 16,
     "image_opacity": 140,
     "note_kind": 128,
-    "note_code": 132,
-    "signal_down": 49064
+    "note_code": 132
   },
   "s2dsp": {
     "$comment": "Volatile Sparrow2 (C5) CEVA-XC DSP, SHARERAM landmarks, and 122.88 MHz TDD TX timing margins on Goggles 3 fw 01.00.1600. Resampling from S2 native 15.36 MS/s: 2.8 MS/s = 35/192, 5.6 MS/s = 35/96, 11.2 MS/s = 35/48.",

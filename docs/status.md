@@ -80,8 +80,9 @@ elements:
 
 1. `--mcs=3`, and that the air unit also goes down on request. Down is from the protocol, not seen yet.
 2. Without `--mcs=`, from close to far and back: `join: rate:` lines, no hunting.
-3. `osd-test`: DJI's bitrate shows 1.0 Mbps and rises by 0.1 a second, the signal bars fall by 5 % a second. Whether
-   55 % and less brings up a DJI warning. Both are gone or stock again after it ends.
+
+`osd-test` shows both elements without the radio: 1 Mbps, one more every ten seconds, and signal bars that fall by 5 % a second.
+As the signal gets low, DJI's warning glows at the bottom edge, orange and then red. Stock again after it ends.
 
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and
@@ -177,9 +178,15 @@ keeps the first slots from there; the DSP then goes on as before.
     start in eight: the first 16 bytes, then the following packets taken for the rest. Seen in a copy of a damaged order. It
     probably also swallowed the READYs of the builds before. The host now sends one transfer at a time. Orders have a checksum
     besides; the bursts for the slots, the receiver's orders and the gain have none.
-16. DJI's bitrate element showed 0.0 Mbps in several runs while `join` sent it about 2,000 kbps, and the right value in the
-    latest. Why is open. `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
+16. Look at DJI's bitrate and signal bars in a session with an air unit. The bitrate went back and forth between 0.0 Mbps and
+    our value, because DJI's modem service goes on reporting its own link (`HdvtManager::codecRatePush`), with zeros;
+    `stock_osd.c` now drops those. The bitrate is the one next to the signal, no longer the debug display further up, and the
+    signal bars show at all. With `osd-test` all of this is right, but it was not checked that DJI's zeros came during it.
+    `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
 17. A setting for the rate in the menu (`--mcs=` exists).
+18. More video bitrate. The air unit's encoder takes 57 % of the link's rate (kestrel-air, `radio_tgt_bitrate()`): about 1.8 Mbps
+    at our maximum, MCS 6 at 5 MHz. MCS 10 at 5 MHz or MCS 6 at 10 MHz would give about 3.7, MCS 10 at 20 MHz 14.9. We
+    receive neither the rates above MCS 6 nor the wider modes.
 
 ## Bench rules
 
