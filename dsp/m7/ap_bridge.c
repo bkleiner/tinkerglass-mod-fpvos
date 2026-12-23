@@ -885,25 +885,26 @@ static uint32_t dsp_done(uint32_t src, uint32_t dst0, uint32_t ddc, uint32_t len
     return 1u;
 }
 
-/* The first of each two samples; n: bytes written, a multiple of 64 */
+/* The first of each two samples; n: bytes written, a multiple of 64
+ * (not r7 in these copies: clang may reserve it as the frame pointer) */
 __attribute__((noinline))
 static void ring_copy(uint32_t dst, uint32_t src, uint32_t n) {
     uint32_t end = dst + n;
     __asm__ volatile(
         "1:\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r4, r6, r8}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r4, r6, r8}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r4, r6, r8}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r4, r6, r8}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r4, r6, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r4, r6, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r4, r6, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r4, r6, r9}\n\t"
         "cmp   %1, %2\n\t"
         "blo   1b\n\t"
         : "+r"(src), "+r"(dst)
         : "r"(end)
-        : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory"
+        : "r2", "r3", "r4", "r5", "r6", "r8", "r9", "r12", "cc", "memory"
     );
 }
 
@@ -1198,19 +1199,19 @@ static void fast_copy32(uint32_t dst_addr, uint32_t src_addr, uint32_t nbytes_mu
     uint32_t end = src_addr + nbytes_mult128;
     __asm__ volatile(
         "1:\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
         "cmp   %0, %2\n\t"
         "blo   1b\n\t"
         : "+r"(src_addr), "+r"(dst_addr)
         : "r"(end)
-        : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory"
+        : "r2", "r3", "r4", "r5", "r6", "r8", "r9", "r12", "cc", "memory"
     );
 }
 

@@ -201,19 +201,19 @@ static void axi_burst_copy(uint32_t dst_addr, uint32_t src_addr, uint32_t nbytes
     uint32_t end = src_addr + nbytes;
     __asm__ volatile(
         "1:\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "ldmia %0!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
-        "stmia %1!, {r2, r3, r4, r5, r6, r7, r8, r9}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "ldmia %0!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
+        "stmia %1!, {r2, r3, r4, r5, r6, r8, r9, r12}\n\t"
         "cmp   %0, %2\n\t"
         "blo   1b\n\t"
         : "+r"(src_addr), "+r"(dst_addr)
         : "r"(end)
-        : "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory"
+        : "r2", "r3", "r4", "r5", "r6", "r8", "r9", "r12", "cc", "memory"
     );
 }
 
