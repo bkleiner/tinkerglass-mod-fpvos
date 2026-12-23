@@ -17,6 +17,8 @@
 #include <stdint.h>
 
 #define FPVOS_TRACK_FN static __attribute__((noinline, minsize, unused))
+#define FPVOS_COMB_FN __attribute__((noinline, minsize, unused)) static
+#include "../../include/fpvos_combine.h"
 #include "../../include/fpvos_rx_gain.h"
 #include "../../include/fpvos_search.h"
 #include "../../include/fpvos_track.h"
@@ -447,6 +449,8 @@ static uint32_t         g_tab_new, g_block_lin, g_ul_known, g_rr_fast;
 static int32_t          g_ul_after; /* the replies' time after the bursts */
 static fpvos_seek       g_seek;     /* finds the bursts, if the host has ordered that */
 static uint32_t         g_seek_on, g_seek_new, g_muted;
+static fpvos_comb       g_comb;     /* antennas 0 and 1 to one */
+static uint32_t         g_comb_want, g_comb_on, g_comb_took, g_comb_new, g_comb_tlm; /* new: blocks until the noise is another */
 static uint32_t g_dx_hold, g_dx_hold_addr, g_dx_hold_len;
 static uint32_t g_dx_nb_fallback;
 static uint32_t g_dx_prof[8]; /* [0] empty hdr reads [1] ms in them [2] max ms [3] empty payload reads [4] ms in them [5] max [6] idle-no-slot ms [7] frames */
@@ -553,6 +557,7 @@ static void rxgain_apply(void) {
         const uint32_t byte = REG32(t + 4u * k) & 0xffu;
         if (!bad) bad = rfspi0_write((a ? 0x2d00u : 0x2500u) | byte);
         g_rxg_tlm[a] = 0x80000000u | down << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
+        if (!bad && g_rxg[a].wait) g_comb_new = 4u; /* blocks from before are still in the ring */
         if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
     }
     g_rxg_err += bad;
@@ -589,6 +594,7 @@ static void rxgain_keep(void) {
 #define STREAM_F_RING       0x100u
 #define STREAM_F_HOLD       0x200u
 #define STREAM_F_CAL        0x400u
+#define STREAM_F_BOTH       0x1000u /* with both: antennas 0 and 1 combined */
 #define STREAM_F_DDC        0x800u /* with the ring: our DSP image resamples; such a slot is one chunk */
 #define DDC_BYTES           22400u
 #define RX_RATE2            REG32(L1C_CTRL_BASE + 0x90u) /* FIQ_MAGIC: the L1C receives at 11.2 MS/s */
@@ -681,6 +687,11 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_OP_RESAMPLE     2u          /* a0 = block, a1 = where the 5,600 samples go */
 #define DSP_OP_BINS         3u          /* and a2 = first window, a3 = symbols, a4 = its place in the cycle of 35 */
 #define DSP_OP_SEEK         4u          /* a1 = where FPVOS_SEEK_* go, a3 = 0 */
+#define DSP_OP_GATHER       5u          /* both antennas of a block and COV; then WEIGHTS from us, and an op with COMB set */
+#define DSP_COMB            0x138u
+#define DSP_COV             0x190u      /* FPVOS_COMB_RAW_WORDS for each of FPVOS_COMB_PARTS */
+#define DSP_WEIGHTS         0x1e0u      /* two for each */
+#define COMB_DEAF           24576u      /* 200 us: half a part, and the receivers' settling */
 #define DSP_TAB             0x1e000u    /* in DMEM: op 3's table, FPVOS_TAB_* */
 #define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
@@ -736,6 +747,46 @@ static void dsp_swap(const volatile uint32_t *l1c) {
     do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
 }
 
+/* Both antennas' samples of a block to the DSP, and the weights for them. 0 = no luck. */
+__attribute__((noinline, minsize))
+static uint32_t comb_block(uint32_t src) {
+    if (g_dsp_state != DSP_RUNS || DSP_DMEM(DSP_MB + 4u) != 0u) return 0u;
+    const uint32_t t0 = REG32(DWT_CYCCNT);
+    DSP_DMEM(DSP_MB + 0x08u) = src;
+    __asm__ volatile("dsb sy" ::: "memory");
+    DSP_DMEM(DSP_MB + 0x04u) = DSP_OP_GATHER;
+    __asm__ volatile("dsb sy" ::: "memory");
+    while (DSP_DMEM(DSP_MB + 4u) != 0u) if (REG32(DWT_CYCCNT) - t0 >= DSP_JOB_MAX / 2u) return 0u;
+    fpvos_comb_cov r[FPVOS_COMB_PARTS];
+    int32_t w[FPVOS_COMB_PARTS][2][2], from = 1, to = 0;
+    uint32_t deaf = 0u;
+    for (uint32_t k = 0u; k < FPVOS_COMB_PARTS; k++) {
+        const uint32_t mid = (g_block_lin + k * 30720u + 15360u) % FPVOS_SCHED_WRAP;
+        fpvos_comb_read((const volatile int32_t *)(uintptr_t)((uint32_t)TG_S2DSP_DSP_DMEM_AXI + DSP_COV + 4u * FPVOS_COMB_RAW_WORDS * k), &r[k]);
+        if (SCHED->enable == FPVOS_SCHED_MAGIC &&
+            !fpvos_sched_clear(mid, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks, COMB_DEAF)) deaf |= 1u << k;
+    }
+    if (g_bins_words && g_bins.on && g_track.taken && !g_track.missed) {
+        const int32_t period = g_bins.period / FPVOS_BINS_ONE;
+        from = fpvos_track_mod(g_bins.pos / FPVOS_BINS_ONE - 16, period);
+        if (from >= FPVOS_BINS_BLOCK) from -= period;
+        to = from + FPVOS_BINS_SYMS * FPVOS_BINS_SYMBOL;
+    }
+    if (g_comb_new && --g_comb_new == 0u) fpvos_comb_forget(&g_comb);
+    fpvos_comb_block(&g_comb, r, from, to, deaf, w);
+    for (uint32_t k = 0u; k < 2u * FPVOS_COMB_PARTS; k++) {
+        const int32_t *v = w[k >> 1][k & 1u];
+        DSP_DMEM(DSP_WEIGHTS + 4u * k) = ((uint32_t)v[0] & 0xffffu) | (uint32_t)v[1] << 16;
+    }
+    if (g_comb.in_burst) {
+        const int32_t one[2][2] = { { g_comb.w[0][0], g_comb.w[0][1] }, { 0, 0 } };
+        const uint32_t a = (uint32_t)fpvos_comb_size(one), all = (uint32_t)fpvos_comb_size((const int32_t (*)[2])g_comb.w);
+        g_comb_tlm = a | (all - a) << 16;
+    }
+    g_comb_took = REG32(DWT_CYCCNT) - t0;
+    return 1u;
+}
+
 /* The DSP brings a block of the ring to the two USB buffers, or its resampled form or its symbols to the first.
  * 0 = it is still busy with the one before. */
 __attribute__((noinline, minsize))
@@ -743,7 +794,8 @@ static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t d
     if (g_dsp_state != DSP_RUNS || !g_rr_fast) return 0u; /* it knows only the one rate */
     if (DSP_DMEM(DSP_MB + 4u) != 0u) { g_dsp_late++; return 0u; }
     if (len) REG32(dst0) = REG32(dst0 + len - 4u) = DSP_UNTOUCHED;
-    g_dsp_t0 = REG32(DWT_CYCCNT);
+    g_dsp_t0 = REG32(DWT_CYCCNT) - g_comb_took; /* all of the block's work counts */
+    DSP_DMEM(DSP_COMB) = g_comb_took != 0u;
     DSP_DMEM(DSP_MB + 0x08u) = src;
     DSP_DMEM(DSP_MB + 0x0cu) = dst0;
     DSP_DMEM(DSP_MB + 0x10u) = dst1;
@@ -861,7 +913,8 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
         len = ddc == DSP_OP_SEEK ? 4u * FPVOS_SEEK_WORDS : ddc != DSP_OP_BINS ? DDC_BYTES : !g_bins_step.count ? 0u :
               g_bins_words ? FPVOS_NUM_BYTES : g_bins_step.count * 2048u;
     }
-    uint32_t by_dsp = dsp_start(src, b0 + 64u, b1, ddc, len);
+    g_comb_took = 0u;
+    uint32_t by_dsp = (!g_comb_on || comb_block(src)) && dsp_start(src, b0 + 64u, b1, ddc, len);
     h[0] = h[2] = g_rr_seq;
     h[1] = FIQ_MAGIC;
     h[3] = end_bb28;
@@ -910,6 +963,7 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
         }
     } else {
         g_bins.hist = 0u; /* the DSP has not seen this block */
+        if (g_comb_on) src += 4u * ant;
         ring_copy(b0 + 64u, src, n0);
         ring_copy(b1, src + 2u * n0, RING_BLOCK / 2u - n0);
     }
@@ -1131,13 +1185,16 @@ static void iq_ring_prepare(uint32_t base) {
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 
-/* The dump ring from its start, one antenna */
+/* The dump ring from its start, one antenna, or both if wanted and there is a DSP that can take them */
 __attribute__((noinline, minsize))
 static void ring_begin(uint32_t base, uint32_t ant) {
     iq_ring_prepare(base);
     for (uint32_t i = 0u; i < RING_BLOCKS_MAX; i++) g_rr_sf[i] = 0u;
     g_rr_rd = 0u;
-    REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(1u << ant);
+    g_comb_on = g_comb_want && g_rr_fast && g_dsp_state == DSP_RUNS;
+    g_comb_tlm = 0u;
+    fpvos_comb_init(&g_comb, ant);
+    REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on ? 3u : 1u << ant);
 }
 
 static uint32_t capture_iq_block(uint32_t ant_mask, uint32_t want_bytes) {
@@ -1200,6 +1257,7 @@ static void send_rsp(void *dev, uint32_t cmd, uint32_t status,
     if (len > 0u && payload) (void)usb_send_all(dev, (const uint8_t *)payload, len);
 }
 
+__attribute__((minsize))
 static void fpvos_ap_task(void *arg) {
     (void)arg;
     VTASK_DELAY(300u);
@@ -1500,6 +1558,7 @@ static void fpvos_ap_task(void *arg) {
             /* Clear FIQ1 ring headers and arm L1C 1 kHz copy */
             uint32_t ring = req->a0 & STREAM_F_RING, hold = req->a0 & STREAM_F_HOLD, cal = req->a0 & STREAM_F_CAL;
             uint32_t ddc = req->a0 & STREAM_F_DDC;
+            g_comb_want = ddc && ant_sel < 2u && (req->a0 & STREAM_F_BOTH);
             for (uint32_t s = 0u; (!ring || cal) && s < FIQ_RING_SLOTS; s++) { /* else our DSP image may be staged there */
                 REG32(FIQ_RING_BASE + s * FIQ_SLOT_BYTES) = 0u;
             }
@@ -1620,6 +1679,7 @@ static void fpvos_ap_task(void *arg) {
                     rxgain_keep();
                     tw[24] = g_rxg_tlm[0]; /* S2_FIQ_RXGAIN_OFF */
                     tw[25] = g_rxg_tlm[1];
+                    tw[26] = g_comb_tlm; /* S2_FIQ_COMB_OFF */
                 }
                 if (async_submit(opened, i0, b0, wire > FIQ_CHUNK_BYTES ? FIQ_CHUNK_BYTES : wire) != 0 ||
                     (wire > FIQ_CHUNK_BYTES && async_submit(opened, i1, b1, FIQ_CHUNK_BYTES) != 0)) {

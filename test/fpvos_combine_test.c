@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define IN 15360
+#define IN 11200
 static uint64_t g_rnd = 1;
 static double uni(void) {
     g_rnd ^= g_rnd << 13, g_rnd ^= g_rnd >> 7, g_rnd ^= g_rnd << 17;
@@ -23,7 +23,8 @@ typedef struct {
     double nf[4];      /* dB: nor is their noise */
     double dc;         /* counts */
     int    known;      /* where the bursts are */
-    uint32_t form;
+    int    muted;      /* our reply, after which the receivers read next to nothing for a while */
+    double gain;       /* dB more of antenna 1, noise and all, from the middle on */
 } scene;
 
 typedef struct { double best, ideal, got; int bursts; uint32_t worst_size; } result;
@@ -33,27 +34,27 @@ static int clamp(double v, int least, int most) { v = floor(v + 0.5); return v <
 static result run(const scene *sc, int blocks) {
     enum { NT = 31, PATHS = 12 };
     static double sig[IN][2];
-    static uint8_t ring[IN * 8];
+    static int16_t ring[IN][4];
     double tap[NT], tail[NT][2] = { { 0 } };
-    for (int i = 0; i < NT; i++) { /* 5 MHz of 15.36 */
-        const double t = i - NT / 2, x = 3.14159265358979 * t * 5.0 / 15.36;
-        tap[i] = (t == 0 ? 1.0 : sin(x) / x) * 5.0 / 15.36 * (0.54 + 0.46 * cos(6.283185307 * t / NT));
+    for (int i = 0; i < NT; i++) { /* 5 MHz of 11.2 */
+        const double t = i - NT / 2, x = 3.14159265358979 * t * 5.0 / 11.2;
+        tap[i] = (t == 0 ? 1.0 : sin(x) / x) * 5.0 / 11.2 * (0.54 + 0.46 * cos(6.283185307 * t / NT));
     }
-    const uint32_t n = sc->form == FPVOS_COMB_FOUR ? 4u : 2u;
+    const uint32_t n = 2u;
     double fd[4][PATHS], ph[4][PATHS], amp[4], ns[4], power = 0;
     for (int i = 0; i < NT; i++) power += tap[i] * tap[i];
     for (uint32_t a = 0; a < 4; a++) {
         ns[a] = sc->noise * pow(10, sc->nf[a] / 20);
-        /* the noise in the signal's band is a third of all of it */
-        amp[a] = pow(10, (sc->snr + sc->level[a]) / 20) * sc->noise * sqrt(5.0 / 15.36) / sqrt(power);
+        /* the noise in the signal's band is less than half of all of it */
+        amp[a] = pow(10, (sc->snr + sc->level[a]) / 20) * sc->noise * sqrt(5.0 / 11.2) / sqrt(power);
         for (int p = 0; p < PATHS; p++) fd[a][p] = cos(6.283185307 * uni()), ph[a][p] = uni();
     }
     fpvos_comb c;
-    fpvos_comb_init(&c, n, 1u);
+    fpvos_comb_init(&c, 1u);
     /* per burst: the sums for a fit with one channel, of each antenna, of the best sum there could be, of ours */
     double xy[6][2] = { { 0 } }, yy[6] = { 0 }, xx = 0, mean[2] = { 0 }, count = 0;
     result res = { 0, 0, 0, 0, 0 };
-    const double cycle = 5.6 * 15360, len = 27 * 544 / 5.6e6 * 15.36e6;
+    const double cycle = 5.634 * IN, len = 27 * 544 * 2;
     double due = 9000;
     for (int b = 0; b < blocks; b++) {
         const double t0 = (double)b * IN;
@@ -61,7 +62,7 @@ static result run(const scene *sc, int blocks) {
         for (int k = 0; k < IN / 64; k++) for (uint32_t a = 0; a < 4; a++) {
             hs[k][a][0] = hs[k][a][1] = 0;
             for (int p = 0; p < PATHS; p++) {
-                const double f = 6.283185307 * (ph[a][p] + fd[a][p] * sc->doppler * (t0 + 64 * k) / 15.36e6);
+                const double f = 6.283185307 * (ph[a][p] + fd[a][p] * sc->doppler * (t0 + 64 * k) / 11.2e6);
                 hs[k][a][0] += cos(f) / sqrt(PATHS), hs[k][a][1] += sin(f) / sqrt(PATHS);
             }
         }
@@ -79,29 +80,37 @@ static result run(const scene *sc, int blocks) {
                 const double w = g / (ns[a] * ns[a]);
                 sum[0] += w * (h[0] * re + h[1] * im), sum[1] += w * (h[0] * im - h[1] * re);
                 bb[k][a][0] = re, bb[k][a][1] = im;
-                const int i = clamp(re + sc->dc * (1 + a), -2048, 2047), q = clamp(im - sc->dc, -2048, 2047);
-                if (n == 4u) ring[8 * k + 2 * (int)a] = (uint8_t)(i >> 4), ring[8 * k + 2 * (int)a + 1] = (uint8_t)(q >> 4);
-                else ring[8 * k + 4 * (int)a] = (uint8_t)i, ring[8 * k + 4 * (int)a + 1] = (uint8_t)(i >> 8),
-                     ring[8 * k + 4 * (int)a + 2] = (uint8_t)q, ring[8 * k + 4 * (int)a + 3] = (uint8_t)(q >> 8);
+                const double since = fmod(t0 + k - due + 10 * cycle - len, cycle), more = a == 1u && b >= blocks / 2 ? pow(10, sc->gain / 20) : 1.0;
+                const double open = sc->muted && since > 5000 && since < 20000 ? 0.0 : more;
+                ring[k][2 * a] = (int16_t)clamp((re + sc->dc * (1 + a)) * open + 0.3 * gauss(), -2048, 2047);
+                ring[k][2 * a + 1] = (int16_t)clamp((im - sc->dc) * open + 0.3 * gauss(), -2048, 2047);
             }
             /* the best sum, with the channel made whole: fit it with a power of the channel that changes */
             bb[k][4][0] = sum[0], bb[k][4][1] = sum[1];
         }
         fpvos_comb_cov r[4];
-        int32_t w[4][4][2];
-        fpvos_comb_measure(ring, sc->form, r);
+        int32_t w[4][2][2];
+        uint32_t deaf = 0u;
+        for (uint32_t k = 0u; k < 4u; k++) {
+            int32_t raw[FPVOS_COMB_RAW_WORDS];
+            fpvos_comb_measure((const int16_t (*)[4])ring + k * FPVOS_COMB_IN, raw);
+            fpvos_comb_read(raw, &r[k]);
+            const double a = fmod(t0 + k * 2800 - due + 10 * cycle - len, cycle);
+            if (sc->muted && a > 2200 && a < 20000) deaf |= 1u << k;
+        }
+        if (sc->gain != 0 && b == blocks / 2) fpvos_comb_forget(&c);
         int32_t from = 1, to = 0;
-        if (sc->known) from = (int32_t)((due - t0) * 5.6 / 15.36), to = from + 27 * 544;
+        if (sc->known) from = (int32_t)((due - t0) / 2), to = from + 27 * 544;
         if (sc->known && from >= 5600) from = to = 6000;
-        fpvos_comb_block(&c, r, from, to, w);
+        fpvos_comb_block(&c, r, from, to, deaf, w);
         for (int k = 0; k < 4; k++) {
-            const uint32_t size = (uint32_t)fpvos_comb_size((const int32_t (*)[2])w[k], 4);
+            const uint32_t size = (uint32_t)fpvos_comb_size((const int32_t (*)[2])w[k]);
             if (size > res.worst_size) res.worst_size = size;
         }
         for (int k = 0; k < IN; k++) {
             if (t0 + k < due || t0 + k >= due + len) continue;
             int16_t y[2];
-            fpvos_comb_add(ring + 8 * k, sc->form, (const int32_t (*)[2])w[k / 3840], y);
+            fpvos_comb_add(ring[k], (const int32_t (*)[2])w[k / 2800], y);
             const double sr = sig[k][0], si = sig[k][1];
             mean[0] += y[0], mean[1] += y[1], count++; /* the receiver takes DC off */
             xx += sr * sr + si * si;
@@ -116,7 +125,7 @@ static result run(const scene *sc, int blocks) {
             if (count > 0) yy[5] -= (mean[0] * mean[0] + mean[1] * mean[1]) / count;
             for (uint32_t a = 0; a < 6; a++) {
                 const double s = xx > 0 ? (xy[a][0] * xy[a][0] + xy[a][1] * xy[a][1]) / xx : 0;
-                snr[a] = yy[a] > s ? s / (yy[a] - s) * 15.36 / 5 : 0; /* in the band */
+                snr[a] = yy[a] > s ? s / (yy[a] - s) * 11.2 / 5 : 0; /* in the band */
                 if (a < n && snr[a] > best) best = snr[a];
             }
             if (b > 20) {
@@ -150,20 +159,20 @@ static void check(const char *name, scene sc, double lose, double win) {
 
 int main(int argc, char **argv) {
     if (argc > 1) g_only = atoi(argv[1]);
-    const scene two = { 5, 8, 40, { 0 }, { 0 }, 0, 1, FPVOS_COMB_TWO }, four = { 5, 24, 40, { 0 }, { 0 }, 0, 1, FPVOS_COMB_FOUR };
+    const scene two = { 5, 8, 40, { 0 }, { 0 }, 0, 1, 1, 0 };
     scene s;
-    check("two, 5 dB", two, 1.0, 0.5);
-    s = two, s.snr = 15; check("two, 15 dB", s, 1.0, 1.0);
-    s = two, s.noise = 1.3; check("two, noise of 1.3 counts", s, 1.0, 0.5);
-    s = two, s.known = 0; check("two, bursts not known", s, 1.2, 0.3);
-    check("four, 5 dB", four, 1.0, 1.5);
-    s = four, s.snr = 0; check("four, 0 dB", s, 1.5, 1.0);
-    s = four, s.snr = 15; check("four, 15 dB", s, 1.0, 2.0);
-    s = four, s.doppler = 400; check("four, 20 m/s", s, 3.8, 4.0); /* the weights stay for 250 us: that costs some 3 dB here */
-    s = four, s.doppler = 0; check("four, still", s, 1.0, 1.5);
-    s = four, s.level[1] = -3, s.level[2] = -10, s.level[3] = -20; check("four, 0 -3 -10 -20 dB", s, 1.0, 0.5);
-    s = four, s.nf[0] = 12; check("four, one with 12 dB more noise", s, 1.2, 1.0);
-    s = four, s.dc = 12; check("four, DC offset", s, 1.5, 1.0);
-    s = four, s.noise = 10.4; check("four, noise of 10 counts", s, 1.5, 1.0);
+    check("5 dB", two, 1.0, 0.5);
+    s = two, s.snr = 0; check("0 dB", s, 1.2, 0.5);
+    s = two, s.snr = 15; check("15 dB", s, 1.0, 1.0);
+    s = two, s.noise = 1.3; check("noise of 1.3 counts", s, 1.0, 0.5);
+    s = two, s.noise = 60; check("noise of 60 counts", s, 1.0, 0.5);
+    s = two, s.known = 0; check("bursts not known", s, 1.2, 0.3);
+    s = two, s.doppler = 0; check("still", s, 1.0, 0.5);
+    s = two, s.doppler = 400; check("20 m/s", s, 6.5, 3.0); /* the weights stay for 250 us, and one channel is taken for the whole burst */
+    s = two, s.level[1] = -10; check("one 10 dB weaker", s, 1.0, 0.0);
+    s = two, s.level[0] = -25; check("one next to dead", s, 1.0, -0.3);
+    s = two, s.nf[0] = 12; check("one with 12 dB more noise", s, 1.0, 0.0);
+    s = two, s.dc = 5; check("DC offset", s, 1.5, 0.3);
+    s = two, s.gain = 8; check("one 8 dB more gain halfway", s, 1.0, 0.5);
     return g_bad;
 }

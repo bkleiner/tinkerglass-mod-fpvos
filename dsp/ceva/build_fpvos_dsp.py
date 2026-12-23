@@ -44,10 +44,14 @@ PMEM_BASE, ENTRY = 0x2C0, 0x2D0
 # Mailbox in DMEM
 MB_MAGIC, MB_OP, MB_A0, MB_JOBS, MB_DC = 0x100, 0x104, 0x108, 0x11C, 0x120  # a0..a4 follow each other
 MB_SOFT, MB_K = 0x124, 0x128    # op_bins: 64 to go on to the data bits, else 0; the first window's symbol in the burst
+MB_COMB = 0x138                 # not 0: take what op 5 gathered. The same in C, bit for bit: include/fpvos_combine.h
+COV, WEIGHTS = 0x190, 0x1E0     # of each quarter of a block 5 words, FPVOS_COMB_RAW_WORDS; and 2
+PARTS = 4
 UP, NUM_AT = 0x12C, 0x134        # the burst's shift; where the next symbol's pilots' sum goes
 FFT_IN, FFT_OUT, FFT_LEFT, FFT_ARG = 0x180, 0x184, 0x188, 0x18C     # op_bins's own cells: the next window, its place, how many more
 OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
 OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
+OP_GATHER = 5                   # two antennas' samples and COV; then the bridge writes WEIGHTS, and one of the ops 2..4 with MB_COMB set
 OP_SEEK = 4                     # op_bins without symbols (a3 = 0), and then the numbers for finding the air unit to a1
 
 # One block of the IQ dump ring: 11,200 samples at 11.2 MS/s, each followed by a zero word of the antenna that is off
@@ -112,11 +116,11 @@ SEEK_UP, SEEK_AT, SEEK_RE, SEEK_IM, SEEK_BEST, SEEK_ALL, SEEK_POWERS, SEEK_WORDS
 COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
 assert SAID + 3 * ROW <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
 
-DMEM_USE = [(0x100, 0x190), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW + 4), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
+DMEM_USE = [(0x100, 0x190), (COV, WEIGHTS), (WEIGHTS, WEIGHTS + PARTS * 8), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (CHAN, CHAN + ROW + 4), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),
             (WORDS.signs, WORDS.signs + len(WORDS.blob)),
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
-            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 128), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
+            (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 256), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
             (X8 - HIST * 4, X8 + RING_BLOCK // 2), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
             (0x7D000, 0x7F000)]     # the last: the transpose's scratch and the stack
 assert all(a[1] <= b[0] for a, b in zip(DMEM_USE, DMEM_USE[1:]))
@@ -562,6 +566,11 @@ def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: i
     a.mov32_r(src, 0)
     a.nop(3)
     rows_at(a, label, 1, seen, n, store=False)
+    emit_highest_of(a, top, downs)
+
+
+def emit_highest_of(a: ca.CevaAsm, top: int, downs: int) -> None:
+    """The same from the bits seen, in vi4."""
     a.mov32_r(SUMS, 1)
     a.nop(3)
     a.vstdw("vi4", 1)
@@ -602,6 +611,150 @@ def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: i
         a.nop(5)
         a.add(7, 5, 7)
         a.nop(5)
+
+
+def emit_measure(a: ca.CevaAsm) -> None:
+    """How the antennas' samples at IQ and RAW go together, to COV: fpvos_comb_measure()."""
+    size = RING_BLOCK // 2 // PARTS
+    for p in range(PARTS):
+        src = [IQ + p * size, RAW + p * size]
+        n, step = (size // 64 + 1) // 2, 128        # every other vector
+        assert n % 2 == 0
+        a.vmovi(-15, 1)
+        a.vxor("vi8", "vi8", "vi8")
+        for i, at in enumerate(src):
+            a.mov32_r(at, i)
+        a.mov32_r(step, "s0")
+        repeat(a, n // 2, f"comb_seen{p}")
+        for k in (0, 2):
+            a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{k + 1}", mode="s0", unit=1))
+        a.nop(1)
+        for k in range(4):
+            a.vshiftw(f"vi{k}", 1, f"vi{4 + k}")
+        a.nop(1)
+        for k in range(4):
+            a.vxor(f"vi{k}", f"vi{4 + k}", f"vi{k}")
+        a.nop(1)
+        # x | y = x ^ y ^ (x & y)
+        for x, y, tmp in ((0, 1, 4), (2, 3, 5)):
+            a.vand(f"vi{x}", f"vi{y}", f"vi{tmp}")
+            a.vxor(f"vi{x}", f"vi{y}", f"vi{x}")
+        a.nop(1)
+        a.vxor("vi0", "vi4", "vi0")
+        a.vxor("vi2", "vi5", "vi2")
+        a.nop(2)
+        a.vand("vi0", "vi2", "vi4")
+        a.vxor("vi0", "vi2", "vi0")
+        a.nop(2)
+        a.vxor("vi0", "vi4", "vi0")
+        a.nop(2)
+        a.vand("vi8", "vi0", "vi4")
+        a.vxor("vi8", "vi0", "vi8")
+        a.nop(2)
+        a.label(f"comb_seen{p}")
+        a.vxor("vi8", "vi4", "vi8")
+        a.nop(3)
+        a.vxor("vi5", "vi5", "vi5")
+        a.nop(2)
+        a.vxor("vi8", "vi5", "vi4")
+        a.nop(2)
+        emit_highest_of(a, 1024, 0)
+        a.add_imm(7, 3, 7)
+        a.nop(5)
+        store(a, 7, COV + 20 * p)
+        a.mov_a_to_a(0, 7)
+        a.nop(5)
+        a.vmova_a0_vc0()
+        a.vmovi(16, 1)
+        a.vmovi(-16, 2)
+        for k in range(4):
+            a.vxor(f"vi{8 + k}", f"vi{8 + k}", f"vi{8 + k}")
+        for i, at in enumerate(src):
+            a.mov32_r(at, i)
+        a.nop(3)
+
+        # Two vectors at once: vi0, vi1 of the one, vi2, vi3 of the next
+        a.mov32_r(step, "s0")
+        repeat(a, n // 2, f"comb_add{p}")
+        for k in (0, 2):
+            a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{k + 1}", mode="s0", unit=1))
+        a.nop(1)
+        for k in range(4):
+            a.vshiftw(f"vi{k}", 0, f"vi{k}", logical=True)
+        a.nop(3)
+        for k in (0, 2):
+            a.vmpyxp_conj(f"vi{k}", f"vi{k + 1}", f"vi{4 + k}")
+        for k in range(4):                          # no imaginary part, and below 2^15: a word is the real one
+            a.vmpyxp_conj(f"vi{k}", f"vi{k}", f"vi{k}")
+        a.vshift("vi4", 1, "vi5")
+        a.vshift("vi6", 1, "vi7")
+        a.vshift("vi4", 2, "vi4")
+        a.vshift("vi6", 2, "vi6")
+        a.vshift("vi5", 2, "vi5")
+        a.vshift("vi7", 2, "vi7")
+        for k in (0, 2):
+            for m, v in enumerate((f"vi{k}", f"vi{k + 1}", f"vi{5 + k}", f"vi{4 + k}")):
+                if (k, m) == (2, 3):
+                    a.label(f"comb_add{p}")
+                a.vadd32(f"vi{8 + m}", v, f"vi{8 + m}")
+        a.nop(3)
+        a.mov32_r(SUMS, 1)
+        a.mov32_r(64, "s0")
+        a.nop(3)
+        for k in range(4):
+            a.vstdw(f"vi{8 + k}", 1, mode="s0")
+        a.nop(2)
+        a.mov32_r(SUMS, 1)
+        a.nop(3)
+        for k in range(4):
+            a.mov32_d(0, 5)
+            repeat(a, 16, f"comb_lanes{p}_{k}")
+            a.ldw(1, 2, post_inc=True)
+            a.nop(4)
+            a.label(f"comb_lanes{p}_{k}")
+            a.add(5, 2, 5)
+            a.nop(4)
+            store(a, 5, COV + 20 * p + 4 + 4 * k)
+
+
+def emit_combine(a: ca.CevaAsm) -> None:
+    """The weighted sum of IQ and RAW to X8, behind the end of the block before: fpvos_comb_add()."""
+    copy = lambda src, dst, name: rows(a, name, [src], dst, lambda: (a.vadd16("vi0", "vi3", "vi2"), a.nop(2)), HIST * 4 // 64)
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    copy(IQ - HIST * 4, X8 - HIST * 4, "comb_before")
+    size, at_once = RING_BLOCK // 2 // PARTS, 5
+    assert size % (64 * at_once) == 0
+    for p in range(PARTS):
+        for i in range(2):
+            load(a, WEIGHTS + 8 * p + 4 * i, 0)
+            fill(a, 0, f"vi{10 + i}")
+        a.vmovi(4, 0)
+        for r, at in enumerate((IQ, RAW, X8)):
+            a.mov32_r(at + p * size, r)
+        a.mov32_r(64, "s0")
+        repeat(a, size // (64 * at_once), f"comb_sum{p}")
+        for k in range(at_once):
+            a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{5 + k}", mode="s0", unit=1))
+        a.nop(1)
+        for k in range(2 * at_once):
+            a.vshiftw(f"vi{k}", 0, f"vi{k}", logical=True)
+        a.nop(3)
+        for k in range(at_once):
+            a.vmpyxp(f"vi{k}", "vi10", f"vi{k}", conj=False)
+            a.vmpyxp(f"vi{5 + k}", "vi11", f"vi{5 + k}", conj=False)
+        a.nop(4)
+        for k in range(at_once):
+            a.vadd16(f"vi{k}", f"vi{5 + k}", f"vi{k}")
+        a.nop(2)
+        for k in range(at_once):
+            if k == at_once - 1:
+                a.label(f"comb_sum{p}")
+            a.vstdw(f"vi{k}", 2, mode="s0")
+        a.nop(2)
+    a.vxor("vi3", "vi3", "vi3")
+    a.nop(2)
+    copy(X8 + RING_BLOCK // 2 - HIST * 4, IQ + RING_BLOCK // 2 - HIST * 4, "comb_after")    # X8 does not outlive the block
 
 
 def emit_seek(a: ca.CevaAsm) -> None:
@@ -1311,6 +1464,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.stw(0, 1)
     a.nop(2)
     store(a, 0, SIGNS)
+    store(a, 0, MB_COMB)
     a.mov32_r(MB_MAGIC, 2)
     a.nop(2)
     a.stw(1, 2)
@@ -1330,6 +1484,10 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     for op, name in OPS.items():
         a.br(name, cc=f"pr{op}")
         a.nop(1)
+    a.cmp_eq_imm4(1, OP_GATHER, pr=0)
+    a.nop(3)
+    a.br("op_gather", cc="pr0")
+    a.nop(1)
     a.br("op_bins")                     # OP_SEEK
     a.nop(2)
 
@@ -1364,9 +1522,26 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.br("done")
     a.nop(2)
 
-    def resample() -> None:             # a0 = the block in the ring; 350 vectors to OUT
+    # a0 = the block in the ring, with two antennas' samples in turn
+    a.label("op_gather")
+    fetch()
+    a.call_label("pick_second")
+    a.nop(2)
+    emit_measure(a)
+    a.br("done")
+    a.nop(2)
+
+    def resample(name: str) -> None:    # a0 = the block in the ring; 350 vectors to OUT
+        load(a, MB_COMB, 1)
+        if_zero(a, 1, f"{name}_one")
+        a.call_label("combine")
+        a.nop(2)
+        jump(a, f"{name}_x8")
+        a.label(f"{name}_one")
         fetch()
         a.call_label("times8")
+        a.nop(2)
+        a.label(f"{name}_x8")
         a.nop(2)
         a.mov32_r(OUT, 2)
         for piece in range(RING_BLOCK // 8 // PIECE):
@@ -1385,7 +1560,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
 
     # a1 = where the 5,600 samples at 5.6 MS/s go
     a.label("op_resample")
-    resample()
+    resample("resample")
     a.mov32_d(OUT, 0)
     load_arg(a, 1, 1)
     a.mov32_d(OUT_BYTES, 2)
@@ -1396,7 +1571,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     # a1 = where the bins go, a2 = first sample of the first window in this block (from -TIME_HIST), a3 = how many symbols,
     # a4 = that window's place in the cycle of 35
     a.label("op_bins")
-    resample()
+    resample("bins")
     a.call_label("less_mean")
     a.nop(2)
     a.mov32_r(TIME + 5600 * 4, 0)
@@ -1579,6 +1754,11 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     kern.emit_sub_ddma(a, is_out=False, label="dma_in")
     kern.emit_sub_ddma(a, is_out=True, label="dma_out")
     emit_sub_pick_even(a, "pick_ring", RAW, IQ, RING_BLOCK)
+    emit_sub_pick_even(a, "pick_second", RAW + 4, RAW, RING_BLOCK)     # it writes behind what it has read
+    a.label("combine")
+    emit_combine(a)
+    a.ret()
+    a.nop(2)
     emit_sub_times8(a, "times8", IQ - HIST * 4, X8 - HIST * 4, RING_BLOCK // 2 + HIST * 4)
     kern.emit_sub_transpose_vtrans(a)
     emit_sub_fir(a, "fir")
@@ -1696,8 +1876,71 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
             at += 4
     assert at == OUT_BYTES and s.read_u32(d1 + at) == 0
     print(f"resample: {n} packets without the DMA")
+    verify_combine(s, job, rnd, src, d1)
+    before = block()
+    job(OP_RESAMPLE, src, d1)
+    iq2 = before
     s.write_u32(MB_SOFT, 0)
     verify_bins(s, job, block, resampled, iq2, src, d1)
+
+
+def verify_combine(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
+    """Three blocks: the measurement of loud, faint and full parts, and the weighted samples through the resampler."""
+    s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
+    n = RING_BLOCK // 8
+    before = None
+    for tops in ((2047, 1023, 5, 0), (300, 40, 2047, 1), (3, 700, 60, 2047)):
+        x = []
+        for k in range(n):
+            top = tops[k * PARTS // n]
+            i, q = rnd.randint(-top - (top == 2047), top), rnd.randint(-top - (top == 2047), top)
+            x.append((i, q, max(-2048, min(2047, q // 2 + rnd.randint(-9, 9))), rnd.randint(-top, top)))
+            for m in range(2):
+                s.write_u32(src + 8 * k + 4 * m, x[k][2 * m] & 0xFFFF | (x[k][2 * m + 1] & 0xFFFF) << 16)
+        packets = job(OP_GATHER, src)
+        for p in range(PARTS):
+            part = [v for k, v in enumerate(x[p * n // PARTS:(p + 1) * n // PARTS]) if k % 32 < 16]
+            seen, up = 0, 3
+            for v in part:
+                for c in v:
+                    seen |= c ^ c >> 31
+            while up < 9 and seen < 1024:
+                up, seen = up + 1, seen * 2
+            want = [up, 0, 0, 0, 0]
+            for v in part:
+                a, b, c, d = (u << up for u in v)
+                for m, y in enumerate((a * a + b * b, c * c + d * d, a * c + b * d, b * c - a * d)):
+                    want[1 + m] += y >> 15
+            got = [s.read_u32(COV + 20 * p + 4 * m) for m in range(5)]
+            assert got == [w & 0xFFFFFFFF for w in want], (p, got, want)
+        w = []
+        for p in range(PARTS):
+            r = [rnd.uniform(-1, 1) for _ in range(4)]
+            size = 32000 / sum(abs(v) for v in r)
+            w.append([int(v * size) for v in r])
+            for m in range(2):
+                s.write_u32(WEIGHTS + 8 * p + 4 * m, w[p][2 * m] & 0xFFFF | (w[p][2 * m + 1] & 0xFFFF) << 16)
+        s.write_u32(MB_COMB, 1)
+        more = job(OP_RESAMPLE, src, dst)
+        s.write_u32(MB_COMB, 0)
+        y = []
+        for k, v in enumerate(x):
+            a, b, c, d = w[k * PARTS // n]
+            i0, q0, i1, q1 = (16 * u for u in v)
+            y.append((((i0 * a - q0 * b) >> 15) + ((i1 * c - q1 * d) >> 15), ((i0 * b + q0 * a) >> 15) + ((i1 * d + q1 * c) >> 15)))
+        if before:
+            z = before[-HIST:] + y
+            for o in range(5600):
+                at = HIST + o // PHASES * STEP + FIRST[o % PHASES]
+                sr = si = 0
+                for (i, q), (cr, ci) in zip(z[at:at + TAPS], TAPS_Q15[o % PHASES]):
+                    sr += (i * cr + q * ci) >> 15
+                    si += (q * cr - i * ci) >> 15
+                lane = o // PHASES % LANES + 0
+                got = s.read_u32(dst + 4 * (o // (PHASES * LANES) * PHASES * LANES + o % PHASES * LANES + lane))
+                assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined: sample {o} differs"
+        before = y
+    print(f"two antennas: {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
 
 
 def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> None:

@@ -113,6 +113,8 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 /* Added to the antenna of a stream: */
 #define S2_STREAM_F_RING     0x100u      /* take the samples from the radio's IQ dump ring (6 ms), not the L1C's copy */
 #define S2_STREAM_F_HOLD     0x200u      /* with it: stop the stock search, which pauses the receiver for 8 ms at a time */
+#define S2_STREAM_F_BOTH     0x1000u     /* with RING and DDC, once our DSP image runs: antennas 0 and 1 combined; the antenna is
+                                          * then the one for samples as they are */
 #define S2_STREAM_F_CAL      0x400u      /* bench: header words 8..15 compare the ring with the L1C's copy */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
@@ -204,6 +206,7 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_SLOT_PLAYING      2u
 #define S2_FIQ_TLM_OFF       61504u /* 16 scheduler telemetry words inside each CMD_STREAM_DUPLEX slot */
 #define S2_FIQ_RXGAIN_OFF    61600u /* 2 words, antennas 0 and 1: 0 = never set, else 1<<31 | 2 dB steps down<<24 | bus errors<<16 | table index<<8 | gain byte */
+#define S2_FIQ_COMB_OFF      61608u /* 1 word: 0 = one antenna, else how much of 0 and (<<16) of 1 was in the last burst's sum; 2^15 = 1 */
 #define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words (empty DEV_READs, idle ms, frames) */
 #define S2_DUPLEX_MAX_FRAMES 65535u
 #define S2_DUPLEX_MAX_CHUNK  16384u

@@ -35,6 +35,9 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      `dsp/ceva/sdk/`. The build simulates every job with the timing checks on; `--check` compares with `assets/`.
    - Mailbox in DMEM `0x100`: magic, op, a0..a4, jobs done. Job 1 brings one block of the IQ dump ring to the USB buffers.
      Job 2 also resamples it to 5.6 MS/s (41,982 packets without the DMA; the radio delivers 11.2 MS/s once this image runs, so it is a plain 2:1 filter); `ar8030_slot_ddc_run()` is the same in C.
+     Job 5 is for two antennas (`include/fpvos_combine.h`, the same in C, bit for bit; 27,180 packets without the DMA): it
+     fetches both and measures for each quarter of the block how loud they are and how they go together. The bridge makes the
+     weights, and jobs 2..4 then take the weighted sum in place of the one antenna, in about the same time.
      Job 4 looks for the air unit while there is no link (114,216 packets): loudness per 40 us and
      the symbols' cyclic prefix, 64 words a block. The bridge decides from them (`include/fpvos_search.h`) and has the burst
      tracker try it; only a burst whose data comes out right counts. `ar8030_slot_seek()` is the same in C.

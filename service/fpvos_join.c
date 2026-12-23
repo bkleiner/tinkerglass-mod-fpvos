@@ -139,7 +139,7 @@ typedef struct {
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
     int              use_bins;
-    uint32_t         gain_ant, gain_down, gain_tlm[2];
+    uint32_t         gain_ant, gain_down, gain_tlm[2], comb_tlm;
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
@@ -472,6 +472,7 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     s2_sched_tlm_from_slot(slot, &c->tlm);
     c->tlm_valid = 1;
     memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, sizeof c->gain_tlm);
+    memcpy(&c->comb_tlm, slot + S2_FIQ_COMB_OFF, sizeof c->comb_tlm);
     jp_frame(slot);
     jp_tlm(&c->tlm);
     uint32_t len;
@@ -867,7 +868,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--seek")) { /* handled by cmd_join */ }
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--seek") || !strcmp(a, "--both")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
@@ -1114,7 +1115,7 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%u/-%u bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%u/-%u sum=%u/%u bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1123,6 +1124,7 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.bursts_missing, (unsigned long long)st.video_bytes, shown, c->au_drops, verr,
                    st.bursts_locked > k->peak_n ? (double)(st.peak_sum - k->peak_sum) / (double)(st.bursts_locked - k->peak_n) : 0.0,
                    2u * (c->gain_tlm[0] >> 24 & 0x7fu), 2u * (c->gain_tlm[1] >> 24 & 0x7fu),
+                   (c->comb_tlm & 0xffffu) * 100u >> 15, (c->comb_tlm >> 16) * 100u >> 15,
                    (unsigned long long)st.coded_bad[0], (unsigned long long)st.coded_blocks[0],
                    (unsigned long long)st.coded_bad[1], (unsigned long long)st.coded_blocks[1],
                    (unsigned long long)st.coded_bad[2], (unsigned long long)st.coded_blocks[2],
@@ -1209,12 +1211,14 @@ int cmd_join(int argc, char **argv) {
     c->ul_us = 3298.0 - FPVDROID_OUT_LEAD_US;
     (void)fpvos_rate_parse(&c->rate, "auto"); /* --mcs= is for the bench */
     join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->rcfg, &lat, &c->ul_us, slots, &secs, &fe, &c->rate);
-    /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. One antenna only. */
+    /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. */
     const char *re = getenv("FPVOS_RING");
-    const uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
+    uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
+    int both = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
         if (!strcmp(argv[i], "--seek")) c->seek = 1;
+        if (!strcmp(argv[i], "--both")) both = 1;
     }
     c->secs = secs;
     c->live_tx = live;
@@ -1249,10 +1253,17 @@ int cmd_join(int argc, char **argv) {
         ok = 0;
     }
     if (ant == 2u || ant == 3u || g_join_spi_port == AR8030_S2_RX_5G_SPI_PORT) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
+    if (both) {
+        if (!stream_f || ant > 1u || !fe.rx_mute) {
+            fprintf(stderr, "join: --both needs --ant=0 or 1, the dump ring and the receivers off during our reply\n");
+            ok = 0;
+        }
+        stream_f |= S2_STREAM_F_BOTH;
+    }
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|auto[:MAX]] [--no-rx-mute] [--rxdfe-report]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|auto[:MAX]] [--no-rx-mute] [--both] [--rxdfe-report]\n");
         free(c);
         return 2;
     }

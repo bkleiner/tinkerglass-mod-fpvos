@@ -133,7 +133,12 @@ keeps the first slots from there; the DSP then goes on as before.
    cases above, first the air unit off and on again.
 4. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (3 a second) and never
    learns which one is missing. With the sequence numbers known, the reply could say so.
-5. Combining the antennas: in work. Today `join` listens to one fixed antenna. It needs recordings of a weak link, too.
+5. **Combining antennas 0 and 1** (`join --both`, off by default). On four recordings of both antennas with noise added: 2.9 dB
+   over one antenna when both are equally good (3.0 is the most there is), 1.5..2.1 dB with the bench's 2..4 dB between them.
+   Live, seven 14 s runs with replies: no assert, no late DSP job, avg 236..241 us and at most 712 (one antenna: 170..182 and
+   465). Two runs had one picture error: one before the gain was fixed, one when the stream from the radio stood still for 31 ms.
+   Not measured: the gain on a weak link, the bench's signal being strong. That decides whether it becomes the default; then
+   antennas 2 and 3. `sum=` in the status line is each antenna's share.
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
 7. Remove what only the stock DSP firmware's path needs, and the probe image (`fpvos_dsp_phy.s`, `fpvos_dsp_probe.*`,
