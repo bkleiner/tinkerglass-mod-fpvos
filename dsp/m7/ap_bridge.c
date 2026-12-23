@@ -518,6 +518,7 @@ static int duplex_begin_write(uint32_t addr, uint32_t len) {
 }
 
 static uint32_t reply_step(void);
+static uint32_t bb_now(void);
 
 /* ---- RX gain ----
  * A direct write of the RFIC's gain register takes effect within two samples and without a new receive
@@ -587,7 +588,7 @@ static void rxgain_keep(void) {
     }
     if (g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
     if (!g_rxg_due || g_rxg_err >= 16u) return;
-    const uint32_t now = fpvos_sched_lin(REG32(BB_TIMER_0));
+    const uint32_t now = bb_now();
     if (!fpvos_sched_spi0_free(now, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks)) return;
     if (g_bins_words && g_bins.on && g_track.taken && !g_track.missed && !fpvos_track_pause(&g_bins, g_block_lin, now)) return;
     g_rxg_due = 0u;
@@ -689,8 +690,10 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_CTL_ARM         0u
 #define DSP_CTL_STATUS      1u
 #define DSP_CTL(o)          REG32((uint32_t)TG_S2DSP_DSP_CTL_BASE + (o))
-#define DSP_CRG(o)          REG32((uint32_t)TG_S2DSP_DSP_CRG_BASE + (o))
 #define DSP_DMEM(o)         REG32((uint32_t)TG_S2DSP_DSP_DMEM_AXI + (o))
+#define DSP_PMU_UNLOCK      0x00736867u
+#define DSP_PLL_MULT_780    63u         /* stock 780 MHz DSP_PLL multiplier (0x8524203f) */
+#define DSP_BOOT_TIMEOUT    614400u     /* 5 ms at 122.88 MHz */
 #define DSP_MB              0x100u      /* in DMEM: magic, op, a0..a4, jobs done (dsp/ceva/build_fpvos_dsp.py) */
 #define DSP_MB_MAGIC        ((uint32_t)TG_S2DSP_DSP_MAGIC)
 #define DSP_OP_RING_BLOCK   1u
@@ -760,44 +763,74 @@ static uint32_t reply_step(void) {
     return 1u;
 }
 
+__attribute__((noinline, minsize))
+static uint32_t bb_now(void) {
+    return fpvos_sched_lin(REG32(BB_TIMER_0));
+}
+
+__attribute__((noinline, minsize))
 static uint32_t bb_since(uint32_t t0) {
-    return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
+    return fpvos_sched_sub(bb_now(), t0);
+}
+
+__attribute__((noinline, minsize))
+static void dsp_wr(uint32_t addr, uint32_t val, uint32_t wait) {
+    REG32(addr) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (wait) {
+        uint32_t t0 = bb_now();
+        while (bb_since(t0) < 500u) { }
+    }
+}
+
+__attribute__((minsize))
+static void dsp_clk_init(void) {
+    const uint32_t pmu = (uint32_t)TG_S2DSP_DSP_PMU_BASE;
+    dsp_wr(pmu + 0x008u, DSP_PMU_UNLOCK, 0u);
+    uint32_t pll = REG32(pmu + 0x020u), want = pll | (1u << 24);
+    if ((want & 0xfffu) < DSP_PLL_MULT_780) want = (want & ~0xfffu) | DSP_PLL_MULT_780;
+    if (want != pll) dsp_wr(pmu + 0x020u, want & ~0x80000000u, 1u);
+    uint32_t t0 = bb_now();
+    while ((REG32(pmu + 0x020u) & 0x80000000u) == 0u && bb_since(t0) < 245760u) { } /* 2 ms lock cap */
+    dsp_wr(pmu + 0x114u, 0xf0001000u, 0u); /* DSP_CLK_DIV: stock full speed (/1) */
+    dsp_wr(pmu + 0x0fcu, 0x00c00080u, 0u); /* DSP_CLK_SEL: select DSP_PLL */
+    dsp_wr(pmu + 0x008u, 0u, 0u);          /* relock PMU */
 }
 
 __attribute__((noinline, minsize))
 static void dsp_boot(void) {
-    uint32_t t0 = fpvos_sched_lin(REG32(BB_TIMER_0));
-    g_dsp_at_bb = t0;
-    DSP_CTL(8u) = 1u;               /* hold */
-    DSP_CRG(0x18u) = 0x40u;
-    while (bb_since(t0) < 250u) { }
-    DSP_CRG(0x1cu) = 0x40u;
-    while (bb_since(t0) < 500u) { }
-    DSP_DMEM(DSP_MB) = 0u;
-    DSP_DMEM(DSP_MB + 4u) = 0u;
-    DSP_CTL(4u) = g_dsp_boot;
-    DSP_CTL(8u) = 1u;
-    while (bb_since(t0) < 750u) { }
-    DSP_CRG(0x90u) = 3u;
-    while (bb_since(t0) < 1000u) { }
-    DSP_CRG(0x94u) = 3u;
-    while (bb_since(t0) < 1250u) { }
-    DSP_CTL(8u) = 0u;
-    while (bb_since(t0) < 1500u) { }
-    DSP_CTL(0xcu) = 0x20u;
+    const uint32_t ctl = (uint32_t)TG_S2DSP_DSP_CTL_BASE;
+    const uint32_t crg = (uint32_t)TG_S2DSP_DSP_CRG_BASE;
+    const uint32_t mb  = (uint32_t)TG_S2DSP_DSP_DMEM_AXI + DSP_MB;
+    g_dsp_at_bb = bb_now();
+    dsp_wr(ctl + 8u, 1u, 1u);               /* stall */
+    dsp_wr(crg + 0x18u, 0x40u, 1u);         /* assert reset 0 */
+    dsp_wr(crg + 0x1cu, 0x40u, 1u);         /* assert reset 1 */
+    dsp_clk_init();                         /* guarantee 780 MHz DSP_PLL locked while in reset */
+    dsp_wr(ctl + 4u, g_dsp_boot, 0u);       /* boot vector */
+    dsp_wr(ctl + 8u, 1u, 1u);               /* hold stall */
+    dsp_wr(crg + 0x90u, 3u, 1u);            /* release reset 0 */
+    dsp_wr(crg + 0x94u, 3u, 1u);            /* release reset 1 */
+    REG32(mb) = 0u;                         /* clear mailbox only when DMEM is out of reset and core stalled */
+    REG32(mb + 4u) = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
-    while (DSP_DMEM(DSP_MB) != DSP_MB_MAGIC && bb_since(t0) < 245760u) { } /* 2 ms */
-    g_dsp_boot_ticks = bb_since(t0);
-    g_dsp_state = DSP_DMEM(DSP_MB) == DSP_MB_MAGIC ? DSP_RUNS : DSP_FAILED;
+    dsp_wr(ctl + 8u, 0u, 1u);               /* unstall */
+    uint32_t tk = bb_now();
+    dsp_wr(ctl + 0xcu, 0x20u, 0u);          /* kick */
+    while (REG32(mb) != DSP_MB_MAGIC && bb_since(tk) < DSP_BOOT_TIMEOUT) { }
+    __asm__ volatile("dsb sy" ::: "memory");
+    g_dsp_boot_ticks = bb_since(tk);
+    g_dsp_state = REG32(mb) == DSP_MB_MAGIC ? DSP_RUNS : DSP_FAILED;
 }
 
 __attribute__((noinline, minsize))
 static void dsp_swap(const volatile uint32_t *l1c) {
     g_dsp_c44b = l1c[6];
+    const uint32_t d0 = l1c[35]; /* dsp_dropped (+0x8c) */
     REG32(L1C_CTRL_BASE + 0x88u) = FIQ_MAGIC; /* dsp_ours: no more messages to the stock DSP; let it finish the last one */
     __asm__ volatile("dsb sy" ::: "memory");
+    for (uint32_t w = 0u; w < 10u && l1c[35] == d0; w++) VTASK_DELAY(1u);
     VTASK_DELAY(2u);
-    /* Seen once in eight starts: no sign of life (cause unknown) */
     g_dsp_tries = 0u;
     do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
 }
@@ -1389,8 +1422,10 @@ static void fpvos_ap_task(void *arg) {
             /* read-only: stock L1C assert flag/file/line in cross-core SHM */
             int in_asrt = (addr >= 0x61000400u && addr <= 0x61000600u - len);
             int in_dmem = (addr >= (uint32_t)TG_S2DSP_DSP_DMEM_AXI && addr <= (uint32_t)TG_S2DSP_DSP_DMEM_AXI + 0x80000u - len);
+            const uint32_t pmu = (uint32_t)TG_S2DSP_DSP_PMU_BASE;
+            int in_pmu  = (len == 4u && (addr == pmu + 0x020u || addr == pmu + 0x0fcu || addr == pmu + 0x114u));
             if (len == 0u || len > MAX_SHM_XFER ||
-                (!in_shm && !in_itcm && !in_l1c && !in_rf && !in_afe && !in_asrt && !in_dmem)) {
+                (!in_shm && !in_itcm && !in_l1c && !in_rf && !in_afe && !in_asrt && !in_dmem && !in_pmu)) {
                 send_rsp(opened, CMD_READ_SHM, 0xe0000001u, NULL, 0u);
                 break;
             }
@@ -1730,7 +1765,14 @@ static void fpvos_ap_task(void *arg) {
                 if (ring) {
                     if (hold) search_hold_poll(l1c);
                     if (!g_rr_fast && SEARCH_IS_HELD()) {
-                        if (g_dsp_state == DSP_ARMED) dsp_swap(l1c);
+                        if (g_dsp_state == DSP_ARMED) {
+                            iq_ring_stop(dump);
+                            dsp_swap(l1c);
+                            if (g_dsp_state != DSP_RUNS) {
+                                ring_begin(dump, ant_sel);
+                                continue;
+                            }
+                        }
                         if (g_dsp_state == DSP_RUNS) { /* it takes the samples at 11.2 MS/s */
                             RX_RATE2 = FIQ_MAGIC;
                             __asm__ volatile("dsb sy" ::: "memory");
