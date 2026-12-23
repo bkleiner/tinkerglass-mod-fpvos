@@ -182,6 +182,14 @@ FPVOS_TRACK_FN int32_t fpvos_track_mod(int64_t t, int32_t period) {
     return (int32_t)t;
 }
 
+/* Is no burst on air at tick `now`, with 60 us to spare on both sides? `block` as below, of a block not long before. */
+#define FPVOS_TRACK_BURST  (FPVOS_BINS_SYMS * FPVOS_BINS_SYMBOL / 35 * 768) /* ticks */
+#define FPVOS_TRACK_SPARE  7373
+FPVOS_TRACK_FN int fpvos_track_pause(const fpvos_bins_sched *s, uint32_t block, uint32_t now) {
+    const int32_t period = fpvos_track_ticks(s->period), at = fpvos_track_mod(((int64_t)now - block) * 256 - fpvos_track_ticks(s->pos), period) >> 8;
+    return at > FPVOS_TRACK_BURST + FPVOS_TRACK_SPARE && at < (period >> 8) - FPVOS_TRACK_SPARE;
+}
+
 /* The replies go out a fixed time after the bursts. `block`: the tick (0 .. FPVOS_SCHED_WRAP) of the first sample of the block
  * `s` is at. From the start of one reply, as the host has worked it out: how long after a burst's window, in ticks / 256. */
 FPVOS_TRACK_FN int32_t fpvos_track_reply_after(const fpvos_bins_sched *s, uint32_t block, uint32_t tx, uint32_t frac) {

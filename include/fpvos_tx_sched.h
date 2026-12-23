@@ -168,12 +168,16 @@ static inline void fpvos_sched_advance(uint32_t *tx, uint32_t *frac, uint32_t pe
  * the cycle alone: next_tx may be the coming reply or, once that is handed over, the one after it. With room on both sides
  * for the start's calibration, the words after the burst, and a caller that is held up after asking. */
 #define FPVOS_SCHED_SPI0_GUARD  12288u      /* 100 us */
-static inline int fpvos_sched_spi0_free(uint32_t now, uint32_t next_tx, uint32_t period_q8, uint32_t burst_ticks) {
+static inline int fpvos_sched_clear(uint32_t now, uint32_t next_tx, uint32_t period_q8, uint32_t burst_ticks, uint32_t guard) {
     const uint32_t period = period_q8 >> 8;
-    if (period <= burst_ticks + 2u * FPVOS_SCHED_SPI0_GUARD) return 1; /* not set up */
+    if (period <= burst_ticks + 2u * guard) return 1; /* not set up */
     uint32_t d = fpvos_sched_sub(now, next_tx);
     d = d < FPVOS_SCHED_WRAP / 2u ? d % period : period - 1u - (FPVOS_SCHED_WRAP - 1u - d) % period;
-    return d > burst_ticks + FPVOS_SCHED_SPI0_GUARD && d < period - FPVOS_SCHED_SPI0_GUARD;
+    return d > burst_ticks + guard && d < period - guard;
+}
+
+static inline int fpvos_sched_spi0_free(uint32_t now, uint32_t next_tx, uint32_t period_q8, uint32_t burst_ticks) {
+    return fpvos_sched_clear(now, next_tx, period_q8, burst_ticks, FPVOS_SCHED_SPI0_GUARD);
 }
 
 /* AFE/TXDFE hold for txdfe_en (3 -> 2 -> 0 protocol generalised): the burst ends

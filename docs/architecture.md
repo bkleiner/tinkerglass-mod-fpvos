@@ -21,7 +21,7 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
 Goggles Linux SoC, fpvos_view
   fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); all of
                       the demodulation and correction until the DSP does it
-  fpvos_join.c        handshake, one uplink reply per cycle, receive gain, keyframe requests
+  fpvos_join.c        handshake, one uplink reply per cycle, keyframe requests
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
 ```

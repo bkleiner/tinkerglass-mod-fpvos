@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "ar8030_tx.h"
+#include "fpvos_track.h"
 #include "fpvos_tx_sched.h"
 
 static int g_fail;
@@ -142,6 +143,27 @@ static void test_spi0_free(void) {
         CHECK(open > n / 2u);
     }
     CHECK(fpvos_sched_spi0_free(5u, 0u, 0u, 0u) == 1); /* no scheduler */
+}
+
+/* When no burst is on air, seen from any time in the cycle, before and after the block the place is given for */
+static void test_pause(void) {
+    fpvos_bins_sched s;
+    memset(&s, 0, sizeof s);
+    s.period = 129229504; /* 5633.96 us */
+    s.pos = 1234 * 4096;
+    const double at0 = 1234.0 * 122880 / 5600, period = 692301.0;
+    for (uint32_t block = 5000u; block < FPVOS_SCHED_WRAP; block += FPVOS_SCHED_WRAP / 5u) {
+        uint32_t open = 0u, n = 0u;
+        for (int32_t t = -100000; t < 1500000; t += 1777, n++) {
+            const uint32_t now = (uint32_t)(((int64_t)block + t + FPVOS_SCHED_WRAP) % FPVOS_SCHED_WRAP);
+            double p = fmod(t - at0 + 4 * period, period);
+            const int free_ = fpvos_track_pause(&s, block, now);
+            if (p > 322331.0 + 7600 && p < period - 7600) CHECK(free_);
+            if (p < 322331.0 + 7100 || p > period - 7100) CHECK(!free_);
+            open += (uint32_t)free_;
+        }
+        CHECK(open > n * 4u / 10u);
+    }
 }
 
 static void test_gates(void) {
@@ -389,6 +411,7 @@ int main(void) {
     test_catch_up();
     test_gates();
     test_spi0_free();
+    test_pause();
     if (g_fail) {
         fprintf(stderr, "fpvos_tx_sched_test: %d failure(s)\n", g_fail);
         return 1;

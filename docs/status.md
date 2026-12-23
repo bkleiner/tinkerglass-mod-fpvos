@@ -82,10 +82,13 @@ keeps the first slots from there; the DSP then goes on as before.
 - **Keyframes.** The handshake's keyframe requests are answered at MCS -1, and with intra refresh no other keyframe
   follows. If that one is lost, `join` asks again every 0.5 s until a picture comes. The air unit ignores a message number
   it has seen.
-- **Receive gain.** Next to the air unit the stock gain compresses its bursts. `join` sets the gain itself (antennas 0
-  and 1; it settled between 0 and -18 dB) and rewrites it every 8 ms, because the stock firmware writes its own back. It
-  must do so from the start: in one run the radio stood ~20 dB lower until the first write, for 12 s. The level is
-  taken from the middle of a burst: our own reply saturates the antenna at any gain.
+- **Receive gain.** Next to the air unit the stock gain compresses its bursts. The bridge sets the gain of antennas 0 and 1,
+  each by itself, from the radio's own power reading of each ms (`include/fpvos_rx_gain.h`), only between two bursts and
+  away from our reply. It rewrites it every 8 ms, because the stock firmware writes its own back. It must do so from the
+  start: in one run the radio stood ~20 dB lower until the first write, for 12 s. Our reply must not be in the reading: with
+  `--no-rx-mute` the gain stays at the stock value. Even with the mute, switching the receivers on again reads 62 dB at any
+  gain, and when that fell between two looks the gain dropped by 10 dB every 2 s; a ms that touches our reply no longer
+  counts. Since then, live: no change after the first 0.4 s (before: 16..24 in 13..22 s), MCS 6 at 0.75..0.77 correction passes.
 - **DSP image.** The L1C must stop sending to the stock DSP before the swap, or it stops the radio within 2 ms
   (`0x232:0x24df`). The M7 compares a few words of every block and copies it itself if they differ or the DSP is late.
   A block the DSP misses arrives raw and is resampled on the ARM.

@@ -203,7 +203,7 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_SLOT_READY        1u
 #define S2_SLOT_PLAYING      2u
 #define S2_FIQ_TLM_OFF       61504u /* 16 scheduler telemetry words inside each CMD_STREAM_DUPLEX slot */
-#define S2_FIQ_RXGAIN_OFF    61600u /* 1 word: 0 = never set, else 1<<31 | bus errors<<16 | table index<<8 | gain byte */
+#define S2_FIQ_RXGAIN_OFF    61600u /* 2 words, antennas 0 and 1: 0 = never set, else 1<<31 | 2 dB steps down<<24 | bus errors<<16 | table index<<8 | gain byte */
 #define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words (empty DEV_READs, idle ms, frames) */
 #define S2_DUPLEX_MAX_FRAMES 65535u
 #define S2_DUPLEX_MAX_CHUNK  16384u
@@ -251,7 +251,8 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_DUPLEX_OP_READY   2u /* a0 = slot (0/1), a1 = seq */
 #define S2_DUPLEX_OP_HB      3u /* keep the L1C heartbeat watchdog fed (send >= every 50 ms) */
 #define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
-#define S2_DUPLEX_OP_RXGAIN  6u /* a0 = antenna (0/1), a1 = 2 dB steps below the gain the stock L1C had set at first */
+#define S2_DUPLEX_OP_RXGAIN  6u /* a1 = S2_RXGAIN_AUTO: the bridge controls antennas 0 and 1 (fpvos_rx_gain.h); else (bench) so many 2 dB steps down */
+#define S2_RXGAIN_AUTO       0xffffffffu
 #define S2_DUPLEX_OP_TURN    7u /* a1 = len: what the DSP is to do and its table (FPVOS_ORDER_*) */
 #define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (samples / 4096, signed); a0 = 0: samples */
 #define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */

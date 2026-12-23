@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #define FPVOS_TRACK_FN static __attribute__((noinline, minsize, unused))
+#include "../../include/fpvos_rx_gain.h"
 #include "../../include/fpvos_search.h"
 #include "../../include/fpvos_track.h"
 #include "../../include/fpvos_tx_sched.h"
@@ -442,7 +443,7 @@ static fpvos_bins_step  g_bins_step;
 static uint32_t         g_bins_words; /* the DSP goes on to the data bits */
 static int32_t          g_bins_period;
 static fpvos_track      g_track;    /* then: keeps it on the bursts */
-static uint32_t         g_tab_new, g_block_lin, g_ul_known;
+static uint32_t         g_tab_new, g_block_lin, g_ul_known, g_rr_fast;
 static int32_t          g_ul_after; /* the replies' time after the bursts */
 static fpvos_seek       g_seek;     /* finds the bursts, if the host has ordered that */
 static uint32_t         g_seek_on, g_seek_new, g_muted;
@@ -513,7 +514,10 @@ static int duplex_begin_write(uint32_t addr, uint32_t len) {
 #define RFSPI_PORT0         ((uint32_t)TG_S2DSP_RFC_SPI_BASE)
 #define RXGAIN_WORD(i)      REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_WORD + 4u * (i)) /* [24:17] = gain byte */
 #define RXGAIN_EVERY        8u /* frames (1 ms) between rewrites */
-static uint32_t g_rxg_on, g_rxg_ant, g_rxg_down, g_rxg_base, g_rxg_n, g_rxg_err, g_rxg_tlm, g_rxg_due;
+#define RXGAIN_AUTO         0xffffffffu
+#define RXGAIN_OURS         79872u      /* 650 us: half a ms, and the switching */
+static uint32_t g_rxg_on, g_rxg_fix, g_rxg_base[2], g_rxg_n, g_rxg_err, g_rxg_tlm[2], g_rxg_due;
+static fpvos_rx_gain g_rxg[2];
 
 __attribute__((noinline, minsize))
 static uint32_t rfspi0_write(uint32_t word) {
@@ -529,34 +533,50 @@ static uint32_t rfspi0_write(uint32_t word) {
     return 1u;
 }
 
-/* g_rxg_down steps below the gain the stock L1C had set when this was first used */
+/* Both antennas: g_rxg[].down (or, for the bench, g_rxg_fix) steps below the gain the stock L1C had set when this was first used */
 __attribute__((noinline, minsize))
 static void rxgain_apply(void) {
-    uint32_t t = REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR), k = g_rxg_base;
+    const uint32_t t = REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_TABLE_PTR);
     if (t < 0x73002b54u || t > 0x73003000u || (t & 3u)) { g_rxg_err++; return; }
-    if (!g_rxg_on) {
-        uint32_t byte = (RXGAIN_WORD(g_rxg_ant) >> 17) & 0xffu;
-        for (k = 0u; k < RXGAIN_STEPS && (REG32(t + 4u * k) & 0xffu) != byte; k++) { }
+    for (uint32_t a = 0u; !g_rxg_on && a < 2u; a++) {
+        uint32_t byte = (RXGAIN_WORD(a) >> 17) & 0xffu, k = 0u;
+        while (k < RXGAIN_STEPS && (REG32(t + 4u * k) & 0xffu) != byte) k++;
         if (k == RXGAIN_STEPS) { g_rxg_err++; return; }
-        g_rxg_base = k;
-        g_rxg_on = 1u;
+        g_rxg_base[a] = k;
     }
-    k += g_rxg_down;
-    if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
-    uint32_t byte = REG32(t + 4u * k) & 0xffu;
+    g_rxg_on = 1u;
     uint32_t bad = rfspi0_write(0x7c00u); /* register bank 0, as the stock lists do */
-    if (!bad) bad = rfspi0_write(((g_rxg_ant & 1u) ? 0x2d00u : 0x2500u) | byte);
+    for (uint32_t a = 0u; a < 2u; a++) {
+        const uint32_t down = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : g_rxg_fix & 63u;
+        uint32_t k = g_rxg_base[a] + down;
+        if (k >= RXGAIN_STEPS) k = RXGAIN_STEPS - 1u;
+        const uint32_t byte = REG32(t + 4u * k) & 0xffu;
+        if (!bad) bad = rfspi0_write((a ? 0x2d00u : 0x2500u) | byte);
+        g_rxg_tlm[a] = 0x80000000u | down << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
+        if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
+    }
     g_rxg_err += bad;
-    g_rxg_tlm = 0x80000000u | ((g_rxg_err & 0xffu) << 16) | (k << 8) | byte;
 }
 
-/* Once a frame. The stock L1C now and then writes its own gain back, without a trace in RXGAIN_WORD. */
+/* Once a frame. The stock L1C now and then writes its own gain back, without a trace in RXGAIN_WORD. Written only between two
+ * bursts, as far as they are known: within one the channel would no longer be the one its header told. */
+__attribute__((noinline, minsize))
 static void rxgain_keep(void) {
-    if (g_rxg_on && g_rxg_err < 16u && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
-    if (g_rxg_due && fpvos_sched_spi0_free(fpvos_sched_lin(REG32(BB_TIMER_0)), SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks)) {
-        g_rxg_due = 0u;
-        rxgain_apply();
+    /* The reading is of the ms after the block at hand. Switching the receivers on again after our reply reads 62 dB whatever the
+     * gain: such a ms does not count. */
+    const uint32_t mid = (g_block_lin + FPVOS_SCHED_TICKS_SF * 3u / 2u + 12288u) % FPVOS_SCHED_WRAP;
+    const uint32_t ours = g_rr_fast && SCHED->enable == FPVOS_SCHED_MAGIC &&
+                          !fpvos_sched_clear(mid, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks, RXGAIN_OURS);
+    for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) {
+        if (fpvos_rx_gain_ms(&g_rxg[a], ours ? 0u : REG32(RXDFE_POWER(a)))) g_rxg_due = 1u;
     }
+    if (g_rxg_on && ++g_rxg_n % RXGAIN_EVERY == 0u) g_rxg_due = 1u;
+    if (!g_rxg_due || g_rxg_err >= 16u) return;
+    const uint32_t now = fpvos_sched_lin(REG32(BB_TIMER_0));
+    if (!fpvos_sched_spi0_free(now, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks)) return;
+    if (g_bins_words && g_bins.on && g_track.taken && !g_track.missed && !fpvos_track_pause(&g_bins, g_block_lin, now)) return;
+    g_rxg_due = 0u;
+    rxgain_apply();
 }
 
 /* ---- Streaming from the IQ dump ring ----
@@ -581,7 +601,7 @@ static void rxgain_keep(void) {
 #define RING_INSIDE         12288u /* the pointer enters a block, by ~4 KiB, before its subframe is over */
 #define RING_WRITTEN_TICKS  36864u /* 300 us into a subframe: the block of the one before is there */
 #define RING_STAMP_TICKS    5560u  /* where the receiver settled for the L1C's stamps: keeps the reply timing */
-static uint32_t g_rr_fast, g_rr_rd, g_rr_seq, g_rr_sf[RING_BLOCKS_MAX], g_rr_ptr, g_rr_bb, g_rr_behind, g_rr_unsure; /* g_rr_sf: 0 = not known, else 1 + the sf it was written in */
+static uint32_t g_rr_rd, g_rr_seq, g_rr_sf[RING_BLOCKS_MAX], g_rr_ptr, g_rr_bb, g_rr_behind, g_rr_unsure; /* g_rr_sf: 0 = not known, else 1 + the sf it was written in */
 
 /* The stock L1C keeps searching and closes the receiver for 8 ms each time (method and words: tinkerglass
  * mods/analog/hook/hook.c). Only once the receiver has run in the wanted mode for a while: a window prepared before
@@ -962,11 +982,8 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 g_ul_known = 1u;
             }
         } else if (h->cmd == DUPLEX_OP_RXGAIN) {
-            if (h->a0 < 2u && h->a1 < RXGAIN_STEPS) {
-                g_rxg_ant = h->a0;
-                g_rxg_down = h->a1;
-                g_rxg_due = 1u; /* rxgain_keep(), with one of the next blocks */
-            }
+            g_rxg_fix = h->a1;
+            g_rxg_due = 1u;
         } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * FPVOS_ORDER_WORDS && g_dsp_state == DSP_RUNS) {
             g_dx_addr = 0u;
             g_dx_left = h->a1;
@@ -1601,7 +1618,8 @@ static void fpvos_ap_task(void *arg) {
                     g_dx_prof[7]++;
                     for (uint32_t i = 0u; i < 8u; i++) tw[16u + i] = g_dx_prof[i]; /* S2_FIQ_DXPROF_OFF (pad) */
                     rxgain_keep();
-                    tw[24] = g_rxg_tlm; /* S2_FIQ_RXGAIN_OFF */
+                    tw[24] = g_rxg_tlm[0]; /* S2_FIQ_RXGAIN_OFF */
+                    tw[25] = g_rxg_tlm[1];
                 }
                 if (async_submit(opened, i0, b0, wire > FIQ_CHUNK_BYTES ? FIQ_CHUNK_BYTES : wire) != 0 ||
                     (wire > FIQ_CHUNK_BYTES && async_submit(opened, i1, b1, FIQ_CHUNK_BYTES) != 0)) {

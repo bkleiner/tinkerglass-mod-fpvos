@@ -23,7 +23,6 @@
 #include "fpvos_rate.h"
 #include "fpvos_osd_link.h"
 #include "fpvos_rx.h"
-#include "fpvos_rx_gain.h"
 #include "fpvos_rxdfe.h"
 #include "fpvos_session.h"
 #include "fpvos_view_internal.h"
@@ -91,7 +90,6 @@ int cmd_reply_iq(int argc, char **argv) {
 #define JOIN_RXQ_SLOTS      256u /* while locking: holds a whole lock block */
 #define JOIN_RXQ_LIVE       64u  /* while replying: bounds the decoder's lag, rides out short load peaks */
 #define JOIN_RXQ_RESUME     8u   /* ... after an overflow, refill from here: long unbroken runs, whole bursts */
-#define JOIN_GAIN_US        150000u /* how often the receive gain is looked at (~27 bursts) */
 #define JOIN_AUQ            6u   /* pictures waiting for the hardware decoder (0.1 s) */
 #define JOIN_RX_WORKERS     3    /* one core is not enough: MCS 6 takes about 2.2 ms per 1 ms slot */
 #define JOIN_RX_NICE        (-15) /* before the stock services, after the USB thread (-10) */
@@ -137,11 +135,11 @@ typedef struct {
     uint32_t         auq_head, auq_tail, au_drops, au_errs;
     int              au_done;
     uint64_t         au_wait_key;   /* waiting for that keyframe since (0: not waiting) */
-    int              gain_req;   /* under a_mu: send gain_down for gain_ant */
+    int              gain_req;   /* under a_mu: send gain_down */
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
     int              use_bins;
-    uint32_t         gain_ant, gain_down, gain_tlm;
+    uint32_t         gain_ant, gain_down, gain_tlm[2];
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
@@ -473,7 +471,7 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_enqueue(c, slot);
     s2_sched_tlm_from_slot(slot, &c->tlm);
     c->tlm_valid = 1;
-    memcpy(&c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, sizeof c->gain_tlm);
+    memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, sizeof c->gain_tlm);
     jp_frame(slot);
     jp_tlm(&c->tlm);
     uint32_t len;
@@ -691,7 +689,6 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     if (c->gain_req) {
         c->gain_req = 0;
         pk->op = S2_DUPLEX_OP_RXGAIN;
-        pk->a0 = c->gain_ant;
         pk->a1 = c->gain_down;
         pthread_mutex_unlock(&c->a_mu);
         c->last_pkt_us = now;
@@ -886,12 +883,9 @@ typedef struct {
     fpvos_join_policy *policy;  /* when to play the handshake again */
     uint32_t           idle_s, last_dec;
     int                clip_told;
-    fpvos_rx_gain      gain;
-    int                gain_held;  /* the gain has been written at least once */
     int                sweep;
     uint32_t           good, seen;    /* pictures at the last look: without an error, shown */
-    uint64_t           t_gain, gain_n, gain_sum;
-    float              peak;
+    uint64_t           peak_n, peak_sum;
     uint64_t           last_vbytes, last_key, last_ask;
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
@@ -1003,11 +997,9 @@ static void *join_ctl_worker(void *arg) {
             pthread_mutex_unlock(&c->rx_mu);
             faded = fade_now;
             pthread_mutex_lock(&c->a_mu);
-            c->gain_down = faded ? 43u : (uint32_t)k->gain.down;
+            c->gain_down = faded ? 43u : S2_RXGAIN_AUTO;
             c->gain_req = 1;
             pthread_mutex_unlock(&c->a_mu);
-            k->gain.settle = 1;
-            k->t_gain = now;
             printf("join: fade %s: bursts=%llu searching=%llu fires=%u replies %s\n", faded ? "begins" : "ends", (unsigned long long)fs.bursts_locked,
                    (unsigned long long)fs.slots_seek, t.fires, t.enabled ? "on" : "muted");
         }
@@ -1020,31 +1012,6 @@ static void *join_ctl_worker(void *arg) {
                 c->gain_req = 1;
                 pthread_mutex_unlock(&c->a_mu);
             }
-        } else
-        /* Keep the received bursts within the converter's range (antennas 0 and 1, see ap_bridge.c). */
-        if (!faded && c->gain_ant < 2u && !c->free_run && now - k->t_gain >= JOIN_GAIN_US) {
-            fpvos_rx_stats gs;
-            pthread_mutex_lock(&c->rx_mu);
-            fpvos_rx_get_stats(c->rx, &gs);
-            pthread_mutex_unlock(&c->rx_mu);
-            uint32_t n = (uint32_t)(gs.bursts_locked - k->gain_n);
-            if (n >= FPVOS_GAIN_MIN_BURSTS) {
-                k->peak = (float)(gs.peak_sum - k->gain_sum) / (float)n;
-                /* Write the stock gain once too: until the first write the radio may be at another, far lower one. */
-                const int hold = !k->gain_held;
-                if (fpvos_rx_gain_step(&k->gain, k->peak, n) || hold) {
-                    k->gain_held = 1;
-                    k->gain.settle = 1;
-                    pthread_mutex_lock(&c->a_mu);
-                    c->gain_down = (uint32_t)k->gain.down;
-                    c->gain_req = 1;
-                    pthread_mutex_unlock(&c->a_mu);
-                    printf("join: rx peak %.0f of 2047: gain to -%d dB\n", k->peak, 2 * k->gain.down);
-                }
-                k->gain_n = gs.bursts_locked;
-                k->gain_sum = gs.peak_sum;
-            }
-            k->t_gain = now;
         }
 
         /* The keyframe the handshake asks for can get lost, and with intra refresh no other follows: ask while video
@@ -1147,14 +1114,15 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s r=%u seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%d/%08x bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u rejoin=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%u/-%u bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), k_join_ph[phase < 3u ? phase : 0u],
                    reply, c->next_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
                    st.rhythm_locked ? "LOCK" : "unlk", st.cycle_us, st.rms_us, c->rxq_ovf, k->policy->rejoins,
                    (unsigned long long)st.bursts_locked, (unsigned long long)st.bursts_detected,
                    (unsigned long long)st.bursts_missing, (unsigned long long)st.video_bytes, shown, c->au_drops, verr,
-                   k->peak, 2 * k->gain.down, c->gain_tlm,
+                   st.bursts_locked > k->peak_n ? (double)(st.peak_sum - k->peak_sum) / (double)(st.bursts_locked - k->peak_n) : 0.0,
+                   2u * (c->gain_tlm[0] >> 24 & 0x7fu), 2u * (c->gain_tlm[1] >> 24 & 0x7fu),
                    (unsigned long long)st.coded_bad[0], (unsigned long long)st.coded_blocks[0],
                    (unsigned long long)st.coded_bad[1], (unsigned long long)st.coded_blocks[1],
                    (unsigned long long)st.coded_bad[2], (unsigned long long)st.coded_blocks[2],
@@ -1164,6 +1132,8 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.slots_bins, (unsigned long long)st.slots_words, (unsigned long long)st.slots_ok,
                    c->track & ~S2_FIQ_TRACK_REPLIES, c->track & S2_FIQ_TRACK_REPLIES ? "+replies" : "",
                    kbps, quality, c->rate.requests);
+            k->peak_n = st.bursts_locked;
+            k->peak_sum = st.peak_sum;
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
                 printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): %s\n",
@@ -1571,6 +1541,8 @@ int cmd_join(int argc, char **argv) {
     fpvos_join_policy policy;
     fpvos_join_policy_init(&policy, t_start, c->have_bind);
     c->gain_ant = ant;
+    c->gain_down = fe.rx_mute ? S2_RXGAIN_AUTO : 0u; /* the bridge would take our replies for the air unit */
+    c->gain_req = !c->free_run;
     int stream_ok = syn_thr_ok;
     uint32_t epoch_frames = JOIN_EPOCH_FRAMES;
     const char *ef = getenv("FPVOS_JOIN_EPOCH"); /* bench: short epochs to exercise the restart */
