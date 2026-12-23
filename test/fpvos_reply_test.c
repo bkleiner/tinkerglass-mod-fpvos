@@ -1,8 +1,8 @@
 /*
  * fpvos_reply_test.c — the uplink burst made from its contents, taken apart again, and what the replies say.
  *
- * The bit places used here are made up: the real ones are not in the repository. With FPVOS_ASSETS=DIR (uplink.tab,
- * wifim1.ldpc) the same runs with those too.
+ * The header's bit places used here are made up: the real ones are not in the repository. With FPVOS_ASSETS=DIR
+ * (uplink.tab) the same runs with those too.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */

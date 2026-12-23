@@ -506,9 +506,9 @@ static void data_tones_init(fpvos_rx *rx) {
 }
 
 /* A rate's map, and which of its bits come inverted: by the tone's sign, and the data bits all of them. */
-static int ldpc_set_load(fpvos_rx *rx, size_t r, const char *path) {
+static int ldpc_set_make(fpvos_rx *rx, size_t r) {
     ar8030_ldpc_map *map = &rx->ldpc_map[r];
-    if (ar8030_ldpc_map_load(map, path) != 0) return -1;
+    if (ar8030_ldpc_map_make(map, k_ldpc_mcs[r]) != 0) return -1;
     const size_t n = (size_t)map->words * AR8030_LDPC_N, data = (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[r]));
     const size_t per_tone = r == FPVOS_LDPC_BASE || r == FPVOS_LDPC_SLOW ? 1u : k_ldpc_mcs[r] == 6 ? 4u : 2u;
     uint8_t *flip = rx->ldpc_flip[r] = malloc(2u * n);
@@ -526,7 +526,7 @@ static int ldpc_set_load(fpvos_rx *rx, size_t r, const char *path) {
     if (ar8030_words_table(w, map->map, map->words, k_ldpc_code[r], (int)per_tone) == 0) {
         rx->words_tab[r] = w;
     } else {
-        fprintf(stderr, "fpvos_rx: %s has gaps or another layout: MCS %d cannot be corrected on the DSP\n", path, k_ldpc_mcs[r]);
+        fprintf(stderr, "fpvos_rx: MCS %d cannot be corrected on the DSP\n", k_ldpc_mcs[r]);
         free(w);
     }
     rx->ldpc_ok[r] = 1;
@@ -1948,7 +1948,7 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
     ar8030_osd_init(&rx->osd);
 
     /* Optional external layouts: base rate (wifi.layout) + faster rates
-     * (wifi3.layout, wifi5.layout, wifi6.layout) + LDPC maps (wifi3.ldpc, wifi6.ldpc, and wifi0.ldpc and wifim1.ldpc for MCS 0 and -1). */
+     * (wifi3.layout, wifi5.layout, wifi6.layout). */
     if (cfg->assets_dir && *cfg->assets_dir) {
         char path[512];
         char loaded[256];
@@ -1970,13 +1970,8 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
             }
         }
         data_tones_init(rx);
-        for (size_t r = 0u; r < FPVOS_LDPC_SETS; r++) {
-            const int laid = k_ldpc_mcs[r] == 5 ? 3 : k_ldpc_mcs[r]; /* MCS 5 lays its code words out like MCS 3 */
-            if (laid < 0) snprintf(path, sizeof path, "%s/wifim1.ldpc", cfg->assets_dir);
-            else snprintf(path, sizeof path, "%s/wifi%d.ldpc", cfg->assets_dir, laid);
-            if (ldpc_set_load(rx, r, path) != 0) continue;
-            lpos += (size_t)snprintf(loaded + lpos, sizeof(loaded) - lpos, "%s%s (MCS %d)", lpos ? ", " : "",
-                                     strrchr(path, '/') + 1, k_ldpc_mcs[r]);
+        for (size_t r = 0u; !cfg->uncoded && r < FPVOS_LDPC_SETS; r++) {
+            if (ldpc_set_make(rx, r) != 0) fprintf(stderr, "fpvos_rx: no error correction for MCS %d\n", k_ldpc_mcs[r]);
         }
         if (!rx->l1_ok) rx->ldpc_ok[FPVOS_LDPC_BASE] = 0;
         fprintf(stderr, "fpvos_rx: loaded tables from %s: %s\n",

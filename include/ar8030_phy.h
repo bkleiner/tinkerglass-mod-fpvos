@@ -74,6 +74,11 @@ int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDP
 int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out);
 
+#define AR8030_LDPC_MAX_WORDS 8 /* MCS 6 */
+/* Where on air a rate's code bits are, for a block of 12 data symbols: at[code bit], counted over the block's code words.
+ * Returns how many words those are, 0 for a rate it does not know. MCS 5 has the order of MCS 3. */
+int ar8030_interleaver(int mcs, uint16_t *at);
+
 /* The same at rate 1/2 */
 int ar8030_ldpc_syndrome(const uint8_t bits[AR8030_LDPC_N],
                          const uint8_t *target,

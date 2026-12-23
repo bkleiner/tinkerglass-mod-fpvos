@@ -250,7 +250,7 @@ static const char *end_text(int code) {
 
 /* Files `join` cannot do without. */
 static const char *missing_file(const char *assets) {
-    static const char *const need[] = { "wifi.layout", "wifim1.ldpc", "uplink.tab" };
+    static const char *const need[] = { "wifi.layout", "uplink.tab" };
     char p[400];
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
         snprintf(p, sizeof p, "%s/%s", assets, need[i]);

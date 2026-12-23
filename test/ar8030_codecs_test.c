@@ -347,8 +347,32 @@ static void test_scrambling(void) {
     assert(ones == 4621u && last == 0xe298u); /* no new start at 4608 */
 }
 
+static void test_interleaver(void) {
+    /* FNV-1a over the maps taken from recordings */
+    static const struct { int mcs, words; uint64_t sum; } k_map[] = {
+        { -1, 1, 0x3cb64b7b0d46aa2dull }, { 0, 2, 0x17da08ce9f80e995ull }, { 3, 4, 0xb41f456ff8a23a5dull }, { 5, 4, 0xb41f456ff8a23a5dull }, { 6, 8, 0x72227ce494503d35ull },
+    };
+    static uint16_t at[AR8030_LDPC_MAX_WORDS * AR8030_LDPC_N];
+    for (size_t m = 0; m < sizeof k_map / sizeof k_map[0]; m++) {
+        static uint8_t seen[AR8030_LDPC_MAX_WORDS * AR8030_LDPC_N];
+        const int n = k_map[m].words * AR8030_LDPC_N;
+        uint64_t sum = 0xcbf29ce484222325ull;
+        memset(seen, 0, sizeof seen);
+        assert(ar8030_interleaver(k_map[m].mcs, at) == k_map[m].words);
+        for (int i = 0; i < n; i++) {
+            assert(at[i] < n && !seen[at[i]]);
+            seen[at[i]] = 1u;
+            sum = (sum ^ (at[i] & 0xffu)) * 0x100000001b3ull;
+            sum = (sum ^ (at[i] >> 8)) * 0x100000001b3ull;
+        }
+        assert(sum == k_map[m].sum);
+    }
+    assert(ar8030_interleaver(4, at) == 0);
+}
+
 int main(void) {
     test_scrambling();
+    test_interleaver();
     test_ldpc_rate_34();
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();

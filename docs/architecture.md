@@ -92,7 +92,7 @@ without a single right code word the receiver goes back to symbols and learns an
 (`words_kernel.py`; `ar8030_slot_words()` is the step in C). It needs to know which soft value belongs
 where in a code word. Word `w` and word `w + words/2` use the same tones and bits, six symbols apart, so one table serves
 such a pair and the decoder works on both at once. MCS -1 has one word a block, each bit on two tones: the DSP adds the two
-and decodes the word as both halves of a pair. The tables come from the interleavers in the assets, so the host writes
+and decodes the word as both halves of a pair. The host makes the tables from the bit order below and writes
 them to the radio's RAM at start (`fpvos_rx_maps()`).
 A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
 
@@ -210,9 +210,16 @@ The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`).
 
 All checks of a received block come out at zero with this, nothing is learned.
 
-**Bit order** (bench maps `wifi*.ldpc`): one permutation of 768 positions serves all rates. It gives the tone, turned by
-a multiple of 48 that depends on the rate and on `p mod 4` or `p mod 2`; the three thirds of a word follow each other
-through the symbols.
+**Bit order** (`ar8030_interleaver`). Exact for all 34,560 places of MCS -1, 0, 3 and 6. Take the places on air in steps of
+one bit (MCS -1, 0) or of a tone's 2 or 4 bits (MCS 3 and 5, 6), in rows of 48 steps (24 at MCS -1). Step `k` of row `r` is at
+
+`T = (start(r) + 27 * k) % 96`, with `u = 34 + 8 * (r / 8) - r % 8` and `start = u + 48 * (u % 3 != 1)`,
+
+`T` in 96ths of the block. Which third of which code word a bit belongs to is `T / 16`, `T / 8` or `T / 4` for MCS 0, 3, 6. The
+bit within the third comes from one list of 768, the same for all rates, entered at `place % 768`, shifted by a multiple of
+48 for each bit of a tone. At MCS -1 `start = u + 24 * (u % 3 + 1)` and `T` counts half steps. The list was taken from recordings;
+no rule for it was found (not a quadratic, not linear over GF(2), not a shift register), except that the last 4 of its 16
+rows by `T % 16` hold all bits with `(bit / 4) % 4 == 3`.
 
 **Block contents**, big-endian unless noted. MCS 6 has two parts of 576 bytes, every other rate one:
 

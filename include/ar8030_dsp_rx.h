@@ -10,7 +10,7 @@
  *   2. Cyclic-prefix autocorrelation timing + fractional CFO estimation
  *   3. Radix-2 512-pt / 1024-pt complex FFT & IFFT
  *   4. Up to 4-antenna MRC channel estimation & equalization (header symbols 1..2)
- *   5. AR8030W2 layout + AR8030C1 LDPC map loaders & QPSK/16-QAM soft demod
+ *   5. AR8030W2 layout loader & QPSK/16-QAM soft demod
  *   6. Direct 512-pt IFFT uplink burst synthesizer (14 x 216 tones, CP=32)
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -36,7 +36,6 @@ extern "C" {
 #define AR8030_BASE_DATA_TONES  400
 #define AR8030_BASE_BLOCK_BITS  (12 * 432)
 #define AR8030_BASE_PAYLOAD     260
-#define AR8030_LDPC_MAX_WORDS   16
 
 typedef struct {
     float re;
@@ -332,13 +331,13 @@ size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
                                 int require_video_checks,
                                 uint8_t payload[AR8030_BASE_PAYLOAD]);
 
-/* AR8030C1 LDPC codeword bit-map loader (used with ar8030_ldpc_decode_word). */
+/* Where a rate's code bits are on air (ar8030_interleaver), for ar8030_ldpc_decode_word. */
 typedef struct {
     int       words;
     uint16_t *map; /* [words * AR8030_LDPC_N] */
 } ar8030_ldpc_map;
 
-int  ar8030_ldpc_map_load(ar8030_ldpc_map *m, const char *path);
+int  ar8030_ldpc_map_make(ar8030_ldpc_map *m, int mcs);
 void ar8030_ldpc_map_free(ar8030_ldpc_map *m);
 
 /* Direct Sparrow2 uplink burst synthesis (no 802.11n spoofing):

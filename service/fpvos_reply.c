@@ -330,17 +330,14 @@ static int is_order(const uint16_t *at, size_t n) {
 int fpvos_reply_load(fpvos_reply_tab *tab, const char *assets_dir, const char **bad) {
     struct { uint8_t magic[8]; uint16_t at[FPVOS_REPLY_HEADER_BITS]; uint8_t parity[36];
              float tones[FPVOS_REPLY_SHORT_TONES][2]; } u;
-    struct { uint8_t head[8]; uint16_t at[FPVOS_REPLY_DATA_BITS]; } d;
-    _Static_assert(sizeof u == 1268u && sizeof d == 4616u, "file layout");
+    _Static_assert(sizeof u == 1268u, "file layout");
 
     *bad = "uplink.tab";
     if (read_file(assets_dir, *bad, &u, sizeof u) != 0 || memcmp(u.magic, "FPUL\1\0\0\0", 8u) != 0 ||
         !is_order(u.at, FPVOS_REPLY_HEADER_BITS)) return -1;
-    *bad = "wifim1.ldpc";
-    if (read_file(assets_dir, *bad, &d, sizeof d) != 0 || !is_order(d.at, FPVOS_REPLY_DATA_BITS)) return -1;
     *bad = NULL;
     memcpy(tab->header_at, u.at, sizeof u.at);
-    memcpy(tab->data_at, d.at, sizeof d.at);
+    (void)ar8030_interleaver(-1, tab->data_at);
     for (size_t i = 0; i < sizeof tab->header_parity; i++) tab->header_parity[i] = (u.parity[i >> 3] >> (7u - (i & 7u))) & 1u;
     for (int i = 0; i < FPVOS_REPLY_SHORT_TONES; i++) {
         tab->short_tones[i].re = u.tones[i][0];

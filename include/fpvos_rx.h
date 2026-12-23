@@ -58,6 +58,7 @@ typedef struct {
     int                offset_override; /* nonzero: use offset_hz instead of mode default */
     double             offset_hz;       /* custom RX NCO shift in Hz */
     const char        *assets_dir;      /* optional dir with wifi.layout / wide layouts */
+    int                uncoded;         /* tests only: the blocks have no code words, take the bits as they come */
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
     FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */

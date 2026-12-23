@@ -468,6 +468,7 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     fpvos_rx_config cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.assets_dir = dir;
+    cfg.uncoded = 1;
     cfg.on_au = route_on_au;
     cfg.on_mac = route_on_mac;
     cfg.on_burst = route_on_burst;
@@ -622,6 +623,7 @@ static void test_multi_rate_layout_selection(void) {
     fpvos_rx_config cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.assets_dir = dir;
+    cfg.uncoded = 1;
     cfg.on_burst = route_on_burst;
     cfg.on_mac = route_on_mac;
     cfg.cb_ctx = &cap;

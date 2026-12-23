@@ -53,7 +53,7 @@ The assets directory is made at run time and **never committed**:
 |---|---|
 | `uplink.tab` | the reply's header places and first pattern (1,268 bytes) |
 | `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it `join` makes up an address, and the air unit has to be paired again |
-| `wifi.layout`, `wifi3/5/6.layout`, `wifi0/3/6.ldpc`, `wifim1.ldpc` | receive tables (`wifim1`: MCS -1, and the replies); `join` refuses to start without `wifi.layout`, `wifim1.ldpc` and `uplink.tab`. With one missing, or with gaps in it (`0xffff`), the DSP stops at the symbols and the ARM does the rest; `join` says so |
+| `wifi.layout`, `wifi3/5/6.layout` | receive tables; `join` refuses to start without `wifi.layout` and `uplink.tab` |
 
 ## Replies
 

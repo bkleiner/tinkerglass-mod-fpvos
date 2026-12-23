@@ -1992,32 +1992,15 @@ size_t ar8030_base_layout_apply(const ar8030_base_layout *l, int block,
     return len;
 }
 
-int ar8030_ldpc_map_load(ar8030_ldpc_map *m, const char *path) {
-    if (!m || !path) return -1;
+int ar8030_ldpc_map_make(ar8030_ldpc_map *m, int mcs) {
+    if (!m) return -1;
     memset(m, 0, sizeof *m);
-    FILE *f = fopen(path, "rb");
-    if (!f) return -2;
-
-    char magic[8];
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "AR8030C1", 8) != 0) {
-        fclose(f);
-        return -3;
-    }
-    size_t cap = (size_t)AR8030_LDPC_MAX_WORDS * (size_t)AR8030_LDPC_N;
-    uint16_t *buf = malloc(cap * sizeof(uint16_t));
-    if (!buf) {
-        fclose(f);
-        return -4;
-    }
-    size_t got = fread(buf, sizeof(uint16_t), cap, f);
-    fclose(f);
-    if (got == 0 || (got % (size_t)AR8030_LDPC_N) != 0) {
-        free(buf);
-        return -5;
-    }
-    m->words = (int)(got / (size_t)AR8030_LDPC_N);
-    m->map = buf;
-    return 0;
+    m->map = malloc((size_t)AR8030_LDPC_MAX_WORDS * AR8030_LDPC_N * sizeof *m->map);
+    if (!m->map) return -1;
+    m->words = ar8030_interleaver(mcs, m->map);
+    if (m->words > 0) return 0;
+    ar8030_ldpc_map_free(m);
+    return -1;
 }
 
 void ar8030_ldpc_map_free(ar8030_ldpc_map *m) {

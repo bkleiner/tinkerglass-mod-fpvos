@@ -32,11 +32,11 @@ extern "C" {
 typedef struct {
     uint16_t  header_at[FPVOS_REPLY_HEADER_BITS];    /* code bit -> place among the non-pilot tones of the header symbols */
     uint8_t   header_parity[FPVOS_REPLY_HEADER_BITS - 96u]; /* turned over on top of the code */
-    uint16_t  data_at[FPVOS_REPLY_DATA_BITS];        /* the same for the data: wifim1.ldpc */
+    uint16_t  data_at[FPVOS_REPLY_DATA_BITS];        /* the same for the data: the order of downlink MCS -1 */
     ar8030_cf short_tones[FPVOS_REPLY_SHORT_TONES];
 } fpvos_reply_tab;
 
-/* Reads uplink.tab and wifim1.ldpc. Returns 0, or -1 with the file's name in *bad. */
+/* Reads uplink.tab. Returns 0, or -1 with the file's name in *bad. */
 int fpvos_reply_load(fpvos_reply_tab *tab, const char *assets_dir, const char **bad);
 
 /* The identity in the training symbol (and in the downlink's symbol 0 once linked; 0 there while idle). */
