@@ -610,6 +610,20 @@ uint32_t ar8030_s2_txdfe_burst_ticks(uint32_t n_samples) {
     return ((n_syms + 1u) * 1024u) * AR8030_S2_TICKS_PER_15M36 + AR8030_S2_TXDFE_TAIL_TICKS;
 }
 
+#define TXDFE_DAC_HZ 247.0e6
+
+int ar8030_s2_txdfe_rate(uint32_t desc[AR8030_S2_TXDFE_DESC_WORDS], double rate_hz) {
+    if (!desc || !(rate_hz >= TXDFE_DAC_HZ / 64.0) || rate_hz > TXDFE_DAC_HZ / 16.0) return -1;
+    desc[12] = (uint32_t)(16.0 * rate_hz / TXDFE_DAC_HZ * 536870912.0 + 0.5); /* 2^29: four doublings end at the DAC's rate */
+    return 0;
+}
+
+uint32_t ar8030_s2_txdfe_burst_ticks_at(uint32_t n_samples, double rate_hz) {
+    if (n_samples == 0u || n_samples > AR8030_S2_TXDFE_MAX_SAMPLES || !(rate_hz >= 1.0e6)) return 0u;
+    const double chunks = (double)((n_samples + 1023u) / 1024u + 1u); /* and the flush */
+    return (uint32_t)(chunks * 1024.0 / rate_hz * 122.88e6 + 1.0) + AR8030_S2_TXDFE_TAIL_TICKS;
+}
+
 int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
                                uint8_t seq_tag, uint32_t desc_out[AR8030_S2_TXDFE_DESC_WORDS]) {
     if (!desc_out || n_samples == 0u || n_samples > AR8030_S2_TXDFE_MAX_SAMPLES) return -1;

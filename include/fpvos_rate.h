@@ -2,8 +2,7 @@
  * fpvos_rate.h — which rate (MCS) the air unit is asked to send at.
  *
  * The receiver chooses the rate: the header of its replies carries a request, repeated until the air unit's
- * bursts arrive at that rate. We cannot build headers yet, but join.bin holds a request for every rate we decode,
- * in replies that are otherwise ordinary status replies, so those are played again.
+ * bursts arrive at that rate (fpvos_link.h puts it there).
  *
  * Pure logic with no I/O or clock, for the host test. The policy goes by failed blocks only. Whether a higher rate
  * would work is not known before it is tried, so one that failed is left alone for a while, longer each time.
@@ -18,9 +17,7 @@
 #include <string.h>
 
 #define FPVOS_RATES            5
-#define FPVOS_RATE_JOIN_COUNT  960u /* the join.bin that the reply numbers below belong to */
 #define FPVOS_RATE_RUN         3u   /* a request is this many replies long */
-#define FPVOS_RATE_STAND_IN    32u  /* this many replies further on: a status reply without a request */
 
 #define FPVOS_RATE_ASK_US      250000u  /* a request takes ~60 ms to get on air, the answer some more */
 #define FPVOS_RATE_ASK_MAX     8u       /* automatic: a higher rate not given after this many requests is left alone */
@@ -32,8 +29,8 @@
 #define FPVOS_RATE_BLOCK_MAX   80000000u
 
 /* lowest first; `stat` is the rate's place in fpvos_rx_stats.coded_blocks */
-static const struct { int mcs; uint32_t reply; int stat; } k_fpvos_rate[FPVOS_RATES] = {
-    { -1, 28u, 4 }, { 0, 312u, 3 }, { 3, 578u, 0 }, { 5, 702u, 1 }, { 6, 845u, 2 },
+static const struct { int mcs; int stat; } k_fpvos_rate[FPVOS_RATES] = {
+    { -1, 4 }, { 0, 3 }, { 3, 0 }, { 5, 1 }, { 6, 2 },
 };
 
 typedef struct {
@@ -71,15 +68,6 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
     if (end == s || *end || v < -1 || v > 6 || (r->max = fpvos_rate_index((int)v)) < 0) return -1;
     r->on = 1;
     return 0;
-}
-
-/* The reply to play in place of `reply` of join.bin: the recording's own requests must not undo ours. `handshake`:
- * its first pass, in which the air unit is led up from MCS -1; only what goes above the maximum is left out. */
-static inline uint32_t fpvos_rate_reply(const fpvos_rate *r, uint32_t reply, int handshake) {
-    if (!r->on) return reply;
-    for (int i = handshake ? r->max + 1 : 0; i < FPVOS_RATES; i++)
-        if (reply - k_fpvos_rate[i].reply < FPVOS_RATE_RUN) return reply + FPVOS_RATE_STAND_IN;
-    return reply;
 }
 
 static inline void fpvos_rate_go(fpvos_rate *r, int target, uint64_t now_us) {

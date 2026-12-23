@@ -1351,6 +1351,12 @@ static void test_bb28_and_rfc_tx_builders(void) {
     assert(ar8030_s2_build_txdfe_desc(0x73100004u, 1024u, 0x5au, tx_desc) < 0); /* unaligned qword */
     assert(ar8030_s2_build_txdfe_desc(0x73100000u, 25601u, 0x5au, tx_desc) < 0);/* > 25*1024 samples */
     assert(ar8030_s2_build_txdfe_desc(0x7311e000u, 25600u, 0x5au, tx_desc) == 0);/* full fpvDROID reply */
+    assert(tx_desc[12] == 0x20000000u);
+    assert(ar8030_s2_txdfe_rate(tx_desc, 11.2e6) == 0 && tx_desc[12] == 0x17375883u);
+    assert(ar8030_s2_txdfe_rate(tx_desc, 5.6e6) == 0 && tx_desc[12] == 0x0b9bac42u);
+    assert(ar8030_s2_txdfe_rate(tx_desc, 3.84e6) == -1 && ar8030_s2_txdfe_rate(tx_desc, 15.5e6) == -1);
+    assert(ar8030_s2_txdfe_rate(tx_desc, 247.0e6 / 16.0) == 0 && tx_desc[12] == 0x20000000u);
+    assert(ar8030_s2_txdfe_burst_ticks_at(18432u, 11.2e6) == 221653u);
     assert(((tx_desc[1] >> 14) & 0x3ffu) == 25u && (tx_desc[35] & 0x3ffffu) == 25600u);
     assert(ar8030_s2_build_txdfe_desc(0x73100000u, 0u, 0x5au, tx_desc) < 0);    /* zero samples */
     assert(ar8030_s2_build_txdfe_desc(0x7311e000u, 20889u, 0x5au, tx_desc) == 0);

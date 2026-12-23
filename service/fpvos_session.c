@@ -248,11 +248,11 @@ static const char *end_text(int code) {
     }
 }
 
-/* Files `join` cannot do without. It would make the last one itself, but for another air unit (docs/status.md). */
-static const char *missing_file(const char *assets, int pair) {
-    static const char *const need[] = { "wifi.layout", "join.bin", "join.bin.s2iq", "bind.bin", "bind.bin.s2iq" };
+/* Files `join` cannot do without. */
+static const char *missing_file(const char *assets) {
+    static const char *const need[] = { "wifi.layout", "wifim1.ldpc", "uplink.tab" };
     char p[400];
-    for (size_t i = 0; i < (pair ? 5u : 3u); i++) {
+    for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
         snprintf(p, sizeof p, "%s/%s", assets, need[i]);
         if (access(p, R_OK) != 0) return need[i];
     }
@@ -274,7 +274,7 @@ int cmd_session(int argc, char **argv) {
     log_open();
     fpvos_session_status_on();
 
-    const char *miss = missing_file(assets, pair);
+    const char *miss = missing_file(assets);
     if (miss) {
         printf("session: no %s in %s\n", miss, assets);
         status_write(0, "red", "Files missing", miss, "Failed", -1);

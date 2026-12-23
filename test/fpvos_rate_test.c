@@ -47,21 +47,7 @@ int main(void) {
     assert(fpvos_rate_parse(&r, "auto") == 0 && r.max == 4 && r.automatic);
     assert(fpvos_rate_parse(&r, "auto:3") == 0 && r.max == 2 && r.automatic);
 
-    /* the recording's requests: all left out of the loop, in the handshake only those above the maximum */
-    for (int hs = 0; hs < 2; hs++)
-        for (uint32_t i = 0; i < FPVOS_RATE_JOIN_COUNT; i++) {
-            const uint32_t p = fpvos_rate_reply(&r, i, hs);
-            assert(p < FPVOS_RATE_JOIN_COUNT);
-            int asks = -1, was = -1;
-            for (int k = 0; k < FPVOS_RATES; k++) {
-                if (p - k_fpvos_rate[k].reply < 3u) asks = k;
-                if (i - k_fpvos_rate[k].reply < 3u) was = k;
-            }
-            assert(asks <= (hs ? r.max : -1));
-            if (was < 0 || (hs && was <= r.max)) assert(p == i);
-        }
-    memset(&r, 0, sizeof r); /* without the option nothing changes */
-    for (uint32_t i = 0; i < FPVOS_RATE_JOIN_COUNT; i++) assert(fpvos_rate_reply(&r, i, 0) == i);
+    memset(&r, 0, sizeof r); /* without the option nothing is asked */
     assert(fpvos_rate_step(&r, 1u, A.n, A.bad, 1) == -1);
 
     /* fixed, from either side; nothing is asked during the handshake or once it is right */

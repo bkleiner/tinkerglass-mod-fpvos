@@ -19,6 +19,7 @@
 #define FPVOS_TRACK_FN static __attribute__((noinline, minsize, unused))
 #define FPVOS_COMB_FN __attribute__((noinline, minsize, unused)) static
 #include "../../include/fpvos_combine.h"
+#include "../../include/fpvos_reply_loop.h"
 #include "../../include/fpvos_rx_gain.h"
 #include "../../include/fpvos_search.h"
 #include "../../include/fpvos_track.h"
@@ -156,6 +157,7 @@ static void dcache_clean_range(uint32_t addr, uint32_t len) {
 #define DUPLEX_MAGIC        0x57505646u /* 'FVPW' host -> AP packet during CMD_STREAM_DUPLEX */
 #define DUPLEX_OP_WRITE     1u /* a0 = addr, a1 = len, then len bytes */
 #define DUPLEX_OP_READY     2u /* a0 = slot, a1 = seq */
+#define DUPLEX_OP_SAY       9u /* fpvos_reply_loop.h */
 #define DUPLEX_OP_HB        3u
 #define DUPLEX_OP_ANCHOR    4u /* a0 = anchor_tx, a1 = anchor_frac */
 #define DUPLEX_OP_TURN      7u
@@ -439,7 +441,7 @@ static void sched_tlm(volatile uint32_t *out) {
  * it arrives (state kept across polls), so a 16 KiB packet whose USB data is still in flight
  * does not stall FIQ1 streaming for whole 1 ms RTOS ticks. A WRITE to a slot that is still
  * PLAYING is deferred (header kept) until the burst has finished; order is preserved. */
-static uint32_t g_dx_addr, g_dx_left, g_dx_sink; /* sink: 1 = nowhere, 2 = the DSP's table */
+static uint32_t g_dx_addr, g_dx_left, g_dx_sink; /* sink: 1 = nowhere, 2 = the DSP's table, 3 = g_loop.in */
 static fpvos_bins_sched g_bins;     /* which symbols are in which block */
 static fpvos_bins_step  g_bins_step;
 static uint32_t         g_bins_words; /* the DSP goes on to the data bits */
@@ -482,7 +484,12 @@ static int dx_read(void *dev, void *dst, uint32_t len, uint32_t k) {
     return n;
 }
 
+static fpvos_reply_loop g_loop;
+static uint32_t g_say, g_make, g_make_seq, g_make_sym; /* the order arriving; a reply is being made, which, its next symbol */
+
 static void duplex_reset(void) {
+    g_make = 0u;
+    fpvos_loop_reset(&g_loop);
     g_dx_addr = g_dx_left = g_dx_sink = 0u;
     g_bins.on = g_bins.run = g_bins.renew = g_bins_words = g_tab_new = g_ul_known = 0u;
     g_seek_on = g_seek_new = g_muted = 0u;
@@ -508,6 +515,8 @@ static int duplex_begin_write(uint32_t addr, uint32_t len) {
     if (g_dx_sink) g_duplex_rejects++;
     return 1;
 }
+
+static uint32_t reply_step(void);
 
 /* ---- RX gain ----
  * A direct write of the RFIC's gain register takes effect within two samples and without a new receive
@@ -688,6 +697,7 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_OP_BINS         3u          /* and a2 = first window, a3 = symbols, a4 = its place in the cycle of 35 */
 #define DSP_OP_SEEK         4u          /* a1 = where FPVOS_SEEK_* go, a3 = 0 */
 #define DSP_OP_GATHER       5u          /* both antennas of a block and COV; then WEIGHTS from us, and an op with COMB set */
+#define DSP_OP_REPLY        6u          /* a symbol of a reply: a0 = its message, a1 = where it goes, a2 = the carrier's turns */
 #define DSP_COMB            0x138u
 #define DSP_COV             0x190u      /* FPVOS_COMB_RAW_WORDS for each of FPVOS_COMB_PARTS */
 #define DSP_WEIGHTS         0x1e0u      /* two for each */
@@ -704,6 +714,47 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                 g_dsp_c44b, g_dsp_at_bb, g_dsp_t0, g_dsp_tries;
+
+/* ---- Replies ----
+ * Made here, up to two ahead: the message by fpvos_reply_loop.h, then each symbol as a DSP job of its own, about 12 us, so that
+ * a block that comes in between waits no longer than that. */
+__attribute__((noinline, minsize))
+static uint32_t reply_begin(void) {
+    struct fpvos_sched *sc = SCHED;
+    if (!g_loop.on || g_dsp_state != DSP_RUNS || sc->enable != FPVOS_SCHED_MAGIC) return 0u;
+    for (uint32_t n = sc->consume_seq, i = 0u; i < 2u; i++, n++) {
+        const uint32_t k = n & 1u, state = sc->slot[k].state;
+        if (state == FPVOS_SLOT_PLAYING) return 0u; /* of the reply before: soon over */
+        if (state == FPVOS_SLOT_READY && sc->slot[k].seq == n) continue;
+        sc->slot[k].state = FPVOS_SLOT_FREE;
+        fpvos_loop_next(&g_loop, (volatile uint32_t *)(uintptr_t)(sc->slot[k].addr + FPVOS_SLOT_MSG_AT));
+        g_make_seq = n;
+        g_make_sym = 0u;
+        g_make = 1u;
+        return 1u;
+    }
+    return 0u;
+}
+
+/* The next symbol if the DSP is free; the slot is ready when the last one is done. 0 = nothing to do. */
+__attribute__((noinline, minsize))
+static uint32_t reply_step(void) {
+    if (!g_make && !reply_begin()) return 0u;
+    if (DSP_DMEM(DSP_MB + 4u) != 0u) return 1u;
+    const uint32_t k = g_make_seq & 1u, s = g_make_sym++, slot = SCHED->slot[k].addr;
+    if (s == FPVOS_SLOT_SYMBOLS) {
+        g_make = 0u;
+        if (sched_set_ready(k, g_make_seq) != 0) g_duplex_rejects++;
+        return 1u;
+    }
+    DSP_DMEM(DSP_MB + 0x08u) = slot + FPVOS_SLOT_MSG_AT + 4u * FPVOS_SLOT_MSG_WORDS * s;
+    DSP_DMEM(DSP_MB + 0x0cu) = slot + FPVOS_SLOT_SYM_AT + FPVOS_SLOT_SYM_BYTES * s;
+    DSP_DMEM(DSP_MB + 0x10u) = slot + FPVOS_SLOT_TURNS_AT;
+    __asm__ volatile("dsb sy" ::: "memory");
+    DSP_DMEM(DSP_MB + 0x04u) = DSP_OP_REPLY;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 1u;
+}
 
 static uint32_t bb_since(uint32_t t0) {
     return fpvos_sched_sub(fpvos_sched_lin(REG32(BB_TIMER_0)), t0);
@@ -901,6 +952,10 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
                            const volatile uint32_t *l1c, uint32_t cal, uint32_t ddc) {
     volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
     uint32_t len = 0u;
+    if (g_make) { /* a reply's symbol may be at work: 100 us is far more than it takes */
+        const uint32_t t0 = REG32(DWT_CYCCNT);
+        while (DSP_DMEM(DSP_MB + 4u) != 0u && REG32(DWT_CYCCNT) - t0 < DSP_JOB_MAX / 9u) { }
+    }
     if (ddc) {
         if (g_seek_new) {
             fpvos_seek_reset(&g_seek, &g_bins);
@@ -978,18 +1033,23 @@ __attribute__((noinline, minsize))
 static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
     static uint32_t order_seek; /* of the order that is arriving */
     uint32_t handled = 0u, budget = 114688u, moved = 0u;
+    const uint32_t making = reply_step();
     if (g_duplex_end) return 0u; /* after END the next OUT packet is a bridge command: leave it queued */
     for (;;) {
         if (g_dx_hold && !duplex_begin_write(g_dx_hold_addr, g_dx_hold_len)) break;
         if (g_dx_left) {
             uint32_t c = g_dx_left > MAX_SHM_XFER ? MAX_SHM_XFER : g_dx_left;
-            uint8_t *dst = g_dx_sink ? g_tx : (uint8_t *)(uintptr_t)g_dx_addr;
+            uint8_t *dst = g_dx_sink % 3u ? g_tx : (uint8_t *)(uintptr_t)g_dx_addr;
             int n = dx_read(dev, dst, c, 3u);
             if (n <= 0) break;
             if ((uint32_t)n > c) n = (int)c;
             if (!g_dx_sink) {
                 dcache_clean_range(g_dx_addr, (uint32_t)n);
                 g_dx_addr += (uint32_t)n;
+            }
+            if (g_dx_sink == 3u) {
+                g_dx_addr += (uint32_t)n;
+                if (g_dx_left == (uint32_t)n) (void)fpvos_loop_order(&g_loop, g_say);
             }
             if (g_dx_sink == 2u) { /* what is for the bridge, then the DSP's table */
                 const uint32_t *v = (const uint32_t *)g_tx;
@@ -1029,6 +1089,15 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
             (void)duplex_begin_write(h->a0, h->a1);
         } else if (h->cmd == DUPLEX_OP_READY) {
             if (sched_set_ready(h->a0, h->a1) != 0) g_duplex_rejects++;
+        } else if (h->cmd == DUPLEX_OP_SAY) {
+            g_say = h->a0;
+            if (h->a1 == sizeof g_loop.in) {
+                g_dx_addr = (uint32_t)(uintptr_t)g_loop.in;
+                g_dx_left = h->a1;
+                g_dx_sink = 3u;
+            } else {
+                (void)fpvos_loop_order(&g_loop, g_say);
+            }
         } else if (h->cmd == DUPLEX_OP_ANCHOR) {
             sched_anchor(h->a0, h->a1);
             if (g_bins_words && g_bins.on && g_track.taken >= TRACK_SURE) {
@@ -1053,7 +1122,7 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
             break;
         }
     }
-    return handled + moved;
+    return handled + moved + making;
 }
 
 static void async_pkt_free_cb(void *raw_hdr) {
@@ -1613,7 +1682,10 @@ static void fpvos_ap_task(void *arg) {
                     if (ring && g_rr_unsure && ++unsure < 2000u) continue; /* limited: with the radio stopped it never ends */
                     /* The ring holds 4 ms more: sleep now, when nothing is waiting, not after a fixed number of blocks */
                     uint32_t rest = ring && no_yield >= 16u;
-                    if (duplex && !rest && duplex_poll(opened, 8u) != 0u) continue;
+                    /* The next symbol of a reply, or an order that is half here. New orders are looked for after each block:
+                     * the host always has a packet waiting, and taking that at once kept both sides busy with it. Not while the
+                     * loop stands still: then its orders come one after the other, and each one's answer counts. */
+                    if (duplex && !rest && (reply_step() != 0u || ((!g_loop.on || (g_dx_left | g_dx_hold)) && duplex_poll(opened, 8u) != 0u))) continue;
                     VTASK_DELAY(1u);
                     no_yield = 0u;
                     idle_ms++;
@@ -1680,6 +1752,7 @@ static void fpvos_ap_task(void *arg) {
                     tw[24] = g_rxg_tlm[0]; /* S2_FIQ_RXGAIN_OFF */
                     tw[25] = g_rxg_tlm[1];
                     tw[26] = g_comb_tlm; /* S2_FIQ_COMB_OFF */
+                    tw[27] = FPVOS_SAY_REPORT(g_loop.last, g_loop.packet); /* S2_FIQ_SAY_OFF */
                 }
                 if (async_submit(opened, i0, b0, wire > FIQ_CHUNK_BYTES ? FIQ_CHUNK_BYTES : wire) != 0 ||
                     (wire > FIQ_CHUNK_BYTES && async_submit(opened, i1, b1, FIQ_CHUNK_BYTES) != 0)) {

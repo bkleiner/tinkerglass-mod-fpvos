@@ -7,7 +7,6 @@
  *               fpvOS 0x80-framed record file (--width=W --height=H --fps=N --raw-hevc)
  *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)
  *   join        Link to a paired air unit: uplink replies, live video, OSD (fpvos_join.c)
- *   reply-iq    Build the reply IQ files for join
  *   tx-cal      Measure the transmit timing (fpvos_cmd_txcal.c)
  *   osd-test    Made-up OSD in DJI's overlay, without the radio
  *   self-test   Verify MAC, WiMAX LDPC, S2 DSP record-chain, and 512-pt FFT/IFFT on device
@@ -316,7 +315,6 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "session")) return cmd_session(argc, argv);
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
     if (!strcmp(cmd, "osd-test")) return cmd_osd_test(argc, argv);
-    if (!strcmp(cmd, "reply-iq")) return cmd_reply_iq(argc, argv);
 
     const int join = !strcmp(cmd, "join"), cal = !strcmp(cmd, "tx-cal"), stock = !strcmp(cmd, "stock");
     if (join || cal || stock) {
@@ -330,6 +328,6 @@ int main(int argc, char **argv) {
         return join ? cmd_join(argc, argv) : cal ? cmd_tx_cal(argc, argv) : fpvos_radio_stock() == 0 ? 0 : 1;
     }
 
-    fprintf(stderr, "usage: fpvos_view session|replay <file>|tx-cal|join|osd-test|reply-iq|stock|self-test\n");
+    fprintf(stderr, "usage: fpvos_view session|replay <file>|tx-cal|join|osd-test|stock|self-test\n");
     return 2;
 }

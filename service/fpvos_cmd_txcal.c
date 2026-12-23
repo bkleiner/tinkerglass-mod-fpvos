@@ -37,7 +37,8 @@
 #include <unistd.h>
 
 #include "ar8030_tx.h"
-#include "fpvdroid_reply.h"
+#include "fpvos_link.h"
+#include "fpvos_reply.h"
 #include "fpvos_rx.h"
 #include "fpvos_session.h"
 #include "fpvos_view_internal.h"
@@ -80,12 +81,12 @@ static int cmp_dbl(const void *a, const void *b) {
 
 static double g_txcal_tone_hz = 250e3;
 static double g_txcal_amp = 1800.0;
-static const char *g_txcal_wave = NULL; /* --wave=FILE: raw complex int16 samples to play instead */
+static const char *g_txcal_wave = NULL; /* --wave=FILE: raw complex int16 samples at FPVOS_REPLY_TX_HZ to play instead */
 
-/* Test waveform: first bind.bin reply (if --assets has it), else a +g_txcal_tone_hz tone burst. */
+/* Test waveform: a reply to address 0 (if --assets has its tables), else a +g_txcal_tone_hz tone burst. */
 static size_t build_waveform(const char *assets_dir, ar8030_ci16 *out, size_t cap, double *energy_lead_us,
                              const char **what) {
-    size_t n = cap < FPVDROID_OUT_SAMPLES ? cap : FPVDROID_OUT_SAMPLES;
+    size_t n = cap < FPVOS_REPLY_OUT_SAMPLES ? cap : FPVOS_REPLY_OUT_SAMPLES;
     n &= ~(size_t)1023u;
     if (g_txcal_wave) {
         FILE *wf = fopen(g_txcal_wave, "rb");
@@ -102,25 +103,29 @@ static size_t build_waveform(const char *assets_dir, ar8030_ci16 *out, size_t ca
         fprintf(stderr, "tx-cal: cannot read --wave=%s, using the default waveform\n", g_txcal_wave);
     }
     if (assets_dir && *assets_dir) {
-        char path[512];
-        snprintf(path, sizeof path, "%s/bind.bin", assets_dir);
-        fpvdroid_reply_file f;
-        if (fpvdroid_reply_file_load(path, &f) == 0) {
-            ar8030_ci16 *full = calloc(FPVDROID_OUT_SAMPLES, sizeof *full);
-            size_t got = full ? fpvdroid_body_to_s2(fpvdroid_reply_body(&f, 0), NULL, full, FPVDROID_OUT_SAMPLES) : 0u;
-            fpvdroid_reply_file_free(&f);
-            if (got == FPVDROID_OUT_SAMPLES) {
-                memcpy(out, full, n * sizeof *out);
-                free(full);
-                *energy_lead_us = FPVDROID_OUT_LEAD_US;
-                *what = "fpvDROID bind.bin[0]";
-                return n;
-            }
-            free(full);
+        fpvos_reply_tab *tab = calloc(1, sizeof *tab);
+        ar8030_ci16 *full = calloc(FPVOS_REPLY_OUT_SAMPLES, sizeof *full);
+        const uint8_t none[4] = { 0 };
+        uint8_t seq = 0u, packet[FPVOS_REPLY_PACKET_MAX], ctl[7], bits[FPVOS_REPLY_SYMBOLS * FPVOS_REPLY_TONES];
+        const char *bad = NULL;
+        fpvos_link link;
+        fpvos_link_init(&link, none, 0u, 0, 0u);
+        link.have_air = 1;
+        const size_t len = fpvos_link_next(&link, &seq, packet, ctl);
+        const int ok = tab && full && fpvos_reply_load(tab, assets_dir, &bad) == 0 &&
+                       fpvos_reply_bits(tab, seq, ctl, packet, len, bits) == 0 &&
+                       fpvos_reply_wave(tab, 0u, bits, -493312.5, 500.0f, full, FPVOS_REPLY_OUT_SAMPLES) != 0u;
+        if (ok) memcpy(out, full, n * sizeof *out);
+        free(full);
+        free(tab);
+        if (ok) {
+            *energy_lead_us = FPVOS_REPLY_LEAD_US;
+            *what = "a reply to nobody";
+            return n;
         }
     }
     for (size_t i = 0; i < n; i++) {
-        double a = 2.0 * 3.14159265358979323846 * g_txcal_tone_hz * (double)i / FPVDROID_TX_FS_HZ;
+        double a = 2.0 * 3.14159265358979323846 * g_txcal_tone_hz * (double)i / FPVOS_REPLY_TX_HZ;
         out[i].i = (int16_t)lrint(g_txcal_amp * cos(a));
         out[i].q = (int16_t)lrint(g_txcal_amp * sin(a));
     }
@@ -509,7 +514,7 @@ int cmd_tx_cal(int argc, char **argv) {
 
     int rc = 1;
     uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
-    ar8030_ci16 *wave = calloc(FPVDROID_OUT_SAMPLES, sizeof *wave);
+    ar8030_ci16 *wave = calloc(FPVOS_REPLY_OUT_SAMPLES, sizeof *wave);
     txcal_cap cap = { malloc((size_t)n_frames * S2_FIQ_SLOT_BYTES), 0u };
     double err_us[TXCAL_MAX_SHOTS], wait_x[TXCAL_MAX_SHOTS];
     int n_meas = 0;
@@ -562,7 +567,7 @@ int cmd_tx_cal(int argc, char **argv) {
     }
     ar8030_s2_rfc_tx_prog txprog;
     uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
-    uint32_t burst_ticks = ar8030_s2_txdfe_burst_ticks((uint32_t)n_wave);
+    uint32_t burst_ticks = ar8030_s2_txdfe_burst_ticks_at((uint32_t)n_wave, FPVOS_REPLY_TX_HZ);
     if (burst_ticks == 0u ||
         ar8030_s2_build_rfc_tx_prog_ex(spi_port, chain_mask, tx_gain, 0x20u, burst_ticks, &fe, &txprog) != 0) {
         goto unlock;
@@ -609,7 +614,7 @@ int cmd_tx_cal(int argc, char **argv) {
         printf("\n");
     }
     printf("tx-cal: staged %zu samples (%.3f ms, %s); energy expected %.1f us after sample 0\n",
-           n_wave, (double)n_wave / 15360.0, what, e_lead_us);
+           n_wave, (double)n_wave * 1e3 / FPVOS_REPLY_TX_HZ, what, e_lead_us);
 
     /* DRYRUN program: stock header, the same leading wait, 2-word SPI bank-select no-op, stock tail */
     static const uint32_t k_noop_spi[2] = { 0x0780u, 0x7c00u };
@@ -656,6 +661,7 @@ int cmd_tx_cal(int argc, char **argv) {
                                          txprog.desc_words, txprog.desc_count, &sres, 2000);
         } else if (live_tx) {
             (void)ar8030_s2_build_txdfe_desc(S2_TX_BUF_BASE, (uint32_t)n_wave, (uint8_t)(0x60u + s), tx_desc);
+            (void)ar8030_s2_txdfe_rate(tx_desc, FPVOS_REPLY_TX_HZ);
             tx_rc = s2_bridge_rfc_txdfe_splice(tm.target_sf | TXCAL_SPLICE_ASYNC,
                                                txprog.spi_words, txprog.spi_count,
                                                txprog.desc_words, txprog.desc_count,

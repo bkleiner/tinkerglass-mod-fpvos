@@ -17,12 +17,14 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
                       mixes and resamples 11.2 -> 5.6 MS/s; once linked, also cuts out
                       the burst's symbols, transforms (FFT) and equalises them, and corrects
                       the errors (LDPC) at every rate
-  AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, TX slot writes
+                      and makes the symbols of our replies
+  AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, follows the bursts, runs the replies
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
   fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); all of
                       the demodulation and correction until the DSP does it
-  fpvos_join.c        handshake, one uplink reply per cycle, keyframe requests
+  fpvos_join.c        links, says what the replies are to say, keyframe and rate requests
+  fpvos_reply.c       a reply's coding; fpvos_link.h: what it says
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
 ```
@@ -143,10 +145,26 @@ the goggles over live video, with a Betaflight font.
 
 ### Transmit path
 
-Replies are played from precomputed IQ (`*.s2iq`), because synthesis takes ~40 ms and a cycle lasts 5.6 ms. The host
-writes them into two slots in radio RAM. The L1C hook fires one slot per cycle from the measured period and anchor
-(`fpvos_tx_sched.h`) and stops 200 ms after the host's last heartbeat. Every RFC program that switches TX on also
-switches it off.
+The replies are made on the modem, one per cycle, and no samples go there over USB.
+
+- **The host** decides what they say (`fpvos_link.h`) and codes it (`fpvos_reply.c`): 672 bytes, the tones' signs. It sends that
+  only when it changes, or as "this one 8 times" for a command. `join_say()` sends one order at a time.
+- **The AP bridge** runs the loop (`fpvos_reply_loop.h`): picks the message, puts the packet number in, has the DSP make the
+  symbols, marks the slot ready, up to two replies ahead. All of the coding is linear, so a bit of the number turns over the same
+  signs in every message. The host sends these 8 patterns once, and another 8 for packets with a command, whose header is longer and
+  has a checksum of its own. So the bridge encodes nothing.
+- **The DSP** makes a symbol a job (op 6, 7,526 packets, about 12 us): 216 tones, a 512-point transform, the carrier's turn, the
+  prefix. Jobs that short fit between those of the receive blocks. Preamble and training symbol stay the same; the host puts them
+  into both slots when the air unit is known (`fpvos_reply_layout.h`).
+- **The transmitter** plays the samples at the air interface's own 5.6 MS/s. Its resampler (TXDFE word 12) does the rest.
+
+Orders are numbered, and the bridge reports the last one it took; the host sends an order again after 10 ms. They carry a checksum:
+a damaged one stays in use, and spoilt every other reply for a whole run. The host sends one USB transfer at a time, because
+the stock driver on the AP mixes up lengths when a short packet comes right behind a long one.
+
+The L1C hook fires one slot per cycle from the measured period and anchor (`fpvos_tx_sched.h`) and stops 200 ms after the
+host's last heartbeat. Every RFC program that switches TX on also switches it off. Nothing of this is on the CP but the hook: the
+stock firmware's real-time tasks run there.
 
 5.8 GHz TX on this board is TXDFE lane 2 + AFE_TX 2 + the RFIC on RFC SPI port 1. Radio registers, RFC words, assert
 codes and the TX bring-up history are in the separate Sparrow2 manual (`s2-docs`, chapters 6, 7, 13 and 19).
@@ -212,34 +230,40 @@ is the same byte for byte. The air unit also skips numbers now and then without 
 
 ### Uplink (5 MHz mode, slot 0)
 
-- 5.6 MS/s, N = 512, CP = 32: 80 us preamble, 2 training symbols, 14 BPSK symbols (2 header, 12 data) x 216 tones
-  (-108..-1, 1..108). 1,644 us long, starting 3,303 us after the air unit's burst onset.
-- **Preamble and training symbols differ per air unit.** Open8030 derives the PHY identity from the XOR of the air unit's
-  4 address bytes; the generator is not known yet. Data coding and scrambling matched between two units.
-- Data bits depend only on the message and an 8-bit sequence. The header also carries about 27 bits that change on every
-  reply (probably ranging); replaying them was accepted.
+- 5.6 MS/s, N = 512: 4 periods of a 128-sample pattern, the training symbol twice without a prefix, 14 BPSK symbols with a prefix
+  of 32 (2 header, 12 data) x 216 tones (-108..-1, 1..108). 1,634 us long, starting 3,303 us after the air unit's burst onset.
+- **Training symbol.** Bit `c` of a Gold sequence is `X1[(1627 - id + c) % 2047] ^ X2[(1627 + c) % 2047]`: `x^11` registers
+  that start with 1, 0, 0, ..., X1 with the terms 3, 6, 9, 11 back, X2 with 9, 11. The uplink uses bits 216..431. **`id` is
+  the XOR of the air unit's 4 address bytes.** Exact for two units. The downlink's symbol 0 is bits 0..215, inverted, with
+  `id` 0 while the air unit has no link. The first pattern is the same for both units.
+- **Signs.** Each tone is multiplied by the downlink's sequence at `(tone - symbol + 218) % 2047`; pilots then carry 0.
+- **Data block.** 144 bytes: length, 2 zero bytes, sequence number << 4, the packet, zeros, CRC-16/XMODEM. It has the downlink's
+  scrambler, and the parity bits are sent inverted.
 - **Layout (5 MHz).** 14 BPSK symbols of 216 tones: 2 header, 12 data. Counting tones with the DC gap, the pilots are at
   `tone % 9 == 8 - 3 * (symbol % 3)`. The data is one rate-1/2 word (`n = 2304`) with the interleaver of downlink MCS -1.
-  The header is a rate-1/2 word of `n = 576` shortened to 96 information bits: 28 PHY bits (5 of them a frame counter),
+  The header is a rate-1/2 word of `n = 576` shortened to 96 information bits: 28 PHY bits (4 of them the low bits of the packet number),
   a 52-bit control message and CRC-16/XMODEM. The CRC is right on all 159 distinct headers recorded.
+  Which place of the word goes to which tone is known only as far as recorded headers differ. That covers all we send, but
+  **a PHY bit that never changed in a recording cannot be sent the other way yet**.
 - **Rate request.** The receiver chooses the downlink rate. The control message is 7 bytes (low nibble of the last only):
   checksum, `command | ttl << 4`, `length << 1`, payload. Command 3 with TTL 31 and payload `00, 0xc0 | (MCS + 2)` asks
   for a rate, `f3 05 00 c8` for MCS 6. It is repeated until the rate arrives; then the command goes to 0 and the rest
-  stays. `join.bin` asks for MCS -1, 0, 3, 5 and 6 in replies 28, 312, 578, 702 and 845, three replies each, the last
-  one also in every pass of the loop. In a logged run the received rate changed at 312, 578 and 702.
-  About half of the connected headers carry something else there that is not understood.
-- **Choosing the rate** (`fpvos_rate.h`): these replies are played again when another rate is wanted, and
-  left out otherwise. They are ordinary status replies apart from the request. It goes by failed blocks; `join --mcs=` can hold one rate or set a maximum.
-- **Two phases:** a login handshake (report state 1), then connected replies (state 2). An idle air unit ignores
-  connected replies, and a state-1 reply on a live link makes it drop the link.
-
-### fpvDROID's reply bodies
-
-`bind.bin` (105 replies) and `join.bin` (960, then 830..959 in a loop) are bodies of 802.11n frames whose waveform
-contains the uplink burst. `fpvdroid_reply.c` rebuilds the 802.11n data field (20 MHz, MCS 7, short GI), keeps the
-reply's band and resamples it to the TX rate of 15.4375 MS/s. The handshake is `bind.bin` 0..21 and `join.bin` 0..36;
-the rest are connected replies. They carry another air unit's training symbols, so they do not work as they are: see the
-recipe in [status.md](status.md).
+  stays. About half of a real receiver's connected headers carry two 24-bit numbers there instead, and flags in the last
+  nibble (`8` none, `e` the second, `f` both). The second stays within some 200 counts from reply to reply: probably ranging. We send none.
+- **Choosing the rate** (`fpvos_rate.h`) goes by failed blocks; `join --mcs=` can hold one rate or set a maximum.
+- **Two phases:** a login (report state 1, slot 8), then connected replies (state 2, slot 0). An idle air unit ignores
+  connected replies, and a state-1 reply on a live link makes it drop the link. So we log in only while it broadcasts that it
+  has no link and serves our address, and go on as connected once it gives slot 0 to our address.
+- **The login's rate.** A real receiver sends its login with a code of half the rate (the upper 96 data tones repeat the
+  lower 96); its interleaver is not known. We send it like a connected reply, and the P1 takes that.
+- **Packet numbers in the headers.** The uplink header has the low 4 bits of the reply's own packet number (all of ~95 different
+  replies). The downlink's has the low 4 bits of the burst's first packet number: over 497 clean bursts each of them is a linear
+  combination of the header's bits. The second packet was number + 1 in 487 of them, + 2 in 4; how the header says so is not
+  known, nor is its code (symbol 1 is half pilots, about 300 coded bits).
+- **How a receiver says that a packet is missing is not known.** The other 24 PHY bits of the uplink header have two values in all
+  ~1,100 recorded replies, one in the login and one afterwards. So it is a flag that says "fine" in every recording, or a
+  reply that arrives counts as an answer. A run in which every other reply was spoilt fits both: the air unit then sent about
+  one packet per cycle twice.
 
 ### Higher layers
 
@@ -249,5 +273,5 @@ recipe in [status.md](status.md).
 - **OSD and telemetry** (`ar8030_osd.c`): `FE A5` packets; type 2 is a 53x20 MSP DisplayPort screen, type 5 the air
   unit's temperature, power and standby state.
 - **Commands to the air unit** (`ar8030_osd.c`): `FE A5` + CRC-32C; keyframe `0x20`, power `0x22`, standby `0x23`,
-  width `0x24`, rate strategy `0x25`, start video `0x28`. Only the keyframe request is sent today, from a prepared
-  recording (`keyframe.s2iq`).
+  width `0x24`, rate strategy `0x25`, start video `0x28`. They go to payload port 3. After a login we send start video, then a
+  keyframe request, each in 8 replies in a row with one message number; later only keyframe requests.

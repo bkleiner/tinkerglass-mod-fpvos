@@ -116,7 +116,7 @@ extern "C" {
 #endif
 
 /* TXDFE playback window: up to 25 x 1024 samples (1.6667 ms @ 15.36 MS/s), enough for a
- * full fpvDROID/AR8030 uplink reply (FPVDROID_OUT_SAMPLES). */
+ * full uplink reply (FPVOS_REPLY_OUT_SAMPLES). */
 #define AR8030_S2_TXDFE_MAX_SYMS      25u
 #define AR8030_S2_TXDFE_MAX_SAMPLES   (AR8030_S2_TXDFE_MAX_SYMS * 1024u)
 
@@ -326,6 +326,11 @@ int    ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
  * drain tail so TXDFE never raises early-STOP IRQ (0x5208001c -> assert 0x400). Returns 0 on
  * out-of-range n_samples. */
 uint32_t ar8030_s2_txdfe_burst_ticks(uint32_t n_samples);
+
+/* The transmitter's own resampler (word 12): play a descriptor's samples at `rate_hz` instead of the converter's 247 MHz / 16.
+ * It only goes up, so not above that. The burst then lasts ar8030_s2_txdfe_burst_ticks_at(). */
+int      ar8030_s2_txdfe_rate(uint32_t desc[AR8030_S2_TXDFE_DESC_WORDS], double rate_hz);
+uint32_t ar8030_s2_txdfe_burst_ticks_at(uint32_t n_samples, double rate_hz);
 
 /* Reduce a 64-byte CEVA-XC DSP OP 3 output (16 packed complex int16 lanes)
  * into a scalar block energy sum. */

@@ -44,6 +44,10 @@ PMEM_BASE, ENTRY = 0x2C0, 0x2D0
 # Mailbox in DMEM
 MB_MAGIC, MB_OP, MB_A0, MB_JOBS, MB_DC = 0x100, 0x104, 0x108, 0x11C, 0x120  # a0..a4 follow each other
 MB_SOFT, MB_K = 0x124, 0x128    # op_bins: 64 to go on to the data bits, else 0; the first window's symbol in the burst
+# Making a reply's symbol (include/fpvos_reply_layout.h): a0 = its part of the message, a1 = where it goes, a2 = the carrier's turns
+OP_REPLY = 6
+REPLY_IN, REPLY_SYM, REPLY_TURNS, REPLY_MSG = 0x20000, 0x20800, 0x21200, 0x21C00     # in RAW
+REPLY_CP, REPLY_TONES, REPLY_WORDS = 32, 216, 12
 MB_COMB = 0x138                 # not 0: take what op 5 gathered. The same in C, bit for bit: include/fpvos_combine.h
 COV, WEIGHTS = 0x190, 0x1E0     # of each quarter of a block 5 words, FPVOS_COMB_RAW_WORDS; and 2
 PARTS = 4
@@ -395,14 +399,14 @@ def emit_sub_less_mean(a: ca.CevaAsm, label: str) -> None:
     a.nop(2)
 
 
-def emit_sub_turn(a: ca.CevaAsm, label: str) -> None:
-    """TURNED[k] = a0[k] * conj(a1[k]), 512 samples; both may start at any sample."""
+def emit_sub_turn(a: ca.CevaAsm, label: str, to: int, n: int) -> None:
+    """to[k] = a0[k] * conj(a1[k]), n samples (in steps of 64); both may start at any sample."""
     a.label(label)
     a.mov_d_to_r(0, 0)
     a.mov_d_to_r(1, 1)
-    a.mov32_r(TURNED, 2)
+    a.mov32_r(to, 2)
     a.mov32_r(64, "s0")
-    a.mov32_d(7, 1)
+    a.mov32_d((n + 63) // 64 - 1, 1)
     a.nop(7)
     a.mov_lci0(1)
     a.nop(3)
@@ -1416,6 +1420,74 @@ def emit_rate(a: ca.CevaAsm) -> None:
     store(a, 2, RATE_AT)
 
 
+def emit_reply(a: ca.CevaAsm) -> None:
+    """The tones are the same value or its opposite. Put in backwards (carrier f at bin -f), the transform is the inverse one."""
+    load_arg(a, 0, 0)
+    a.mov32_d(REPLY_MSG, 1)
+    a.mov32_d(REPLY_WORDS * 4, 2)
+    dma(a, "dma_in")
+    load_arg(a, 2, 0)
+    a.mov32_d(REPLY_TURNS, 1)
+    a.mov32_d(SYMBOL * 4, 2)
+    dma(a, "dma_in")
+    a.mov32_d(0, 0)
+    a.mov32_r(REPLY_IN, 1)
+    a.mov32_r(64, "s0")
+    a.nop(5)
+    fill(a, 0, "vi0")
+    a.nop(3)
+    for _ in range(32):
+        a.vstdw("vi0", 1, mode="s0")
+    a.nop(3)
+    load(a, REPLY_MSG, 5)
+    load(a, REPLY_MSG + 4, 6)
+    a.mov32_r(REPLY_MSG + 8, 1)
+    a.mov32_r(REPLY_IN + 4, 2)
+    a.nop(3)
+    for word in range(REPLY_TONES // 27):
+        if word == REPLY_TONES // 54:
+            a.mov32_r(REPLY_IN + (512 - REPLY_TONES // 2) * 4, 2)
+        a.mov32_d(26, 2)
+        a.ldw(1, 0, post_inc=True)
+        a.nop(7)
+        a.mov_lci0(2)
+        a.nop(3)
+        a.bkrep(f"reply_tones_{word}")
+        a.shift(0, -31, 7)              # all ones for the opposite
+        a.shift(0, 1, 0)
+        a.nop(4)
+        a.band(6, 7)
+        a.nop(5)
+        a.add(7, 5, 7)
+        a.nop(5)
+        a.label(f"reply_tones_{word}")
+        a.stw(7, 2, post_inc=True)
+        a.nop(2)
+    a.nop(4)
+    a.mov32_d(REPLY_IN, 0)
+    a.mov32_d(REPLY_SYM + REPLY_CP * 4, 1)
+    a.nop(5)
+    store(a, 0, FFT_ARG)
+    store(a, 1, FFT_OUT)
+    kern.emit_fourstep_fft_body(a, FFT512, FFT_TABLES, FFT_ARG, FFT_OUT, 0)
+    a.mov32_r(REPLY_SYM + SYMBOL * 4 - REPLY_CP * 4, 0)
+    a.mov32_r(REPLY_SYM, 1)
+    a.mov32_r(64, "s0")
+    a.nop(5)
+    for _ in range(REPLY_CP * 4 // 64):
+        a.vlddw(0, "vi0", mode="s0")
+        a.nop(1)
+        a.vstdw("vi0", 1, mode="s0")
+    a.nop(3)
+    a.mov32_d(REPLY_SYM, 0)
+    a.mov32_d(REPLY_TURNS, 1)
+    dma(a, "reply_turn")
+    a.mov32_d(REPLY_SYM, 0)
+    load_arg(a, 1, 1)
+    a.mov32_d(SYMBOL * 4, 2)
+    dma(a, "dma_out")
+
+
 def load_arg(a: ca.CevaAsm, i: int, areg: int) -> None:
     a.mov32_r(MB_A0 + 4 * i, 4)
     a.nop(2)
@@ -1488,7 +1560,16 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(3)
     a.br("op_gather", cc="pr0")
     a.nop(1)
+    a.cmp_eq_imm4(1, OP_REPLY, pr=0)
+    a.nop(3)
+    a.br("op_reply", cc="pr0")
+    a.nop(1)
     a.br("op_bins")                     # OP_SEEK
+    a.nop(2)
+
+    a.label("op_reply")
+    emit_reply(a)
+    a.br("done")
     a.nop(2)
 
     def fetch() -> None:                # a0 = the block in the ring
@@ -1763,7 +1844,8 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     kern.emit_sub_transpose_vtrans(a)
     emit_sub_fir(a, "fir")
     emit_sub_less_mean(a, "less_mean")
-    emit_sub_turn(a, "turn")
+    emit_sub_turn(a, "turn", TURNED, 512)
+    emit_sub_turn(a, "reply_turn", REPLY_SYM, SYMBOL)
     kern.emit_sub_bitrev_stage0(a, 1, "sub_stage0_v1")
     for div2 in (False, True):
         kern.emit_sub_fft_stage(a, 1, div2, f"sub_stage_v1_{'div2' if div2 else 'nosc'}")
@@ -1882,6 +1964,7 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
     iq2 = before
     s.write_u32(MB_SOFT, 0)
     verify_bins(s, job, block, resampled, iq2, src, d1)
+    verify_reply(s, job, rnd, 0x73101870)
 
 
 def verify_combine(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
@@ -1941,6 +2024,35 @@ def verify_combine(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
                 assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined: sample {o} differs"
         before = y
     print(f"two antennas: {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
+
+
+def verify_reply(s: Sim, job, rnd: random.Random, dst: int) -> None:
+    s16 = lambda v: v - 0x10000 if v & 0x8000 else v
+    word = lambda v: complex(s16(v & 0xFFFF), s16(v >> 16))
+    pack = lambda z: round(z.real) & 0xFFFF | (round(z.imag) & 0xFFFF) << 16
+    msg, turns = 0x73109000, 0x73108000
+    turn = [cmath.exp(-2j * math.pi * 493312.5 / 5.6e6 * k) for k in range(SYMBOL)]
+    for k, t in enumerate(turn):
+        s.write_u32(turns + 4 * k, pack(32767 * t.conjugate()))
+    for case in range(3):
+        value = 32 * 500 / math.sqrt(REPLY_TONES) * cmath.exp(1j * (0.4 + 2 * case))
+        minus = [[rnd.randint(0, 1), rnd.randint(0, 1), 0][case] for _ in range(REPLY_TONES)]   # the last: all the same, the highest peak
+        if case == 2:
+            value /= 4                  # (that peak would not fit)
+        words = [pack(value), (pack(-value) - pack(value)) & 0xFFFFFFFF] + [0] * 10
+        x = [0j] * 512
+        for i, m in enumerate(minus):
+            words[2 + i // 27] |= m << (31 - i % 27)
+            x[1 + i if i < REPLY_TONES // 2 else 296 + i] = word(pack(-value if m else value)) / 32
+        for i, w in enumerate(words):
+            s.write_u32(msg + 4 * i, w)
+        n = job(OP_REPLY, msg, dst, turns)
+        y = fft(x)
+        want = [v * t for v, t in zip(y[-REPLY_CP:] + y, turn)]
+        have = [word(s.read_u32(dst + 4 * k)) for k in range(SYMBOL)]
+        err = sum(abs(p - q) ** 2 for p, q in zip(want, have)) / sum(abs(p) ** 2 for p in want)
+        print(f"reply symbol: {n} packets without the DMA, error {10 * math.log10(err):.1f} dB")
+        assert err < (1e-4 if case < 2 else 1e-3) and s.read_u32(dst + 4 * SYMBOL) == 0
 
 
 def verify_bins(s: Sim, job, block, resampled, before, src: int, dst: int) -> None:

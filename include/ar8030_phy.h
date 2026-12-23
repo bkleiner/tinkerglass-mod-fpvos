@@ -104,6 +104,10 @@ int ar8030_ldpc_decode_word(const int16_t llr_in[AR8030_LDPC_N],
 void ar8030_ldpc_encode_word(const uint8_t info[AR8030_LDPC_K],
                              uint8_t codeword[AR8030_LDPC_N]);
 
+/* The same code with blocks of `z` (at most 96, turns scaled down) and only its first `n` data bits sent, the rest zero.
+ * Writes the 12 * z parity bits. */
+void ar8030_ldpc_encode_short(const uint8_t *info, int n, int z, uint8_t *parity);
+
 #ifdef __cplusplus
 }
 #endif

@@ -170,6 +170,27 @@ void ar8030_ldpc_encode_word(const uint8_t info[AR8030_LDPC_K],
     }
 }
 
+void ar8030_ldpc_encode_short(const uint8_t *info, int n, int z, uint8_t *parity) {
+    uint8_t sum[AR8030_LDPC_ROWS][AR8030_LDPC_Z] = { { 0 } };
+    memset(parity, 0, (size_t)(AR8030_LDPC_ROWS * z));
+    for (int r = 0; r < AR8030_LDPC_ROWS; r++) {
+        for (int c = 0; c * z < n; c++) {
+            if (k_base[r][c] < 0) continue;
+            for (int i = 0; i < z; i++) {
+                const int at = c * z + (i + k_base[r][c] * z / AR8030_LDPC_Z) % z;
+                if (at < n) sum[r][i] ^= info[at];
+            }
+        }
+        for (int i = 0; i < z; i++) parity[i] ^= sum[r][i]; /* all rows together leave only the first column */
+    }
+    for (int r = 0; r + 1 < AR8030_LDPC_ROWS; r++) {
+        uint8_t *next = parity + (r + 1) * z;
+        for (int i = 0; i < z; i++) {
+            next[i] = sum[r][i] ^ (r ? parity[r * z + i] : parity[(i + 7 * z / AR8030_LDPC_Z) % z]) ^ (r == 5 ? parity[i] : 0u);
+        }
+    }
+}
+
 int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out) {
     const int n_rows = k_code[rate].rows;

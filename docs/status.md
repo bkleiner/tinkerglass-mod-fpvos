@@ -6,14 +6,15 @@ its rate up to MCS 6 (3192 kbps), and its video shows live on the panel: the fir
 (1,172 of 1,366) blocks fail at MCS 6. One start in 12 heard no air unit at all, although it was sending. Tested with one
 air unit, on CH 15 (5839 MHz), on the bench.
 
+The replies are made on the modem since 2026-12-23 ("Replies" below). The measurements in this file from before were made with
+recorded ones.
+
 How it works: [architecture.md](architecture.md).
 
 ## Running it
 
 From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and pairing. BACK or
-another aircraft ends it. It needs the assets below in `/data/tinkerglass/data/fpvos` (`join.bin.s2iq` alone is 98 MB,
-`/data` has 488 MB; links to another place on the goggles do) and a paired air unit; pairing also needs `bind.bin` and
-`bind.bin.s2iq`.
+another aircraft ends it. It needs the assets below in `/data/tinkerglass/data/fpvos` and a paired air unit.
 
 Tried on the goggles with the P1 on 2026-12-23, CH 15, next to Analog 0.7.0:
 
@@ -44,30 +45,41 @@ fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=
 - `--ant=1`: on the bench antennas 0 and 2 clip the converter.
 - `--ul-us=3285` puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
   because the latency constant (125740 ticks) was calibrated on leakage.
-- The handshake is played once, then connected replies only. It is repeated only while the air unit sends idle beacons.
+- It logs in only while the air unit broadcasts that it has no link.
 
 The assets directory is made at run time and **never committed**:
 
 | File | Content |
 |---|---|
-| `bind.bin`, `join.bin` | fpvDROID's reply bodies |
-| `bind.bin.s2iq`, `join.bin.s2iq` | the replies as IQ, made for **this** air unit (below) |
-| `wifi.layout`, `wifi3/5/6.layout`, `wifi0/3/6.ldpc`, `wifim1.ldpc` | receive tables (`wifim1`: MCS -1); `join` refuses to start without `wifi.layout`. With one missing, or with gaps in it (`0xffff`), the DSP stops at the symbols and the ARM does the rest; `join` says so |
-| `keyframe.s2iq` | optional: 32 connected replies that ask for a keyframe, with different message numbers |
+| `uplink.tab` | the reply's header places and first pattern (1,268 bytes) |
+| `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it `join` makes up an address, and the air unit has to be paired again |
+| `wifi.layout`, `wifi3/5/6.layout`, `wifi0/3/6.ldpc`, `wifim1.ldpc` | receive tables (`wifim1`: MCS -1, and the replies); `join` refuses to start without `wifi.layout`, `wifim1.ldpc` and `uplink.tab`. With one missing, or with gaps in it (`0xffff`), the DSP stops at the symbols and the ARM does the rest; `join` says so |
 
-The replies combine the preamble and training symbols of a real receiver recorded with this air unit and the data symbols
-of fpvDROID's bodies, at the recorded carrier offset. This is done offline. Without the `.s2iq` files `join` builds them
-from the bodies alone, and an air unit with another identity ignores those. Another air unit needs its own recording.
+## Replies
+
+On air with the P1, CH 15, runs of 4 to 15 s. How they are made: architecture.md, "Transmit path".
+
+| Replies | `fpvos_view`, % of a core | Skipped replies | USB per reply |
+|---|---|---|---|
+| made on the ARM at 11.2 MS/s | 57 | 7..28 of ~2,600 | 74 KB |
+| made on the ARM at 5.6 MS/s | not measured | 0 and 0 | 37 KB |
+| symbols on the DSP, the host starts each | not measured | 10 and 10 | 672 bytes |
+| loop on the AP | 23 to 25 | 0 in 24 starts of 3 s and 3 runs of 8 to 12 s | none; ~28 orders at the start |
+
+- The login, "took us", start video, keyframes and rate requests up to MCS 6 all work. With `--both` and through four fades of
+  1.5 s no reply was skipped. A restart of the stream (every 65 s) costs about 5.
+- Offline: all 923 connected replies of fpvDROID's `join.bin` come out with the same signs on all 3,024 tones, and three
+  waveforms correlate 0.993 to 0.994 with those the P1 accepted. The DSP's symbols are 43 dB above their error.
+- Not tried: an air unit first heard once the stream runs (`SAY_BURST`: the host rewrites both slots), pairing with a new address, `--mcs=3`, a session from the menu, runs of minutes.
 
 Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware).
 
 `join` chooses the air unit's rate by the failed blocks. For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
--1, 0, 5, 6) keeps one rate; `--mcs=6` is what the recording alone did. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
+-1, 0, 5, 6) keeps one rate. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
 each; the air unit went there and stayed. Still to check there, with the video rate and signal strength in DJI's own OSD
 elements:
 
-1. `--mcs=3`, and that the air unit also goes down on request. The recording only goes up; down is from the protocol, not
-   seen yet.
+1. `--mcs=3`, and that the air unit also goes down on request. Down is from the protocol, not seen yet.
 2. Without `--mcs=`, from close to far and back: `join: rate:` lines, no hunting.
 3. `osd-test`: DJI's bitrate shows 1.0 Mbps and rises by 0.1 a second, the signal bars fall by 5 % a second. Whether
    55 % and less brings up a DJI warning. Both are gone or stock again after it ends.
@@ -79,7 +91,7 @@ keeps the first slots from there; the DSP then goes on as before.
 ## Things to know before changing the receiver
 
 - **Speed.** MCS 6 needs about 2.2 ms of CPU per 1 ms slot on the A55, hence the worker threads.
-- **Keyframes.** The handshake's keyframe requests are answered at MCS -1, and with intra refresh no other keyframe
+- **Keyframes.** The login's keyframe requests are answered at MCS -1, and with intra refresh no other keyframe
   follows. If that one is lost, `join` asks again every 0.5 s until a picture comes. The air unit ignores a message number
   it has seen.
 - **Receive gain.** Next to the air unit the stock gain compresses its bursts. The bridge sets the gain of antennas 0 and 1,
@@ -131,8 +143,10 @@ keeps the first slots from there; the DSP then goes on as before.
    like this; it is limited now and the 31 starts since were fine, too few to tell. Cause open.
 3. Losing the signal and finding it again: untried live since the bridge follows the bursts. With it the session's open
    cases above, first the air unit off and on again.
-4. **Honest answers.** Our replies are recordings, so the air unit repeats packets we already have (3 a second) and never
-   learns which one is missing. With the sequence numbers known, the reply could say so.
+4. **Honest answers.** The air unit repeats packets we already have (3 a second) and never learns which one is missing.
+   How a receiver says so is not known (architecture.md). To find out: record a real receiver while it loses bursts, or turn over
+   one constant bit of our header at a time and count repeats. The second needs the places of those bits, which no recording shows.
+   Then **soft combining**: keep a failed block's soft values by its number and add the repeat's, 3 dB for two equal copies.
 5. **Combining antennas 0 and 1** (`join --both`, off by default). On four recordings of both antennas with noise added: 2.9 dB
    over one antenna when both are equally good (3.0 is the most there is), 1.5..2.1 dB with the bench's 2..4 dB between them.
    Live, seven 14 s runs with replies: no assert, no late DSP job, avg 236..241 us and at most 712 (one antenna: 170..182 and
@@ -143,11 +157,11 @@ keeps the first slots from there; the DSP then goes on as before.
    and symbols.
 7. Remove what only the stock DSP firmware's path needs, and the probe image (`fpvos_dsp_phy.s`, `fpvos_dsp_probe.*`,
    `ceva_sim_test.py`).
-8. The pairing run's new policy (handshake once) is not tried live yet.
+8. Pairing with the replies made here, a session from the menu, and longer runs ("Replies" above). Comes first.
 9. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
-10. Late replies: about 5 % in earlier runs, 1 of 4,432 in the last one of 25 s. Confirm in longer runs. Some stock RFC
-    programs may still overlap a reply (`stock_mid`).
-11. Generate the training symbols from an identity instead of a recording.
+10. Some stock RFC programs may still overlap a reply (`stock_mid`).
+11. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 6 a pair; about
+    80 % of the DSP's time is free), and the receive correction per antenna (worth 0.05 dB at 15 dB SNR, 1.5 dB at 30 dB).
 12. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the
     radio anew. Send the other commands to the air unit. The OSD shows over live video.
     Five short runs with it and five without: about 61 pictures/s from 5 s to 9 s in both. Three of the five with it had a
@@ -158,8 +172,10 @@ keeps the first slots from there; the DSP then goes on as before.
     (`FPVOS_JOIN_RING_BAD` will make one); in all recordings the channel is flat over the signal's width. One likely part
     is fixed: a burst's sign hung on leakage, and noise could flip it.
 14. Find out why one start heard no air unit. `join` now prints what it received.
-15. In one start the radio never took over a reply's READY, and the link hung after five replies. `join` now says it again
-    after 30 ms and prints so (tried by dropping one in 150: every one recovered). Why it was lost is open.
+15. **The stock USB driver on the AP gave out long packets from the host with the length of a short one right behind them**, about one
+    start in eight: the first 16 bytes, then the following packets taken for the rest. Seen in a copy of a damaged order. It
+    probably also swallowed the READYs of the builds before. The host now sends one transfer at a time. Orders have a checksum
+    besides; the bursts for the slots, the receiver's orders and the gain have none.
 16. DJI's bitrate element showed 0.0 Mbps in several runs while `join` sent it about 2,000 kbps, and the right value in the
     latest. Why is open. `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
 17. A setting for the rate in the menu (`--mcs=` exists).

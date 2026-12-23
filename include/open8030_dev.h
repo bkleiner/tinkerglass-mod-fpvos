@@ -30,7 +30,7 @@ extern "C" {
 #define OPEN8030_DEV_MAX_PEERS   8u
 #define OPEN8030_DEV_CMD_Q_LEN   8u
 #define OPEN8030_DEV_CMD_MAX_LEN 48u
-#define OPEN8030_PORT_AIR_CMD    0x04u
+#define OPEN8030_PORT_AIR_CMD    0x03u
 
 typedef enum {
     OPEN8030_DEV_SCANNING  = 0,

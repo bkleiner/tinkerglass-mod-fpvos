@@ -5,7 +5,6 @@
  *      wide/base FE A5 layout apply, and resend duplicate suppression.
  *   3. Multi-rate wide layout loading (wifi3/wifi5/wifi6) and per-burst rate selection
  *      using synthetic layouts (no private assets).
- *   4. Bind (60 s / early video exit) and rejoin (full pass + 2.5 s + 8 s / 15 s) policy.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -23,7 +22,6 @@
 #include "ar8030_osd.h"
 #include "ar8030_phy.h"
 #include "ar8030_stream.h"
-#include "fpvos_join_policy.h"
 #include "fpvos_rx.h"
 #include "open8030_mac.h"
 
@@ -674,79 +672,11 @@ static void test_multi_rate_layout_selection(void) {
     rmdir(dir);
 }
 
-/* ===================================================================================== *
- * Test 4: Bind (60 s / early video) and rejoin (full pass + 2.5 s + 8 s / 15 s) policy
- * ===================================================================================== */
-/* Step every 50 ms from *t for `dur` us, `bps` beacons a second; stops at the first action. */
-static fpvos_join_action policy_run(fpvos_join_policy *p, uint64_t *t, uint64_t dur, uint32_t *bcn,
-                                    uint32_t bps, uint32_t aus, int pass_done) {
-    uint64_t end = *t + dur, due = *t;
-    while (*t < end) {
-        *t += 50000u;
-        if (bps && *t - due >= 1000000u / bps) {
-            due = *t;
-            ++*bcn;
-        }
-        fpvos_join_action a = fpvos_join_policy_step(p, *t, aus, *bcn, pass_done);
-        if (a != FPVOS_JOIN_ACT_NONE) return a;
-    }
-    return FPVOS_JOIN_ACT_NONE;
-}
-
-static void test_join_bind_and_rejoin_policy(void) {
-    const uint64_t S = 1000000ULL;
-    fpvos_join_policy p;
-    uint64_t t = 0u;
-    uint32_t bcn = 0u;
-
-    /* 4a. A link that decodes to nothing (no video, no beacons) is left alone, for good. */
-    fpvos_join_policy_init(&p, t, 0);
-    assert(policy_run(&p, &t, 1u * S, &bcn, 20u, 0u, 0) == FPVOS_JOIN_ACT_NONE); /* idle, then linked */
-    assert(policy_run(&p, &t, 600u * S, &bcn, 0u, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(p.rejoins == 0u);
-
-    /* 4b. Same for a bind run, also past its 60 s. */
-    fpvos_join_policy_init(&p, t, 1);
-    assert(policy_run(&p, &t, 600u * S, &bcn, 0u, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-
-    /* 4c. Never restart in the middle of the pass, whatever the air unit sends. */
-    fpvos_join_policy_init(&p, t, 0);
-    assert(policy_run(&p, &t, 20u * S, &bcn, 20u, 0u, 0) == FPVOS_JOIN_ACT_NONE);
-
-    /* 4d. Still idle 2.5 s after the pass: again; then 8 s, 8 s, 15 s, 15 s apart. */
-    uint64_t last = t;
-    const uint64_t gap[5] = { FPVOS_JOIN_IDLE_US, 8u * S, 8u * S, 15u * S, 15u * S };
-    for (uint32_t i = 0u; i < 5u; i++) {
-        assert(policy_run(&p, &t, 30u * S, &bcn, 20u, 0u, 1) == FPVOS_JOIN_ACT_JOIN);
-        assert(t - last >= gap[i] && t - last <= gap[i] + 100000u);
-        last = t;
-        assert(p.rejoins == i + 1u && p.streak == i + 1u);
-    }
-
-    /* 4e. Stray beacons (1 per second) are no idle air unit. */
-    assert(policy_run(&p, &t, 60u * S, &bcn, 1u, 0u, 1) == FPVOS_JOIN_ACT_NONE);
-
-    /* 4f. Video resets the spacing; a link lost later is joined again. */
-    assert(policy_run(&p, &t, 10u * S, &bcn, 0u, 5u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(p.streak == 0u);
-    assert(policy_run(&p, &t, 4u * S, &bcn, 20u, 5u, 1) == FPVOS_JOIN_ACT_JOIN);
-    assert(p.streak == 1u);
-
-    /* 4g. A bind run repeats the bind handshake during its first 60 s, the join one after. */
-    fpvos_join_policy_init(&p, t, 1);
-    assert(policy_run(&p, &t, 4u * S, &bcn, 20u, 5u, 1) == FPVOS_JOIN_ACT_BIND);
-    assert(policy_run(&p, &t, 60u * S, &bcn, 0u, 5u, 1) == FPVOS_JOIN_ACT_NONE);
-    assert(policy_run(&p, &t, 4u * S, &bcn, 20u, 5u, 1) == FPVOS_JOIN_ACT_JOIN);
-
-    printf("fpvos_video_fixes_test: join handshake once, again only while idle: policy OK\n");
-}
-
 int main(void) {
     test_burst_energy_onset_mode(0);
     test_burst_energy_onset_mode(1);
     test_video_osd_mac_routing_and_dedup();
     test_multi_rate_layout_selection();
-    test_join_bind_and_rejoin_policy();
     printf("fpvos_video_fixes_test: all tests passed\n");
     return 0;
 }

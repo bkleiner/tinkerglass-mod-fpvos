@@ -1101,15 +1101,15 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
             inflight++;
         }
 
-        /* Duplex: up to DUPLEX_OUTQ host packets (header URB + optional payload URB each) queued
-         * on bulk-OUT. The AP drains every waiting packet (up to 8) once per 1 ms FIQ frame, so a
-         * single packet in flight caps refills at ~1 packet/ms: a 102,400 B reply (7 packets)
-         * would take longer than the 5.6 ms TDD cycle. */
+        /* Duplex: host packets, a header URB and maybe a payload URB, one URB on its way at a time. With a short one right
+         * behind a long one the stock driver on the AP now and then gave out the long one with the short one's length: its
+         * first 16 bytes, and what came after was taken for the rest of it. */
 #define DUPLEX_OUTQ 8
         struct usbdevfs_urb ourb[2 * DUPLEX_OUTQ];
         uint8_t *obuf = pull ? malloc((size_t)DUPLEX_OUTQ * (16u + S2_DUPLEX_MAX_CHUNK)) : NULL;
         int opend[DUPLEX_OUTQ];
         int out_inflight = 0;
+        int pay_q = -1;    /* OUT queue entry whose payload is still to be sent */
         int filler_q = -1; /* OUT queue entry holding the trailing HB filler, if one is in flight */
         memset(ourb, 0, sizeof ourb);
         memset(opend, 0, sizeof opend);
@@ -1129,7 +1129,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 if (!draining) { draining = 1; drain_until = mono_us() + 200000u; }
                 if (end_sent && out_inflight == 0) { aborted = 1; break; }
                 if (mono_us() > drain_until) { aborted = 1; break; }
-                if (!end_sent && out_inflight == 0) {
+                if (!end_sent && out_inflight == 0 && pay_q < 0) {
                     uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_END, 0u, 0u };
                     memcpy(obuf, hdr, sizeof hdr);
                     struct usbdevfs_urb *h = &ourb[0];
@@ -1146,7 +1146,13 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 }
             }
             /* Stop sending 4 frames before the end so the AP consumes every packet in-stream. */
-            while (ok && pull && !draining && n_frames - got_frames > 4u) {
+            if (ok && pay_q >= 0 && out_inflight == 0) {
+                struct usbdevfs_urb *d = &ourb[2 * pay_q + 1];
+                pay_q = -1;
+                if (ioctl(fd, USBDEVFS_SUBMITURB, d) < 0) { ok = 0; break; }
+                out_inflight++;
+            }
+            while (ok && pull && !draining && out_inflight == 0 && n_frames - got_frames > 4u) {
                 int q = -1;
                 for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
                 if (q < 0) break;
@@ -1176,14 +1182,13 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                     d->usercontext = d;
                     d->status = 0;
                     d->actual_length = 0;
-                    if (ioctl(fd, USBDEVFS_SUBMITURB, d) < 0) { ok = 0; break; }
                     opend[q]++;
-                    out_inflight++;
+                    pay_q = q; /* goes when the header is there */
                 }
             }
             /* Keep one HB queued behind the real packets: the AP stops its OUT poll at an HB, so it
              * never issues a DEV_READ on an empty bulk-OUT (which stalls the stream for 10 ms). */
-            if (ok && pull && !draining && filler_q < 0 &&
+            if (ok && pull && !draining && filler_q < 0 && out_inflight == 0 &&
                 n_frames - got_frames > 4u) {
                 for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { filler_q = i; break; }
                 if (filler_q >= 0) {
