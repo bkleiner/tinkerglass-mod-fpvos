@@ -846,17 +846,81 @@ int s2_bridge_capture_iq(uint32_t ant_mask, void *out, size_t len, size_t *out_g
     return (got > 0u) ? 0 : -1;
 }
 
+static uint8_t *g_dsp_boot_ref;
+static size_t   g_dsp_boot_ref_len;
+static uint8_t *g_dsp_img_ref;
+static size_t   g_dsp_img_ref_len;
+
+static void dsp_ref_save(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len) {
+    uint8_t *copy = malloc(len);
+    if (!copy) return;
+    memcpy(copy, src, len);
+    free(*dst);
+    *dst = copy;
+    *dst_len = len;
+}
+
+static void verify_dsp_shm(uint32_t addr, const uint8_t *ref, size_t len, const char *what) {
+    if (!ref || len == 0u) return;
+    uint8_t got[4096];
+    size_t diff = 0u, first = len;
+    uint32_t first_got = 0u, first_want = 0u;
+    for (size_t off = 0u; off < len; off += sizeof got) {
+        size_t n = len - off < sizeof got ? len - off : sizeof got;
+        size_t pad = (n + 3u) & ~(size_t)3u;
+        if (s2_bridge_read_shm(addr + (uint32_t)off, got, pad, 1000) != 0) {
+            printf("dsp: SHARERAM %s readback failed at 0x%08x\n", what, addr + (uint32_t)off);
+            return;
+        }
+        for (size_t i = 0u; i < n; i++) {
+            if (got[i] != ref[off + i]) {
+                if (first == len) {
+                    first = off + i;
+                    size_t woff = i & ~(size_t)3u;
+                    first_got = rd_le32(got + woff);
+                    uint8_t wb[4] = { 0, 0, 0, 0 };
+                    for (size_t k = 0u; k < 4u && off + woff + k < len; k++) wb[k] = ref[off + woff + k];
+                    first_want = rd_le32(wb);
+                }
+                diff++;
+            }
+        }
+    }
+    if (diff == 0u) {
+        printf("dsp: SHARERAM %s (0x%08x, %zu B) reads back intact\n", what, addr, len);
+    } else {
+        printf("dsp: SHARERAM %s (0x%08x) CORRUPTED (%zu/%zu B, first +0x%zx: got %08x want %08x)\n",
+               what, addr, diff, len, first, first_got, first_want);
+    }
+}
+
 void s2_dsp_image_report(void) {
     static const char *const st[] = { "stock", "armed", "running", "FAILED" };
-    uint32_t w[16], w2[16], flag = 0u;
+    uint32_t w[16], w2[16], flag = 0u, dsp_pll = 0u, dsp_sel = 0u, dsp_div = 0u;
     if (s2_bridge_dsp_status(w, 1000) != 0) { printf("dsp: no status\n"); return; }
-    if ((w[0] & 3u) == 0u) return;
+    const uint32_t state = w[0] & 3u, failed_starts = (w[0] >> 8) & 0xffu;
+    if (state == 0u) return;
     usleep(20000);
     (void)s2_bridge_dsp_status(w2, 1000);
     (void)s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_ASSERT_FLAG_SHM, &flag, 4u, 1000);
-    printf("dsp: %s, failed starts %u, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us, L1C %s (assert %08x)\n",
-           st[w[0] & 3u], w[0] >> 8 & 0xffu, w[1] / 122.88, w[2], w[3], w[4], w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0,
-           w2[14] != w[14] && w2[15] != w[15] ? "runs" : "STOPPED", flag);
+    const int pmu_ok =
+        s2_bridge_read_shm((uint32_t)TG_S2DSP_DSP_PMU_BASE + 0x020u, &dsp_pll, 4u, 1000) == 0 &&
+        s2_bridge_read_shm((uint32_t)TG_S2DSP_DSP_PMU_BASE + 0x0fcu, &dsp_sel, 4u, 1000) == 0 &&
+        s2_bridge_read_shm((uint32_t)TG_S2DSP_DSP_PMU_BASE + 0x114u, &dsp_div, 4u, 1000) == 0;
+    printf("dsp: %s, failed starts %u, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us",
+           st[state], failed_starts, w[1] / 122.88, w[2], w[3], w[4],
+           w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0);
+    if (pmu_ok) {
+        printf(", pll=%08x(m=%u,lk=%u) div=%04x sel=%04x",
+               dsp_pll, dsp_pll & 0xfffu, (dsp_pll >> 31) & 1u, dsp_div & 0xffffu, dsp_sel & 0xffffu);
+    }
+    printf(", L1C %s (assert %08x)\n", w2[14] != w[14] && w2[15] != w[15] ? "runs" : "STOPPED", flag);
+    if (state == 3u || failed_starts > 0u) {
+        printf("dsp: diag mb=%08x/%08x jobs=%u vec=%08x stall=%u c44b=%u\n",
+               w[9], w[10], w[11], w[12], w[13], w[7]);
+        verify_dsp_shm((uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, g_dsp_boot_ref, g_dsp_boot_ref_len, "bootstrap");
+        verify_dsp_shm((uint32_t)TG_S2DSP_DSP_IMAGE_BASE, g_dsp_img_ref, g_dsp_img_ref_len, "program");
+    }
 }
 
 static int write_shm_all(uint32_t addr, const uint8_t *p, size_t len) {
@@ -882,6 +946,8 @@ int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *ima
     if (!boot || !image || boot_len == 0u || boot_len > 0x1000u || image_len == 0u || image_len > (size_t)(TG_S2DSP_DSP_MAPS_BASE - TG_S2DSP_DSP_IMAGE_BASE)) return -1;
     if (write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, boot, boot_len) != 0 ||
         write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BASE, image, image_len) != 0) return -1;
+    dsp_ref_save(&g_dsp_boot_ref, &g_dsp_boot_ref_len, boot, boot_len);
+    dsp_ref_save(&g_dsp_img_ref, &g_dsp_img_ref_len, image, image_len);
     uint32_t w[16], got = 0u;
     if (bridge_xfer_ex(FPVS_CMD_DSP_CTL, 0u, (uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, NULL, 0u, w, sizeof w, &got, NULL, 1000) == 0 &&
         got == sizeof w) return 0;
@@ -1457,6 +1523,9 @@ uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words) {
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {
     (void)out; (void)timeout_ms;
     return -1;
+}
+
+void s2_dsp_image_report(void) {
 }
 
 int s2_bridge_tx_info(s2_tx_info *out, int timeout_ms) {

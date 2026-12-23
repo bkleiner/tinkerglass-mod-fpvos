@@ -109,6 +109,7 @@
     "boot_stub_base": 1932787712,
     "dsp_ctl_base": 1343029248,
     "dsp_crg_base": 1342255104,
+    "dsp_pmu_base": 1073758208,
     "dsp_dmem_axi": 1912602624,
     "dsp_image_boot_base": 1933197312,
     "dsp_image_base": 1932067072,
