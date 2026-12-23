@@ -127,8 +127,8 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_FIQ_TRACK_REPLIES 0x80000000u /* the bridge times the replies; below: bursts it has followed */
 #define S2_FIQ_SEEK_BYTES    256u        /* payload while the modem looks for the air unit: FPVOS_SEEK_* (fpvos_search.h) */
 /* On USB such a slot is short: up to these words, then the telemetry and the last word */
-#define S2_WIRE_WORDS        2048u
-#define S2_WIRE_WORDS_TLM    1728u
+#define S2_WIRE_WORDS        3072u
+#define S2_WIRE_WORDS_TLM    2752u
 #define S2_WIRE_TLM_BYTES    128u
 #define S2_FIQ_RAW2_BYTES    44800u      /* payload of a slot at 11.2 MS/s: the radio's rate once our DSP image runs */
 #define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */

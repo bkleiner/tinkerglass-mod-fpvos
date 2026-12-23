@@ -21,6 +21,7 @@
 #include "ar8030_osd.h"
 #include "ar8030_stream.h"
 #include "ar8030_tx.h"
+#include "fpvos_rate.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
 
@@ -79,7 +80,8 @@ typedef struct {
     uint64_t bursts_detected;
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
-    uint64_t coded_blocks[5], coded_bad[5]; /* at MCS 3, 5, 6, 0 and -1: all, and those not verified by the error correction */
+    uint64_t halves, passes; /* half bursts the DSP has corrected, and the passes it took for all of them */
+    uint64_t coded_blocks[FPVOS_RATE_STATS], coded_bad[FPVOS_RATE_STATS]; /* at MCS 3, 5, 6, 8, 10, 0 and -1: all, and those not verified by the error correction */
     uint64_t bursts_clipped; /* locked bursts that hit the converter's limit: another antenna or less gain */
     uint64_t bursts_missing;  /* due while locked, but the radio did not deliver enough of the slot */
     uint64_t beacons_ok;

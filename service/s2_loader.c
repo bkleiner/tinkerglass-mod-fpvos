@@ -46,6 +46,8 @@ static uint32_t rd_le32(const uint8_t *p) {
          | ((uint32_t)p[3] << 24);
 }
 
+_Static_assert(S2_FIQ_WORDS_OFF + 16u <= S2_WIRE_WORDS_TLM && S2_WIRE_WORDS_TLM + S2_WIRE_TLM_BYTES + 4u <= S2_WIRE_WORDS, "short slot");
+
 /* A slot's size on USB, by its head. What our DSP image has worked on is short. */
 static size_t slot_wire_bytes(const uint8_t *slot) {
     const uint32_t n = rd_le32(slot + 28u);
@@ -889,8 +891,9 @@ int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *ima
 
 uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words) {
     const uint32_t at = (uint32_t)TG_S2DSP_DSP_MAPS_BASE;
-    if (!maps || words > FPVOS_MAPS_WORDS) return 0u;
-    return write_shm_all(at, (const uint8_t *)maps, words * 4u) == 0 ? at : 0u;
+    if (!maps || words != FPVOS_MAPS_WORDS) return 0u;
+    return write_shm_all(at, (const uint8_t *)maps, FPVOS_MAPS_FIRST * 4u) == 0 &&
+           write_shm_all((uint32_t)TG_S2DSP_DSP_MAPS2_BASE, (const uint8_t *)(maps + FPVOS_MAPS_FIRST), (words - FPVOS_MAPS_FIRST) * 4u) == 0 ? at : 0u;
 }
 
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms) {

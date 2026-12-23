@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #define FPVOS_TRACK_FN static __attribute__((noinline, minsize, unused))
+#define FPVOS_LOOP_FN static __attribute__((noinline, minsize, unused))
 #define FPVOS_COMB_FN __attribute__((noinline, minsize, unused)) static
 #include "../../include/fpvos_combine.h"
 #include "../../include/fpvos_reply_loop.h"
@@ -707,12 +708,13 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_TAB             0x1e000u    /* in DMEM: op 3's table, FPVOS_TAB_* */
 #define BINS_BYTES          22528u      /* of 11 symbols; behind them where they belong (S2_FIQ_BINS_OFF) */
 #define DSP_UNTOUCHED       0x80008000u /* no resampled value: they stay below 3/4 of full scale */
-#define WIRE_WORDS          2048u       /* a slot with data bits on USB (S2_WIRE_WORDS), its telemetry */
-#define WIRE_WORDS_TLM      1728u
+#define WIRE_WORDS          3072u       /* a slot with data bits on USB (S2_WIRE_WORDS), its telemetry */
+#define WIRE_WORDS_TLM      2752u
+_Static_assert(64u + FPVOS_WORDS_END + 16u <= WIRE_WORDS_TLM && WIRE_WORDS_TLM + 132u <= WIRE_WORDS, "short slot");
 #define TRACK_SURE          32u         /* bursts until the bridge times the replies */
 #define TRACK_ANCHOR        128u        /* bursts from one correction of theirs to the next */
 #define TRACK_REPLIES       0x80000000u /* S2_FIQ_TRACK_REPLIES */
-#define DSP_JOB_MAX         561600u     /* 900 us at 624 MHz: half a burst's correction takes the longest; the ring waits */
+#define DSP_JOB_MAX         686400u     /* 1,100 us at 624 MHz: half a burst's correction takes the longest; the ring waits */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
                 g_dsp_c44b, g_dsp_at_bb, g_dsp_t0, g_dsp_tries;
@@ -939,6 +941,7 @@ __attribute__((noinline))
 static void track_block(uint32_t num) {
     if (g_bins_step.count == 0u) return;
     fpvos_burst_add(&g_track.b, (const volatile uint32_t *)(uintptr_t)num, g_bins_step.k, g_bins_step.count, g_bins_step.place);
+    fpvos_loop_heard(&g_loop, (const volatile uint32_t *)(uintptr_t)(num + FPVOS_WORDS_AT), g_bins_step.k, g_bins_step.count);
     if (g_bins_step.k + g_bins_step.count != FPVOS_BINS_SYMS) return;
     fpvos_track_burst(&g_track, &g_bins);
     if (g_seek_on) {
@@ -1430,10 +1433,12 @@ static void fpvos_ap_task(void *arg) {
         case CMD_WRITE_SHM: {
             uint32_t addr = req->a0 & ~3u;
             uint32_t len  = req->a1 & ~3u;
-            /* the L1C's ring of copies: idle outside a stream; holds the DSP image until it runs, and its loader is on a page of its own */
+            /* the L1C's ring of copies: idle outside a stream; holds the DSP image until it runs, and its loader is on a page of its own,
+             * as is the second part of the code words' tables */
             const uint32_t boot = (uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE;
             int in_img  = (addr >= FIQ_RING_BASE && addr <= FIQ_RING_BASE + FIQ_RING_SLOTS * FIQ_SLOT_BYTES - len) ||
-                          (addr >= boot && addr <= boot + MAX_SHM_XFER - len);
+                          (addr >= boot && addr <= boot + MAX_SHM_XFER - len) ||
+                          (addr >= (uint32_t)TG_S2DSP_DSP_MAPS2_BASE && addr <= (uint32_t)TG_S2DSP_DSP_MAPS2_BASE + 0x10000u - len);
             if (len == 0u || len > MAX_SHM_XFER || !in_img) {
                 send_rsp(opened, CMD_WRITE_SHM, 0xe0000009u, NULL, 0u);
                 break;
@@ -1769,7 +1774,7 @@ static void fpvos_ap_task(void *arg) {
                     tw[24] = g_rxg_tlm[0]; /* S2_FIQ_RXGAIN_OFF */
                     tw[25] = g_rxg_tlm[1];
                     tw[26] = g_comb_tlm; /* S2_FIQ_COMB_OFF */
-                    tw[27] = FPVOS_SAY_REPORT(g_loop.last, g_loop.packet); /* S2_FIQ_SAY_OFF */
+                    tw[27] = FPVOS_SAY_REPORT(g_loop.last, g_loop.packet, g_loop.falls); /* S2_FIQ_SAY_OFF */
                 }
                 if (async_submit(opened, i0, b0, wire > FIQ_CHUNK_BYTES ? FIQ_CHUNK_BYTES : wire) != 0 ||
                     (wire > FIQ_CHUNK_BYTES && async_submit(opened, i1, b1, FIQ_CHUNK_BYTES) != 0)) {

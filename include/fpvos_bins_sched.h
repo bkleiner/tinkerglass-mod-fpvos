@@ -53,15 +53,21 @@
 #define FPVOS_ROW           1728  /* bytes, a symbol's used tones */
 
 /* Behind them: half a burst's data bits, corrected, if the block has its last symbol. Words: the rate (0: nothing here), which
- * half, how many pairs of code words; from 4 on each pair's failing checks (the later word's << 16), from 8 on the passes it
- * took. Then ar8030_words_bits(). */
+ * half, how many pairs of code words; from FPVOS_WORDS_FAILS on each pair's failing checks (the later word's << 16), from
+ * FPVOS_WORDS_TOOK on the passes it took. Then ar8030_words_bits(). */
 #define FPVOS_WORDS_AT      FPVOS_NUM_BYTES /* in the payload */
 #define FPVOS_WORDS_HEAD    64
-#define FPVOS_WORDS_BYTES   (FPVOS_WORDS_HEAD + 20 * 64)
+#define FPVOS_WORDS_PAIRS   6     /* at most: MCS 10 */
+#define FPVOS_WORDS_FAILS   4
+#define FPVOS_WORDS_TOOK    (FPVOS_WORDS_FAILS + FPVOS_WORDS_PAIRS)
+#define FPVOS_WORDS_BYTES   (FPVOS_WORDS_HEAD + 6 * FPVOS_WORDS_PAIRS * 64)
 #define FPVOS_WORDS_END     (FPVOS_WORDS_AT + FPVOS_WORDS_BYTES)
-#define FPVOS_WORDS_WIDE    3     /* MCS 3, 5 and 6: 1, 2, 3, which the header tells apart */
-#define FPVOS_WORDS_RATES   5     /* MCS 0: 4, MCS -1: 5 */
-#define FPVOS_MAPS_WORDS    (11 * 1152) /* 2 for MCS 3, 2 for 5, 4 for 6, 1 for 0, 2 for -1 */
+#define FPVOS_WORDS_PASSES  20    /* at most for half a burst: a job has to end in time */
+#define FPVOS_WORDS_PASSES6 24    /* at MCS 10: 1 dB better than with 20 */
+#define FPVOS_WORDS_WIDE    5     /* MCS 3, 5, 6, 8 and 10: 1 to 5, which the header tells apart */
+#define FPVOS_WORDS_RATES   7     /* MCS 0: 6, MCS -1: 7 */
+#define FPVOS_MAPS_WORDS    (21 * 1152) /* 2 for MCS 3, 2 for 5, 4 for 6, 4 for 8, 6 for 10, 1 for 0, 2 for -1 */
+#define FPVOS_MAPS_FIRST    (12 * 1152) /* those up to MCS 8; the others are elsewhere (dsp_maps2_base in contract.json) */
 
 typedef struct {
     uint32_t on, run, hist;       /* ordered; the DSP makes bins; it has the block before */

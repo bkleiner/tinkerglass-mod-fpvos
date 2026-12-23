@@ -52,10 +52,13 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - With the tables' address it finds the rate (from the header's marks, the base rates from the tones themselves) and goes on
      to corrected bits when a half burst is complete (`dsp/ceva/words_kernel.py`, decoder in
      `ldpc_kernel.py`; run either to check it against the C code). Two code words at once, 14,000 packets a pass at
-     rate 1/2 and 15,600 at rate 3/4, on the goggles 21.6 and 23.2 us; checking two words takes 1 us. A clean MCS 6 half burst
-     (8 words) takes ~44,000 packets, ~70 us. At most 20 passes a job, so that a bad signal cannot hold up the ring;
-     a pair gets 6 of them, at the base rates 12.
-   - The tables are written by the host at start, to SHARERAM `dsp_maps_base` behind the image. They are never in the image.
+     rate 1/2, 14,400 at rate 2/3 and 15,600 at rate 3/4, on the goggles 21.6 us at rate 1/2 and 23.2 at 3/4; checking two words takes 1 us. A clean MCS 6 half burst
+     (8 words) takes ~44,000 packets, ~70 us. At most 20 passes a job (24 at MCS 10), so that a bad signal cannot hold up the ring;
+     a pair gets 6 of them, at the base rates 12. Four pairs at rate 3/4 (MCS 8) with all 20 come to ~320,000 packets, ~50 us more
+     than at MCS 6; six at rate 2/3 (MCS 10) with all 24 to ~435,000. The longest whole job seen live is 874 us, the bridge gives up at 1,100.
+   - Memory is tight at MCS 10: its last two planes of soft values lie where the other rates' tables go, and it fetches one pair's
+     table at a time. So they are made only after the look for a base rate, which needs that place for tables too.
+   - The tables are written by the host at start, to SHARERAM: 12 pairs' at `dsp_maps_base` behind the image, the others at `dsp_maps2_base`. They are never in the image.
 3. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, ~22 KB of
      24 KB in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).

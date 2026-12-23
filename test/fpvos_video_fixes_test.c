@@ -41,17 +41,17 @@ static void encode_word(ar8030_ldpc_rate code, uint8_t word[L]) {
     assert(ar8030_ldpc_syndrome_at(code, word, NULL, NULL) == 0);
 }
 
-/* A MAC packet as one of a burst's two blocks: the bits on air, a byte each, by tone (the 4 of a 16-QAM tone in a row). */
-static void encode_block(int mcs, int blk, const uint8_t *packet, size_t len, uint8_t air[12 * D * 4]) {
+/* A MAC packet as one of a burst's two blocks: the bits on air, a byte each, by tone (the 4 or 6 of a QAM tone in a row). */
+static void encode_block(int mcs, int blk, const uint8_t *packet, size_t len, uint8_t air[12 * D * 6]) {
     static uint16_t tones[AR8030_DL_DATA_SYMBOLS * D], map[AR8030_LDPC_MAX_WORDS * L];
     static uint8_t sign[2][AR8030_DL_DATA_SYMBOLS * D], scrambler[AR8030_LDPC_MAX_WORDS * L];
     ar8030_gen_pilots_5m(NULL, NULL, tones);
     ar8030_tone_signs(tones, D, sign[0], sign[1]);
     ar8030_data_scrambler(scrambler, sizeof scrambler);
-    const ar8030_ldpc_rate code = mcs == 5 ? AR8030_LDPC_R34 : AR8030_LDPC_R12;
-    const int words = ar8030_interleaver(mcs, map), data = L - ar8030_ldpc_checks(code), per_tone = mcs == 6 ? 4 : mcs > 0 ? 2 : 1;
-    const size_t parts = mcs == 6 ? 2u : 1u, part = (size_t)(words * data) / 8u / parts, body = part - 7u;
-    uint8_t raw[1152] = { 0 };
+    const ar8030_ldpc_rate code = mcs == 10 ? AR8030_LDPC_R23 : mcs == 5 || mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R12;
+    const int words = ar8030_interleaver(mcs, map), data = L - ar8030_ldpc_checks(code), per_tone = mcs == 10 ? 6 : mcs == 6 || mcs == 8 ? 4 : mcs > 0 ? 2 : 1;
+    const size_t parts = mcs == 10 ? 3u : mcs == 6 ? 2u : 1u, part = (size_t)(words * data) / 8u / parts, body = part - 7u;
+    uint8_t raw[2304] = { 0 };
     assert(words > 0 && len <= parts * body);
     for (size_t k = 0u, from = 0u; k < parts; k++, from += body) { /* length and so on, contents, CRC-16 */
         uint8_t *q = raw + k * part;
@@ -74,7 +74,7 @@ static void encode_block(int mcs, int blk, const uint8_t *packet, size_t len, ui
                 air[tone] = v ^ sign[0][blk * 12 * D + tone];
                 air[tone + half] = v ^ sign[0][blk * 12 * D + tone + half];
             } else {
-                air[at] = per_tone == 4 && bit % 2 ? v : v ^ sign[bit > 0][blk * 12 * D + at / per_tone];
+                air[at] = per_tone >= 4 && bit % (per_tone / 2) ? v : v ^ sign[bit > 0][blk * 12 * D + at / per_tone];
             }
         }
     }
@@ -94,8 +94,8 @@ static size_t synth_dl_burst_15m(int mode_2m5,
     uint16_t tones[AR8030_DL_DATA_SYMBOLS * D];
     ar8030_gen_pilots_5m(pilots, signs, tones);
 
-    static uint8_t bb[2][12 * D * 4];
-    const int bits_per_tone = mcs == 6 ? 4 : mcs == 0 || mcs == -1 ? 1 : 2;
+    static uint8_t bb[2][12 * D * 6];
+    const int bits_per_tone = mcs == 10 ? 6 : mcs == 6 || mcs == 8 ? 4 : mcs == 0 || mcs == -1 ? 1 : 2;
     uint32_t rng = 0x12345678u;
     for (size_t i = 0; i < sizeof bb; i++) {
         rng = rng * 1664525u + 1013904223u;
@@ -128,7 +128,7 @@ static size_t synth_dl_burst_15m(int mode_2m5,
         hdr_bpsk[i] = ((hrng >> 24) & 1u) ? 1.0f : -1.0f;
     }
     for (int k = 0; k < FPVOS_MARKS && mcs > 0; k++) {
-        const float v = ar8030_rate_marks[k].positive >> (mcs == 3 ? 0 : mcs == 5 ? 1 : 2) & 1 ? 1.0f : -1.0f;
+        const float v = ar8030_rate_marks[k].positive >> (mcs == 3 ? 0 : mcs == 5 ? 1 : mcs == 6 ? 2 : mcs == 8 ? 3 : 4) & 1 ? 1.0f : -1.0f;
         hdr_bpsk[ar8030_rate_marks[k].at] = k < flip_hdr_marks ? -v : v;
     }
 
@@ -173,6 +173,9 @@ static size_t synth_dl_burst_15m(int mode_2m5,
                 } else if (bits_per_tone == 2) {
                     re = b[0] ? qpsk_v : -qpsk_v;
                     im = b[1] ? qpsk_v : -qpsk_v;
+                } else if (bits_per_tone == 6) { /* a sign, then 7: 00, 5: 01, 3: 11, 1: 10 */
+                    re = (b[0] ? 1.0f : -1.0f) * (float)(b[1] ? b[2] ? 3 : 1 : b[2] ? 5 : 7) / (float)sqrt(42.0);
+                    im = (b[3] ? 1.0f : -1.0f) * (float)(b[4] ? b[5] ? 3 : 1 : b[5] ? 5 : 7) / (float)sqrt(42.0);
                 } else {
                     re = (b[0] ? 1.0f : -1.0f) * (b[1] ? qam16_in : qam16_out);
                     im = (b[2] ? 1.0f : -1.0f) * (b[3] ? qam16_in : qam16_out);
@@ -511,7 +514,7 @@ static void test_video_osd_mac_routing_and_dedup(void) {
 static void test_rates(void) {
     /* The header names the rate with one mark wrong, whichever way round it is, but not with two. */
     static ar8030_cf hdr[2 * AR8030_TONES_5M];
-    for (int r = 0; r < 3; r++) {
+    for (int r = 0; r < AR8030_WIDE_RATES; r++) {
         int sign = 0;
         for (int m = 0; m < FPVOS_MARKS; m++) hdr[ar8030_rate_marks[m].at].re = (ar8030_rate_marks[m].positive >> r & 1) ^ (m == 0) ? -1.0f : 1.0f;
         assert(ar8030_header_rate(hdr, 0, &sign) == r && sign == -1);
@@ -531,9 +534,10 @@ static void test_rates(void) {
     uint32_t seq = 1u, slot_idx = 0u;
 
     static const struct { int mcs, set, wrong_marks, late; float sign; } k_burst[] = {
-        { 3, 0, 0, 0, 1.0f }, { 5, 1, 1, 0, -1.0f }, { 6, 2, 0, 0, 1.0f }, { 0, 3, 0, 0, 1.0f }, { 0, 3, 0, 0, -1.0f },
-        { -1, 4, 0, 0, 1.0f }, { -1, 4, 0, 0, -1.0f },
-        { 0, 3, 0, 10, 1.0f }, { 0, 3, 0, 10, -1.0f }, { -1, 4, 0, 10, 1.0f }, { 3, 0, 0, 10, 1.0f } };
+        { 3, 0, 0, 0, 1.0f }, { 5, 1, 1, 0, -1.0f }, { 6, 2, 0, 0, 1.0f }, { 8, 3, 0, 0, 1.0f }, { 8, 3, 1, 0, -1.0f },
+        { 10, 4, 0, 0, 1.0f }, { 10, 4, 1, 0, -1.0f },
+        { 0, 5, 0, 0, 1.0f }, { 0, 5, 0, 0, -1.0f }, { -1, 6, 0, 0, 1.0f }, { -1, 6, 0, 0, -1.0f },
+        { 0, 5, 0, 10, 1.0f }, { 0, 5, 0, 10, -1.0f }, { -1, 6, 0, 10, 1.0f }, { 3, 0, 0, 10, 1.0f } };
     int macs = 0;
     fpvos_rx_stats before, st;
     for (int i = 0; i < (int)(sizeof k_burst / sizeof *k_burst); i++) {

@@ -112,9 +112,8 @@ FFT_TABLES = kern.build_fft_tables(base_dmem=0x15780, specs=(FFT512,))
 # Error correction, of half a burst as soon as it is there (words_kernel.py): its rows are kept from block to block
 KEEP, INFO, HALF_ROWS, RATE_AT = 0x16B00, 0x200, 0x264, 0x268    # ..., how many of them there are, the burst's rate
 SIGNS, TRY, ALONG1, ALL1 = 0x26C, 0x270, 0x274, 0x278   # which symbol 0 it was last; while looking for it
-WORDS = words_kernel.Where(keep=KEEP, info=INFO, chan=CHAN, consts=0x8100, cells=0x280, big=0x29000, more=IQ + RING_BLOCK // 2)
-WORDS_AT, WORDS_BYTES = NUM_BYTES, 64 + 20 * 64      # where the result goes in the payload: FPVOS_WORDS_*
-WORDS_BUDGET = 20               # passes, for a job to end in time
+WORDS = words_kernel.Where(keep=KEEP, info=INFO, chan=CHAN, consts=0x8100, decode=0x1BC00, cells=0x280, big=0x29000, more=IQ + RING_BLOCK // 2)
+WORDS_AT, WORDS_BYTES = NUM_BYTES, words_kernel.RESULT_BYTES      # where the result goes in the payload: FPVOS_WORDS_*
 # Finding the air unit; service/ar8030_dsp_rx.c, ar8030_slot_seek() is the same in C, bit for bit. Also in RAW
 SEEK_X, SEEK_FOLD, SEEK_POWER, SEEK_NUM = 0x20000, 0x28000, 0x29000, 0x2A000
 SEEK_N, SEEK_PIECES, SEEK_SYMS, SEEK_BOX = TIME_HIST + 5600, 25, 10, 32
@@ -126,6 +125,7 @@ DMEM_USE = [(0x100, 0x190), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (CO
             (WORDS.signs, WORDS.signs + len(WORDS.blob)),
             (BINS, BINS + BINS_MAX * 2048), (HEAD, HEAD + 3 * HEAD_STEP), (OUT, OUT + OUT_BYTES),
             (FFT_TABLES.base_dmem, FFT_TABLES.base_dmem + len(FFT_TABLES.blob)), (KEEP, KEEP + 12 * ROW),
+            (WORDS.decode, WORDS.decode + len(WORDS.code_blob)),
             (kern.CLEAN_FFT_SCRATCH_A, kern.CLEAN_FFT_SCRATCH_A + 2048), (TURNED, TURNED + 2048), (SUMS, SUMS + 256), (TAB, TAB + TAB_WORDS * 4), (RAW, RAW + RING_BLOCK), (IQ - HIST * 4, IQ + RING_BLOCK // 2),
             (X8 - HIST * 4, X8 + RING_BLOCK // 2), (ROWS, ROWS + 144 * 64), (COEF, COEF + PHASES * TAPS * 64),
             (0x7D000, 0x7F000)]     # the last: the transpose's scratch and the stack
@@ -1392,9 +1392,6 @@ def emit_soft_symbol(a: ca.CevaAsm) -> None:
     a.nop(4)
     store(a, 2, WORDS.rate)
     store(a, 3, WORDS.maps)
-    a.mov32_d(WORDS_BUDGET, 2)
-    a.nop(5)
-    store(a, 2, WORDS.budget)
     words_kernel.emit_words(a, WORDS, "dma_in")
 
     a.label("symbol_done")
@@ -1412,7 +1409,8 @@ def emit_rate(a: ca.CevaAsm) -> None:
     a.mov32_r(TAB_MARKS, 0)
     a.mov32_d(SAID + ROW, 7)
     a.mov32_d(0xFFFF, 15)
-    for d in (4, 5, 6):
+    sums = (4, 5, 6, 3, 14)
+    for d in sums:
         a.mov32_d(0, d)
     a.mov32_d(MARKS - 1, 1)
     a.nop(8)
@@ -1435,18 +1433,18 @@ def emit_rate(a: ca.CevaAsm) -> None:
     a.nop(5)
     a.shift(11, -16, 11)
     a.nop(5)
-    for i in range(3):                  # the sum + x, or - x where the rate's bit is set
+    for i, d in enumerate(sums):        # the sum + x, or - x where the rate's bit is set
         a.shift(8, 15 - i, 12)
         a.mov_a_to_a(13, 11)
         a.nop(5)
         a.shift(12, -31, 12)
         a.nop(5)
         a.band(12, 13)
-        a.add(4 + i, 11, 4 + i)
+        a.add(d, 11, d)
         a.nop(5)
-        a.sub(4 + i, 13, 4 + i)
+        a.sub(d, 13, d)
         a.nop(5)
-        a.sub(4 + i, 13, 4 + i)
+        a.sub(d, 13, d)
         a.nop(4)
     a.label("marks_end")
     a.nop(1)
@@ -1454,8 +1452,8 @@ def emit_rate(a: ca.CevaAsm) -> None:
     # a4 = the best so far, a2 = its number
     a.mov32_d(1, 2)
     a.nop(5)
-    for i in (1, 2):
-        a.sub(4, 4 + i, 8)
+    for i in range(1, len(sums)):
+        a.sub(4, sums[i], 8)
         a.mov32_d(1 + i, 9)
         a.nop(5)
         a.mov_a_to_a(10, 8)
@@ -1914,7 +1912,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     # PMEM in pieces of 4 KiB, as the stock loader does
     parts = [(1, PMEM_BASE + o, code[o:o + 4096]) for o in range(0, len(code), 4096)]
     return boot, dsp_container.pack_container(
-        parts + [(2, COEF_ONCE, coef_blob()), (2, PILOTS, pilot_blob()), (2, WORDS.signs, WORDS.blob), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
+        parts + [(2, COEF_ONCE, coef_blob()), (2, PILOTS, pilot_blob()), (2, WORDS.signs, WORDS.blob), (2, WORDS.decode, WORDS.code_blob), (2, FFT_TABLES.base_dmem, FFT_TABLES.blob)]), a, words, boot_words
 
 
 class Sim(ceva_sim.CevaSim):
@@ -1934,7 +1932,8 @@ class Sim(ceva_sim.CevaSim):
 
 
 # size in the ring, the shift that gives, the rate (0: no code words), which of the two symbols 0 it is (2: neither)
-SOFT_CASES = ((5.0, 3, 0, 1), (60.0, -1, 0, 2), (12.0, 1, 1, 0), (12.0, 1, 2, 0), (12.0, 1, 3, 1), (12.0, 1, 4, 0), (12.0, 1, 5, 0))
+SOFT_CASES = ((5.0, 3, 0, 1), (60.0, -1, 0, 2), (12.0, 1, 1, 0), (12.0, 1, 2, 0), (12.0, 1, 3, 1), (12.0, 1, 4, 1),
+              (12.0, 1, 5, 0), (12.0, 1, 6, 0), (12.0, 1, 7, 0))
 
 
 def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes, part: int) -> None:
@@ -2253,10 +2252,10 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
         encode = words_kernel.encoder(ldpc.base_matrices()[code])
         places, idx = words_kernel.made_up_table(lib, rnd, rate)
         for i, v in enumerate(idx):
-            s.write_u32(K["dsp_maps_base"] + 4 * (at + i), v)
-        named = min(rate, 3)        # what the header is nearest to at a base rate
-        for i, at in enumerate(rnd.sample(range(2 * n), MARKS)):   # any two rates differ in 4 to 8 of them, one mark is wrong
-            signs = (0, 0b110, 0b101, 0b011)[i % 4] ^ (7 if i % 3 else 0)
+            s.write_u32(K["dsp_maps_base"] + 4 * (at + i) + (words_kernel.MAPS_GAP if at >= words_kernel.MAPS_FIRST else 0), v)
+        named = rate if rate < words_kernel.BASE else 3        # what the header is nearest to at a base rate
+        for i, at in enumerate(rnd.sample(range(2 * n), MARKS)):   # any two rates differ in 6 of them, one mark is wrong
+            signs = (0, 0b110, 0b10101, 0b11011)[i % 4] ^ (0b01111 if i % 3 else 0)
             s.write_u32(TAB_MARKS + 4 * i, at * 4 | signs << 16)
             sent[1 + at // n][at % n] = -1 if (signs >> (named - 1) & 1) ^ (i == 5) else 1
         for half in (0, 1):
@@ -2365,13 +2364,13 @@ def verify_soft(s: Sim, job, src: int, dst: int, size: float, shift: int, rate: 
             assert s.read_u32(dst + 4 * NUM_UP) == s.read_u32(dst + 4 * NUM_END) == state["up"] & 0xFFFFFFFF
         head = [s.read_u32(dst + WORDS_AT + 4 * i) for i in range(16)]
         if count and head[0]:
-            assert head[0] == rate and head[1] == len(right) and head[2] == pairs and not any(head[4:8]), head
+            assert head[0] == rate and head[1] == len(right) and head[2] == pairs and not any(head[words_kernel.FAILS:words_kernel.TOOK]), head
             size = words_kernel.OUT_VECS[code] * 16
             for p in range(pairs):
                 got = words_kernel.unpack([s.read_u32(dst + WORDS_AT + 64 + 4 * (p * size + i)) for i in range(size)], code)
                 for i in (0, 1):
                     assert got[i] == [coded[head[1]][p + i * pairs] >> j & 1 for j in range(len(got[i]))], (head[1], p, i)
-            right.append(head[8:8 + pairs])
+            right.append(head[words_kernel.TOOK:words_kernel.TOOK + pairs])
         first += count * SYMBOL - 5600
     assert k == 27 and state["up"] == shift, state["up"]
     print(f"soft values, shifted by {shift}, {tried} tries at the header: up to {packets} packets without the DMA, bit-exact, {wrong} of {27 * n} tones wrong"
@@ -2394,6 +2393,7 @@ def main() -> int:
     ap.add_argument("--part", type=int, help="only this part of the check")
     args = ap.parse_args()
     boot, image, a, words, boot_words = build()
+    assert STAGE_BASE + len(image) <= K["dsp_maps_base"], "the image reaches into the code words' tables"
     if args.part is not None:
         verify(a, words, boot_words, image, args.part)
         return 0

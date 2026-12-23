@@ -28,10 +28,10 @@ CAP = 4000                      # a value counts as this at most
 
 
 def base_matrices() -> dict[str, list[list[int]]]:
-    """Rates 1/2 and 3/4, from the C decoder."""
+    """Rates 1/2, 3/4 and 2/3, from the C decoder."""
     s = (HERE.parents[1] / "service" / "ar8030_ldpc.c").read_text()
     out = {}
-    for rate, name in (("r12", "k_base"), ("r34", "k_base34")):
+    for rate, name in (("r12", "k_base"), ("r34", "k_base34"), ("r23", "k_base23")):
         b = re.search(name + r"\[[^=]*= \{\n(.*?)\n\};", s, re.S).group(1)
         out[rate] = [[int(v) for v in re.findall(r"-?\d+", line)] for line in b.split("\n")]
         assert all(len(r) == COLS for r in out[rate])

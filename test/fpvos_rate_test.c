@@ -10,7 +10,7 @@
 #include "fpvos_rate.h"
 
 static struct {
-    uint64_t now, n[FPVOS_RATES], bad[FPVOS_RATES], when;
+    uint64_t now, n[FPVOS_RATE_STATS], bad[FPVOS_RATE_STATS], when;
     int      rate, wanted, limit; /* above `limit` a third of the blocks fails */
     int      deaf, silent, moves;
     unsigned acc;
@@ -41,17 +41,21 @@ static void run(fpvos_rate *r, double seconds, int linked) {
 int main(void) {
     fpvos_rate r;
     /* options */
-    static const char *const wrong[] = { "", "1", "2", "7", "-2", "3x", "auto:", "auto:4", "auto3", "x" };
+    static const char *const wrong[] = { "", "1", "2", "7", "-2", "3x", "auto:", "auto:4", "auto3", "x", "9", "11" };
     for (unsigned i = 0; i < sizeof wrong / sizeof wrong[0]; i++) assert(fpvos_rate_parse(&r, wrong[i]) == -1 && !r.on);
     assert(fpvos_rate_parse(&r, "-1") == 0 && r.max == 0 && !r.automatic);
-    assert(fpvos_rate_parse(&r, "auto") == 0 && r.max == 4 && r.automatic);
+    assert(fpvos_rate_parse(&r, "auto") == 0 && r.max == 6 && r.automatic);
+    assert(fpvos_rate_parse(&r, "8") == 0 && r.max == 5 && !r.automatic);
+    assert(fpvos_rate_parse(&r, "auto:8") == 0 && r.max == 5 && r.automatic);
+    assert(fpvos_rate_parse(&r, "10") == 0 && r.max == 6 && !r.automatic);
+    assert(fpvos_rate_parse(&r, "auto:10") == 0 && r.max == 6 && r.automatic);
     assert(fpvos_rate_parse(&r, "auto:3") == 0 && r.max == 2 && r.automatic);
 
     memset(&r, 0, sizeof r); /* without the option nothing is asked */
     assert(fpvos_rate_step(&r, 1u, A.n, A.bad, 1) == -1);
 
     /* fixed, from either side; nothing is asked during the handshake or once it is right */
-    for (int from = 0; from < FPVOS_RATES; from += 4) {
+    for (int from = 0; from < FPVOS_RATES; from += from ? 1 : 4) {
         begin(&r, "3", from, 4);
         run(&r, 1, 0);
         assert(r.requests == 0u && A.rate == from);
@@ -73,19 +77,45 @@ int main(void) {
     assert(r.requests >= 38u && r.requests <= 41u);
 
     /* automatic, good signal: up to the maximum, and then quiet */
-    begin(&r, "auto", 0, 4);
-    run(&r, 12, 1);
-    assert(A.rate == 4 && A.moves == 4);
+    begin(&r, "auto", 0, 6);
+    run(&r, 18, 1);
+    assert(A.rate == 6 && A.moves == 6);
     run(&r, 60, 1);
-    assert(A.moves == 4);
+    assert(A.moves == 6);
+    begin(&r, "auto", 0, 5); /* MCS 10 is too much: MCS 8 nearly all of the time */
+    run(&r, 300, 1);
+    assert(A.rate == 5 && A.moves >= 7 && A.moves <= 21);
+    begin(&r, "auto:6", 0, 5);
+    run(&r, 60, 1);
+    assert(A.rate == 4 && A.moves == 4);
     begin(&r, "auto:3", 4, 4); /* above it at the start */
     run(&r, 1, 1);
     assert(A.rate == 2);
     run(&r, 30, 1);
     assert(A.rate == 2 && A.moves == 1);
 
+    /* the modem has gone down by itself: we follow, ask no more for the higher rate at once, and try it again later */
+    begin(&r, "auto", 6, 6);
+    assert(fpvos_rate_watch(&r, 1) == -1); /* not known yet what comes */
+    run(&r, 5, 1);
+    assert(fpvos_rate_watch(&r, 1) == 6 && fpvos_rate_watch(&r, 0) == -1);
+    assert(fpvos_rate_fell(&r, 5, A.now) == 0 && fpvos_rate_fell(&r, -1, A.now) == 0 && r.target == 6); /* that was before */
+    A.wanted = 5;
+    A.when = A.now + 60000u;
+    assert(fpvos_rate_fell(&r, 6, A.now) == 1 && fpvos_rate_fell(&r, 6, A.now) == 0 && r.target == 5);
+    run(&r, 4, 1);
+    assert(A.rate == 5 && A.moves == 1 && fpvos_rate_watch(&r, 1) == 5);
+    run(&r, 5, 1);
+    assert(A.rate == 6);
+    begin(&r, "8", 5, 5);
+    run(&r, 1, 1);
+    assert(fpvos_rate_watch(&r, 1) == -1 && fpvos_rate_fell(&r, 5, A.now) == 0); /* fixed is fixed */
+    begin(&r, "auto", 1, 1);
+    run(&r, 1, 1);
+    assert(fpvos_rate_watch(&r, 1) == -1); /* the base rates are left to the policy here */
+
     /* the signal gets worse: down within half a second a step. The next rate is tried again, but ever more rarely */
-    begin(&r, "auto", 4, 4);
+    begin(&r, "auto:6", 4, 4);
     run(&r, 5, 1);
     A.limit = 1;
     run(&r, 1.5, 1);

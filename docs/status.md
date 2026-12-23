@@ -1,7 +1,7 @@
 # Status (2026-12-23)
 
 The goggles pair with a BETAFPV P1 AIO running fpvOS kestrel-air and link to it, and the link holds. The air unit steps
-its rate up to MCS 6 (3192 kbps), and its video shows live on the panel: the first picture within the first second, about
+its rate up to MCS 10 (6,463 kbps), and its video shows live on the panel: the first picture within the first second, about
 60 pictures/s from 3 s on. The last run of 25 s: 1,399 of 1,401 pictures complete. Runs differ: with a weak signal
 (1,172 of 1,366) blocks fail at MCS 6. One start in 12 heard no air unit at all, although it was sending. Tested with one
 air unit, on CH 15 (5839 MHz), on the bench.
@@ -76,12 +76,12 @@ On air with the P1, CH 15, runs of 4 to 15 s. How they are made: architecture.md
 
 Switches for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring), `FPVOS_DSP=0` (stock DSP firmware).
 
-`join` chooses the air unit's rate by the failed blocks. For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
--1, 0, 5, 6) keeps one rate. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
+`join` chooses the air unit's rate by the failed blocks, and the modem steps down by itself (item 18). For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
+-1, 0, 5, 6, 8, 10) keeps one rate. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
 each; the air unit went there and stayed. Still to check there, with the video rate and signal strength in DJI's own OSD
 elements:
 
-1. `--mcs=3`, and that the air unit also goes down on request. Down is from the protocol, not seen yet.
+1. `--mcs=3`. The air unit goes down on request: seen on 2026-12-23, from MCS 8 and from MCS 10 to 6.
 2. Without `--mcs=`, from close to far and back: `join: rate:` lines, no hunting.
 
 `osd-test` shows both elements without the radio: 1 Mbps, one more every ten seconds, and signal bars that fall by 5 % a second.
@@ -89,7 +89,16 @@ As the signal gets low, DJI's warning glows at the bottom edge, orange and then 
 
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and
-keeps the first slots from there; the DSP then goes on as before.
+keeps the first slots from there; the DSP then goes on as before. It needs `--no-seek`: while the modem searches by itself, the
+DSP is not told to go back to samples and nothing is recorded.
+
+`FPVOS_JOIN_PROBE=MCS` (7 to 11, with `FPVOS_JOIN_RING`, `FPVOS_JOIN_RING_N=1000` and `--mcs=6`) records a rate we cannot read: after 2 s at
+MCS 6 it has the DSP send samples, asks for that rate for 0.7 s and then for MCS 6 again. It turns the modem's search off. 1000 slots
+are 64 MB, more than `/data` has free: let `FPVOS_JOIN_RING` be a pipe that the computer reads.
+
+`FPVOS_GAIN_RAMP=MS` turns the receive gain down by 2 dB every MS from 9 s on, to the lowest there is, for 1 s, and prints the
+correction passes a half burst at each step. `FPVOS_FALL_AT=N` sets the modem's limit for its step down in quarters of a pass a
+pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is the last second's average a half burst.
 
 ## Things to know before changing the receiver
 
@@ -189,8 +198,26 @@ keeps the first slots from there; the DSP then goes on as before.
     `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
 17. A setting for the rate in the menu (`--mcs=` exists).
 18. More video bitrate. The air unit's encoder takes 57 % of the link's rate (kestrel-air, `radio_tgt_bitrate()`): about 1.8 Mbps
-    at our maximum, MCS 6 at 5 MHz. MCS 10 at 5 MHz or MCS 6 at 10 MHz would give about 3.7, MCS 10 at 20 MHz 14.9. We
-    receive neither the rates above MCS 6 nor the wider modes.
+    at MCS 6 at 5 MHz, 2.8 at MCS 8, 3.7 at MCS 10, our maximum. The wider modes (MCS 6 at 10 MHz 3.7, MCS 10 at 20 MHz 14.9) we do not
+    receive.
+    **MCS 8** is 16-QAM with MCS 6's interleaver and signs, rate 3/4 matrix B, 8 words, one part of 1,728 bytes. **MCS 10** is 64-QAM,
+    rate 2/3 matrix A, 12 words, three parts. The DSP does both. Live on 2026-12-23 with a strong signal, 15 s at one rate, 0 of 4,956
+    blocks failed each time and every picture was right:
+
+    | | video | passes a half burst | DSP job avg / longest |
+    |---|---|---|---|
+    | `--mcs=8` | 2.7 to 2.9 Mbps | 2 | 268 / 476 us |
+    | `--mcs=10` | 3.8 to 4.0 Mbps | 5.6 | 306 / 583 us |
+
+    With `auto` MCS 10 is reached after 9 s. On recordings with noise added, with the DSP's arithmetic in C: MCS 8 loses 1 of 238 half
+    bursts at 11.9 dB (by the pilots) and 34 at 11.4; MCS 10 none of 234 at 17.0 dB and 2 at 16.5. MCS 10 may take 24 passes a
+    job for that, the others 20. The older rates give the same as before on all recordings.
+    **The modem's step down** (architecture.md, "Choosing the rate"). In C, with noise from one slot on, it asks after 30 to 93 ms
+    when the signal is a little too weak, before a block is lost, and after 10 to 14 ms when it is gone at once (1 to 4 lost). Live with `FPVOS_GAIN_RAMP=300` (2 dB every 300 ms), `auto`:
+    with both antennas from MCS 10 to 8 and to 6, 10 of 1,598 blocks lost at MCS 10, none at the others, no picture damaged, longest
+    DSP job 874 us (the bridge gives up at 1,100). With `--no-both` it went down as far as MCS 0 in one run and MCS 3 in another, each
+    step taken by the air unit within 100 ms; 1 and 3 pictures had errors.
+    Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules
 

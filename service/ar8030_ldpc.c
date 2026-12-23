@@ -1,5 +1,5 @@
 /*
- * ar8030_ldpc.c — IEEE 802.16e (WiMAX) QC-LDPC (n=2304, z=96), rates 1/2 and 3/4.
+ * ar8030_ldpc.c — IEEE 802.16e (WiMAX) QC-LDPC (n=2304, z=96), rates 1/2, 2/3 and 3/4.
  *
  * Layered normalized min-sum decoder (0.75 normalization via x - (x >> 2))
  * using fixed-point int16_t arrays over z=96 lanes (matches 3x 512-bit CEVA-XC
@@ -39,10 +39,22 @@ static const int8_t k_base34[6][AR8030_LDPC_COLS] = {
     {77, -1, -1, -1, 15, 28, -1, 35, -1, 72, 30, 68, 85, 84, 26, 64, 11, 89,  0, -1, -1, -1, -1,  0},
 };
 
+/* And its rate-2/3 matrix A, for MCS 10: of a recording every check comes out the same in each burst, with matrix B they do not. */
+static const int8_t k_base23[8][AR8030_LDPC_COLS] = {
+    { 3,  0, -1, -1,  2,  0, -1,  3,  7, -1,  1,  1, -1, -1, -1, -1,  1,  0, -1, -1, -1, -1, -1, -1},
+    {-1, -1,  1, -1, 36, -1, -1, 34, 10, -1, -1, 18,  2, -1,  3,  0, -1,  0,  0, -1, -1, -1, -1, -1},
+    {-1, -1, 12,  2, -1, 15, -1, 40, -1,  3, -1, 15, -1,  2, 13, -1, -1, -1,  0,  0, -1, -1, -1, -1},
+    {-1, -1, 19, 24, -1,  3,  0, -1,  6, -1, 17, -1, -1, -1,  8, 39, -1, -1, -1,  0,  0, -1, -1, -1},
+    {20, -1,  6, -1, -1, 10, 29, -1, -1, 28, -1, 14, -1, 38, -1, -1,  0, -1, -1, -1,  0,  0, -1, -1},
+    {-1, -1, 10, -1, 28, 20, -1, -1,  8, -1, 36, -1,  9, -1, 21, 45, -1, -1, -1, -1, -1,  0,  0, -1},
+    {35, 25, -1, 37, -1, 21, -1, -1,  5, -1, -1,  0, -1,  4, 20, -1, -1, -1, -1, -1, -1, -1,  0,  0},
+    {-1,  6,  6, -1, -1, -1,  4, -1, 14, 30, -1,  3, 36, -1, 14, -1,  1, -1, -1, -1, -1, -1, -1,  0},
+};
+
 static const struct {
     int rows;
     const int8_t (*base)[AR8030_LDPC_COLS];
-} k_code[2] = { { AR8030_LDPC_ROWS, k_base }, { 6, k_base34 } };
+} k_code[3] = { { AR8030_LDPC_ROWS, k_base }, { 6, k_base34 }, { 8, k_base23 } };
 
 int ar8030_ldpc_checks(ar8030_ldpc_rate rate) {
     return k_code[rate].rows * AR8030_LDPC_Z;
@@ -57,7 +69,7 @@ void ar8030_ldpc_turns(ar8030_ldpc_rate rate, int turn[AR8030_LDPC_COLS]) {
 }
 
 /* The interleaver, place on air -> code bit. The places are taken in rows of 48 steps (MCS -1: 24); a step is one bit at
- * MCS 0 and a tone's 2 or 4 bits at the faster rates. Every step goes 27/96 of the block further, and a row starts at
+ * MCS 0 and a tone's 2, 4 or 6 bits at the faster rates. Every step goes 27/96 of the block further, and a row starts at
  * row_start(). That gives the third of a code word; the bit in it is this list's. Worked out from recordings: the list has no
  * rule that we know, all the rest is exact for the four rates (test_interleaver). */
 static const uint16_t k_in_third[768] = {
@@ -102,7 +114,7 @@ static unsigned row_start(unsigned row, int slow) {
 
 int ar8030_interleaver(int mcs, uint16_t *at) {
     enum { THIRD = 768, ROW = 48 };
-    const int words = mcs == -1 ? 1 : mcs == 0 ? 2 : mcs == 3 || mcs == 5 ? 4 : mcs == 6 ? 8 : 0;
+    const int words = mcs == -1 ? 1 : mcs == 0 ? 2 : mcs == 3 || mcs == 5 ? 4 : mcs == 6 || mcs == 8 ? 8 : mcs == 10 ? 12 : 0;
     const unsigned held = words > 2 ? (unsigned)words / 2u : 1u; /* bits a step */
     for (unsigned p = 0; p < (unsigned)words * AR8030_LDPC_N; p++) {
         unsigned third, in;
@@ -112,8 +124,10 @@ int ar8030_interleaver(int mcs, uint16_t *at) {
             in = (2u + 11u * col + 48u - v % 16u) % 16u * ROW + col;
         } else {
             const unsigned step = p / held;
-            third = (row_start(step / ROW, 0) + 27u * (step % ROW)) % 96u / (16u / held);
+            const unsigned v = (row_start(step / ROW, 0) + 27u * (step % ROW)) % 96u;
             in = held == 1u ? p % THIRD : (p + 384u + 240u * (held - 1u - p % held)) % THIRD;
+            /* 6 bits a step: a 96th of the block does not lie in one third alone. The list's rows tell which sixteenth it is. */
+            third = held == 6u ? (6u * v + 15u - (2u + 11u * (in % ROW) + 16u - in / ROW) % 16u) / 16u : v / (16u / held);
         }
         at[third * THIRD + k_in_third[in]] = (uint16_t)p;
     }

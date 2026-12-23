@@ -58,8 +58,9 @@ extern "C" {
  * `bits` is one bit per byte (0 or 1), length AR8030_LDPC_N.
  * Returns number of unsatisfied parity checks (0 = valid codeword).
  */
-/* The code words' rate: MCS 3 and 6 use 1/2, MCS 5 uses 3/4 (802.16e's matrix B, 1728 data bits, 576 checks). */
-typedef enum { AR8030_LDPC_R12 = 0, AR8030_LDPC_R34 } ar8030_ldpc_rate;
+/* The code words' rate: MCS 3 and 6 use 1/2, MCS 5 and 8 use 3/4 (802.16e's matrix B, 1728 data bits, 576 checks), MCS 10 uses 2/3
+ * (matrix A, 1536 and 768). */
+typedef enum { AR8030_LDPC_R12 = 0, AR8030_LDPC_R34, AR8030_LDPC_R23 } ar8030_ldpc_rate;
 int ar8030_ldpc_checks(ar8030_ldpc_rate rate);
 
 /* What lies on top of the code words on air. Both sequences are the same at every rate, in every burst.
@@ -74,7 +75,7 @@ int ar8030_ldpc_syndrome_at(ar8030_ldpc_rate rate, const uint8_t bits[AR8030_LDP
 int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR8030_LDPC_N], const uint8_t *target,
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out);
 
-#define AR8030_LDPC_MAX_WORDS 8 /* MCS 6 */
+#define AR8030_LDPC_MAX_WORDS 12 /* MCS 10 */
 /* Where on air a rate's code bits are, for a block of 12 data symbols: at[code bit], counted over the block's code words.
  * Returns how many words those are, 0 for a rate it does not know. MCS 5 has the order of MCS 3. */
 int ar8030_interleaver(int mcs, uint16_t *at);

@@ -123,6 +123,9 @@ typedef struct {
     uint32_t         say_msg[FPVOS_LOOP_WORDS + 1u], say_one[FPVOS_LOOP_WORDS]; /* one: what an odd number turns over */
     uint64_t         say_us, say_t0;
     int              say_login, say_mcs; /* what the modem goes on saying */
+    int              fall_want, say_fall; /* the rate it is to leave by itself (fpvos_rate_watch()), the one it watches; s_mu */
+    uint32_t         fall_limit;    /* what FPVOS_FALL_AT=N (bench) says; 0: the rate's own */
+    uint8_t          falls;         /* times it did, as it reports them; __atomic */
     uint8_t          packet;        /* the next reply's number, as the modem reports it */
     uint64_t         last_pkt_us;
     pthread_mutex_t  a_mu;
@@ -142,6 +145,9 @@ typedef struct {
     uint32_t         ring_n, ring_head, ring_on;
     int              ring_bad;      /* FPVOS_JOIN_RING_BAD=N: record only once N % of a second's blocks fail */
     int              ring_waits, ring_runs; /* for that; since they did (the first ring_n slots are kept) */
+    int              probe_mcs;     /* FPVOS_JOIN_PROBE=MCS (bench): ask for a rate we cannot read, record samples, go back */
+    int              probe;         /* PROBE_* */
+    uint64_t         probe_t0, probe_ask, probe_all, probe_bad; /* start, last request; blocks at the highest rate so far, failed */
     uint64_t         heard_n;       /* on-rhythm burst count at the last change, and when that was */
     uint64_t         heard_us;
     int              free_run;      /* DRYRUN only: no air unit, synthetic nominal-cycle anchor */
@@ -377,11 +383,71 @@ static void join_ring_flush(join_ctx *c, const char *why) {
     fflush(stdout);
 }
 
+/* Have the DSP send samples again, and keep the first ring_n slots of them. */
+static void join_ring_begin(join_ctx *c) {
+    c->ring_waits = 0;
+    c->ring_runs = 1;
+    pthread_mutex_lock(&c->rx_mu);
+    fpvos_rx_use_bins(c->rx, FPVOS_RX_SAMPLES);
+    pthread_mutex_unlock(&c->rx_mu);
+    __atomic_store_n(&c->ring_on, 1u, __ATOMIC_RELEASE);
+}
+
+/* The ring is full: the DSP goes on as before. */
+static void join_ring_end(join_ctx *c) {
+    if (c->ring_runs != 1 || __atomic_load_n(&c->ring_head, __ATOMIC_ACQUIRE) < c->ring_n) return;
+    c->ring_runs = 2;
+    printf("join: recorded %u slots, to be written at the end\n", c->ring_n);
+    pthread_mutex_lock(&c->rx_mu);
+    fpvos_rx_use_bins(c->rx, c->use_bins);
+    pthread_mutex_unlock(&c->rx_mu);
+}
+
+enum { PROBE_OFF = 0, PROBE_WAIT, PROBE_UP, PROBE_BACK, PROBE_DONE };
+#define PROBE_HOLD_US 2000000u /* at the highest rate we can read before it starts */
+#define PROBE_UP_US   700000u  /* how long the other rate is asked for */
+
+/* Every 50 ms once linked. Returns nonzero while the rates' own policy has to keep out of it. */
+static int join_probe(join_ctx *c, uint64_t now, const fpvos_rx_stats *st) {
+    const int top = fpvos_rate_index(6), stat = k_fpvos_rate[top].stat;
+    if (c->probe == PROBE_WAIT && c->rate.target == top && c->rate.received == top && now - c->rate.since >= PROBE_HOLD_US) {
+        c->probe = PROBE_UP;
+        c->probe_t0 = now;
+        c->probe_ask = 0u;
+        printf("join: probe: recording, asking for MCS %d\n", c->probe_mcs);
+        join_ring_begin(c);
+    }
+    if (c->probe != PROBE_UP && c->probe != PROBE_BACK) return 0;
+    join_ring_end(c);
+    if (c->probe == PROBE_UP && now - c->probe_t0 >= PROBE_UP_US) {
+        c->probe = PROBE_BACK;
+        c->probe_ask = 0u;
+        printf("join: probe: asking for MCS %d again\n", k_fpvos_rate[top].mcs);
+    }
+    (void)fpvos_rate_step(&c->rate, now, st->coded_blocks, st->coded_bad, 1); /* only to keep its counters */
+    if (c->probe == PROBE_BACK && c->ring_runs == 2 && c->rate.received == top && st->coded_bad[stat] == c->probe_bad &&
+        st->coded_blocks[stat] > c->probe_all) {
+        c->probe = PROBE_DONE;
+        printf("join: probe: MCS %d again %u ms after the first request\n", k_fpvos_rate[top].mcs, (unsigned)((now - c->probe_t0) / 1000u));
+        fpvos_rate_go(&c->rate, top, now);
+        return 1;
+    }
+    c->probe_all = st->coded_blocks[stat];
+    c->probe_bad = st->coded_bad[stat];
+    if (!c->probe_ask || now - c->probe_ask >= FPVOS_RATE_ASK_US) {
+        c->probe_ask = now;
+        pthread_mutex_lock(&c->s_mu);
+        fpvos_link_ask_rate(&c->link, c->probe == PROBE_UP ? c->probe_mcs : k_fpvos_rate[top].mcs, FPVOS_RATE_RUN);
+        pthread_mutex_unlock(&c->s_mu);
+    }
+    return 1;
+}
+
 /* Once a second. Too many of its blocks failed: have the DSP send samples again and record them, once a run. They are
  * written at exit: that takes seconds, and without this thread the replies stop and the air unit drops the link. */
 static void join_ring_when_bad(join_ctx *c, const fpvos_rx_stats *st, uint64_t last[2]) {
     uint64_t all = 0u, bad = 0u;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < FPVOS_RATE_STATS; i++) {
         all += st->coded_blocks[i];
         bad += st->coded_bad[i];
     }
@@ -390,18 +456,9 @@ static void join_ring_when_bad(join_ctx *c, const fpvos_rx_stats *st, uint64_t l
     last[1] = bad;
     if (c->ring_waits && n >= 100u && b * 100u >= n * (uint64_t)c->ring_bad) {
         printf("join: %llu of %llu blocks failed in the last second: recording\n", (unsigned long long)b, (unsigned long long)n);
-        c->ring_waits = 0;
-        c->ring_runs = 1;
-        pthread_mutex_lock(&c->rx_mu);
-        fpvos_rx_use_bins(c->rx, FPVOS_RX_SAMPLES);
-        pthread_mutex_unlock(&c->rx_mu);
-        __atomic_store_n(&c->ring_on, 1u, __ATOMIC_RELEASE);
-    } else if (c->ring_runs == 1 && __atomic_load_n(&c->ring_head, __ATOMIC_ACQUIRE) >= c->ring_n) {
-        c->ring_runs = 2;
-        printf("join: recorded %u slots, to be written at the end\n", c->ring_n);
-        pthread_mutex_lock(&c->rx_mu);
-        fpvos_rx_use_bins(c->rx, c->use_bins);
-        pthread_mutex_unlock(&c->rx_mu);
+        join_ring_begin(c);
+    } else {
+        join_ring_end(c);
     }
 }
 
@@ -419,6 +476,7 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     uint32_t say;
     memcpy(&say, slot + S2_FIQ_SAY_OFF, sizeof say);
     c->say_done = say & 0xffffu;
+    __atomic_store_n(&c->falls, (uint8_t)(say >> 24), __ATOMIC_RELAXED);
     if (c->say_step == SAY_NEWS && c->say_done) c->packet = (uint8_t)(say >> 16);
     if (len == S2_FIQ_WORDS_BYTES) memcpy(&c->track, slot + S2_FIQ_WORDS_OFF + 12u, 4u);
     if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
@@ -507,6 +565,14 @@ static int join_say_next(join_ctx *c, uint64_t now) {
             c->say_mcs = l->mcs;
             join_say_order(c, FPVOS_SAY_ODD, 0u);
             return 1;
+        } else if (c->fall_want != c->say_fall) {
+            const int w = c->fall_want;
+            if (w > 0) fpvos_link_ask_rate(&a, k_fpvos_rate[w - 1].mcs, 1u);
+            if (fpvos_link_message(&a, 0u, c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
+            c->say_fall = w;
+            const uint32_t limit = c->fall_limit ? c->fall_limit : w > 0 && k_fpvos_rate[w].mcs == 10 ? FPVOS_FALL_LIMIT6 : FPVOS_FALL_LIMIT;
+            join_say_order(c, FPVOS_SAY_FALL, w > 0 ? FPVOS_FALL_AT((uint32_t)k_fpvos_rate[w].stat + 1u, limit) : 0u); /* (the DSP counts them alike) */
+            return 1;
         } else {
             return 0;
         }
@@ -516,6 +582,7 @@ static int join_say_next(join_ctx *c, uint64_t now) {
         c->say_t0 = now;
         c->say_step = c->slot_for == fpvos_reply_identity(l->air) ? SAY_BIT : SAY_BURST;
         c->say_at = 0u;
+        c->say_fall = -1;
         join_say_order(c, FPVOS_SAY_STOP, 0u);
         return 1;
     case SAY_BIT: {
@@ -724,7 +791,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
         } else if (!strncmp(a, "--seconds=", 10)) *secs = (uint32_t)strtoul(a + 10, NULL, 0);
         else if (!strncmp(a, "--mcs=", 6)) {
             if (fpvos_rate_parse(rate, a + 6) != 0) {
-                fprintf(stderr, "join: --mcs=-1|0|3|5|6|auto[:MAX]\n");
+                fprintf(stderr, "join: --mcs=-1|0|3|5|6|8|10|auto[:MAX]\n");
                 *ok = 0;
             }
         }
@@ -816,8 +883,13 @@ typedef struct {
     uint32_t           idle_s, last_dec;
     int                clip_told;
     int                sweep;
+    uint32_t           ramp_ms, ramp_from; /* FPVOS_GAIN_RAMP; where it began, 0: not yet */
+    uint64_t           ramp_t0, halves, passes;
+    uint8_t            falls;         /* c->falls at the last look */
+    int                fell_from;     /* the modem left it at fell_at, and it still comes; 0: none */
+    uint64_t           fell_at;
     uint32_t           good, seen;    /* pictures at the last look: without an error, shown */
-    uint64_t           peak_n, peak_sum;
+    uint64_t           peak_n, peak_sum, halves_n, passes_sum;
     uint64_t           last_vbytes, last_key, last_ask;
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
@@ -835,19 +907,22 @@ static void join_status(join_ctx *c, const char *tone, const char *detail, const
 static void *join_ctl_worker(void *arg) {
     join_ctl *k = (join_ctl *)arg;
     k->sweep = getenv("FPVOS_GAIN_SWEEP") != NULL;
+    k->ramp_ms = getenv("FPVOS_GAIN_RAMP") ? (uint32_t)strtoul(getenv("FPVOS_GAIN_RAMP"), NULL, 0) : 0u;
+    k->ramp_t0 = join_now_us();
     const char *fade = getenv("FPVOS_FADE");
     const uint64_t fade_us = fade ? strtoull(fade, NULL, 0) * 1000u : 0u, fade_t0 = join_now_us();
     int faded = 0;
     join_ctx *c = k->c;
     uint64_t t_status = join_now_us(), t_anchor = t_status;
     k->last_osd = t_status;
+    k->falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
     {
         fpvos_rx_stats st; /* this thread starts anew every epoch, the counters go on */
         pthread_mutex_lock(&c->rx_mu);
         fpvos_rx_get_stats(c->rx, &st);
         pthread_mutex_unlock(&c->rx_mu);
         k->osd_bytes = st.video_bytes;
-        for (int i = 0; i < FPVOS_RATES; i++) { k->osd_blocks += st.coded_blocks[i]; k->osd_bad += st.coded_bad[i]; }
+        for (int i = 0; i < FPVOS_RATE_STATS; i++) { k->osd_blocks += st.coded_blocks[i]; k->osd_bad += st.coded_bad[i]; }
     }
     while (!k->stop && !g_stop) {
         usleep(50000);
@@ -903,13 +978,34 @@ static void *join_ctl_worker(void *arg) {
             fpvos_rx_get_stats(c->rx, &rs);
             pthread_mutex_unlock(&c->rx_mu);
             const int was = c->rate.target;
-            const int ask = fpvos_rate_step(&c->rate, now, rs.coded_blocks, rs.coded_bad,
+            const uint8_t falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
+            if (falls != k->falls) {
+                pthread_mutex_lock(&c->s_mu);
+                const int from = c->say_fall, fell = fpvos_rate_fell(&c->rate, from, now);
+                if (fell) fpvos_link_ask_rate(&c->link, k_fpvos_rate[from - 1].mcs, 0u); /* what it says from now on */
+                pthread_mutex_unlock(&c->s_mu);
+                if (fell) {
+                    printf("join: rate: the modem has left MCS %d\n", k_fpvos_rate[from].mcs);
+                    k->fell_from = from;
+                    k->fell_at = now;
+                }
+                k->falls = falls;
+            }
+            const int ask = c->probe && !login && join_probe(c, now, &rs) ? -1 : fpvos_rate_step(&c->rate, now, rs.coded_blocks, rs.coded_bad,
                                             !login);
             if (ask >= 0) {
                 pthread_mutex_lock(&c->s_mu);
                 fpvos_link_ask_rate(&c->link, k_fpvos_rate[ask].mcs, FPVOS_RATE_RUN);
                 pthread_mutex_unlock(&c->s_mu);
             }
+            if (k->fell_from && c->rate.received != k->fell_from) {
+                printf("join: rate: receiving MCS %d %u ms later\n", c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99,
+                       (unsigned)((now - k->fell_at) / 1000u));
+                k->fell_from = 0;
+            }
+            pthread_mutex_lock(&c->s_mu);
+            c->fall_want = fpvos_rate_watch(&c->rate, !login);
+            pthread_mutex_unlock(&c->s_mu);
             if (c->rate.target != was && c->rate.target >= 0)
                 printf("join: rate: MCS %d wanted, receiving MCS %d\n", k_fpvos_rate[c->rate.target].mcs,
                        c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99);
@@ -934,6 +1030,28 @@ static void *join_ctl_worker(void *arg) {
         if (k->sweep && c->gain_ant < 2u) {
             uint32_t down = 2u * (uint32_t)((now / 28000u) % 15u);
             if (down != c->gain_down) {
+                pthread_mutex_lock(&c->a_mu);
+                c->gain_down = down;
+                c->gain_req = 1;
+                pthread_mutex_unlock(&c->a_mu);
+            }
+        }
+
+        /* FPVOS_GAIN_RAMP=MS (bench): from 9 s on, 2 dB further down every MS, to the lowest gain; 1 s there, then as usual */
+        if (k->ramp_ms && c->gain_ant < 2u && now - k->ramp_t0 >= 9000000u) {
+            if (!k->ramp_from) k->ramp_from = 1u + (c->gain_tlm[0] >> 24 & 0x7fu);
+            const uint32_t want = k->ramp_from - 1u + (uint32_t)((now - k->ramp_t0 - 9000000u) / 1000u) / k->ramp_ms;
+            const uint32_t down = want <= 43u ? want : want <= 43u + 1000u / k->ramp_ms ? 43u : S2_RXGAIN_AUTO;
+            if (down != c->gain_down) {
+                fpvos_rx_stats rs;
+                pthread_mutex_lock(&c->rx_mu);
+                fpvos_rx_get_stats(c->rx, &rs);
+                pthread_mutex_unlock(&c->rx_mu);
+                printf("join: ramp: %d steps, before: %.1f passes, receiving MCS %d\n", down == S2_RXGAIN_AUTO ? -1 : (int)down,
+                       rs.halves > k->halves ? (double)(rs.passes - k->passes) / (double)(rs.halves - k->halves) : -1.0,
+                       c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99);
+                k->halves = rs.halves;
+                k->passes = rs.passes;
                 pthread_mutex_lock(&c->a_mu);
                 c->gain_down = down;
                 c->gain_req = 1;
@@ -1017,7 +1135,7 @@ static void *join_ctl_worker(void *arg) {
                 __atomic_store_n(&c->dump_left, 80u, __ATOMIC_RELEASE);
             }
             uint64_t blocks = 0u, bad = 0u;
-            for (int i = 0; i < FPVOS_RATES; i++) { blocks += st.coded_blocks[i]; bad += st.coded_bad[i]; }
+            for (int i = 0; i < FPVOS_RATE_STATS; i++) { blocks += st.coded_blocks[i]; bad += st.coded_bad[i]; }
             const double secs = (double)(now - k->last_osd) / 1e6;
             const int kbps = (int)((double)(st.video_bytes - k->osd_bytes) * 8e-3 / secs + 0.5);
             const int quality = fpvos_rate_quality(blocks - k->osd_blocks, bad - k->osd_bad);
@@ -1041,7 +1159,7 @@ static void *join_ctl_worker(void *arg) {
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
             printf("join: t=%3llus %s seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%u/-%u sum=%u/%u bad=%llu/%llu,%llu/%llu,%llu/%llu base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=-%u/-%u sum=%u/%u bad=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu passes=%.1f base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u falls=%u\n",
                    (unsigned long long)((now - k->t0) / 1000000u), login ? "LOGIN" : "LINK",
                    t.consume_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1056,12 +1174,17 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.coded_bad[2], (unsigned long long)st.coded_blocks[2],
                    (unsigned long long)st.coded_bad[3], (unsigned long long)st.coded_blocks[3],
                    (unsigned long long)st.coded_bad[4], (unsigned long long)st.coded_blocks[4],
+                   st.halves > k->halves_n ? (double)(st.passes - k->passes_sum) / (double)(st.halves - k->halves_n) : 0.0,
+                   (unsigned long long)st.coded_bad[5], (unsigned long long)st.coded_blocks[5],
+                   (unsigned long long)st.coded_bad[6], (unsigned long long)st.coded_blocks[6],
                    (unsigned long long)st.mac_missing, (unsigned long long)st.mac_late, (unsigned long long)st.mac_resent,
                    (unsigned long long)st.slots_bins, (unsigned long long)st.slots_words, (unsigned long long)st.slots_ok,
                    c->track & ~S2_FIQ_TRACK_REPLIES, c->track & S2_FIQ_TRACK_REPLIES ? "+replies" : "",
-                   kbps, quality, c->rate.requests);
+                   kbps, quality, c->rate.requests, k->falls);
             k->peak_n = st.bursts_locked;
             k->peak_sum = st.peak_sum;
+            k->halves_n = st.halves;
+            k->passes_sum = st.passes;
             if (!k->clip_told && st.bursts_locked > 100u && st.bursts_clipped * 2u > st.bursts_locked) {
                 k->clip_told = 1;
                 printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped): %s\n",
@@ -1171,6 +1294,8 @@ int cmd_join(int argc, char **argv) {
     join_ctx *c = calloc(1, sizeof *c);
     if (!c) return 1;
     c->carrier_hz = JOIN_CARRIER_HZ;
+    c->fall_want = c->say_fall = -1;
+    c->fall_limit = getenv("FPVOS_FALL_AT") ? (uint32_t)strtoul(getenv("FPVOS_FALL_AT"), NULL, 0) & 31u : 0u;
     c->tx_rms = 500.0f;
     c->ul_us = 3298.0 - FPVOS_REPLY_LEAD_US;
     (void)fpvos_rate_parse(&c->rate, "auto"); /* --mcs= is for the bench */
@@ -1198,8 +1323,14 @@ int cmd_join(int argc, char **argv) {
         if (c->ring_n < 16u) c->ring_n = 16u;
         if (c->ring_n > 1000u) c->ring_n = 1000u;
         c->iqring = malloc((size_t)c->ring_n * S2_FIQ_SLOT_BYTES);
-        const char *rb = getenv("FPVOS_JOIN_RING_BAD");
-        if (rb && c->iqring) {
+        const char *rb = getenv("FPVOS_JOIN_RING_BAD"), *pr = getenv("FPVOS_JOIN_PROBE");
+        const int up = pr ? atoi(pr) : 0;
+        if (pr && c->iqring && up > 6 && up <= 11) {
+            c->probe = PROBE_WAIT;
+            c->probe_mcs = up;
+            c->seek = 0; /* while the modem searches by itself, the DSP cannot be told to go back to samples */
+            printf("join: ring: %u slots for %s with a probe of MCS %d\n", c->ring_n, c->ring_path, up);
+        } else if (rb && c->iqring) {
             c->ring_bad = atoi(rb);
             c->ring_waits = 1;
             printf("join: ring: %u slots for %s once %d %% of the blocks fail\n", c->ring_n, c->ring_path, c->ring_bad);
@@ -1222,7 +1353,7 @@ int cmd_join(int argc, char **argv) {
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|auto[:MAX]] [--no-rx-mute] [--no-seek] [--no-both] [--rxdfe-report]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--no-rx-mute] [--no-seek] [--no-both] [--rxdfe-report]\n");
         free(c);
         return 2;
     }
@@ -1472,6 +1603,7 @@ int cmd_join(int argc, char **argv) {
         c->tlm_valid = 0;
         c->say_no = c->say_done = 0u; /* the bridge begins anew, but keeps the messages */
         c->say_step = c->say_step == SAY_NEWS ? SAY_GO : SAY_STOP;
+        c->say_fall = -1;
         c->track = 0u;
         pthread_mutex_lock(&c->q_mu);
         c->rxq_live = 1;

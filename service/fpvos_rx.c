@@ -27,8 +27,9 @@
 #define AR8030_PORT_VIDEO     0x04u
 #define AR8030_PORT_OSD       0x03u
 
-#define FPVOS_WIDE_RATE_COUNT 3u     /* MCS 3, 5, 6: as ar8030_header_rate() counts them */
+#define FPVOS_WIDE_RATE_COUNT 5u     /* MCS 3, 5, 6, 8, 10: as ar8030_header_rate() counts them */
 #define FPVOS_LDPC_HOPELESS   230    /* failing checks above which a codeword is pure noise */
+#define FPVOS_LDPC_HOPELESS23 330    /* at rate 2/3; noise fails 384 of its 768. With 230 MCS 10 needed 2 dB more */
 
 /* Once the rhythm is locked, bursts are cut out where they are due instead of by their energy: while we
  * transmit, the receiver never goes quiet between the air unit's burst and our own, louder one. */
@@ -53,12 +54,14 @@
 
 /* Error correction: the faster rates in the same order, then the base rate and half of it (each bit on two tones) */
 enum { FPVOS_LDPC_BASE = FPVOS_WIDE_RATE_COUNT, FPVOS_LDPC_SLOW, FPVOS_LDPC_SETS };
-static const int k_ldpc_mcs[FPVOS_LDPC_SETS] = { 3, 5, 6, 0, -1 };
+static const int k_ldpc_mcs[FPVOS_LDPC_SETS] = { 3, 5, 6, 8, 10, 0, -1 };
 static const ar8030_ldpc_rate k_ldpc_code[FPVOS_LDPC_SETS] = {
-    AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R12, AR8030_LDPC_R12, AR8030_LDPC_R12 };
-#define FPVOS_PART_HEADER     5u     /* a block's parts (two at MCS 6, else one): this, contents, CRC-16 */
+    AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R12, AR8030_LDPC_R34, AR8030_LDPC_R23, AR8030_LDPC_R12, AR8030_LDPC_R12 };
+/* (the DSP counts them alike, from 1) */
+_Static_assert(FPVOS_LDPC_SETS == FPVOS_WORDS_RATES && FPVOS_WIDE_RATE_COUNT == FPVOS_WORDS_WIDE, "the DSP's rates");
+#define FPVOS_PART_HEADER     5u     /* a block's parts (two at MCS 6, three at MCS 10, else one): this, contents, CRC-16 */
 #define FPVOS_PART_CRC        2u
-#define FPVOS_DATA_MAX        (8 * AR8030_LDPC_K)  /* data bits in a block, MCS 6 */
+#define FPVOS_DATA_MAX        (12 * AR8030_LDPC_N * 2 / 3) /* data bits in a block, MCS 10 */
 
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -303,7 +306,7 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
 
     /* Soft value * 2 + hard bit, side by side: each is fetched only once while the code words are gathered from all
      * over the block. The last one stands for bits outside. */
-    int16_t both[AR8030_DL_DATA_SYMBOLS / 2u * AR8030_WIDE_DATA_TONES * 4u + 1u];
+    int16_t both[AR8030_DL_DATA_SYMBOLS / 2u * AR8030_WIDE_DATA_TONES * 6u + 1u];
     if (bbits_len > sizeof both / sizeof *both - 1u) return map->words;
     for (size_t i = 0u; i < bbits_len / 8u; i++) {
         for (int b = 0; b < 8; b++) both[8u * i + (size_t)b] = (int16_t)(soft[8u * i + (size_t)b] * 2 + ((bb[i] >> (7 - b)) & 1));
@@ -317,7 +320,7 @@ static int ldpc_correct_block(const fpvos_rx *rx, burst_job *job, int blk, size_
         for (int k = 0; k < AR8030_LDPC_N; k++) got[k] = both[wmap[k] < bbits_len ? wmap[k] : bbits_len];
         for (int k = 0; k < AR8030_LDPC_N; k++) bits[k] = (uint8_t)(got[k] & 1) ^ flip[k];
         const int off = ar8030_ldpc_syndrome_at(code, bits, NULL, NULL);
-        if (off > FPVOS_LDPC_HOPELESS) {
+        if (off > (code == AR8030_LDPC_R23 ? FPVOS_LDPC_HOPELESS23 : FPVOS_LDPC_HOPELESS)) {
             broken++;
         } else if (off > 0) {
             int16_t llr[AR8030_LDPC_N];
@@ -411,7 +414,7 @@ static int ldpc_set_make(fpvos_rx *rx, size_t r) {
     ar8030_ldpc_map *map = &rx->ldpc_map[r];
     if (ar8030_ldpc_map_make(map, k_ldpc_mcs[r]) != 0) return -1;
     const size_t n = (size_t)map->words * AR8030_LDPC_N, data = (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[r]));
-    const size_t per_tone = r == FPVOS_LDPC_BASE || r == FPVOS_LDPC_SLOW ? 1u : k_ldpc_mcs[r] == 6 ? 4u : 2u;
+    const size_t per_tone = r == FPVOS_LDPC_BASE || r == FPVOS_LDPC_SLOW ? 1u : k_ldpc_mcs[r] == 10 ? 6u : k_ldpc_mcs[r] >= 6 ? 4u : 2u;
     uint8_t *flip = rx->ldpc_flip[r] = malloc(2u * n);
     if (!flip || (size_t)map->words * data > FPVOS_DATA_MAX) return -1;
     for (size_t i = 0u; i < 2u * n; i++) {
@@ -419,7 +422,7 @@ static int ldpc_set_make(fpvos_rx *rx, size_t r) {
         size_t tone = at / per_tone, bit = at % per_tone;
         if (r == FPVOS_LDPC_SLOW) tone = at / (AR8030_WIDE_DATA_TONES / 2) * AR8030_WIDE_DATA_TONES + at % (AR8030_WIDE_DATA_TONES / 2);
         flip[i] = i % AR8030_LDPC_N < data;
-        if (per_tone == 4u && bit % 2u) continue; /* 16-QAM's amplitude bits have no sign */
+        if (per_tone >= 4u && bit % (per_tone / 2u)) continue; /* the amplitude bits have no sign */
         if (tone < FPVOS_BASE_CODED) flip[i] ^= rx->signs[bit > 0u][blk * FPVOS_BASE_CODED + tone];
     }
     ar8030_words_tab *w = rx->words_tab[r] = malloc(sizeof *w);
@@ -552,7 +555,7 @@ static int mac_seq_take(fpvos_rx *rx, uint8_t seq) {
 static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt) {
     const int words = rx->ldpc_map[job->rate].words;
     const size_t n = (size_t)words * (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[job->rate])) / 8u;
-    const size_t parts = k_ldpc_mcs[job->rate] == 6 ? 2u : 1u, part = n / parts;
+    const size_t parts = k_ldpc_mcs[job->rate] == 6 ? 2u : k_ldpc_mcs[job->rate] == 10 ? 3u : 1u, part = n / parts;
     int whole = job->broken[blk] == 0;
 
     uint8_t raw[FPVOS_DATA_MAX / 8];
@@ -777,7 +780,7 @@ static void words_take(const fpvos_rx *rx, burst_job *job) {
     const ar8030_words_tab *tab = rx->words_tab[job->rate];
     for (int blk = 0; blk < 2; blk++) {
         job->broken[blk] = 2 * tab->pairs;
-        if (job->dsp_words[blk].rate != job->rate + 1u) { /* a block of its symbols went missing */
+        if (!job->dsp_words[blk].rate || job->dsp_words[blk].rate - 1u != job->rate) { /* a block of its symbols went missing */
             memset(job->data[blk], 0, sizeof job->data[blk]);
             continue;
         }
@@ -1016,7 +1019,7 @@ retry_nco:
     if (win_sign < 0) turn_over(job->Y_eq, (size_t)AR8030_DL_SYMBOLS * AR8030_TONES_5M);
     job->kind = JOB_WIDE;
     job->rate = (size_t)sel;
-    const int bits = k_ldpc_mcs[sel] == 6 ? 4 : 2;
+    const int bits = k_ldpc_mcs[sel] == 10 ? 6 : k_ldpc_mcs[sel] >= 6 ? 4 : 2;
     int doubtful[2];
     ar8030_demod_wide_5m(job->Y_eq, sure, rx->u_data, rx->u_pilots, rx->u_signs, bits, job->bb, job->ss, doubtful);
     for (int blk = 0; blk < 2; blk++) job->broken[blk] = ldpc_correct_block(rx, job, blk, (size_t)(FPVOS_BASE_CODED * bits));
@@ -1305,7 +1308,7 @@ static double bins_take(burst_job *job, const ar8030_ci16 *v, int pos, unsigned 
     return power / count;
 }
 
-static double numbers_take(burst_job *job, const uint8_t *in, int pos, unsigned k0, unsigned count) {
+static double numbers_take(fpvos_rx *rx, burst_job *job, const uint8_t *in, int pos, unsigned k0, unsigned count) {
     uint32_t num[FPVOS_NUM_BYTES / 4];
     memcpy(num, in, sizeof num);
     fpvos_burst_add(&job->nums, num, k0, count, (uint32_t)window_place(pos, (int)k0));
@@ -1313,7 +1316,11 @@ static double numbers_take(burst_job *job, const uint8_t *in, int pos, unsigned 
     const uint32_t half = rd_le32(w + 4u), last = 2u + AR8030_HALF_SYMS * (half + 1u);
     if (rd_le32(w) - 1u < FPVOS_WORDS_RATES && half < 2u && last >= k0 && last < k0 + count) {
         job->dsp_words[half].rate = rd_le32(w);
-        for (unsigned p = 0u; p < AR8030_PAIRS_MAX; p++) job->dsp_words[half].failing[p] = rd_le32(w + 16u + 4u * p);
+        for (unsigned p = 0u; p < AR8030_PAIRS_MAX; p++) {
+            job->dsp_words[half].failing[p] = rd_le32(w + 4u * (FPVOS_WORDS_FAILS + p));
+            rx->stats.passes += rd_le32(w + 4u * (FPVOS_WORDS_TOOK + p));
+        }
+        rx->stats.halves++;
         memcpy(job->dsp_words[half].bits, w + FPVOS_WORDS_HEAD, sizeof job->dsp_words[half].bits);
     }
     if (k0 > 2u || k0 + count < 3u) return 0.0;
@@ -1357,7 +1364,7 @@ static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start, int word
         rx->bins_have = 0u;
         rx->bins_burst = burst;
     }
-    const double power = words ? numbers_take(job, slot + 64u, pos, k0, count)
+    const double power = words ? numbers_take(rx, job, slot + 64u, pos, k0, count)
                                : bins_take(job, (const ar8030_ci16 *)(const void *)(slot + 64u), pos, k0, count);
     /* Without the samples: a burst's largest ones are some 3 times their mean */
     const int peak = (int)(3.0 * AR8030_BINS_SCALE * sqrt(0.5 * power) / AR8030_FFT_5M);
@@ -1498,7 +1505,7 @@ int fpvos_rx_next_order(fpvos_rx *rx, fpvos_rx_order *o) {
             uint32_t *tab = &o->data[FPVOS_ORDER_TAB];
             tab[0] = rx->maps_at;
             for (int m = 0; m < FPVOS_MARKS; m++) {
-                tab[FPVOS_TAB_MARKS - FPVOS_TAB_MAPS + m] = ar8030_rate_marks[m].at * 4u | (~(uint32_t)ar8030_rate_marks[m].positive & 7u) << 16;
+                tab[FPVOS_TAB_MARKS - FPVOS_TAB_MAPS + m] = ar8030_rate_marks[m].at * 4u | (~(uint32_t)ar8030_rate_marks[m].positive & ((1u << FPVOS_WORDS_WIDE) - 1u)) << 16;
             }
             for (int i = 0; i < 2; i++) { /* (the same twice if there was only one so far) */
                 const int8_t *sign = rx->sym0_sign[rx->sym0_seen >> i & 1 ? i : rx->sym0_last];
@@ -1553,7 +1560,7 @@ static void job_free(burst_job *j) {
 }
 
 static int job_init(burst_job *j, int up, int down, int narrow) {
-    const size_t soft = (size_t)12 * AR8030_WIDE_DATA_TONES * 4u;
+    const size_t soft = (size_t)12 * AR8030_WIDE_DATA_TONES * 6u;
     const size_t sym = AR8030_TONES_5M * sizeof(ar8030_cf);
     if (ar8030_ddc_init(&j->ddc, up, down, narrow ? 96 : 48) != 0) return -1;
     j->cf_cap = (size_t)(((uint64_t)FIQ_MAX_BURST_SAMPLES * (uint64_t)up) / (uint64_t)down) + 128u;

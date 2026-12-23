@@ -142,13 +142,13 @@ void   ar8030_slot_soft(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORD
 #ifndef AR8030_SOFT_LIMIT
 #define AR8030_SOFT_LIMIT 340 /* a symbol's outer point, on this scale where the strongest one's is 170..341 */
 #endif
-enum { AR8030_HALF_SYMS = 12, AR8030_PAIRS_MAX = 4, AR8030_PAIR_IDX = AR8030_LDPC_N / 2 };
+enum { AR8030_HALF_SYMS = 12, AR8030_PAIRS_MAX = FPVOS_WORDS_PAIRS, AR8030_PAIR_IDX = AR8030_LDPC_N / 2 };
 typedef struct {
-    int      pairs, bits;   /* bits a tone: 4 (16-QAM), 2, or at the base rates 1, which is on I */
+    int      pairs, bits;   /* bits a tone: 6 (64-QAM), 4 (16-QAM), 2, or at the base rates 1, which is on I */
     int      rate;          /* ar8030_ldpc_rate */
     int      twice;         /* MCS -1: a single word, each bit on two tones. idx holds a table for either; the pair is that word twice */
     /* A pair's bits, as the decoder's columns are turned to begin with: 32 of them take 16 words, the later 16 in the high
-     * halves. Each is a place in the four planes (I, Q, their sizes) x 12 symbols x 432 tones. */
+     * halves. Each is a place in the six planes (I, Q, their sizes, how far those are from 4) x 12 symbols x 432 tones. */
     uint32_t idx[AR8030_PAIRS_MAX * AR8030_PAIR_IDX];
 } ar8030_words_tab;
 /* Returns -1 if the map does not have those properties. */
@@ -212,7 +212,7 @@ float ar8030_pilot_score_5m(const ar8030_cf *sym_ant0, int avail_syms,
                             const int8_t   signs[AR8030_DL_DATA_SYMBOLS * AR8030_WIDE_PILOTS],
                             int tone_shift, int ds_off);
 
-/* Track and demodulate 24 equalized data symbols (Y[3..26]) for QPSK (bits=2) or 16-QAM (bits=4).
+/* Track and demodulate 24 equalized data symbols (Y[3..26]) for QPSK (bits=2), 16-QAM (bits=4) or 64-QAM (bits=6).
  * Outputs packed hard bits (`block_bits[2][...]`) and soft int8 LLRs (`soft_out[2][...]`, positive = 1)
  * matching ar8030_ldpc_decode_word. */
 void ar8030_demod_wide_5m(const ar8030_cf y_in[AR8030_DL_SYMBOLS * AR8030_TONES_5M],
@@ -257,11 +257,12 @@ void ar8030_mrc_equalize_5m(const ar8030_cf *const sym_in[AR8030_MAX_ANT],
 /* What tells the faster rates apart: BPSK tones of header symbols 1 and 2 */
 typedef struct {
     uint16_t at;       /* tone, + 432 in symbol 2 */
-    uint8_t  positive; /* at MCS 3 (bit 0), 5 (bit 1), 6 (bit 2) */
+    uint8_t  positive; /* at MCS 3 (bit 0), 5 (bit 1), 6 (bit 2), 8 (bit 3), 10 (bit 4) */
 } ar8030_rate_mark;
+#define AR8030_WIDE_RATES 5     /* FPVOS_WORDS_WIDE */
 extern const ar8030_rate_mark ar8030_rate_marks[FPVOS_MARKS];
 
-/* The rate the equalized header symbols (`hdr_syms` = Y[1..2]) name: 0, 1, 2 for MCS 3, 5, 6, or -1 if more than one mark
+/* The rate the equalized header symbols (`hdr_syms` = Y[1..2]) name: 0 to 4 for MCS 3, 5, 6, 8, 10, or -1 if more than one mark
  * is wrong for each. When `sign_known` is 0, both signs are tried and the right one (+1 or -1) goes to `out_sign`. */
 int ar8030_header_rate(const ar8030_cf hdr_syms[2 * AR8030_TONES_5M], int sign_known, int *out_sign);
 

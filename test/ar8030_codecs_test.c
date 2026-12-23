@@ -307,18 +307,18 @@ static void test_osd_and_air_commands(void) {
     assert(cmd[12] == (uint8_t)(crc >> 24));
 }
 
-/* Rate 3/4: any word is a code word for the checks it gives itself, as with the scrambled ones on the air */
-static void test_ldpc_rate_34(void) {
+/* Rates 3/4 and 2/3: any word is a code word for the checks it gives itself, as with the scrambled ones on the air */
+static void test_ldpc_rate(ar8030_ldpc_rate rate, int checks) {
     uint8_t word[AR8030_LDPC_N], dec[AR8030_LDPC_N], target[AR8030_LDPC_CHECKS];
     int16_t llr[AR8030_LDPC_N];
     uint32_t x = 12345u;
-    assert(ar8030_ldpc_checks(AR8030_LDPC_R34) == 576 && ar8030_ldpc_checks(AR8030_LDPC_R12) == 1152);
+    assert(ar8030_ldpc_checks(rate) == checks && ar8030_ldpc_checks(AR8030_LDPC_R12) == 1152);
     for (int round = 0; round < 20; round++) {
         for (int i = 0; i < AR8030_LDPC_N; i++) {
             x = x * 1664525u + 1013904223u;
             word[i] = (uint8_t)(x >> 31);
         }
-        (void)ar8030_ldpc_syndrome_at(AR8030_LDPC_R34, word, NULL, target);
+        (void)ar8030_ldpc_syndrome_at(rate, word, NULL, target);
         for (int i = 0; i < AR8030_LDPC_N; i++) llr[i] = word[i] ? -50 : 50;
         for (int k = 0; k < 60; k++) { /* 2.6 % wrong, and less sure of themselves */
             x = x * 1664525u + 1013904223u;
@@ -326,7 +326,7 @@ static void test_ldpc_rate_34(void) {
             llr[at] = word[at] ? 15 : -15;
         }
         int flips = 0;
-        assert(ar8030_ldpc_decode_word_at(AR8030_LDPC_R34, llr, target, 0, dec, &flips) == 0);
+        assert(ar8030_ldpc_decode_word_at(rate, llr, target, 0, dec, &flips) == 0);
         assert(memcmp(dec, word, sizeof word) == 0 && flips > 40 && flips <= 60);
     }
 }
@@ -351,6 +351,7 @@ static void test_interleaver(void) {
     /* FNV-1a over the maps taken from recordings */
     static const struct { int mcs, words; uint64_t sum; } k_map[] = {
         { -1, 1, 0x3cb64b7b0d46aa2dull }, { 0, 2, 0x17da08ce9f80e995ull }, { 3, 4, 0xb41f456ff8a23a5dull }, { 5, 4, 0xb41f456ff8a23a5dull }, { 6, 8, 0x72227ce494503d35ull },
+        { 8, 8, 0x72227ce494503d35ull }, { 10, 12, 0xf47d36ed678bc04dull },
     };
     static uint16_t at[AR8030_LDPC_MAX_WORDS * AR8030_LDPC_N];
     for (size_t m = 0; m < sizeof k_map / sizeof k_map[0]; m++) {
@@ -373,7 +374,8 @@ static void test_interleaver(void) {
 int main(void) {
     test_scrambling();
     test_interleaver();
-    test_ldpc_rate_34();
+    test_ldpc_rate(AR8030_LDPC_R34, 576);
+    test_ldpc_rate(AR8030_LDPC_R23, 768);
     test_ldpc_encode_decode_clean_and_scrambled();
     test_video_stream_records_and_framing();
     test_osd_and_air_commands();

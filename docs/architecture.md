@@ -93,10 +93,10 @@ without a single right code word the receiver goes back to symbols and learns an
 where in a code word. Word `w` and word `w + words/2` use the same tones and bits, six symbols apart, so one table serves
 such a pair and the decoder works on both at once. MCS -1 has one word a block, each bit on two tones: the DSP adds the two
 and decodes the word as both halves of a pair. The host makes the tables from the bit order below and writes
-them to the radio's RAM at start (`fpvos_rx_maps()`).
+them to the radio's RAM at start (`fpvos_rx_maps()`), in two pieces: `dsp_maps_base`, and `dsp_maps2_base` for MCS 10 and the base rates.
 A soft value is limited to the size of an outer point of its symbol: a strong tone must not outvote many weak ones.
 
-The DSP reads the rate from each burst's header: 12 of its bits differ between the three faster rates. It adds up their
+The DSP reads the rate from each burst's header: 12 of its bits differ between the five faster rates. It adds up their
 soft values with each rate's signs and takes the largest sum (`ar8030_rate_marks`, sent with the order). With noise
 added it never chose wrongly while any data still got through. So a change of rate costs no block.
 
@@ -108,7 +108,7 @@ are for. So the DSP looks at all tones of the block instead (`soft_rate()`), eac
 - If there is more on I at all, the sum of the tones' two halves against their difference: 1.9 times at MCS -1 at -5 dB,
   else at most 1.1 times. Over 5/4 is MCS -1.
 
-A slot then has 2 KB on USB: the bits with the failing checks of each code word, and 256 bytes of numbers. The ARM does not
+A slot then has 3 KB on USB: the bits with the failing checks of each code word, and 256 bytes of numbers. The ARM does not
 try again: a word the DSP did not get right is lost.
 
 **Following the bursts.** The numbers are sums the DSP makes in passing: the pilots of each symbol, the channel's turn from
@@ -196,28 +196,31 @@ A burst has a preamble and 27 symbols: 1 reference, 2 BPSK header, 2 blocks of 1
 | 3 | QPSK | 548 | rate 1/2 |
 | 5 | QPSK | 836 | rate 3/4, matrix B, interleaver of MCS 3 |
 | 6 | 16-QAM | 1,116 | rate 1/2 |
+| 8 | 16-QAM | ~1,700 | rate 3/4, matrix B, interleaver of MCS 6 |
+| 10 | 64-QAM | ~2,280 | rate 2/3, matrix A |
 
 The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`). A block has 1 (MCS -1), 2 (MCS 0),
-4 (MCS 3, 5) or 8 (MCS 6) code words. Two sequences lie on top of them, the same at every rate and in every burst:
+4 (MCS 3, 5) 8 (MCS 6, 8) or 12 (MCS 10) code words. Two sequences lie on top of them, the same at every rate and in every burst:
 
 - **Symbol 0** is a fixed +/-1 pattern on every other tone (216). It belongs to the pair: beacons of an unlinked air unit
   have another one. The receiver learns it from the first burst whose data are right and settles every later burst's sign
   with it (coherence ~0.99; another pattern gives < 0.2).
 - **Tone signs**, `x^11 + x^9 + 1` along the carriers (DC counted), one carrier later with each data symbol. They turn the
-  sign of both bits of a tone; the in-phase one is inverted on even symbols. 16-QAM's amplitude bits have none.
+  sign of both bits of a tone; the in-phase one is inverted on even symbols. The amplitude bits of 16-QAM and 64-QAM have none.
 - **Data scrambler**, `x^15 + x + 1` over the block's data bits in order. Relative to the parity bits, the data bits are
   sent inverted.
 
 All checks of a received block come out at zero with this, nothing is learned.
 
 **Bit order** (`ar8030_interleaver`). Exact for all 34,560 places of MCS -1, 0, 3 and 6. Take the places on air in steps of
-one bit (MCS -1, 0) or of a tone's 2 or 4 bits (MCS 3 and 5, 6), in rows of 48 steps (24 at MCS -1). Step `k` of row `r` is at
+one bit (MCS -1, 0) or of a tone's 2 or 4 bits (MCS 3 and 5, 6 and 8), in rows of 48 steps (24 at MCS -1). Step `k` of row `r` is at
 
 `T = (start(r) + 27 * k) % 96`, with `u = 34 + 8 * (r / 8) - r % 8` and `start = u + 48 * (u % 3 != 1)`,
 
 `T` in 96ths of the block. Which third of which code word a bit belongs to is `T / 16`, `T / 8` or `T / 4` for MCS 0, 3, 6. The
 bit within the third comes from one list of 768, the same for all rates, entered at `place % 768`, shifted by a multiple of
-48 for each bit of a tone. At MCS -1 `start = u + 24 * (u % 3 + 1)` and `T` counts half steps. The list was taken from recordings;
+48 for each bit of a tone. At MCS 10 (6 bits a tone) it is `(6 T + 15 - v) / 16`, `v` being the sixteenth of a third that the
+list's entry belongs to. 64-QAM's bits are the sign, `size < 4` and `|size - 4| < 2`, with sizes 1, 3, 5, 7. At MCS -1 `start = u + 24 * (u % 3 + 1)` and `T` counts half steps. The list was taken from recordings;
 no rule for it was found (not a quadratic, not linear over GF(2), not a shift register), except that the last 4 of its 16
 rows by `T % 16` hold all bits with `(bit / 4) % 4 == 3`.
 
@@ -226,7 +229,7 @@ rows by `T % 16` hold all bits with `(bit / 4) % 4 == 3`.
 carrier lower and turned by 45 degrees, so that I is the bit and Q its inverse, which also tells them from the other rates.
 The ARM decodes a base-rate burst whose beginning is missing if one of its halves is whole; a faster one needs its header.
 
-**Block contents**, big-endian unless noted. MCS 6 has two parts of 576 bytes, every other rate one:
+**Block contents**, big-endian unless noted. MCS 6 has two parts of 576 bytes, MCS 10 three of 768, every other rate one (MCS 8: 1,728):
 
 | Bytes | Content |
 |---|---|
@@ -266,7 +269,12 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   for a rate, `f3 05 00 c8` for MCS 6. It is repeated until the rate arrives; then the command goes to 0 and the rest
   stays. About half of a real receiver's connected headers carry two 24-bit numbers there instead, and flags in the last
   nibble (`8` none, `e` the second, `f` both). The second stays within some 200 counts from reply to reply: probably ranging. We send none.
-- **Choosing the rate** (`fpvos_rate.h`) goes by failed blocks; `join --mcs=` can hold one rate or set a maximum.
+- **Choosing the rate** (`fpvos_rate.h`) goes by failed blocks; `join --mcs=` can hold one rate or set a maximum. **Down** is
+  quicker, from MCS 3 to 10 on the modem (`fpvos_loop_heard()`): the host gives it the finished request for the next lower rate in advance
+  (`FPVOS_SAY_FALL`). The AP averages the correction passes of about 8 half bursts, from the DSP's report. At 3 a pair (2.5 at MCS 10), or
+  after three failed half bursts in a row, it sends that request in the next three replies and counts it in its telemetry; the
+  host then takes the lower rate as its own and leaves the higher one alone for 5 s or longer. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
+  the modem cannot see stay with the host.
 - **Two phases:** a login (report state 1, slot 8), then connected replies (state 2, slot 0). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link. So we log in only while it broadcasts that it
   has no link and serves our address, and go on as connected once it gives slot 0 to our address.

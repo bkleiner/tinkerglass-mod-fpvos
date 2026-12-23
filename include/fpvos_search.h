@@ -79,7 +79,8 @@ FPVOS_SEARCH_FN void fpvos_seek_try(fpvos_seek *s, uint32_t seq, fpvos_bins_sche
 
 /* Did any code word come out right? `head`: FPVOS_WORDS_HEAD's words */
 FPVOS_SEARCH_FN int fpvos_words_right(const volatile uint32_t *head) {
-    for (uint32_t i = 0u; head[0] && i < head[2] && i < 4u; i++) if ((head[4u + i] & 0xffffu) == 0u || head[4u + i] >> 16 == 0u) return 1;
+    for (uint32_t i = 0u; head[0] && i < head[2] && i < FPVOS_WORDS_PAIRS; i++)
+        if ((head[FPVOS_WORDS_FAILS + i] & 0xffffu) == 0u || head[FPVOS_WORDS_FAILS + i] >> 16 == 0u) return 1;
     return 0;
 }
 

@@ -6,6 +6,8 @@
  *
  * Pure logic with no I/O or clock, for the host test. The policy goes by failed blocks only. Whether a higher rate
  * would work is not known before it is tried, so one that failed is left alone for a while, longer each time.
+ * The way down is quicker than that: the modem asks for the next lower rate by itself (fpvos_reply_loop.h), and
+ * fpvos_rate_fell() takes note of it. What is here goes down too, for what the modem does not see.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -16,7 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FPVOS_RATES            5
+#define FPVOS_RATES            7
+#define FPVOS_RATE_STATS       7    /* fpvos_rx_stats counts as many */
+#define FPVOS_RATE_AUTO        6    /* automatic goes up to this one: MCS 10 */
 #define FPVOS_RATE_RUN         3u   /* a request is this many replies long */
 
 #define FPVOS_RATE_ASK_US      250000u  /* a request takes ~60 ms to get on air, the answer some more */
@@ -30,7 +34,7 @@
 
 /* lowest first; `stat` is the rate's place in fpvos_rx_stats.coded_blocks */
 static const struct { int mcs; int stat; } k_fpvos_rate[FPVOS_RATES] = {
-    { -1, 4 }, { 0, 3 }, { 3, 0 }, { 5, 1 }, { 6, 2 },
+    { -1, 6 }, { 0, 5 }, { 3, 0 }, { 5, 1 }, { 6, 2 }, { 8, 3 }, { 10, 4 },
 };
 
 typedef struct {
@@ -52,11 +56,11 @@ static inline int fpvos_rate_index(int mcs) {
     return -1;
 }
 
-/* "3": always MCS 3. "auto": up to MCS 6, "auto:3": up to MCS 3. Returns 0, or -1 if it is none of these. */
+/* "3": always MCS 3. "auto": up to MCS 10, "auto:3": up to MCS 3. Returns 0, or -1 if it is none of these. */
 static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
     memset(r, 0, sizeof *r);
     r->target = r->received = -1;
-    r->max = FPVOS_RATES - 1;
+    r->max = FPVOS_RATE_AUTO;
     if (!strncmp(s, "auto", 4)) {
         r->automatic = 1;
         s += 4;
@@ -65,7 +69,7 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
     }
     char *end = NULL;
     const long v = strtol(s, &end, 10);
-    if (end == s || *end || v < -1 || v > 6 || (r->max = fpvos_rate_index((int)v)) < 0) return -1;
+    if (end == s || *end || v < -1 || v > 10 || (r->max = fpvos_rate_index((int)v)) < 0) return -1;
     r->on = 1;
     return 0;
 }
@@ -84,10 +88,23 @@ static inline void fpvos_rate_block(fpvos_rate *r, int i, uint64_t now_us) {
     r->blocked_until[i] = now_us + r->block_us[i];
 }
 
+/* Which rate (an index) the modem is to watch and leave for the next lower one by itself; -1: none */
+static inline int fpvos_rate_watch(const fpvos_rate *r, int linked) {
+    return r->on && r->automatic && linked && r->target > 0 && k_fpvos_rate[r->target].mcs >= 3 ? r->target : -1;
+}
+
+/* It has done so, watching `from`. Returns nonzero if that is a step down for us too. Before fpvos_rate_step(). */
+static inline int fpvos_rate_fell(fpvos_rate *r, int from, uint64_t now_us) {
+    if (!r->automatic || from <= 0 || r->target != from) return 0;
+    fpvos_rate_block(r, from, now_us);
+    fpvos_rate_go(r, from - 1, now_us);
+    return 1;
+}
+
 /* Call about every 50 ms with the receiver's block counters. `linked`: the handshake is over.
  * Returns the index of the rate to request now, or -1. */
-static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t blocks[FPVOS_RATES],
-                                  const uint64_t bad[FPVOS_RATES], int linked) {
+static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t blocks[FPVOS_RATE_STATS],
+                                  const uint64_t bad[FPVOS_RATE_STATS], int linked) {
     if (!r->on) return -1;
     uint64_t dn[FPVOS_RATES], db[FPVOS_RATES], most = 0u;
     int came = -1;
