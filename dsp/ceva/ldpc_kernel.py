@@ -6,8 +6,8 @@ A 32-bit lane holds the same bit of both words (int16 each), 6 vectors a column 
 bytes, which a vector load can do. Each column lies twice in a row, so the turned one is in one piece. It stays as the last row
 of a pass turned it, and starts that way, so every pass is the same: tables() has the addresses.
 
-There is no vector compare: a minimum is a sum with a masked difference. Nothing is clamped: a message is at most 3000 and a
-column has at most 6, so a sum stays within 127 + 18000.
+There is no vector compare: a minimum is a sum with a masked difference. Nothing is clamped: a message is at most 3500 and a
+column has at most 6, so a sum stays within 127 + 21000.
 
 SPDX-License-Identifier: AGPL-3.0-or-later
 """
@@ -25,6 +25,7 @@ import ceva_asm as ca  # noqa: E402
 Z, COLS, VECS = 96, 24, 6
 COL = 2 * VECS * 64             # bytes a column takes: it lies there twice
 CAP = 4000                      # a value counts as this at most
+LESS = {"r12": 3, "r34": 2, "r23": 2}   # what a row says counts by 1/2^this less: k_code[].less in ar8030_ldpc.c
 
 
 def base_matrices() -> dict[str, list[list[int]]]:
@@ -249,7 +250,7 @@ def kernel_in(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
 
 
 def kernel_mid(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
-    """Between: least and next to 3/4 (vc1 = -2); (r3) to (r5): least + 1, 3/4 least, the difference, sign. vo3 = ones."""
+    """Between: least and next times 1 - 1/2^LESS (vc1 = -LESS); (r3) to (r5): least + 1, that of least, the difference, sign. vo3 = ones."""
     s = Sched(FREE[:-1])
     s.end = end
     for _ in range(VECS):
@@ -382,11 +383,10 @@ def emit_check(a: ca.CevaAsm, label: str, base: list[list[int]], p: Place) -> No
 
 
 def emit_pass(a: ca.CevaAsm, label: str, p: Place) -> None:
-    """One pass over all rows: r6 = the decoder's table, a12 = its rows."""
+    """One pass over all rows: r6 = the decoder's table, a12 = its rows, vc1 = -LESS of its code."""
     a.label(label)
     a.mov32_r(64, "s0")
     a.vmovi(-15, 0)
-    a.vmovi(-2, 1)
     a.ldw(6, A_WORD, post_inc=True)
     a.mov32_r(p.said, 7)
     a.mov32_d(p.state, A_STATE)
@@ -448,7 +448,7 @@ def search(kernel, tries: int) -> tuple[int, int, int]:
     return best
 
 
-def model(base: list[list[int]], llr: list[int], said: dict) -> list[int]:
+def model(base: list[list[int]], llr: list[int], said: dict, less: int) -> list[int]:
     """A pass of the C decoder over one word, its columns not turned."""
     llr = list(llr)
     for r, row in enumerate(base):
@@ -461,7 +461,7 @@ def model(base: list[list[int]], llr: list[int], said: dict) -> list[int]:
             neg = sum(v < 0 for v in t) & 1
             for x, c, v in zip(at, cols, t):
                 m = nxt if abs(v) <= least else least
-                m -= m >> 2
+                m -= m >> less
                 m = -m if neg ^ (v < 0) else m
                 said[r, c, i] = m
                 llr[x] = v + m
@@ -490,7 +490,8 @@ def verify() -> None:
         a.stw(0, 0)
         a.mov32_r(table, 6)
         a.mov32_d(len(base), A_ROWS)
-        a.nop(5)
+        a.vmovi(-LESS[rate], 1)
+        a.nop(4)
         a.label("start")
         a.call_label("pass")
         a.nop(3)
@@ -530,7 +531,7 @@ def verify() -> None:
             assert [got & 0xFFFF, got >> 16] == want, (got, want)
             s.run(start_addr=a.labels["start"], stop_at={a.labels["stop"]}, max_packets=100000)
             taken.append((want, mid - p0, s.pkt - mid))
-            x = [model(base, x[k], said[k]) for k in (0, 1)]
+            x = [model(base, x[k], said[k], LESS[rate]) for k in (0, 1)]
             for c in range(COLS):
                 for i in range(2 * Z):
                     w = s.read_u32(p.llr + c * COL + 4 * i)

@@ -1,7 +1,7 @@
 /*
  * ar8030_ldpc.c — IEEE 802.16e (WiMAX) QC-LDPC (n=2304, z=96), rates 1/2, 2/3 and 3/4.
  *
- * Layered normalized min-sum decoder (0.75 normalization via x - (x >> 2))
+ * Layered normalized min-sum decoder (7/8 at rate 1/2, 3/4 at the others: x - (x >> k_code[].less))
  * using fixed-point int16_t arrays over z=96 lanes (matches 3x 512-bit CEVA-XC
  * VPU vectors). Derived from apoorv1in/fpvDROID native/ar8030/ldpc.cpp
  * (GPL-2.0-or-later).
@@ -55,7 +55,8 @@ static const int8_t k_base23[8][AR8030_LDPC_COLS] = {
 static const struct {
     int rows;
     const int8_t (*base)[AR8030_LDPC_COLS];
-} k_code[3] = { { AR8030_LDPC_ROWS, k_base }, { 6, k_base34 }, { 8, k_base23 } };
+    int less;   /* what a row says counts by 1/2^less less */
+} k_code[3] = { { AR8030_LDPC_ROWS, k_base, 3 }, { 6, k_base34, 2 }, { 8, k_base23, 2 } };
 
 int ar8030_ldpc_checks(ar8030_ldpc_rate rate) {
     return k_code[rate].rows * AR8030_LDPC_Z;
@@ -304,6 +305,7 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
                                int max_iters, uint8_t bits_out[AR8030_LDPC_N], int *flips_out) {
     const int n_rows = k_code[rate].rows;
     const int8_t (*base)[AR8030_LDPC_COLS] = k_code[rate].base;
+    const int less = k_code[rate].less;
     if (max_iters <= 0) max_iters = AR8030_LDPC_MAX_ITERS;
 
     int16_t llr[AR8030_LDPC_N];
@@ -357,7 +359,7 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
                 rot_take_i16(llr + col_idx[r][j], (col_sh[r][j] - *now + AR8030_LDPC_Z) % AR8030_LDPC_Z, in[j]);
                 *now = col_sh[r][j];
                 for (int i = 0; i < AR8030_LDPC_Z; i++) {
-                    /* 16 bits hold it all: |llr| <= 8000 after the first pass, |said| <= 3000 */
+                    /* 16 bits hold it all: |llr| <= 8000 after the first pass, |said| <= 3500 */
                     int16_t t = (int16_t)(in[j][i] - said[r][j][i]);
                     t = t < -4000 ? (int16_t)-4000 : t;
                     t = t > 4000 ? (int16_t)4000 : t;
@@ -376,11 +378,11 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
                     int16_t t = in[j][i];
                     int16_t a = (int16_t)(t < 0 ? -t : t);
                     int16_t m = (a == least[i]) ? next[i] : least[i];
-                    m = (int16_t)(m - (m >> 2)); /* 0.75 normalized min-sum */
+                    m = (int16_t)(m - (m >> less));
                     int16_t neg = (int16_t)(odd[i] ^ (t >> 15));
                     int16_t msg = (int16_t)((m ^ neg) - neg);
                     said[r][j][i] = msg;
-                    out[i] = (int16_t)(t + msg); /* within +/- 7000 */
+                    out[i] = (int16_t)(t + msg); /* within +/- 7500 */
                 }
             }
         }

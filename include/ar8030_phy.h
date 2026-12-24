@@ -87,7 +87,7 @@ int ar8030_ldpc_syndrome(const uint8_t bits[AR8030_LDPC_N],
 
 /*
  * Decode a single 2304-bit WiMAX QC-LDPC codeword with layered normalized
- * min-sum (scale factor 0.75, matching fpvDROID and hardware-friendly shifts).
+ * min-sum (scale factor 7/8 at rate 1/2, 3/4 at the others).
  *
  * `llr_in`: signed soft LLRs (positive = bit 0, negative = bit 1), len 2304.
  * `target`: expected parity for each of the 1152 checks (0 or 1), or NULL for 0.

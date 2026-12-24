@@ -9,12 +9,13 @@
  * What is left in reserve is told by the error correction: its passes for a pair of code words, long before one fails. In the
  * simulator (test/ar8030_burst_test.c's bursts, two antennas, 20 MHz; dB are each antenna's):
  *     passes            3.0   2.5   2.0   1.5   1.0     half bursts fail below
- *     MCS -1           -3.0  -2.3  -1.4  -0.3   1.5     -4.3 dB
- *     MCS 0             0.5   1.1   2.5   4.0   6.5     -1.2
- *     MCS 3             3.4   4.0   5.5   7.2   9.0      2.7
- *     MCS 5             5.3   5.8   6.7   7.8  10        4.7
- *     MCS 6             9.2  10.0  11.4  13.5  15.5      8.2
- *     MCS 8            11.4  11.8  12.6  14.2  16        11.2
+ *     MCS -1           -3.1  -2.6  -1.4  -0.5   2.0     -4.5 dB
+ *     MCS 0             0.3   0.9   2.6   4.1   6.5     -1.5
+ *     MCS 3             3.3   4.0   5.6   7.2   9.0      2.2
+ *     MCS 5             5.3   5.8   6.8   8.0  10        4.5
+ *     MCS 6             9.2  10.0  11.8  13.5  15.5      8.7
+ *     MCS 8            11.5  12.0  13.1  14.4  17        11.3
+ * (1 % of the half bursts, with the 57 passes there is time for in one at 20 MHz. At 40 MHz it is 42, and MCS 6 fails below 10.2, MCS 8 below 12.2.)
  * Twice the width is 3 dB less signal in each tone.
  *
  * Pure logic with no I/O or clock, for the host test.

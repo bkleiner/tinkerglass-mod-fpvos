@@ -51,7 +51,7 @@ DATA_COLS = {"r12": 12, "r34": 18, "r23": 16}
 OUT_VECS = {"r12": 5, "r34": 7, "r23": 6}   # packed bits of a pair
 RESULT_BYTES = 64 + 6 * PAIRS * 64
 CODES = {"r12": 0, "r34": 1, "r23": 2}      # ar8030_ldpc_rate
-PASSES = {1: 6, 2: 6, 3: 6, 4: 6, 5: 6, 6: 12, 7: 12}
+PASSES = {1: 12, 2: 12, 3: 12, 4: 12, 5: 6, 6: 12, 7: 12}
 BUDGET = {rate: int(DEFINES["FPVOS_WORDS_PASSES6" if rate == SIX else "FPVOS_WORDS_PASSES"]) for rate in RATES}   # for all pairs, for a job to end in time
 HOPELESS = {1: 440, 2: 260, 3: 440, 4: 260, 5: 330, 6: 500, 7: 500} # so many checks fail at first: noise, or another rate
 assert (int(DEFINES["FPVOS_WORDS_PAIRS"]), int(DEFINES["FPVOS_WORDS_FAILS"]), int(DEFINES["FPVOS_WORDS_WIDE"]), int(DEFINES["FPVOS_WORDS_RATES"])) == (PAIRS, FAILS, SIX, SLOW)
@@ -985,7 +985,8 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
         store(a, 3, w.tries)
         a.mov32_r(w.tables[code], 6)
         a.mov32_d(len(base), ldpc.A_ROWS)
-        a.nop(5)
+        a.vmovi(-ldpc.LESS[code], 1)
+        a.nop(4)
         a.call_label("words_pass")
         a.nop(3)
         jump(a, at("again"))

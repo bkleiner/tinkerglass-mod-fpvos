@@ -217,6 +217,18 @@ The code in the wide part must begin at a multiple of 32 bytes in SHARERAM: at o
 Not yet live: the image with channel tracking, the time a change takes (`dsp: ... longest change of program`; it was measured by a timer that stands still meanwhile, now by cycles),
 the 10 MHz build, repeated starts, and a run with the stock L1C, which gets the 5 MHz program only.
 
+**Error correction** (2026-12-25, not yet run on the goggles): a pair of code words may take 12 passes instead of 6 if there is time (at MCS 10 still 6), and at rate 1/2 (MCS -1, 0, 3, 6)
+the rows' messages count 7/8 instead of 3/4 (`k_code[].less`, `LESS`). It costs no time and no room. By the simulator, 1 % of the half bursts are lost at so much less signal:
+
+| | MCS -1 | 0 | 3 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|
+| 5 MHz, 20 passes a half burst | | | 0.4 dB | 0.4 | 0.5 | 0.1 |
+| 20 MHz, 57 | 0.3 | 0.4 | 0.7 | 0.4 | 0.3 | 0 |
+
+At MCS 6 and 8 a wide half burst has 16 pairs, and the time is up before the limit: passes 15 % shorter would give 0.5 and 0.3 dB at 20 MHz, 0.9 and 0.6 at 40. So a shorter
+loop in `ldpc_kernel.py` is next. At the same signal the passes change by 0.14 a pair at most, so the policies' limits stay. On recordings with noise added never more words wrong
+than before, at 8 to 10 dB 12 to 34 % fewer in those at MCS 6; the 58 at 5 MHz give the same packets.
+
 ## Open items, in order
 
 1. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
@@ -243,7 +255,7 @@ the 10 MHz build, repeated starts, and a run with the stock L1C, which gets the 
 7. Pairing from the menu, and longer runs. Comes first.
 8. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 9. Some stock RFC programs may still overlap a reply (`stock_mid`).
-10. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 6 a pair; about
+10. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 12 a pair; about
     80 % of the DSP's time is free), and the receive correction per antenna (worth 0.05 dB at 15 dB SNR, 1.5 dB at 30 dB).
 11. Try the rest of the session on the goggles (above). Channels other than CH 15. Take up a lost link without loading the
     radio anew. Send the other commands to the air unit. The OSD shows over live video.

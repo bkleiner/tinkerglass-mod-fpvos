@@ -769,11 +769,11 @@ void ar8030_words_bits(const uint8_t *packed, int rate, int pairs, uint8_t *data
 void ar8030_slot_words(ar8030_soft_state *st, const uint32_t tab[FPVOS_TAB_WORDS], const uint32_t maps[FPVOS_MAPS_WORDS],
                        int k, uint8_t *out) {
     enum { N = AR8030_TONES_5M, S = AR8030_HALF_SYMS, L = AR8030_LDPC_N };
-    /* `hopeless`: so many checks fail at first in noise, or at another rate. The base rates leave time for more passes.
+    /* `hopeless`: so many checks fail at first in noise, or at another rate. `passes`: for a pair; all together have FPVOS_WORDS_PASSES.
      * `at`: where the tables are, in pairs. */
     static const struct { int pairs, bits, rate, hopeless, passes, at; } kind[FPVOS_WORDS_RATES] = {
-        { 2, 2, AR8030_LDPC_R12, 440, 6, 0 }, { 2, 2, AR8030_LDPC_R34, 260, 6, 2 }, { 4, 4, AR8030_LDPC_R12, 440, 6, 4 },
-        { 4, 4, AR8030_LDPC_R34, 260, 6, 8 }, { 6, 6, AR8030_LDPC_R23, 330, 6, 12 }, { 1, 1, AR8030_LDPC_R12, 500, 12, 18 },
+        { 2, 2, AR8030_LDPC_R12, 440, 12, 0 }, { 2, 2, AR8030_LDPC_R34, 260, 12, 2 }, { 4, 4, AR8030_LDPC_R12, 440, 12, 4 },
+        { 4, 4, AR8030_LDPC_R34, 260, 12, 8 }, { 6, 6, AR8030_LDPC_R23, 330, 6, 12 }, { 1, 1, AR8030_LDPC_R12, 500, 12, 18 },
         { 1, 1, AR8030_LDPC_R12, 500, 12, 19 } };
     if (k == 0) st->rate = 0;
     if (k == 2) {

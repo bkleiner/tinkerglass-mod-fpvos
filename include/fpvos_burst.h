@@ -51,7 +51,7 @@
 #define FPVOS_BURST_HEAD_WORDS 48
 #define FPVOS_BURST_BITS      (4 * (FPVOS_BURST_HEAD + FPVOS_BURST_HEAD_WORDS)) /* bytes */
 #define FPVOS_BURST_BYTES     (FPVOS_BURST_BITS + 16 * 7 * 64)
-#define FPVOS_BURST_MOST      6      /* passes for a pair */
+#define FPVOS_BURST_MOST      12     /* passes for a pair, if there is time */
 #define FPVOS_BURST_MOST_BASE 12     /* at MCS 0 and -1 */
 #define FPVOS_BURST_RATES     6      /* that are decoded: not 7, MCS 10, whose soft values do not fit */
 
