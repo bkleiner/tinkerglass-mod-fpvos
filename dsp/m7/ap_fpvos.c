@@ -2087,6 +2087,8 @@ static struct {
     uint32_t halves;                    /* it was so many half symbols too early: fpvos_wide_half() */
     uint32_t finds, overruns, longest, seen_rate;
     fpvos_wide_track old;               /* a gap: the place it had */
+    int32_t  good;                      /* the carrier while bursts came: a search begins with it */
+    uint32_t tries;                     /* searches since */
     uint32_t gap, gap_bb, only5;        /* 0: none, else which part of it, since when; bursts of 5 MHz in it */
     uint32_t gap_down[2];               /* the gain before it */
     uint32_t was, was_bb;               /* the width before this one while no burst has shown that the air unit is here; since when */
@@ -2142,6 +2144,7 @@ static void burst_find(void) {
     g_b.high_p = g_b.quiet_p = 0u;
     g_b.low = g_b.x = burst_add(burst_now(), -(int32_t)(g_b.lag + FPVOS_WIDE_TAKEN)) & ~7u;
     g_b.finds++;
+    g_b.t.step = fpvos_wide_try(&g_b.t.s, g_b.good, g_b.tries++);
     g_b.anchored = g_b.carried = g_b.says = g_b.gone = 0u;
     sched_stop();
 }
@@ -2170,6 +2173,7 @@ static void burst_gap(void) {
     for (uint32_t n = 0u; n < 200u && fpvos_wide_from(&g_b.t.s, g_b.old.at, 16u * burst_now()) < fpvos_wide_us(&g_b.t.s, 500); n++) fpvos_wide_next(&g_b.old, 0);
     burst_track_copy(&g_b.t, &g_b.old);
     g_b.t.missed = BURST_GAP_N - 3u + 1u; /* three more; not 1: burst_sure() */
+    g_b.t.step = fpvos_wide_try(&g_b.t.s, g_b.good, g_b.t.missed); /* one with each carrier: burst_next() */
     g_b.state = BURST_QUIET;
     burst_anchor();
     g_b.anchored = 1u;
@@ -2287,7 +2291,8 @@ static void burst_on(uint32_t base, uint32_t ant) {
     g_comb_on = 1u;
     fpvos_comb_init_n(&g_comb, 2u, ant);
     BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_SIGNS) = 0u;
-    g_b.t.step = fpvos_wide_step(&g_b.t.s, g_track.step);
+    g_b.good = g_b.t.step = fpvos_wide_step(&g_b.t.s, g_track.step);
+    g_b.tries = 0u;
     g_b.job = BURST_NOTHING;
     g_b.gain_seq = g_b.gap = g_b.made = g_b.sent = g_b.finds = g_b.overruns = g_b.longest = g_b.silent = g_b.seen_rate = g_b.was = 0u;
     g_b.heard_bb = g_b.told_bb = bb_now();
@@ -2336,7 +2341,8 @@ static void burst_change(uint32_t base, uint32_t ant) {
         burst_off(base, ant);
         return;
     }
-    g_b.t.step = fpvos_wide_step(&g_b.t.s, narrow);
+    g_b.good = g_b.t.step = fpvos_wide_step(&g_b.t.s, narrow);
+    g_b.tries = 0u;
     g_b.t.taken = g_b.t.missed = g_b.gap = 0u;
     g_b.was = from;
     g_b.was_bb = bb_now();
@@ -2374,6 +2380,7 @@ static void burst_next(int looked) {
     if (looked) {
         const fpvos_wide_found f = fpvos_wide_look(t, &BURST_DSP(FPVOS_BURST_AT_NUM));
         fpvos_wide_next(t, &f);
+        t->step = fpvos_wide_near(&t->s, g_b.good, t->step);
         if (f.ours) g_b.heard_bb = bb_now(), g_b.silent = 0u;
     } else {
         fpvos_wide_next(t, 0);
@@ -2385,7 +2392,12 @@ static void burst_next(int looked) {
         if (g_b.gone) return;
         g_b.anchored = 0u; /* the order was taken back: the replies go on */
     }
-    if (t->missed == 0u && t->taken >= 8u) g_b.gap = 0u; /* (until then the old place stays known) */
+    if (t->missed == 0u && t->taken >= 8u) { /* (until then the old place and carrier stay known) */
+        g_b.gap = g_b.tries = 0u;
+        g_b.good = t->step;
+    } else if (t->taken >= 8u) { /* the carrier can have jumped: the turn next to it is tried here too, not only in a search */
+        t->step = looked ? g_b.good : fpvos_wide_try(&t->s, g_b.good, t->missed); /* (its symbol 0 was there: it can be read) */
+    }
     if (t->taken >= 8u ? t->missed >= BURST_GAP_N + (g_b.gap != 0u) : g_b.gap && t->missed >= 2u && bb_since(g_b.gap_bb) > BURST_GAP_SEEK_BB) {
         burst_gap();
         return;

@@ -205,6 +205,25 @@ static inline int fpvos_wide_odd(uint32_t s) {
     return j & 1u ? p == 2u : p != 2u;
 }
 
+/* The pilots are on the same tones again after FPVOS_PILOT_APART symbols: what the carrier turns in that time is known but for whole turns.
+ * One turn, as a step: 1,716 Hz at 10 and 20 MHz of 11.2 and 22.4 MS/s, 3,431 at 40. */
+static inline int32_t fpvos_wide_turn(const fpvos_wide_shape *s) { return (int32_t)(0xffffffffu / (FPVOS_PILOT_APART * s->symbol)); }
+
+/* Bursts have stayed away and are searched for: with which carrier. `good`: the one while they came. Half a turn off a burst is not known
+ * as the air unit's at all, one turn off it is, and says so itself: fpvos_wide_look(). So now and then the turn next to it, either side. */
+static inline int32_t fpvos_wide_try(const fpvos_wide_shape *s, int32_t good, uint32_t tries) {
+    return (tries & 3u) == 2u ? good + fpvos_wide_turn(s) : (tries & 3u) == 3u ? good - fpvos_wide_turn(s) : good;
+}
+
+/* fpvos_wide_look() tells turns apart up to three either way, and six of them are nearly a tone: no carrier goes that far at once. So the one
+ * that is nearest to `good` is it. */
+static inline int32_t fpvos_wide_near(const fpvos_wide_shape *s, int32_t good, int32_t step) {
+    const int32_t turn = fpvos_wide_turn(s);
+    while (step - good > 3 * turn) step -= 6 * turn;
+    while (good - step > 3 * turn) step += 6 * turn;
+    return step;
+}
+
 /* What the DSP measured on a burst (FPVOS_BURST_* words) */
 typedef struct {
     int      ours;
@@ -222,7 +241,7 @@ static inline int32_t fpvos_wide_late(const fpvos_wide_track *t, const volatile 
 
 static inline fpvos_wide_found fpvos_wide_look(const fpvos_wide_track *t, const volatile uint32_t *num) {
     fpvos_wide_found f = { 0, 0, 0, 0 };
-    int64_t re = 0, im = 0, all = 0, alike = 0;
+    int64_t re = 0, im = 0, all = 0, alike = 0, re1 = 0, im1 = 0, all1 = 0;
     const uint32_t apart = FPVOS_PILOT_APART * t->s.symbol;
     int32_t c, d;
     fpvos_turn(0u - (uint32_t)t->step * apart, &c, &d); /* the DSP begins the turn anew with each window */
@@ -235,10 +254,32 @@ static inline fpvos_wide_found fpvos_wide_look(const fpvos_wide_track *t, const 
         im += r * d + i * c;
         all += ((int64_t)a * a + (int64_t)b * b + (int64_t)x * x + (int64_t)y * y) >> 13;
     }
+    f.step = fpvos_angle(re, im) / (int32_t)apart;
+    /* Whole turns more: symbols next to each other with their pilots on the same half of the tones, even or odd, show them, a sixth of a turn
+     * each. Not on the same tones, so only for this. (Until 2026-12-25 they were not looked for. Two turns off and half a symbol early,
+     * each hid the other: every burst was the air unit's, none could be read, up to 4 s without a picture.) */
+    fpvos_turn(0u - (uint32_t)t->step * t->s.symbol, &c, &d);
+    c >>= 15, d >>= 15;
+    for (uint32_t s = 0u; s + 1u < 24u; s++) {
+        if (fpvos_wide_odd(s) != fpvos_wide_odd(s + 1u)) continue;
+        const volatile uint32_t *p = num + FPVOS_BURST_SUMS + 4u * s, *q = p + 4u;
+        const int32_t a = (int32_t)p[0] >> 2, b = (int32_t)p[1] >> 2, u = (int32_t)q[0] >> 2, v = (int32_t)q[1] >> 2;
+        const int64_t r = ((int64_t)u * a + (int64_t)v * b) >> 12, i = ((int64_t)v * a - (int64_t)u * b) >> 12;
+        re1 += r * c - i * d;
+        im1 += r * d + i * c;
+        all1 += ((int64_t)a * a + (int64_t)b * b + (int64_t)u * u + (int64_t)v * v) >> 13;
+    }
+    int64_t x1 = re1 >> 15, y1 = im1 >> 15, size1 = all1;
+    while (size1 >= (1 << 28)) x1 >>= 1, y1 >>= 1, size1 >>= 1;
+    if (4 * (x1 * x1 + y1 * y1) > size1 * size1) { /* 0.5 */
+        const int64_t more = (int64_t)(int32_t)((uint32_t)fpvos_angle(re1, im1) - (uint32_t)f.step * t->s.symbol) * FPVOS_PILOT_APART;
+        const int64_t turns = (more + 0x80000000ll) >> 32, rest = more - turns * 0x100000000ll;
+        if (rest < 0x40000000ll && rest > -0x40000000ll) f.step += (int32_t)turns * fpvos_wide_turn(&t->s); /* clearly one of them */
+    }
     /* Symbol 0 is on the even tones only, so it is the same again after half its length, and what is on the air ahead of it goes on
      * like that: it fits half a symbol early too. Then the odd tones are turned round against the even ones, and with them the pilots
      * of the symbols that have them there. */
-    fpvos_turn(0u - (uint32_t)t->step * t->s.symbol, &c, &d);
+    fpvos_turn(0u - (uint32_t)(t->step + f.step) * t->s.symbol, &c, &d);
     c >>= 15, d >>= 15;
     for (uint32_t s = 0u; s + 1u < 24u; s++) {
         if (fpvos_wide_odd(s) == fpvos_wide_odd(s + 1u)) continue;
@@ -250,7 +291,6 @@ static inline fpvos_wide_found fpvos_wide_look(const fpvos_wide_track *t, const 
     while (size >= (1 << 28)) x >>= 1, y >>= 1, size >>= 1;
     f.ours = size > 0 && 100 * (x * x + y * y) > 49 * size * size && /* 0.7 */
              FPVOS_SYM0_FITS((int32_t)num[FPVOS_BURST_ALONG], (int32_t)num[FPVOS_BURST_ALL]);
-    f.step = fpvos_angle(re, im) / (int32_t)apart;
     f.late = fpvos_wide_late(t, num);
     f.half = f.ours && alike < 0;
     if (f.half) f.late += (int32_t)(8u * t->s.fft);
@@ -271,7 +311,8 @@ static inline void fpvos_wide_next(fpvos_wide_track *t, const fpvos_wide_found *
             t->period += (uint32_t)(p >> 8);
             t->period_q8 = (uint32_t)p & 255u;
         }
-        t->step += guess ? f->step : f->step / 8;
+        const int32_t half = fpvos_wide_turn(&t->s) / 2;
+        t->step += guess || f->step > half || f->step < -half ? f->step : f->step / 8; /* whole turns at once */
     } else {
         t->missed++;
     }

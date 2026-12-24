@@ -189,6 +189,7 @@ typedef struct {
     uint64_t         burst_us;
     struct {                    /* bursts of a wide link that stay away: USB thread; `over`, `told`: __atomic */
         uint32_t n, at, mhz, finds, low, high, gain[2], over, told;
+        int32_t  step;          /* the carrier before it */
         uint64_t since, us;
         uint32_t after[16], gain_after[2];
     } gap;
@@ -717,6 +718,7 @@ static void join_gap_slot(join_ctx *c) {
         }
         c->gap.n = 0u;
         c->gap.at = h[4];
+        c->gap.step = (int32_t)h[8];
         c->gap.mhz = h[6] & 0xffu;
         c->gap.finds = h[9] >> 16;
         memcpy(c->gap.gain, c->gain_tlm, sizeof c->gap.gain);
@@ -728,14 +730,17 @@ static void join_gap_slot(join_ctx *c) {
     if (power > c->gap.high) c->gap.high = power;
 }
 
+/* The carrier as the wide status line has it */
+static double wide_hz(const fpvos_wide_shape *s, int32_t step) { return step / 4294967296.0 * 1000.0 * s->per_ms + 480062.5; }
+
 static void join_gap_report(join_ctx *c) {
     const uint32_t over = __atomic_load_n(&c->gap.over, __ATOMIC_ACQUIRE);
     if (over == c->gap.told) return;
     fpvos_wide_shape s;
     if (fpvos_wide_shape_of(c->gap.mhz, &s) == 0) {
         const double period = s.period_q8 / 256.0 / 122.88, away = fpvos_wide_from(&s, c->gap.after[4], c->gap.at) / 16.0 / s.per_ms * 1000.0;
-        printf("join: gap: %u ms at %u MHz, back %+.0f us off its place, %u searches, power there %u to %u (%u/%u after), gain %u/%u, then %u/%u steps down\n",
-               (unsigned)(c->gap.us / 1000u), c->gap.mhz, remainder(away, period), ((c->gap.after[9] >> 16) - c->gap.finds) & 0xffffu, c->gap.low, c->gap.high,
+        printf("join: gap: %u ms at %u MHz, back %+.0f us off its place, carrier %+.0f Hz, then %+.0f, %u searches, power there %u to %u (%u/%u after), gain %u/%u, then %u/%u steps down\n",
+               (unsigned)(c->gap.us / 1000u), c->gap.mhz, remainder(away, period), wide_hz(&s, c->gap.step), wide_hz(&s, (int32_t)c->gap.after[8]), ((c->gap.after[9] >> 16) - c->gap.finds) & 0xffffu, c->gap.low, c->gap.high,
                c->gap.after[12], c->gap.after[13], c->gap.gain[0] >> 24 & 0x7fu, c->gap.gain[1] >> 24 & 0x7fu, c->gap.gain_after[0] >> 24 & 0x7fu, c->gap.gain_after[1] >> 24 & 0x7fu);
     }
     __atomic_store_n(&c->gap.told, over, __ATOMIC_RELEASE);

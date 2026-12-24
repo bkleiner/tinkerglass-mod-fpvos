@@ -215,6 +215,29 @@ int main(void) {
     test_track(10u, 8, 20.0, -512.0 - 12.0, -0.02, 3);
     test_track(20u, 8, 20.0, -1024.0 + 15.0, 0.03, 3);
     test_track(40u, 8, 20.0, -1024.0 - 20.0, -0.03, 3);
+    /* Whole turns of the pilots off, 0.157 tones each. With two of them and half a symbol early nothing could be read, and it stayed so
+     * (flight of 2026-12-25) */
+    for (int side = -1; side <= 1; side += 2) {
+        test_track(5u, 6, 14.0, 9.0, side * 0.157, 2);
+        test_track(10u, 8, 20.0, -512.0, side * 0.314, 3);
+        test_track(20u, 3, 16.0, 0.0, side * 0.12, 2);
+        test_track(20u, 8, 20.0, 0.0, side * 0.314, 3);
+        test_track(20u, 3, 16.0, -1024.0, side * 0.314, 3);
+        test_track(20u, -1, 10.0, -1024.0, side * 0.314, 3);
+        test_track(40u, 8, 20.0, -1024.0, side * 0.314, 3);
+        test_track(20u, 3, 16.0, 0.0, side * 0.09 + 0.157, 3); /* half a turn off no burst is known: what a search tries next */
+        test_track(20u, 3, 16.0, 0.0, side * 0.09 - 0.157, 3);
+    }
+    for (int i = 0; i < 4; i++) {
+        assert(fpvos_wide_shape_of(mhz[i], &s) == 0);
+        const int32_t turn = fpvos_wide_turn(&s);
+        assert(fabs(turn / 4294967296.0 * s.fft - 0.15686) < 1e-4);
+        for (int by = -29; by <= 29; by++) { /* tenths of a turn */
+            const int32_t good = 184000000, step = good + by * (turn / 10);
+            assert(fpvos_wide_near(&s, good, step) == step && fpvos_wide_near(&s, good, step + 6 * turn) == step && fpvos_wide_near(&s, good, step - 6 * turn) == step);
+        }
+        for (uint32_t n = 0u; n < 12u; n++) assert(fpvos_wide_try(&s, -77, n) == -77 + (n % 4u == 2u ? turn : n % 4u == 3u ? -turn : 0));
+    }
     puts("fpvos_wide_test: ok");
     return 0;
 }
