@@ -51,6 +51,7 @@
 #define FPVOS_SYM0_FITS(along, all) (5 * (along) > 3 * (all)) /* 0.65 at -4 dB, noise 0.5 */
 #define FPVOS_SYM0_SURE(along, all) (5 * (along) > 4 * (all)) /* else the DSP tries the other signs too: at times they fit to 0.7 */
 #define FPVOS_ROW           1728  /* bytes, a symbol's used tones */
+#define FPVOS_AT_SAID       0x22100 /* in DMEM: the three header symbols by the channel, a row each, until the next block with a header */
 
 /* Behind them: half a burst's data bits, corrected, if the block has its last symbol. Words: the rate (0: nothing here), which
  * half, how many pairs of code words; from FPVOS_WORDS_FAILS on each pair's failing checks (the later word's << 16), from

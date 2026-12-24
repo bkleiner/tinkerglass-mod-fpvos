@@ -16,6 +16,32 @@ enum { LEAD = 2048, LEN = LEAD + 27 * 2176 + 512 };
 int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
                     ar8030_ci16 (*x)[2], uint8_t (*sent)[AR8030_LDPC_N]);
 
+/* symbol 0 so many samples behind the window, by two antennas' worth of channel: it says how far */
+static void test_aligned(uint32_t mhz) {
+    static uint8_t u[FPVOS_BURST_PERIOD], v[FPVOS_BURST_PERIOD];
+    static uint32_t row[2][1728], sym0[2][1728];
+    fpvos_wide_shape s;
+    assert(fpvos_wide_shape_of(mhz, &s) == 0);
+    fpvos_burst_seq(u, v);
+    const int half = 216 * (int)s.m, edge = (int)s.fft / 4;
+    for (int which = 0; which < 2; which++) for (int t = 0; t < 2 * half; t++) {
+        const int sign = fpvos_burst_sym0(u, v, (int)s.m, which, t);
+        sym0[which][t] = ((uint32_t)(sign * FPVOS_BURST_SYM0_RE) & 0xffffu) | (uint32_t)(sign * FPVOS_BURST_SYM0_IM) << 16;
+    }
+    for (int by = -edge + 24; by <= edge - 24; by += 8) {
+        for (int t = 0; t < 2 * half; t++) {
+            const int tone = t - half + (t >= half), sign = fpvos_burst_sym0(u, v, (int)s.m, 0, t);
+            const double turn = -2.0 * 3.14159265358979323846 * tone * by / s.fft + 0.7, size = 1400.0 * (1.0 + 0.4 * cos(tone * 0.01));
+            const double re = sign * size * cos(turn) + rand() % 601 - 300, im = sign * size * sin(turn) + rand() % 601 - 300;
+            row[0][t] = ((uint32_t)lround(re) & 0xffffu) | (uint32_t)lround(im) << 16;
+            row[1][t] = ((uint32_t)(rand() % 2801 - 1400) & 0xffffu) | (uint32_t)(rand() % 2801 - 1400) << 16;
+        }
+        int32_t late = 9999;
+        assert(fpvos_wide_aligned(row[0], sym0[0], &s, &late) && abs(late - by) <= 12);
+        assert(!fpvos_wide_aligned(row[0], sym0[1], &s, &late) && !fpvos_wide_aligned(row[1], sym0[0], &s, &late));
+    }
+}
+
 static void test_time(uint32_t mhz) {
     fpvos_wide_shape s;
     assert(fpvos_wide_shape_of(mhz, &s) == 0 && s.wrap % (16u * FPVOS_WIDE_RING) == 0u);
@@ -93,11 +119,61 @@ static void test_track(uint32_t mhz, int mcs, double snr_db, double at, double t
     assert(!fpvos_wide_look(&t, (const uint32_t *)st.num).ours);
 }
 
+/* The clock goes on over a change of width: whole cycles at the new width from the reply the first burst would have had */
+static void test_carry(void) {
+    const uint32_t mhz[4] = { 5u, 10u, 20u, 40u };
+    for (uint32_t n = 0u; n < 16u * 200u; n++) {
+        const uint32_t from = mhz[n % 4u], to = mhz[n / 4u % 4u], now = (uint32_t)((uint64_t)n * 2654435761u % FPVOS_SCHED_WRAP);
+        const uint32_t tx = (now + n * 211u) % FPVOS_SCHED_WRAP, frac0 = n & 255u, least = 491520u + n;
+        fpvos_wide_shape s;
+        assert(fpvos_wide_shape_of(to, &s) == 0);
+        uint32_t frac = frac0;
+        const uint32_t got = fpvos_wide_carry(from, to, tx, &frac, now, least), away = fpvos_sched_sub(got, now);
+        assert(frac < 256u && got < FPVOS_SCHED_WRAP && away >= least && away <= least + s.period_q8 / 256u + 1u);
+        const double first = tx + frac0 / 256.0 + 122.88 * 1400.0 * ((from == 40u) - (to == 40u)) + fpvos_wide_stops(from, to) * 12288u / 100u, cycles = (got + frac / 256.0 - first) / (s.period_q8 / 256.0);
+        const double wraps = (got + frac / 256.0 - first + FPVOS_SCHED_WRAP) / (s.period_q8 / 256.0);
+        assert(fabs(cycles - round(cycles)) < 1e-4 || fabs(wraps - round(wraps)) < 1e-4);
+    }
+}
+
+/* The header that says it: enough of its tones turned round, and no other */
+static void test_says(void) {
+    static uint32_t row[2u * 1728u];
+    const uint32_t mhz[3] = { 5u, 20u, 40u };
+    for (int k = 0; k < 3; k++) {
+        const uint16_t *at = k ? k_fpvos_says20 : k_fpvos_says5;
+        const int n = k ? 32 : 6, spare = k ? 4 : 1;
+        for (int turned = 0; turned <= n; turned++) {
+            for (uint32_t i = 0u; i < 2u * 1728u; i++) row[i] = i % 3u ? 0x7fff8123u : 0x80000123u; /* the upper half has no say */
+            for (int i = 0; i < n; i++) row[at[i] & 0x7fffu] = (at[i] >> 15 != 0) != (i < turned) ? 0xfedcu : 0x0123u;
+            assert(fpvos_wide_says(mhz[k], row) == (turned >= n - spare));
+        }
+    }
+    assert(!fpvos_wide_says(10u, row));
+    int32_t at = 0;
+    for (uint32_t i = 0u; i < 10u; i++) {
+        at += fpvos_wide_aside(i);
+        assert(at == (i & 1u ? -1 : 1) * (int32_t)(i / 2u + 1u));
+    }
+    for (int deg = 0; deg < 90; deg += 5) { /* bits along an axis so many degrees off, and half a symbol early, anywhere */
+        for (uint32_t i = 0u; i < 1728u; i++) {
+            const double a = deg * 3.14159265358979323846 / 180.0 + (i * 7u % 5u < 2u ? 3.14159265358979323846 : 0.0), b = i * 2.399963;
+            row[i] = ((uint32_t)lround(9000.0 * cos(a)) & 0xffffu) | (uint32_t)lround(9000.0 * sin(a)) << 16;
+            row[1728u + i] = ((uint32_t)lround(9000.0 * cos(b)) & 0xffffu) | (uint32_t)lround(9000.0 * sin(b)) << 16;
+        }
+        assert(deg > 25 || !fpvos_wide_half(row, deg % 2 ? 1u : 4u));
+    }
+    assert(fpvos_wide_half(row + 1728, 4u) && fpvos_wide_half(row + 1728, 1u));
+}
+
 int main(void) {
+    test_carry();
+    test_says();
     const uint32_t mhz[4] = { 5u, 10u, 20u, 40u };
     fpvos_wide_shape s;
     assert(fpvos_wide_shape_of(30u, &s) != 0);
     for (int i = 0; i < 4; i++) test_time(mhz[i]);
+    for (int i = 1; i < 4; i++) test_aligned(mhz[i]);
     test_track(5u, 6, 14.0, 20.0, 0.02, 2);
     test_track(10u, 8, 20.0, -25.0, -0.02, 2);
     test_track(20u, 6, 16.0, 45.0, 0.03, 2);

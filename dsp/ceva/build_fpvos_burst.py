@@ -66,6 +66,7 @@ WORK, PLANES = 0x14000, D["PLANES"]
 WINDOW, SAMPLES, BINS, SCRATCH, TONES, SIGN_ROW, VALUES, OVERS, SUMS = 0x14000, 0x18400, 0x1A800, 0x1C800, 0x1E840, 0x20400, 0x22000, 0x23C00, 0x25800
 HEADS, HEAD_STEP, SUM, CHAN0, SIGNED, SAID = PLANES, 0x1C00, PLANES + 0x5480, PLANES + 0x7000, PLANES + 0x8C00, PLANES + 0xA800     # nothing is in the planes then
 assert (NUM, HEAD, COV, TURNS, DC) == tuple(D[f"AT_{n}"] for n in ("NUM", "HEAD", "COV", "TURNS", "DC"))
+assert (SAID, SYM0) == (D["AT_SAID"], D["AT_SYM0"])     # the bridge looks there
 assert HEAD + 4 * D["HEAD_WORDS"] <= COV and COV + 36 <= TURNS and DC + 8 <= CHAN and PLANES + 4 * 12 * 6912 <= 0x7D000
 TAKEN = 1408
 CODES = ("r12", "r34")

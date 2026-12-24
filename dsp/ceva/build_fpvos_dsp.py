@@ -18,6 +18,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -122,6 +123,7 @@ SEEK_X, SEEK_FOLD, SEEK_POWER, SEEK_NUM = 0x20000, 0x28000, 0x29000, 0x2A000
 SEEK_N, SEEK_PIECES, SEEK_SYMS, SEEK_BOX = TIME_HIST + 5600, 25, 10, 32
 SEEK_UP, SEEK_AT, SEEK_RE, SEEK_IM, SEEK_BEST, SEEK_ALL, SEEK_POWERS, SEEK_WORDS = 0, 1, 2, 3, 4, 5, 8, 64      # FPVOS_SEEK_*
 COEF_ONCE = 0x29000             # the filter as it is loaded: each coefficient once
+assert SAID == int(re.search(r"#define FPVOS_AT_SAID\s+(0x[0-9a-fA-F]+)", (ROOT / "include" / "fpvos_bins_sched.h").read_text())[1], 0)     # the bridge looks there
 assert SAID + 3 * ROW <= WORDS.planes and WORDS.big_end <= IQ + RING_BLOCK // 2 - HIST * 4 and WORDS.more_end <= COEF
 
 DMEM_USE = [(0x100, 0x190), (INFO, ALL1 + 4), (WORDS.half, WORDS.cells_end), (COV, WEIGHTS), (WEIGHTS, WEIGHTS + PARTS * WEIGHTS_BYTES), (CHAN, CHAN + ROW + 4), (PILOTS, PILOTS + 576 * 4), (TIME, TIME + (TIME_HIST + 5600 + 13) * 4),

@@ -272,8 +272,11 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
     - Some changes still cost a picture.
     **The width by itself** (2026-12-24, setting "Max bandwidth", 5 to 40 MHz, 20 if not set). Sessions as the menu starts them, P1 on the bench, strong signal, the setting
     changed on the way in a file of the test's own (`FPVOS_SETTINGS`):
-    - A session is at 20 MHz, MCS 8 about 8 s into the link and at 40 MHz a second later. Each change takes 0.1 to 0.15 s, back to 5 MHz 0.3 s. Up, and from 40 to
-      20 MHz: at most 2 pictures not shown. From 20 to 5 MHz: 1 or 2, from 40 to 5 MHz: 6. At some changes a picture has errors.
+    - A session is at 20 MHz, MCS 8 about 8 s into the link and at 40 MHz a second later. Each change takes 0.1 to 0.15 s, back to 5 MHz 0.3 s. Since the
+      bridge goes by the air unit's announcement most changes lose no packet: of the last 96, in every direction, with the packets counted, 6 lost some; before
+      that every one lost a burst. Without the count, the build as it is: 14 changes, 1 picture with errors, 58 to 61 pictures a second.
+    - Open: at the others the first burst is not found, once 5 in a row. Recordings at 40 MHz show the end of a burst at the place, so it began about 1.2 ms
+      sooner, or the ring's place against the clock was wrong. Next: compare that place with the ring's pointer at such a miss. From 40 to 5 MHz also not explained.
     - Down on a fading signal: seen from 40 to 20 MHz and up again, but only with the limits lowered for the test, because at the lowest gain here there is still more
       in reserve than the real limits ask for. Those come from the simulator (`fpvos_width.h`) and the host test.
     - The modem hung once at the end of a run at 40 MHz: the DSP was reset in the middle of a job. Done 400 times on purpose it hung it again; 400 resets with the DSP

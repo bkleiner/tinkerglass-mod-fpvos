@@ -100,6 +100,11 @@ FPVOS_TRACK_FN void fpvos_burst_add(fpvos_burst *b, const volatile uint32_t *num
     }
 }
 
+/* How far a burst is behind its window, samples / 4096, by symbol 0; `head`: as fpvos_burst's */
+FPVOS_TRACK_FN int32_t fpvos_track_late(const int32_t *head) {
+    return -(fpvos_angle(head[FPVOS_NUM_SLOPE - FPVOS_NUM_HEAD], head[FPVOS_NUM_SLOPE + 1 - FPVOS_NUM_HEAD]) >> 11);
+}
+
 /* `step`: the table's */
 FPVOS_TRACK_FN fpvos_burst_found fpvos_burst_end(const fpvos_burst *b, int32_t step) {
     fpvos_burst_found f = { 0, 0, 0, 0 };
@@ -127,7 +132,7 @@ FPVOS_TRACK_FN fpvos_burst_found fpvos_burst_end(const fpvos_burst *b, int32_t s
     f.ours = size > 0 && 100 * (x * x + y * y) > 49 * size * size /* 0.7 */ &&
              FPVOS_SYM0_FITS(h[FPVOS_NUM_ALONG - FPVOS_NUM_HEAD], h[FPVOS_NUM_ALL - FPVOS_NUM_HEAD]);
     f.step = fpvos_angle(re, im) / (FPVOS_PILOT_APART * FPVOS_BINS_SYMBOL);
-    f.late = -(fpvos_angle(h[FPVOS_NUM_SLOPE - FPVOS_NUM_HEAD], h[FPVOS_NUM_SLOPE + 1 - FPVOS_NUM_HEAD]) >> 11);
+    f.late = fpvos_track_late(h);
     return f;
 }
 
@@ -205,6 +210,12 @@ FPVOS_TRACK_FN uint32_t fpvos_track_reply(const fpvos_bins_sched *s, uint32_t bl
     if (t < 0) t += wrap;
     *frac = (uint32_t)t & 0xffu;
     return (uint32_t)(t >> 8);
+}
+
+/* From a reply's time back to its burst's window: samples / 4096 behind the block's first one, 0 .. period */
+FPVOS_TRACK_FN int32_t fpvos_track_place(uint32_t block, int32_t after, uint32_t tx, uint32_t frac, int32_t period) {
+    const int32_t t = fpvos_track_mod(((int64_t)tx - block) * 256 + frac - after, fpvos_track_ticks(period));
+    return t / 48 * 35 + t % 48 * 35 / 48;
 }
 
 #endif

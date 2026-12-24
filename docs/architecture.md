@@ -144,6 +144,11 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Replies.* The period is the width's, 4,233.64 us at 40 MHz. They follow symbol 0 as at 5 MHz, 40 us later at 20 MHz and 1,271 us sooner at 40.
 - *From one width to another.* 20 and 40 MHz have one image. With an order for the other one, three missing bursts mean that the air unit has gone there: the
   bridge sets the radio's rate and looks for the edge. If it finds nothing for 120 ms it looks at the width before, and so on in turn.
+- *Without a gap.* The air unit never repeats the first burst at the new width, so a missed one is lost. It announces the change: in the last two bursts
+  at the old width fixed tones of the header are turned round (`fpvos_wide_says()`; 6 at 5 MHz, 32 at 20 and 40; seen in 28 of 28 changes). After the second
+  the bridge stops the replies and changes over in the pause. The frames come later by a fixed time from then on (`fpvos_wide_stops()`), so it knows the
+  place (`fpvos_wide_carry()`, `fpvos_track_place()`) and need not search. The place is right to 5 us mostly, but up to 92 us off were seen: a
+  window next to symbol 0 tells how far it is off (`fpvos_wide_aligned()`), and the ring still has the burst. Not from 10 MHz, whose announcement is not known.
 - *Back.* With the order to leave (`FPVOS_BURST_ORDER_LEAVE`) after three missing bursts, else after 0.5 s without one, or at once when the login is gone, the
   bridge boots the first image again, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: a reset
   with the DSP's DMA under way stops the bus, and the bridge with it. The air unit is back at 5 MHz by itself after about 1 s without replies.

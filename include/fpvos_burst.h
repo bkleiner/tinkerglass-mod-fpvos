@@ -65,6 +65,8 @@
 #define FPVOS_BURST_AT_COV    0x480
 #define FPVOS_BURST_AT_TURNS  0x4c0
 #define FPVOS_BURST_AT_DC     0x6d0
+#define FPVOS_BURST_AT_SYM0   0x8000 /* the two symbols 0 there are, a row each */
+#define FPVOS_BURST_AT_SAID   0x36800 /* the three header symbols by the channel, row after row, until the next symbols come */
 #define FPVOS_BURST_MAGIC     0xb    /* times the other one's, bit by bit */
 #define FPVOS_BURST_CELLS     9216   /* bytes, a pair's */
 #define FPVOS_BURST_VECS(rate) ((rate) == 2u ? 7u : 5u) /* 64 bytes each, a pair's bits */

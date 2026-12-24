@@ -420,7 +420,9 @@ static enum fpvos_l1c_status rxdfe_start(uint32_t ant_mask, uint32_t rate_mode,
      * Door 2's deeper burst pipeline (~90 us vs DUMP_DMA) starts ~100 us earlier. */
     uint32_t t_lo = g_rx_door2_en ? 100000u : 112000u;
     uint32_t t_hi = t_lo + 1000u;
-    for (uint32_t w = 0u; w < 400000u; w++) {
+    /* At 22.4 and 44.8 MS/s the bridge measures where the ring is, and has no time to lose. */
+    const int any = rate_mode == FPVOS_L1C_RATE_22M4 || rate_mode == FPVOS_L1C_RATE_44M8;
+    for (uint32_t w = 0u; !any && w < 400000u; w++) {
         uint32_t t = bb_timer_read() & 0xfffffu;
         if (t >= t_lo && t < t_hi) break;
         cm7_nop();

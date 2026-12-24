@@ -462,6 +462,8 @@ static void test_track(void) {
         const double near = fmod(tx + (i % 2u ? 0.45 : -0.45) * cycle + FPVOS_SCHED_WRAP, FPVOS_SCHED_WRAP);
         const double got = fpvos_track_reply(&s, block, after, (uint32_t)near, &frac) + frac / 256.0;
         assert(got < FPVOS_SCHED_WRAP && fabs(remainder(got - tx, FPVOS_SCHED_WRAP)) < 0.5);
+        const int32_t place = fpvos_track_place(block, after, (uint32_t)tx, (uint32_t)((tx - floor(tx)) * 256.0), s.period);
+        assert(place >= 0 && place <= s.period && fabs(remainder(place - s.pos, s.period)) < 512.0); /* 1/8 of a sample */
     }
     printf("tracking: %d bursts, up to %.2f samples and %.4f tones off, %d tables\n", bursts, worst, worst_eps, tables);
     assert(bursts > 1000 && worst < 2.0 && worst_eps < 0.006 && tables > 3 && tables < 12);
