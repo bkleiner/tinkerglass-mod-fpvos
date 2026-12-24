@@ -219,7 +219,23 @@ static void test_txdfe_flush_rfc_and_safety(void) {
 
     /* Standalone IQ_RING 12-bit mean I^2+Q^2 power helpers (16-bit & 8-bit modes + saturation) */
     CHECK(offsetof(struct fpvos_l1c_mbox, rx_power) == 0xb0u);
+    CHECK(offsetof(struct fpvos_l1c_mbox, door2_en) == 0xc0u);
     CHECK(sizeof(struct fpvos_l1c_mbox) <= 0x100u);
+
+    /* RXDFE d[34] +6 dB/step saturating shifter, Door 2 planar 16-bit helpers, & HW power mask */
+    CHECK(fpvos_l1c_rxdfe_d34(0u) == 0x80000400u);
+    CHECK(fpvos_l1c_rxdfe_d34(FPVOS_L1C_RXDFE_D34_SHIFT_4ANT) == 0x80020400u);
+    CHECK(fpvos_l1c_rxdfe_d34(5u) == 0x80050400u);
+    CHECK(fpvos_l1c_rxdfe_d34(0x12u) == 0x80020400u); /* 4-bit shift field mask */
+    CHECK(fpvos_l1c_door2_ctl(0x0fu, FPVOS_L1C_DOOR2_BURST_20M) == 0x040000f0u);
+    CHECK(fpvos_l1c_door2_ctl(0x0fu, FPVOS_L1C_DOOR2_BURST_5M) == 0x010000f0u);
+    CHECK(fpvos_l1c_door2_lane_addr_word(0x732f0000u, 0u, FPVOS_L1C_DOOR2_LANE_STRIDE) == (0x732f0000u >> 2));
+    CHECK(fpvos_l1c_door2_lane_addr_word(0x732f0000u, 3u, FPVOS_L1C_DOOR2_LANE_STRIDE) == ((0x732f0000u + 3u * 179200u) >> 2));
+    CHECK(FPVOS_L1C_DOOR2_LANE_STRIDE * 4u == 716800u); /* exact IQ_RING_BASE footprint */
+    CHECK(FPVOS_L1C_DOOR2_RING_WORDS * 4u == FPVOS_L1C_DOOR2_LANE_STRIDE);
+    CHECK(fpvos_l1c_rxdfe_hw_power(0xdeadbeefu) == 0x00adbeefu);
+    CHECK(fpvos_l1c_rxdfe_hw_power(0x00000000u) == 0u);
+    CHECK(FPVOS_L1C_FLAG_DOOR2 == (1u << 16));
     CHECK(fpvos_l1c_iq16_pwr_sample(0, 0) == 0u);
     CHECK(fpvos_l1c_iq16_pwr_sample(2047, 2047) == 8380418u);
     CHECK(fpvos_l1c_iq16_pwr_sample(-2047, 2047) == 8380418u);

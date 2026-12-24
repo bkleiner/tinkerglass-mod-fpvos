@@ -55,8 +55,8 @@ enum fpvos_l1c_cmd {
     FPVOS_L1C_CMD_QUERY          = 1, /* args: 0, 0, 0 */
     FPVOS_L1C_CMD_MEASURE_RC     = 2, /* a0: port (0, 1, or 2=both), a1: ref_trim, a2: 0 */
     FPVOS_L1C_CMD_SET_TRIM       = 3, /* a0: packed 4x int8 RX gain trims, a1: ref_trim, a2: 0 */
-    FPVOS_L1C_CMD_TUNE           = 4, /* a0: center_khz OR Band-4 nf (<0x10000), a1: ant_mask|(rate<<8), a2: gain_db */
-    FPVOS_L1C_CMD_SET_RATE       = 5, /* a0: rate_mode, a1: ant_mask (0=keep), a2: custom_resamp_step (0=default) */
+    FPVOS_L1C_CMD_TUNE           = 4, /* a0: center_khz OR Band-4 nf (<0x10000), a1: ant_mask|(rate<<8)|flags, a2: gain_db */
+    FPVOS_L1C_CMD_SET_RATE       = 5, /* a0: rate_mode, a1: ant_mask|flags (0=keep), a2: custom_resamp_step (0=default) */
     FPVOS_L1C_CMD_SET_GAIN_DB    = 6, /* a0: ant_mask, a1: lo16=a0_db|hi16=a1_db, a2: lo16=a2_db|hi16=a3_db */
     FPVOS_L1C_CMD_SET_GAIN_STEPS = 7, /* a0: ant_mask, a1: packed 4x uint8 LUT step (0..43), a2: 0 */
     FPVOS_L1C_CMD_SET_NCO        = 8, /* a0: Q0.32 nco_step, a1: 0, a2: 0 */
@@ -82,6 +82,8 @@ enum fpvos_l1c_status {
 
 /* Sentinel for CMD_TUNE a2: keep existing gain (or default +45 dB if first tune). */
 #define FPVOS_L1C_GAIN_KEEP  0x7fffffff
+/* Optional bit in CMD_TUNE / CMD_SET_RATE a1: request Door 2 planar 16-bit 4-ant DMA. */
+#define FPVOS_L1C_FLAG_DOOR2 (1u << 16)
 
 struct fpvos_l1c_mbox {
     uint32_t magic;            /* +0x00: FPVOS_L1C_MAGIC ('PF1L') */
@@ -122,12 +124,19 @@ struct fpvos_l1c_mbox {
     uint32_t ring_base;        /* +0xa8: active IQ_RING_BASE (default 0x732f0000) */
     uint32_t ring_len;         /* +0xac: active IQ ring bytes */
     uint32_t rx_power[4];      /* +0xb0..+0xbf: mean 12-bit I^2+Q^2 from IQ_RING (0 during TX ms) */
+    uint32_t door2_en;         /* +0xc0: 1 when Door 2 (0x52110000) 4-ant planar 16-bit DMA is active */
+    uint32_t door2_lane_stride;/* +0xc4: planar byte stride between adjacent antenna rings (179200 B) */
+    uint32_t door2_ring_words; /* +0xc8: planar 32-bit complex samples per antenna ring (44800) */
+    uint32_t hw_power[4];      /* +0xcc..+0xdb: live 24-bit RXDFE_LANE+0x40 MMIO power readbacks */
+    uint32_t hw_clip[4];       /* +0xdc..+0xeb: latest RXDFE stat[11] clip flag[31] + sat count[15:0] */
+    uint32_t door2_wr0;        /* +0xec: DOOR2_WR_CNT baseline latched at arm (0x521100e4 is free-running) */
 };
 
 _Static_assert(offsetof(struct fpvos_l1c_mbox, req_seq)  == 0x10u, "req_seq offset");
 _Static_assert(offsetof(struct fpvos_l1c_mbox, rsp_seq)  == 0x24u, "rsp_seq offset");
 _Static_assert(offsetof(struct fpvos_l1c_mbox, cur_nf)   == 0x30u, "cur_nf offset");
 _Static_assert(offsetof(struct fpvos_l1c_mbox, rx_power) == 0xb0u, "rx_power offset");
+_Static_assert(offsetof(struct fpvos_l1c_mbox, door2_en) == 0xc0u, "door2_en offset");
 _Static_assert(sizeof(struct fpvos_l1c_mbox) <= 0x100u, "mailbox fits 256 B DTCM header");
 
 /* ---- Pure freestanding Band 4 PLL, RF table, gain, RXDFE, and TX safety helpers ---- */
@@ -357,6 +366,50 @@ static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxd
     default:
         return -1;
     }
+}
+
+/* RXDFE d[34] per-lane +6 dB/step saturating digital left-shifter:
+ *   bits[31]    = 1 (256-entry window size default)
+ *   bits[19:16] = left-shift s in 0..15 (+6*s dB before DUMP_DMA / Door 2)
+ *   bits[13:10] = 1 (0x400; required by RXDFE silicon, zeroing rails pipeline)
+ * At s=2 (+12 dB):
+ *   - Door 2 planar 16-bit: sat_16((x_14 >> 2) << 2) = x_14 (exact 1:1 14-bit scale)
+ *   - DUMP_DMA 4x8-bit:     sat_8((x_14 << 2) >> 6)  = sat_8(x_14 >> 4) (bits[11:4], +12 dB floor) */
+#define FPVOS_L1C_RXDFE_D34_BASE       0x80000400u
+#define FPVOS_L1C_RXDFE_D34_SHIFT_4ANT 2u
+
+static inline uint32_t fpvos_l1c_rxdfe_d34(uint32_t shift_6db) {
+    return FPVOS_L1C_RXDFE_D34_BASE | ((shift_6db & 0x0fu) << 16);
+}
+
+/* Door 2 (0x52110000) production 4-antenna planar 16-bit Raw Time-Domain DMA helpers:
+ *   d[0] = (8 << 13):                        N_fft=4096, cp=0, cp0=0 (zero CP stripping)
+ *   d[1] = (15 << 28)|(3 << 26)|(1023 << 16): 15*1023*4096 = 62,853,120 samples/desc (~5.61 s @ 11.2 MS/s)
+ *   d[5] = 0x4000:                            bit 14=1 continuous chaining, bit 13=0 (clear stop/tail)
+ *   d[28] bit 29 = 1:                         NCO phase continuity across descriptor boundaries
+ *   +0x24 = (burst << 16) | (mask << 4) | 0 (bit 0 = 0: Raw Time-Domain mode)
+ *   +0x28 + 8*l = (ring_base + l * lane_stride) >> 2 (32-bit word address) */
+#define FPVOS_L1C_DOOR2_D0             (8u << 13)
+#define FPVOS_L1C_DOOR2_D1             ((15u << 28) | (3u << 26) | (1023u << 16))
+#define FPVOS_L1C_DOOR2_D5             0x00004000u
+#define FPVOS_L1C_DOOR2_D28_NCO_CONT   (1u << 29)
+#define FPVOS_L1C_DOOR2_BURST_5M       0x0100u
+#define FPVOS_L1C_DOOR2_BURST_20M      0x0400u
+#define FPVOS_L1C_DOOR2_LANE_STRIDE    179200u /* 4 x 11,200 x 4 B = 0x2bc00 B per antenna */
+#define FPVOS_L1C_DOOR2_RING_WORDS     44800u  /* 4 x 11,200 32-bit complex samples per antenna */
+
+static inline uint32_t fpvos_l1c_door2_ctl(uint32_t ant_mask, uint32_t burst_code) {
+    return ((burst_code & 0xffffu) << 16) | ((ant_mask & 0x0fu) << 4);
+}
+
+static inline uint32_t fpvos_l1c_door2_lane_addr_word(uint32_t ring_base, uint32_t lane,
+                                                      uint32_t lane_stride) {
+    return (ring_base + lane * lane_stride) >> 2;
+}
+
+/* RXDFE_LANE+0x40 live 24-bit unsigned hardware power/energy readback. */
+static inline uint32_t fpvos_l1c_rxdfe_hw_power(uint32_t reg_40) {
+    return reg_40 & 0x00ffffffu;
 }
 
 /* RXDFE dump tag (d[39] low byte):
