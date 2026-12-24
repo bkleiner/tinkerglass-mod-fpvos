@@ -2029,6 +2029,8 @@ static void burst_off(uint32_t base, uint32_t ant) {
     }
     sched_stop();
     g_make = 0u;
+    /* Reset with its DMA under way, the DSP takes the bus with it, and us (tried: 400 resets while it is idle do no harm) */
+    while (BURST_DSP(DSP_MB + 4u) != 0u && bb_since(g_b.job_bb) <= BURST_JOB_MAX_BB) (void)s2_dwc3_poll(&g_usb);
     iq_ring_stop(base);
     g_burst_mhz = g_burst_go = 0u;
     g_dsp_tries = 0u;
