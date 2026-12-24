@@ -136,6 +136,12 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Bursts* (`fpvos_wide.h`). The bridge looks for the edge in power, every 4,096 samples and then closer. Symbol 0 comes 31/16 of a transform later: before it
   there is a pattern of period 512 samples (at 11.2 MS/s) that we make no use of. From then on position, period and carrier follow the DSP's numbers,
   as at 5 MHz. The antennas' offsets and noise are measured ahead of each burst, their weights in its header.
+- *The channel within a burst.* The header gives it once; at 20 MHz that is 2.4 ms before the last symbol. From there on it follows the pilots (`follow()` in
+  `ar8030_burst.c`, `emit_follow()` on the DSP): each data symbol's pilots, over the sum of all, say how far the channel is off; that is smoothed over 7
+  pilots and a 16th, a quarter or half of it taken over before the symbol is used, by how much the smoothing leaves (noise leaves little). A symbol with too
+  little signal changes nothing. The host asks for it with the order (`FPVOS_BURST_ORDER_FOLLOW`), the bridge does it at 20 and 40 MHz
+  (`fpvos_burst_follows()`). By the simulator a symbol then takes the DSP 40 to 52 us with fetching it at 40 MHz instead of 33 to 42, and one comes every 48.6: it may fall
+  behind, the ring holds 2 ms. That costs about 5 of 115 passes a burst at 20 MHz and 3 to 8 of 80 to 90 at 40.
 - *Half a symbol early.* Symbol 0 is on the even tones only, so it repeats after half a transform, and the pattern before it goes on like it: it fits
   half a symbol early as well, and so do position and carrier. The odd tones are turned round there. Pilots are on odd tones in every other
   symbol or so: if neighbours disagree in sign, the tracker moves on by half a transform (`fpvos_wide_look()`).

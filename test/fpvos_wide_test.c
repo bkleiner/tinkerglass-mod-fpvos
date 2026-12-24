@@ -183,10 +183,23 @@ static void test_says(void) {
     assert(fpvos_wide_half(row + 1728, 4u) && fpvos_wide_half(row + 1728, 1u));
 }
 
+/* What the bridge puts into the DSP's job: the channel follows the pilots at 20 and 40 MHz, and if the order says so */
+static void test_follows(void) {
+    const uint32_t on = FPVOS_BURST_ORDER_FOLLOW, order = FPVOS_BURST_ORDER | 20u;
+    assert(!(on & (0xffu | FPVOS_BURST_ORDER | FPVOS_BURST_ORDER_NOW | FPVOS_BURST_ORDER_LEAVE)));
+    assert(fpvos_burst_windows(order | on, 20u, 15u, 4u) == (15u | 4u << 8 | 1u << 16));
+    assert(fpvos_burst_windows(order, 20u, 15u, 4u) == (15u | 4u << 8));
+    assert(fpvos_burst_follows(FPVOS_BURST_ORDER | 40u | on, 20u)); /* it is still at 20 */
+    assert(fpvos_burst_follows(FPVOS_BURST_ORDER_LEAVE | on, 20u));
+    assert(fpvos_burst_follows(FPVOS_BURST_ORDER | 40u | on, 40u) && !fpvos_burst_follows(FPVOS_BURST_ORDER | 40u, 40u));
+    assert(!fpvos_burst_follows(order | on, 10u) && !fpvos_burst_follows(0u, 20u));
+}
+
 int main(void) {
     test_only5(10u);
     test_only5(20u);
     test_only5(40u);
+    test_follows();
     test_carry();
     test_says();
     const uint32_t mhz[4] = { 5u, 10u, 20u, 40u };

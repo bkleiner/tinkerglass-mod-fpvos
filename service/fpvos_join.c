@@ -184,6 +184,7 @@ typedef struct {
     int              width_seek;    /* the modem finds the air unit by itself: 1 from the start, 2 since we asked */
     int              burst_req;     /* under a_mu: tell the bridge */
     uint32_t         burst_order;
+    int              no_follow; /* bench: the channel stays as the header had it */
     uint32_t         burst_head[16]; /* of the last slot from a wide link, and when it came; __atomic */
     uint64_t         burst_us;
     struct {                    /* bursts of a wide link that stay away: USB thread; `over`, `told`: __atomic */
@@ -996,7 +997,7 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     if (c->burst_req) {
         c->burst_req = 0;
         pk->op = S2_DUPLEX_OP_WIDE;
-        pk->a0 = c->burst_order;
+        pk->a0 = c->burst_order | (c->burst_order && !c->no_follow ? FPVOS_BURST_ORDER_FOLLOW : 0u);
         const char *shift = getenv("FPVOS_WIDTH_SHIFT"); /* bench, us */
         pk->a1 = (uint32_t)(int32_t)lround((shift ? atoi(shift) : fpvos_width_shift((int)(c->burst_order & 0xffu))) * JOIN_TICKS_PER_US);
         pthread_mutex_unlock(&c->a_mu);
@@ -1194,7 +1195,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strcmp(a, "--no-follow") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
                  !strcmp(a, "--both") || !strcmp(a, "--four") || !strcmp(a, "--quad") ||
                  !strncmp(a, "--ants=", 7) || !strcmp(a, "--l1c-lite")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
@@ -1838,7 +1839,7 @@ static int join_seek(join_ctx *c, uint32_t sel, int tries, int *err, uint32_t *s
 
 /* join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx] [--ant=auto|N]
  *      [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS] [--ul-us=US]
- *      [--slots=A,B] [--seconds=N] [--mcs=N|auto[:MAX]] [--no-seek] [--no-both]
+ *      [--slots=A,B] [--seconds=N] [--mcs=N|auto[:MAX]] [--no-seek] [--no-both] [--no-follow]
  * Without --live-tx (DRYRUN) the scheduler splices a benign no-op RFC program and never enables
  * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
 int cmd_join(int argc, char **argv) {
@@ -1905,6 +1906,7 @@ int cmd_join(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--free-panel")) c->free_panel = 1;
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
+        else if (!strcmp(argv[i], "--no-follow")) c->no_follow = 1;
         else if (!strcmp(argv[i], "--both")) comb_ants = 2;
         else if (!strcmp(argv[i], "--four") || !strcmp(argv[i], "--quad")) comb_ants = 4;
         else if (!strncmp(argv[i], "--ants=", 7)) {
@@ -1974,7 +1976,7 @@ int cmd_join(int argc, char **argv) {
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]] [--no-rx-mute] [--no-seek] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]] [--no-rx-mute] [--no-seek] [--no-follow] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
         free(c);
         return 2;
     }

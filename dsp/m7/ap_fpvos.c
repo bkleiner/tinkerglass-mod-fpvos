@@ -2051,6 +2051,8 @@ static void ring_begin(uint32_t base, uint32_t ant) {
 #define BURST_AHEAD_BB      30720u      /* 250 us ahead of symbol 0: the noise is measured there */
 #define BURST_PASS_US       27          /* a pass of the error correction */
 #define BURST_PAIR_US       12          /* a pair without any */
+#define BURST_HALF_US       500         /* the second half's symbols */
+#define BURST_FOLLOW_US     110         /* so much more if the channel follows the pilots */
 enum { BURST_FIND, BURST_TOP, BURST_EDGE, BURST_QUIET, BURST_HEAD, BURST_SYMBOLS, BURST_PAIRS };
 enum { BURST_NOTHING, BURST_MEASURE, BURST_WINDOWS, BURST_CORRECT };
 static struct {
@@ -2488,7 +2490,8 @@ static void burst_pairs(void) {
     int32_t left = next - 150;
     if (g_b.half == 0u) {
         const int32_t over = burst_us_to(16u * fpvos_wide_window(t, 15u)) + ring - 350;
-        left = left > 900 ? (left - 500) / 2 : left / 2;
+        const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_go, g_burst_mhz) ? BURST_FOLLOW_US : 0);
+        left = left > 400 + half ? (left - half) / 2 : left / 2;
         if (over < left) left = over;
     }
     left = (left - (int32_t)(pairs - p) * BURST_PAIR_US) / BURST_PASS_US;
@@ -2658,7 +2661,7 @@ static uint32_t burst_step(void) {
         while (n < most && n < 4u && burst_there(burst_add(first, (int32_t)(n * t->s.symbol + t->s.fft)))) n++;
         if (n) {
             g_b.count = n;
-            burst_job(BURST_WINDOWS, 2u, burst_ring(first), g_b.k | n << 8, IQ_RING_BASE + 8u * FPVOS_WIDE_RING, 8u * FPVOS_WIDE_RING);
+            burst_job(BURST_WINDOWS, 2u, burst_ring(first), fpvos_burst_windows(g_burst_go, g_burst_mhz, g_b.k, n), IQ_RING_BASE + 8u * FPVOS_WIDE_RING, 8u * FPVOS_WIDE_RING);
             return 0u;
         }
         break;

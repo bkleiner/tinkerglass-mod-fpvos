@@ -53,6 +53,7 @@ fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=
   that it cannot be locked to. It pairs on CH 15 only.
 - `--ant=1`: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
+- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; not tried on the goggles yet). `--no-follow` keeps the header's.
 - The modem looks for the air unit itself, and again after a loss, once `pair` names it and unless pairing. An air unit switched
   on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
 - `--ul-us=3285` puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
@@ -353,6 +354,11 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
     - The gain goes up while bursts stay away, by 16 dB at most. Each gap is in the log (`join: gap:`): how long, how far the bursts have moved, how loud it was where they should have been.
     - Tried on the goggles: `FPVOS_GAP=shift:400:9` (bench; the place is 1 ms off, 4 times): back after 72 to 83 ms, one login. Not tried: `blind` and `mute` of the same switch, the encoder's
       new start, a flight. `FPVOS_FADE` does nothing to an air unit close by: it is still received at the lowest gain.
+    **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
+    lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
+    At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other
+    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz image has 1,104 bytes left.
+    To do: `join --width=20 --mcs=8`, then `--width=40`, with and without `--no-follow` on the goggles, failed half bursts, passes and overruns against each other; then in flight.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules
