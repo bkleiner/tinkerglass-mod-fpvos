@@ -71,6 +71,11 @@ static inline int32_t fpvos_wide_step(const fpvos_wide_shape *s, int32_t narrow)
     return narrow / (int32_t)(s->per_ms / 5600u) - lo;
 }
 
+/* The other way round: from one width to another */
+static inline int32_t fpvos_wide_narrow(const fpvos_wide_shape *s, int32_t step) {
+    return (step - fpvos_wide_step(s, 0)) * (int32_t)(s->per_ms / 5600u);
+}
+
 static inline void fpvos_wide_start(fpvos_wide_track *t, uint32_t at, int32_t step) {
     const uint32_t whole = t->s.period_q8 >> 8, part = t->s.period_q8 & 255u;
     /* ticks / 256 to units / 256 */

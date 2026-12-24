@@ -129,6 +129,14 @@
     }
   },
   "config": {
+    "max_bandwidth": {
+      "type": "enum",
+      "label": "Max bandwidth",
+      "default": "20 MHz",
+      "options": ["5 MHz", "10 MHz", "20 MHz", "40 MHz"],
+      "live": true,
+      "help": "The link starts at 5 MHz and goes wider by itself while the signal is strong enough, up to this. Wider carries more video and reaches less far. 40 MHz takes a strong signal and Open8030 on the air unit; the picture is gone for a moment at each change to or from it."
+    },
     "at_start": {
       "type": "bool",
       "label": "Open at power-on",

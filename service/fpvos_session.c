@@ -24,6 +24,7 @@
 
 #include "fpvos_view_internal.h"
 #include "fpvos_channels.h"
+#include "fpvos_width.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "tg_status.h"
@@ -177,6 +178,20 @@ static int back_pressed(int fd, int wait_ms) {
     return 0;
 }
 
+/* ---- settings (mod.json "config") ---- */
+
+int fpvos_setting_width(void) {
+    const char *path = getenv("FPVOS_SETTINGS"); /* tests */
+    const size_t key = sizeof TG_FPVOS_WIDTH_KEY - 1u;
+    char line[128];
+    int mhz = 0;
+    FILE *f = fopen(path && *path ? path : TG_PATH_CONFIG "/" TG_FPVOS_SETTINGS_FILE, "re");
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, TG_FPVOS_WIDTH_KEY, key) && line[key] == '=') mhz = fpvos_width_parse(line + key + 1u);
+    if (f) fclose(f);
+    return mhz ? mhz : TG_FPVOS_WIDTH_DEFAULT_MHZ;
+}
+
 /* ---- the supervisor ---- */
 
 /* The channel list, or another aircraft chosen in Select Aircraft, wants the session to end. */
@@ -186,15 +201,16 @@ static int left(void) {
 }
 
 static pid_t child_start(const char *assets, int channel, int pair) {
-    char a[360], c[24];
+    char a[360], c[24], w[24];
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
+    snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
     /* what works on the bench, see docs/status.md */
-    char *argv[14] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx",
+    char *argv[16] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx",
                        (char *)"--tx-gain=0x15", (char *)"--fem2=01:02", (char *)"--ant=1", (char *)"--ul-us=3285" };
     int n = 10;
     const char *stock = getenv("FPVOS_L1C_STOCK"); /* =1: DJI's L1C firmware with our hooks, not our own */
-    if (!stock || !*stock || *stock == '0') argv[n++] = (char *)"--l1c-lite";
+    if (!stock || !*stock || *stock == '0') argv[n++] = (char *)"--l1c-lite", argv[n++] = w;
     if (pair) argv[n++] = (char *)"--bind";
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();
@@ -246,6 +262,7 @@ static const char *end_text(int code) {
     case FPVOS_END_PAIRING:     return "The air unit is in pairing mode";
     case FPVOS_END_LOST:        return "Air unit lost";
     case FPVOS_END_SCREEN:      return "The screen is in use";
+    case FPVOS_END_SETTING:     return "Another bandwidth";
     default:                    return "The receiver crashed";
     }
 }

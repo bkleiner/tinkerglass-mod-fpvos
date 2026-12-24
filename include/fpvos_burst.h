@@ -77,6 +77,8 @@
  * 5 MHz the replies follow the bursts. The bridge changes over once the air unit has. */
 #define FPVOS_BURST_ORDER     0x100u
 #define FPVOS_BURST_ORDER_NOW 0x200u /* bench: at once */
+#define FPVOS_BURST_ORDER_LEAVE 0x400u /* back to 5 MHz, once the air unit has gone there. An order for 20 MHz at 40, or for 40 at 20, is
+                                        * carried out in the same way: these have one image */
 
 /* Symbol 0 has the even tones only. Its signs are two shift registers' sum, whose distance is one of two; its value is turned by
  * 33.6 degrees against the pilots. Row place t (0 .. 432 m - 1), either distance; 0: not sent. The sequences: fpvos_burst_seq(). */

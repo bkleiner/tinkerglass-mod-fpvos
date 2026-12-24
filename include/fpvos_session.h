@@ -30,7 +30,8 @@ enum {
     FPVOS_END_NO_AIR_UNIT,
     FPVOS_END_PAIRING,      /* the air unit is in pairing mode */
     FPVOS_END_LOST,
-    FPVOS_END_SCREEN        /* no picture possible, so nothing to transmit for */
+    FPVOS_END_SCREEN,       /* no picture possible, so nothing to transmit for */
+    FPVOS_END_SETTING       /* a setting has changed that it cannot change to */
 };
 
 #define FPVOS_SESSION_FAILS     4       /* failures in a row before it gives up */
@@ -47,6 +48,7 @@ static inline int fpvos_session_again(fpvos_session_policy *p, int code, int64_t
     case FPVOS_END_NO_AIR_UNIT:
     case FPVOS_END_PAIRING:
     case FPVOS_END_LOST:
+    case FPVOS_END_SETTING:
         p->fails = 0;   /* the radio works */
         return 1;
     default:
@@ -78,6 +80,9 @@ void fpvos_session_status_on(void);
 void fpvos_session_status(const char *tone, const char *value, const char *detail, const char *shortv, int level);
 /* Start the log anew when it is full: run/ is on flash. */
 void fpvos_session_log_cap(void);
+
+/* The setting "Max bandwidth", MHz */
+int fpvos_setting_width(void);
 
 int cmd_session(int argc, char **argv);
 

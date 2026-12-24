@@ -54,10 +54,26 @@ static void policy(void) {
         assert(fpvos_session_again(&p, FPVOS_END_NO_AIR_UNIT, 30000));
         assert(fpvos_session_again(&p, FPVOS_END_LOST, 9000));
         assert(fpvos_session_again(&p, FPVOS_END_PAIRING, 9000));
+        assert(fpvos_session_again(&p, FPVOS_END_SETTING, 9000));
     }
     for (int i = 1; i < FPVOS_SESSION_FAILS; i++) assert(fpvos_session_again(&p, i & 1 ? FPVOS_END_RADIO : -SIGSEGV, 5000));
     assert(!fpvos_session_again(&p, FPVOS_END_STREAM, 5000));
     for (int i = 0; i < 100; i++) assert(fpvos_session_again(&p, -SIGSEGV, FPVOS_SESSION_STEADY_MS));
+}
+
+static void setting(void) {
+    static const struct { const char *text; int mhz; } t[] = { { "", 20 }, { "max_bandwidth=40 MHz\n", 40 }, { "at_start=1\nmax_bandwidth=5 MHz\n", 5 },
+                                                               { "max_bandwidth=7 MHz\n", 20 }, { "max_bandwidth_x=40 MHz\n", 20 } };
+    char f[] = "/tmp/fpvos_setting_XXXXXX";
+    const int fd = mkstemp(f);
+    assert(fd >= 0 && setenv("FPVOS_SETTINGS", f, 1) == 0);
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        assert(ftruncate(fd, 0) == 0 && pwrite(fd, t[i].text, strlen(t[i].text), 0) == (ssize_t)strlen(t[i].text));
+        assert(fpvos_setting_width() == t[i].mhz);
+    }
+    close(fd);
+    unlink(f);
+    assert(fpvos_setting_width() == 20); /* no file */
 }
 
 static void radio(void) {
@@ -117,6 +133,7 @@ static void radio(void) {
 
 int main(void) {
     policy();
+    setting();
     radio();
     char cmd[80];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_root);

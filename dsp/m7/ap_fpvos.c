@@ -791,7 +791,9 @@ static uint32_t         g_say, g_make, g_make_seq, g_make_sym;
 static uint32_t         g_order_seek;
 static uint32_t         g_lite_pwr[4];
 static uint32_t         g_burst_tab[FPVOS_TAB_WORDS]; /* the first image's table meanwhile */
-static uint32_t         g_burst_mhz, g_burst_go, g_burst_shift; /* the DSP's other image runs, for a link of so many MHz; the order for it */
+static uint32_t         g_burst_mhz, g_burst_go, g_burst_shift[3]; /* the DSP's other image runs, for a link of so many MHz; the order for it;
+                                                                    * ticks the replies follow later: 10, 20, 40 MHz */
+#define BURST_SHIFT(mhz) g_burst_shift[(mhz) == 40u ? 2u : (mhz) == 20u ? 1u : 0u]
 
 static void duplex_reset(void) {
     g_make = 0u;
@@ -1828,9 +1830,9 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
             fpvos_bins_order(&g_bins, h.a0, (int32_t)h.a1, g_bins_period);
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_WIDE) {
-            if (h.a0 == 0u || (h.a0 & FPVOS_BURST_ORDER)) {
+            if (h.a0 == 0u || (h.a0 & (FPVOS_BURST_ORDER | FPVOS_BURST_ORDER_LEAVE))) {
                 g_burst_go = l1c_lite_on() ? h.a0 : 0u;
-                g_burst_shift = h.a1;
+                if (h.a0 & FPVOS_BURST_ORDER) BURST_SHIFT(h.a0 & 0xffu) = h.a1;
             }
             g_wide_want = l1c_lite_on() && h.a0 <= 2u ? h.a0 : 0u;
             g_wide_lpf = h.a1;
@@ -1948,6 +1950,7 @@ static void ring_begin(uint32_t base, uint32_t ant) {
 #define BURST_JOB_MAX_BB    491520u     /* 4 ms: the DSP is gone */
 #define BURST_TELL_BB       614400u     /* 5 ms: say something at least that often */
 #define BURST_LOST_BB       61440000u   /* 500 ms without a burst: back to 5 MHz. The air unit is there after 1 s without replies */
+#define BURST_TRY_BB        14745600u   /* 120 ms: the air unit has not changed over, or not back */
 #define BURST_HOP           4096u       /* samples */
 #define BURST_PASS_US       27          /* a pass of the error correction */
 #define BURST_PAIR_US       12          /* a pair without any */
@@ -1965,6 +1968,7 @@ static struct {
     fpvos_comb_cov cov, quiet;
     uint32_t heard_bb, told_bb, silent; /* the last burst of the air unit's; the last slot; ms / 1024 since the first of these, counted on */
     uint32_t anchored, finds, overruns, longest, seen_rate;
+    uint32_t was, was_bb;               /* the width before this one while no burst has shown that the air unit is here; since when */
 } g_b;
 
 static uint32_t burst_now(void) { return fpvos_wide_time(&g_b.t.s, bb_now()) / 16u; }
@@ -2046,10 +2050,14 @@ static void burst_off(uint32_t base, uint32_t ant) {
 }
 
 static uint32_t burst_wanted(void) {
-    if (g_burst_mhz || !(g_burst_go & FPVOS_BURST_ORDER) || !g_seek_on || !g_ul_known || g_muted || g_make || g_dsp_state != DSP_RUNS ||
+    if (g_burst_mhz || (g_burst_go & (FPVOS_BURST_ORDER | FPVOS_BURST_ORDER_LEAVE)) != FPVOS_BURST_ORDER || !g_seek_on || !g_ul_known || g_muted || g_make || g_dsp_state != DSP_RUNS ||
         DSP_DMEM(DSP_MB + 4u) != 0u) return 0u;
     return ((g_burst_go & FPVOS_BURST_ORDER_NOW) && g_track.taken >= TRACK_SURE) || g_track.missed >= 2u;
 }
+
+static uint32_t burst_rate(uint32_t mhz) { return mhz == 40u ? FPVOS_L1C_RATE_44M8 : mhz == 20u ? FPVOS_L1C_RATE_22M4 : FPVOS_L1C_RATE_11M2; }
+/* (its window begins 16 samples of 5.6 MS/s after the burst) */
+static uint32_t burst_after(uint32_t mhz) { return (uint32_t)((g_ul_after >> 8) + 351 + (int32_t)BURST_SHIFT(mhz)); }
 
 static void burst_on(uint32_t base, uint32_t ant) {
     const uint32_t mhz = g_burst_go & 0xffu;
@@ -2058,15 +2066,13 @@ static void burst_on(uint32_t base, uint32_t ant) {
         return;
     }
     sched_stop();
-    /* (its window begins 16 samples of 5.6 MS/s after the burst) */
-    g_b.after = (uint32_t)((g_ul_after >> 8) + 351 + (int32_t)g_burst_shift);
+    g_b.after = burst_after(mhz);
     for (uint32_t i = 0u; i < FPVOS_TAB_WORDS; i++) g_burst_tab[i] = DSP_DMEM(DSP_TAB + 4u * i);
     iq_ring_stop(base);
     g_burst_mhz = mhz;
     g_dsp_tries = 0u;
     do dsp_boot_at((uint32_t)TG_S2DSP_DSP_BURST_BOOT_BASE, DSP_MB_MAGIC ^ FPVOS_BURST_MAGIC); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 2u);
-    const uint32_t rate = mhz == 40u ? FPVOS_L1C_RATE_44M8 : mhz == 20u ? FPVOS_L1C_RATE_22M4 : FPVOS_L1C_RATE_11M2;
-    if (g_dsp_state != DSP_RUNS || l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, rate, 0x03u, 0u) != FPVOS_L1C_OK || burst_clock(base) != 0) {
+    if (g_dsp_state != DSP_RUNS || l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, burst_rate(mhz), 0x03u, 0u) != FPVOS_L1C_OK || burst_clock(base) != 0) {
         burst_off(base, ant);
         return;
     }
@@ -2075,8 +2081,48 @@ static void burst_on(uint32_t base, uint32_t ant) {
     BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_SIGNS) = 0u;
     g_b.t.step = fpvos_wide_step(&g_b.t.s, g_track.step);
     g_b.job = BURST_NOTHING;
-    g_b.gain_seq = g_b.made = g_b.sent = g_b.finds = g_b.overruns = g_b.longest = g_b.silent = g_b.seen_rate = 0u;
+    g_b.gain_seq = g_b.made = g_b.sent = g_b.finds = g_b.overruns = g_b.longest = g_b.silent = g_b.seen_rate = g_b.was = 0u;
     g_b.heard_bb = g_b.told_bb = bb_now();
+    burst_find();
+}
+
+/* Where to go from here, MHz, once the air unit has gone: its bursts stay away. 0: nowhere */
+static uint32_t burst_leaves(void) {
+    const uint32_t to = g_burst_go & 0xffu;
+    if (g_b.was) { /* it goes when it wants to, and a burst can stay away for other reasons */
+        if (g_b.t.taken >= FPVOS_WIDE_SURE) g_b.was = 0u;
+        else if (!(g_burst_go & FPVOS_BURST_ORDER_LEAVE)) return bb_since(g_b.was_bb) > BURST_TRY_BB ? g_b.was : 0u;
+    }
+    if (g_b.t.missed < 3u && g_b.state != BURST_FIND) return 0u;
+    if (g_burst_go & FPVOS_BURST_ORDER_LEAVE) return 5u;
+    return to != g_burst_mhz && (to == 20u || to == 40u) && g_burst_mhz >= 20u ? to : 0u;
+}
+
+/* From 20 to 40 MHz or back: the same image, samples at another rate */
+static void burst_change(uint32_t base, uint32_t ant) {
+    const uint32_t to = burst_leaves(), from = g_burst_mhz;
+    const int32_t narrow = fpvos_wide_narrow(&g_b.t.s, g_b.t.step);
+    if (to < 20u || fpvos_wide_shape_of(to, &g_b.t.s) != 0) {
+        burst_off(base, ant);
+        return;
+    }
+    if (g_b.gain_seq) {
+        (void)l1c_lite_wait(g_b.gain_seq);
+        g_b.gain_seq = 0u;
+        g_rxg_due = 1u;
+    }
+    sched_stop();
+    iq_ring_stop(base);
+    g_burst_mhz = to;
+    g_b.after = burst_after(to);
+    if (l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, burst_rate(to), 0x03u, 0u) != FPVOS_L1C_OK || burst_clock(base) != 0) {
+        burst_off(base, ant);
+        return;
+    }
+    g_b.t.step = fpvos_wide_step(&g_b.t.s, narrow);
+    g_b.t.taken = g_b.t.missed = 0u;
+    g_b.was = from;
+    g_b.was_bb = bb_now();
     burst_find();
 }
 
@@ -2260,7 +2306,7 @@ static void burst_gain_set(void) {
     rxgain_fem();
 }
 
-/* The next step, if there is one. Never waits. Nonzero: the DSP is gone, or the air unit. */
+/* The next step, if there is one. Never waits. 1: the DSP is gone, or the air unit; 2: burst_change() is due */
 static uint32_t burst_step(void) {
     fpvos_wide_track *t = &g_b.t;
     const uint32_t now = bb_now();
@@ -2307,6 +2353,7 @@ static uint32_t burst_step(void) {
         }
     }
     if (g_b.state <= BURST_QUIET && g_b.made == g_b.sent && bb_since(g_b.told_bb) > BURST_TELL_BB) burst_tell(0u);
+    if (g_b.state <= BURST_QUIET && burst_leaves()) return 2u;
     /* Samples first, they do not wait; then the replies, then the rest */
     switch (g_b.state) {
     case BURST_FIND: {
@@ -2707,8 +2754,13 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
                 continue;
             }
             if (g_burst_mhz) {
-                if (burst_step() || g_burst_go == 0u) {
+                const uint32_t end = burst_step();
+                if (end == 1u || g_burst_go == 0u) {
                     burst_off(dump, ant_sel);
+                    continue;
+                }
+                if (end == 2u) {
+                    burst_change(dump, ant_sel);
                     continue;
                 }
                 idle_ms = 0u;

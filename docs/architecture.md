@@ -122,7 +122,7 @@ The replies go with the bursts. The host works out the first one's time; the bri
 from then on sets the replies' clock itself, every 128 bursts. The host still compares with its own rhythm once a second and
 would correct a difference over 0.5 us.
 
-**Wide links** (`join --width=10`, `20` or `40`; our own L1C only). A second DSP image (`build_fpvos_burst.py`, one file per width) takes a burst
+**Wide links** (the setting "Max bandwidth"; `join --width=auto:MAX`, or `10`, `20`, `40` for just that one; our own L1C only). A second DSP image (`build_fpvos_burst.py`, one file per width) takes a burst
 symbol by symbol straight out of the ring as the samples arrive, not in blocks of 1 ms: at 44.8 MS/s the ring holds 2 ms, and a burst is 1.35.
 It works at the radio's rate, with a transform of 1,024 or 2,048 points, corrects two pairs of code words a job, and `ar8030_burst.c` is the same in C.
 
@@ -142,10 +142,17 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Order of work* (`burst_step()`): samples first, they do not wait; then the replies' symbols; then the code words, with as many passes as there is time
   for until the ring goes over the second half, or the next burst comes.
 - *Replies.* The period is the width's, 4,233.64 us at 40 MHz. They follow symbol 0 as at 5 MHz, 40 us later at 20 MHz and 1,271 us sooner at 40.
-- *Back.* After 0.5 s without a burst, or when the host says so because the login is gone, the bridge boots the first image again, puts its table and the
-  5 MHz period back, and searches. The air unit is back at 5 MHz by itself after about 1 s without replies. The host tries the width again after 5 s, then
-  more and more rarely, up to 30 s.
-- *Rates.* MCS 6 and 8. The rate stays as it was when the width was asked for; if a quarter of a second's blocks fail it goes back to 5 MHz.
+- *From one width to another.* 20 and 40 MHz have one image. With an order for the other one, three missing bursts mean that the air unit has gone there: the
+  bridge sets the radio's rate and looks for the edge. If it finds nothing for 120 ms it looks at the width before, and so on in turn.
+- *Back.* With the order to leave (`FPVOS_BURST_ORDER_LEAVE`) after three missing bursts, else after 0.5 s without one, or at once when the login is gone, the
+  bridge boots the first image again, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: a reset
+  with the DSP's DMA under way stops the bus, and the bridge with it. The air unit is back at 5 MHz by itself after about 1 s without replies.
+- *Which width* (`fpvos_width.h`, run by the host). Up step by step: 5 MHz, 20 MHz at MCS 6, 20 at MCS 8, 40 at MCS 8, as far as the setting goes; 10 MHz only
+  if that is the most allowed, because it needs another image. The measure is how many passes the error correction takes, which tells the reserve
+  long before a block fails: up after 1 s with enough for the next step, down after 0.2 s with too little for this one. A step that did not hold is left alone
+  for 5 s, then twice as long each time, up to 80 s. While the link is wide the rates' own policy (`fpvos_rate.h`) and the modem's quick step down rest.
+  Pairing sessions stay at 5 MHz.
+- *The setting* is read once a second. A change to or from 10 MHz ends the receiver, and the session starts it again; any other is made while linked.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
 for a reply's data takes up to 2.7 ms, so it has to count back over blocks it did not see. When it cannot tell the time it

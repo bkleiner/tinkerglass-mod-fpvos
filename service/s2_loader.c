@@ -1091,7 +1091,7 @@ int s2_bridge_burst_check(void) {
         if (s2_bridge_read_shm(at, got, (uint32_t)(n + 3u) & ~3u, 1000) != 0) return -1;
         if (memcmp(got, g_burst_ref + off, n) != 0) {
             fprintf(stderr, "s2_loader: the burst image or its table was written over at 0x%08x\n", at);
-            return -1;
+            return 1;
         }
         off += n;
     }

@@ -270,8 +270,16 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
       In about one of eight the start is half a symbol early, and the first burst is lost to finding that out. Before that was seen, such a
       link stayed up with every block wrong, until the host went back to 5 MHz.
     - Some changes still cost a picture.
-    Bench: `FPVOS_WIDTH_SHIFT=US` moves the replies at the width asked for. The menu does not ask for a width yet.
-    Not tried: weak signals over the air, the wide links from the menu, other air units. MCS 10 is not received at 20 and 40 MHz.
+    **The width by itself** (2026-12-24, setting "Max bandwidth", 5 to 40 MHz, 20 if not set). Sessions as the menu starts them, P1 on the bench, strong signal, the setting
+    changed on the way in a file of the test's own (`FPVOS_SETTINGS`):
+    - A session is at 20 MHz, MCS 8 about 8 s into the link and at 40 MHz a second later. Each change takes 0.1 to 0.15 s, back to 5 MHz 0.3 s. Up, and from 40 to
+      20 MHz: at most 2 pictures not shown. From 20 to 5 MHz: 1 or 2, from 40 to 5 MHz: 6. At some changes a picture has errors.
+    - Down on a fading signal: seen from 40 to 20 MHz and up again, but only with the limits lowered for the test, because at the lowest gain here there is still more
+      in reserve than the real limits ask for. Those come from the simulator (`fpvos_width.h`) and the host test.
+    - The modem hung once at the end of a run at 40 MHz: the DSP was reset in the middle of a job. Done 400 times on purpose it hung it again; 400 resets with the DSP
+      idle did not. It waits for the job now.
+    Bench: `FPVOS_WIDTH_SHIFT=US` moves the replies at the width asked for.
+    Not tried: weak signals over the air, the setting on tinkerglass's own page, a session that begins with pairing, other air units. MCS 10 is not received at 20 and 40 MHz.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules
