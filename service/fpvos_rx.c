@@ -62,6 +62,7 @@ _Static_assert(FPVOS_LDPC_SETS == FPVOS_WORDS_RATES && FPVOS_WIDE_RATE_COUNT == 
 #define FPVOS_PART_HEADER     5u     /* a block's parts (two at MCS 6, three at MCS 10, else one): this, contents, CRC-16 */
 #define FPVOS_PART_CRC        2u
 #define FPVOS_DATA_MAX        (12 * AR8030_LDPC_N * 2 / 3) /* data bits in a block, MCS 10 */
+#define FPVOS_WIDE_DATA_MAX   (2 * FPVOS_BURST_PAIRS * AR8030_LDPC_N * 3 / 4) /* of a wide link, MCS 8 at 20 and 40 MHz */
 
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -171,7 +172,9 @@ struct fpvos_rx {
     uint8_t              *ldpc_flip[FPVOS_LDPC_SETS]; /* [2 blocks][the map's bits]: is it received inverted? */
     ar8030_words_tab     *words_tab[FPVOS_LDPC_SETS]; /* for the DSP */
     uint32_t              maps_at;        /* where the DSP finds them, 0: they are not there */
-    uint8_t               scrambler[FPVOS_DATA_MAX];
+    uint8_t               scrambler[FPVOS_WIDE_DATA_MAX];
+    uint8_t               wide_data[FPVOS_WIDE_DATA_MAX];
+    int                   wide;           /* the last slot was a wide link's */
 
     /* Base rate: its data tones are the faster ones' one carrier down, where two a symbol are out of its sight. Which are in
      * sight, and where in its half of the burst (symbol * AR8030_TONES_5M + tone) each code bit is by data tone. In phase is
@@ -552,16 +555,12 @@ static int mac_seq_take(fpvos_rx *rx, uint8_t seq) {
 
 /* A block whose code words are done: unscramble, check, and hand out the MAC packet in it. Returns 0 if it is damaged.
  * Of a damaged one the video is still used if the packet's header is whole: its slices have checksums of their own. */
-static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt) {
-    const int words = rx->ldpc_map[job->rate].words;
-    const size_t n = (size_t)words * (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[job->rate])) / 8u;
-    const size_t parts = k_ldpc_mcs[job->rate] == 6 ? 2u : k_ldpc_mcs[job->rate] == 10 ? 3u : 1u, part = n / parts;
-    int whole = job->broken[blk] == 0;
-
-    uint8_t raw[FPVOS_DATA_MAX / 8];
+static int take_data(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts, int whole, int blk, int *mac_cnt) {
+    const size_t part = n / parts;
+    uint8_t raw[FPVOS_WIDE_DATA_MAX / 8];
     for (size_t i = 0u; i < n; i++) {
         unsigned v = 0u;
-        for (size_t b = 8u * i; b < 8u * i + 8u; b++) v = v << 1 | (unsigned)(job->data[blk][b] ^ rx->scrambler[b]);
+        for (size_t b = 8u * i; b < 8u * i + 8u; b++) v = v << 1 | (unsigned)(data[b] ^ rx->scrambler[b]);
         raw[i] = (uint8_t)v;
     }
     const size_t len = (size_t)raw[0] << 8 | raw[1];
@@ -591,6 +590,34 @@ static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt)
         else if (pl->port == AR8030_PORT_OSD && whole) push_osd_bytes(rx, pl->data, pl->length);
     }
     return whole;
+}
+
+static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt) {
+    const int words = rx->ldpc_map[job->rate].words, mcs = k_ldpc_mcs[job->rate];
+    const size_t n = (size_t)words * (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[job->rate])) / 8u;
+    return take_data(rx, job->data[blk], n, mcs == 6 ? 2u : mcs == 10 ? 3u : 1u, job->broken[blk] == 0, blk, mac_cnt);
+}
+
+/* Half a burst of a wide link, received and corrected by the DSP's other image */
+static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
+    const uint8_t *head = slot + 64u + 4u * FPVOS_BURST_HEAD;
+    const uint32_t r = rd_le32(head + 4u * FPVOS_BURST_H_RATE), half = rd_le32(head + 4u * FPVOS_BURST_H_HALF), pairs = rd_le32(head + 4u * FPVOS_BURST_H_PAIRS);
+    rx->stats.slots_wide++;
+    if ((r != 1u && r != 2u) || half > 1u || (pairs != 4u && pairs != 8u && pairs != 16u)) return;
+    const size_t rate = r == 2u ? 3u : 2u; /* k_ldpc_mcs[] */
+    const size_t n = 2u * pairs * (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[rate])) / 8u;
+    int whole = 1, macs = 0;
+    for (uint32_t p = 0u; p < pairs; p++) {
+        if (rd_le32(head + 4u * (FPVOS_BURST_H_FAILS + p))) whole = 0;
+        rx->stats.passes += rd_le32(head + 4u * (FPVOS_BURST_H_TOOK + p));
+    }
+    ar8030_words_bits(slot + 64u + FPVOS_BURST_BITS, k_ldpc_code[rate], (int)pairs, rx->wide_data);
+    const int ok = take_data(rx, rx->wide_data, n, pairs / 4u * (r == 2u ? 1u : 2u), whole, (int)half, &macs);
+    rx->stats.halves++;
+    rx->stats.halves_wide++;
+    rx->stats.coded_blocks[rate]++;
+    rx->stats.coded_bad[rate] += !ok;
+    if (half == 1u) rx->stats.bursts_detected++, rx->stats.bursts_locked++;
 }
 
 /* Both blocks of a demodulated and corrected burst. Returns how many were right. */
@@ -1415,10 +1442,14 @@ static void sym0_save(fpvos_rx *rx) {
     if (!ok || rename(tmp, path) != 0) (void)remove(tmp);
 }
 
+int fpvos_rx_searches(const fpvos_rx *rx) { return rx->search; }
+
+static void search_manage(fpvos_rx *rx, int samples);
 int fpvos_rx_use_search(fpvos_rx *rx, int on) {
     if (!rx) return 0;
     rx->search = on && rx->maps_at && sym0_load(rx);
     rx->search_wait = 0u;
+    if (rx->search && rx->bins_live) search_manage(rx, 1); /* the DSP sends data bits already, but where the host told it */
     return rx->search;
 }
 
@@ -1718,7 +1749,7 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     if (magic != S2_FIQ_MAGIC || seq_head == 0u || seq_head != seq ||
         seq_tail != seq || (pay_len != S2_FIQ_PAYLOAD_BYTES &&
                             ((pay_len != S2_FIQ_DDC_BYTES && pay_len != S2_FIQ_RAW2_BYTES && pay_len != S2_FIQ_BINS_BYTES && pay_len != S2_FIQ_WORDS_BYTES &&
-                              pay_len != S2_FIQ_SEEK_BYTES) || rx->cfg.mode_2m5))) {
+                              pay_len != S2_FIQ_SEEK_BYTES && pay_len != S2_FIQ_BURST_BYTES) || rx->cfg.mode_2m5))) {
         rx->stats.slots_bad++;
         reset_burst_accum(rx);
         return -1;
@@ -1753,6 +1784,13 @@ int fpvos_rx_push_slot_at(fpvos_rx *rx, const uint8_t slot[S2_FIQ_SLOT_BYTES], i
     rx->last_host_ns = now_ns;
     rx->stats.slots_ok++;
 
+    if (pay_len == S2_FIQ_BURST_BYTES) {
+        if (!rx->wide) jobs_reap(rx, 0u), reset_burst_accum(rx); /* what came before goes first */
+        rx->wide = 1;
+        wide_slot(rx, slot);
+        return 0;
+    }
+    rx->wide = 0;
     if (pay_len == S2_FIQ_SEEK_BYTES) { /* the modem looks for the air unit: nothing in it for us */
         rx->stats.slots_seek++;
         rx->bins_live = 1;

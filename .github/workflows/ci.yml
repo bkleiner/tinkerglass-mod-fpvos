@@ -51,6 +51,14 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Ipreload \
             service/fpvos_osd_link.c service/ar8030_osd.c test/fpvos_osd_test.c -lpthread -o /tmp/fpvos_osd_test
           /tmp/fpvos_osd_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude service/ar8030_rx_wide.c service/ar8030_ldpc.c \
+            service/ar8030_dsp_rx.c test/ar8030_rx_wide_test.c -lm -o /tmp/ar8030_rx_wide_test
+          /tmp/ar8030_rx_wide_test
+          BURST="service/ar8030_burst.c service/ar8030_rx_wide.c service/ar8030_dsp_rx.c service/ar8030_ldpc.c test/ar8030_burst_test.c"
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude $BURST -lm -o /tmp/ar8030_burst_test
+          /tmp/ar8030_burst_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -DFPVOS_BURST_LIB $BURST test/fpvos_wide_test.c -lm -o /tmp/fpvos_wide_test
+          /tmp/fpvos_wide_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rate_test.c -o /tmp/fpvos_rate_test
           /tmp/fpvos_rate_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_combine_test.c -o /tmp/fpvos_combine_test -lm

@@ -100,6 +100,8 @@ static void test_gain_and_amt_trims(void) {
         CHECK(c20 >= 48u && c20 <= 255u);
         CHECK(c33 >= 48u && c33 <= 255u);
         CHECK(c33 <= c20); /* wider bandwidth -> smaller cap code */
+        uint32_t c40 = fpvos_l1c_lpf_cap(rc, FPVOS_L1C_LPF_MULT_40M);
+        CHECK(c40 > 48u && c40 < c33); /* and not at the end of its range */
     }
 
     /* amt.bin payload parsing (blank -> 0; populated -> clamped [-12..+12]). */
@@ -143,6 +145,16 @@ static void test_rxdfe_rates_and_tags(void) {
     CHECK((rc.d7 >> 29) == 7u && rc.d32 == 0x2c1b6db6u && rc.d35 == 0x0fu);
     CHECK(rc.block_bytes == 179200u && rc.ring_blocks == 4u);
     CHECK(rc.block_bytes * rc.ring_blocks <= 737280u);
+
+    /* 44.8 MS/s (40 MHz fpvOS wideband, /4 HBF = 0x1fc0): twice 22.4's symbols, stride and bytes */
+    CHECK(fpvos_l1c_rate_params(FPVOS_L1C_RATE_44M8, &rc) == 0);
+    CHECK(rc.d6 == 0x2ab79fc9u && (rc.d6 & 0x1fc0u) == 0x1fc0u);
+    CHECK((rc.d6 & 0x00400000u) == 0u && (rc.d6 & 8u) != 0u);
+    CHECK(rc.d0 == 0x0180e0c0u && rc.d1 == 0x10140000u && rc.d32 == 0x2c1b6db6u && rc.d35 == 0x1fu);
+    CHECK(rc.block_bytes == 358400u && rc.ring_blocks == 2u);
+    CHECK(rc.block_bytes * rc.ring_blocks <= 737280u);
+    CHECK(rc.lpf_mult == (FPVOS_L1C_LPF_MULT_40M | FPVOS_L1C_LPF_ADC_OPEN));
+    CHECK(fpvos_l1c_lpf_cap(13, rc.lpf_mult) == fpvos_l1c_lpf_cap(13, FPVOS_L1C_LPF_MULT_40M));
 
     /* 27.0 MS/s wideband */
     CHECK(fpvos_l1c_rate_params(FPVOS_L1C_RATE_27M0, &rc) == 0);

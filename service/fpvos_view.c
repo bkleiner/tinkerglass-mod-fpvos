@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ar8030_burst.h"
 #include "ar8030_dsp_rx.h"
 #include "ar8030_osd.h"
 #include "ar8030_phy.h"
@@ -269,6 +270,20 @@ int fpvos_dsp_image_load(void) {
     uint8_t *b = load_asset_file("fpvos_dsp_boot.bin", 4096u, &bl), *im = load_asset_file("fpvos_dsp.bin", 0x30000u, &il);
     int rc = b && im ? s2_bridge_dsp_image(b, bl, im, il) : -1;
     if (rc != 0) fprintf(stderr, "fpvos_view: could not stage the DSP image\n");
+    free(b);
+    free(im);
+    return rc;
+}
+
+int fpvos_burst_image_load(int m) {
+    char name[32];
+    size_t bl = 0u, il = 0u;
+    snprintf(name, sizeof name, "fpvos_burst%d.bin", m);
+    ar8030_burst_tables *t = malloc(sizeof *t);
+    uint8_t *b = load_asset_file("fpvos_burst_boot.bin", 0x800u, &bl), *im = load_asset_file(name, 0x20000u, &il);
+    const int rc = t && b && im && ar8030_burst_tables_make(t, m) == 0 ? s2_bridge_burst_image(b, bl, im, il, &t->cells[0][0]) : -1;
+    if (rc != 0) fprintf(stderr, "fpvos_view: could not stage the image for wide links\n");
+    free(t);
     free(b);
     free(im);
     return rc;

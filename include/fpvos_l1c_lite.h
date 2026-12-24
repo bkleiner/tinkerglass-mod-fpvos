@@ -30,6 +30,8 @@
 #define FPVOS_L1C_PLL_INT_MAX       0x3ffu
 #define FPVOS_L1C_LPF_MULT_33M      0x00014000u
 #define FPVOS_L1C_LPF_MULT_20M      0x0002127fu
+#define FPVOS_L1C_LPF_MULT_40M      0x000107f1u /* stock's 40 MHz setting, about +-20 MHz */
+#define FPVOS_L1C_LPF_ADC_OPEN      0x80000000u /* with a mult: bypass the ADC's own filter, as stock does from 20 MHz up */
 #define FPVOS_L1C_GAIN_STEPS        44u
 #define FPVOS_L1C_GAIN_DB_MAX       45
 #define FPVOS_L1C_GAIN_DB_MIN       (-41)
@@ -42,12 +44,14 @@ enum fpvos_l1c_rate {
     FPVOS_L1C_RATE_22M4  = 2, /* 22.40 MS/s (/8  path: 10 syms, 179,200 B/ms, 4 blks, 10 MHz fpvOS) */
     FPVOS_L1C_RATE_27M0  = 3, /* 27.00 MS/s (/8  path: wideband capture) */
     FPVOS_L1C_RATE_17M0  = 4, /* 17.00 MS/s (/8  path: narrowband capture) */
+    FPVOS_L1C_RATE_44M8  = 5, /* 44.80 MS/s (/4  path: 20 syms, 358,400 B/ms, 2 blks, 40 MHz fpvOS) */
 };
 
 /* Verified Q29 RXDFE fractional resampler steps (247 MHz ADC clock). */
 #define FPVOS_L1C_RESAMP_15M36      0x20295555u /* 247/16 / 15.36 * 2^29 */
 #define FPVOS_L1C_RESAMP_11M2       0x2c1b6db6u /* 247/16 / 11.20 * 2^29 */
 #define FPVOS_L1C_RESAMP_22M4       0x2c1b6db6u /* 247/8  / 22.40 * 2^29 */
+#define FPVOS_L1C_RESAMP_44M8       0x2c1b6db6u /* 247/4  / 44.80 * 2^29 */
 #define FPVOS_L1C_RESAMP_27M0       0x2497b425u /* 247/8  / 27.00 * 2^29 */
 #define FPVOS_L1C_RESAMP_17M0       0x3a1e1e1eu /* 247/8  / 17.00 * 2^29 */
 
@@ -62,6 +66,7 @@ enum fpvos_l1c_cmd {
     FPVOS_L1C_CMD_SET_NCO        = 8, /* a0: Q0.32 nco_step, a1: 0, a2: 0 */
     FPVOS_L1C_CMD_CAL_DCOC       = 9, /* a0: ant_mask (0=active), a1: mode (0=cal, 1=reset), a2: 0 */
     FPVOS_L1C_CMD_STOP           = 10,/* args: 0, 0, 0 */
+    FPVOS_L1C_CMD_SET_LPF        = 11,/* bench: a0: RX LPF mult (FPVOS_L1C_LPF_MULT_*), until the next change of rate */
 };
 
 enum fpvos_l1c_state {
@@ -122,6 +127,7 @@ struct fpvos_l1c_mbox {
     uint32_t ring_base;        /* +0xa8: active IQ_RING_BASE (default 0x732f0000) */
     uint32_t ring_len;         /* +0xac: active IQ ring bytes */
     uint32_t rx_power[4];      /* +0xb0..+0xbf: mean 12-bit I^2+Q^2 from IQ_RING (0 during TX ms) */
+    uint32_t lpf_check[2];     /* +0xc0..+0xc7: per port, RX LPF code written | read back from banks 5, 6 << 8, 16 | the ADC's filter bypassed << 24 */
 };
 
 _Static_assert(offsetof(struct fpvos_l1c_mbox, req_seq)  == 0x10u, "req_seq offset");
@@ -250,6 +256,7 @@ static inline uint8_t fpvos_l1c_gain_db_to_step(int32_t gain_db, int32_t trim_st
 
 /* Compute RFIC analog RX LPF capacitor code from RC cal code (clamped safely to [48..255]). */
 static inline uint32_t fpvos_l1c_lpf_cap(uint32_t rc_code, uint32_t mult) {
+    mult &= ~FPVOS_L1C_LPF_ADC_OPEN;
     int32_t c = (int32_t)((mult * (rc_code + 34u)) >> 15) - 9;
     if (c < 48)  c = 48;
     if (c > 255) c = 255;
@@ -295,7 +302,7 @@ struct fpvos_l1c_rxdfe_cfg {
 
 /* Compute RXDFE descriptor words for a supported rate mode. Returns 0 on success, -1 if invalid.
  * Hardware RXDFE DCOC stays ON (d6 bit 22 = 0) and ChFIR is bypassed (d6 bit 3 = 1) across all modes.
- * d6[12:6] selects HBF decimation: 0x1f00 = /16 (15.4375 MHz), 0x1f80 = /8 (30.875 MHz). */
+ * d6[12:6] selects HBF decimation: 0x1f00 = /16 (15.4375 MHz), 0x1f80 = /8 (30.875 MHz), 0x1fc0 = /4 (61.75 MHz). */
 static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxdfe_cfg *out) {
     if (!out) return -1;
     switch (rate_mode) {
@@ -330,7 +337,18 @@ static inline int fpvos_l1c_rate_params(uint32_t rate_mode, struct fpvos_l1c_rxd
         out->d35         = 0x0000000fu; /* 64 * 30.72 / 122.88 - 1 */
         out->block_bytes = 179200u;
         out->ring_blocks = 4u;
-        out->lpf_mult    = FPVOS_L1C_LPF_MULT_33M;
+        out->lpf_mult    = FPVOS_L1C_LPF_MULT_33M | FPVOS_L1C_LPF_ADC_OPEN;
+        return 0;
+    case FPVOS_L1C_RATE_44M8:
+        out->d0          = (192u << 17) | (7u << 13) | 192u; /* 0x0180e0c0: 20 syms of 2048+192 = 44,800 */
+        out->d1          = 0x10140000u;
+        out->d6          = 0x2ab79fc9u; /* /4 HBF (0x1fc0), ChFIR bypass, IQMC bypass, HW DCOC ON */
+        out->d7          = 0xe146900cu;
+        out->d32         = FPVOS_L1C_RESAMP_44M8;
+        out->d35         = 0x0000001fu; /* 64 * 61.44 / 122.88 - 1 */
+        out->block_bytes = 358400u;
+        out->ring_blocks = 2u;
+        out->lpf_mult    = FPVOS_L1C_LPF_MULT_40M | FPVOS_L1C_LPF_ADC_OPEN;
         return 0;
     case FPVOS_L1C_RATE_27M0:
         out->d0          = 0x0140e090u;

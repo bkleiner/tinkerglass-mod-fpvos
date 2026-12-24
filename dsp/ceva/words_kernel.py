@@ -391,6 +391,58 @@ def emit_axes(a: ca.CevaAsm, label: str, w: Where) -> None:
     a.nop(2)
 
 
+def emit_divide(a: ca.CevaAsm, num: int) -> None:
+    """a6 = num / a4, which is above num >> 15; uses a5 and a7 to a9."""
+    a.mov32_d(num >> 15, 5)
+    a.mov32_d(0, 6)
+    a.nop(5)
+    for i in range(14, -1, -1):
+        a.add(5, 5, 5)
+        a.add(6, 6, 6)
+        a.nop(5)
+        if num >> i & 1:
+            a.add_imm(5, 1, 5)
+            a.nop(5)
+        a.sub(5, 4, 7)
+        a.nop(5)
+        a.shift(7, -31, 8)
+        a.nop(5)
+        a.add_imm(6, 1, 6)
+        a.mov_a_to_a(9, 8)
+        a.nop(5)
+        a.band(4, 9)
+        a.add(6, 8, 6)
+        a.nop(5)
+        a.add(7, 9, 5)
+        a.nop(5)
+
+
+def emit_pack(a: ca.CevaAsm, code: str, base: list[list[int]], place: ldpc.Place) -> None:
+    """The signs of the data columns, unturned, to r1: vector q to word q % vecs, the last ones in the highest bits"""
+    cols, vecs = DATA_COLS[code], OUT_VECS[code]
+    fill_const(a, 0x80008000, "vi7")
+    a.vmovi(-1, 1)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    turn, q = ldpc.frames(base), 0
+    acc = lambda q: f"vi{q % vecs}"
+    for v in range(vecs):
+        a.vxor(f"vi{v}", f"vi{v}", f"vi{v}")
+    for c in range(cols):
+        a.mov32_r(place.llr + c * ldpc.COL + 4 * ((96 - turn[c]) % 96), 0)
+        a.nop(2)
+        for _ in range(ldpc.VECS):
+            a.vlddw(0, "vi8", mode="s0")
+            a.pkt(ca.enc_vb_vshiftw(acc(q), 1, "vi9", logical=True))
+            a.vand("vi8", "vi7", "vi10")
+            a.nop(2)
+            a.vxor("vi9", "vi10", acc(q))
+            q += 1
+    a.nop(3)
+    for v in range(vecs):
+        a.vstdw(f"vi{v}", 1, mode="s0")
+
+
 def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
     """w.half, rate and maps are set. w.result: rate, half, pairs; [FAILS + p]: failing checks of pair p's words, [TOOK + p]: passes."""
     lab = lambda s: f"words_{s}"
@@ -441,28 +493,7 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
     a.label(lab("divide"))
     num = 191010960
     assert num >> 15 == 5829
-    a.mov32_d(num >> 15, 5)
-    a.mov32_d(0, 6)
-    a.nop(5)
-    for i in range(14, -1, -1):
-        a.add(5, 5, 5)
-        a.add(6, 6, 6)
-        a.nop(5)
-        if num >> i & 1:
-            a.add_imm(5, 1, 5)
-            a.nop(5)
-        a.sub(5, 4, 7)
-        a.nop(5)
-        a.shift(7, -31, 8)
-        a.nop(5)
-        a.add_imm(6, 1, 6)
-        a.mov_a_to_a(9, 8)
-        a.nop(5)
-        a.band(4, 9)
-        a.add(6, 8, 6)
-        a.nop(5)
-        a.add(7, 9, 5)
-        a.nop(5)
+    emit_divide(a, num)
     a.label(lab("divided"))
     a.mov_a_to_a(13, 6)                 # a13 = the factor
     load(a, w.rate, 3)
@@ -964,27 +995,7 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
         load(a, w.pair, 2)
         a.nop(1)
         pointer(a, 1, w.result + 64, 2, vecs * 64)
-        fill_const(a, 0x80008000, "vi7")
-        a.vmovi(-1, 1)
-        a.mov32_r(64, "s0")
-        a.nop(3)
-        turn, q = ldpc.frames(base), 0
-        acc = lambda q: f"vi{q % vecs}"
-        for v in range(vecs):
-            a.vxor(f"vi{v}", f"vi{v}", f"vi{v}")
-        for c in range(cols):
-            a.mov32_r(w.place.llr + c * ldpc.COL + 4 * ((96 - turn[c]) % 96), 0)
-            a.nop(2)
-            for _ in range(ldpc.VECS):
-                a.vlddw(0, "vi8", mode="s0")
-                a.pkt(ca.enc_vb_vshiftw(acc(q), 1, "vi9", logical=True))
-                a.vand("vi8", "vi7", "vi10")
-                a.nop(2)
-                a.vxor("vi9", "vi10", acc(q))
-                q += 1
-        a.nop(3)
-        for v in range(vecs):
-            a.vstdw(f"vi{v}", 1, mode="s0")
+        emit_pack(a, code, base, w.place)
         jump(a, lab("pair_done"))
 
     a.label(lab("pair_done"))

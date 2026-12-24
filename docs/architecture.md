@@ -122,6 +122,31 @@ The replies go with the bursts. The host works out the first one's time; the bri
 from then on sets the replies' clock itself, every 128 bursts. The host still compares with its own rhythm once a second and
 would correct a difference over 0.5 us.
 
+**Wide links** (`join --width=10`, `20` or `40`; our own L1C only). A second DSP image (`build_fpvos_burst.py`, one file per width) takes a burst
+symbol by symbol straight out of the ring as the samples arrive, not in blocks of 1 ms: at 44.8 MS/s the ring holds 2 ms, and a burst is 1.35.
+It works at the radio's rate, with a transform of 1,024 or 2,048 points, corrects two pairs of code words a job, and `ar8030_burst.c` is the same in C.
+
+- *Memory.* The images, the tables of the code words' cells and the slots for USB lie at `dsp_burst_base` to 0x73278000, which the radio does not
+  use: `join` compares the image and the tables with what it wrote at the end of every run. The ring and the first image's tables stay where they were.
+- *The change-over.* The host asks the air unit for the width and gives the bridge the order (`FPVOS_BURST_ORDER`). When two bursts in a row are
+  missing, the air unit has changed: the bridge stops the replies, boots the DSP with the other image, sets the radio's rate, and measures where the
+  ring's pointer is against the radio's clock. Data flows again 0.1 s after the request.
+- *Bursts* (`fpvos_wide.h`). The bridge looks for the edge in power, every 4,096 samples and then closer. Symbol 0 comes 31/16 of a transform later: before it
+  there is a pattern of period 512 samples (at 11.2 MS/s) that we make no use of. From then on position, period and carrier follow the DSP's numbers,
+  as at 5 MHz. The antennas' offsets and noise are measured ahead of each burst, their weights in its header.
+- *Half a symbol early.* Symbol 0 is on the even tones only, so it repeats after half a transform, and the pattern before it goes on like it: it fits
+  half a symbol early as well, and so do position and carrier. The odd tones are turned round there. Pilots are on odd tones in every other
+  symbol or so: if neighbours disagree in sign, the tracker moves on by half a transform (`fpvos_wide_look()`).
+- *Gain.* The bridge posts it to the L1C once the burst is over and looks for the answer later. The L1C takes no command while a reply is on
+  its way, up to 2.6 ms; waiting for it cost a half burst, and waiting for the DSP to be done left a gain that was too high as it was.
+- *Order of work* (`burst_step()`): samples first, they do not wait; then the replies' symbols; then the code words, with as many passes as there is time
+  for until the ring goes over the second half, or the next burst comes.
+- *Replies.* The period is the width's, 4,233.64 us at 40 MHz. They follow symbol 0 as at 5 MHz, 40 us later at 20 MHz and 1,271 us sooner at 40.
+- *Back.* After 0.5 s without a burst, or when the host says so because the login is gone, the bridge boots the first image again, puts its table and the
+  5 MHz period back, and searches. The air unit is back at 5 MHz by itself after about 1 s without replies. The host tries the width again after 5 s, then
+  more and more rarely, up to 30 s.
+- *Rates.* MCS 6 and 8. The rate stays as it was when the width was asked for; if a quarter of a second's blocks fail it goes back to 5 MHz.
+
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
 for a reply's data takes up to 2.7 ms, so it has to count back over blocks it did not see. When it cannot tell the time it
 must look again at once. It must not sleep: a tick is as long as a block and locked to it, so the pointer is at the same
@@ -173,8 +198,8 @@ codes and the TX bring-up history are in the separate Sparrow2 manual (`s2-docs`
 ## Air interface
 
 Sources: [fpvDROID](https://github.com/apoorv1in/fpvDROID), [Open8030](https://github.com/gehee/Open8030),
-[fpvOS](https://github.com/gehee/fpvOS) and our own captures. The 5 MHz and 2.5 MHz modes were received here; the 10 MHz
-mode is not implemented.
+[fpvOS](https://github.com/gehee/fpvOS) and our own captures. The 5 MHz and 2.5 MHz modes were received here; the 10, 20 and
+40 MHz ones with `join --width=` ("Wide links" above).
 
 ### Downlink
 
@@ -229,6 +254,29 @@ rows by `T % 16` hold all bits with `(bit / 4) % 4 == 3`.
 (`ar8030_gen_pilots_5m()`). The base rates put one bit on each data tone, on the pilots' axis. The ARM receives them one
 carrier lower and turned by 45 degrees, so that I is the bit and Q its inverse, which also tells them from the other rates.
 The ARM decodes a base-rate burst whose beginning is missing if one of its halves is whole; a faster one needs its header.
+
+**10 MHz** (`ar8030_rx_wide.c`). The same symbols with twice the tones: 768 data tones, 48 pilots, 48 empty ones. The pilots' signs start 96
+places on in their sequence, not 144. The data tones' signs are the same sequence at `(tone - symbol) % 2047`, the tone counted from
+DC. The scrambler and codes are the same. Half a burst has 16 code words at MCS 6 and 8 (2,304 and 3,456 bytes) and 24 at MCS 10 (4,608 bytes, six parts).
+In the bit order `u = 34 + 8 * (r / 16) - (r % 16) / 2`, `start = u + 48 * (r % 2)`, and the list is entered five rows further on with every
+step. 20 tones of header symbol 1 tell the three rates apart.
+- *Asking for it:* internal command 9 on payload port 0 with one byte, 2 for 5 MHz, 3 for 10, 4 for 20, 5 for 40. The rate is kept. kestrel-air's own
+  command `0x24` does nothing there: the radio refuses it from its host.
+- *The change* comes about 40 ms later. The bursts then begin 150 us later in the cycle, and the replies, unchanged themselves, have to follow. Without
+  them the air unit drops the link after about 1 s and is back at 5 MHz.
+- *Samples:* the radio's filter follows its rate. At 11.2 MS/s it ends at +-3.5 MHz, at 15.36 at +-4.7, just wide enough.
+- The radio's own DC falls on tone 45 or so and spoils its neighbours; the three nearest are better left out.
+
+**20 MHz** (`ar8030_rx_wide.c` too; from recordings at MCS 6 and 8). Twice the tones again: 2,048 + 128 samples a symbol at 22.4 MS/s, 1,536 data tones,
+96 pilots, 96 empty. The pilots' signs start at 0 (5 MHz: 144, 10 MHz: 96), the data tones' at `(tone - symbol - 432) % 2047`. Half a burst has 32 code
+words, 4,608 bytes in eight parts of 576. In the bit order `u = 34 + 8 * (r / 32) - (r % 32) / 4`, `start = u + 48 * (r % 2)`, `T` is the third
+itself, and the list is entered three rows further on with every step (times the four bits of a tone; 7, 11 or 15 would do the same). The burst is as
+long as at 5 MHz and begins ~110 us later in the cycle. At MCS 8 the order is the same, the code is rate 3/4 matrix B, and half a burst is 6,912 bytes
+in four parts of 1,728. 24 tones of header symbol 1 tell the two rates apart (`ar8030_marks_20m`). MCS 10 is not known here.
+
+**40 MHz** (`ar8030_rx_wide.c`; from recordings at MCS 6 and 8). The 20 MHz signal played twice as fast, in every respect: 2,048 + 128 samples a
+symbol at 44.8 MS/s, a burst of 1.35 ms, the same tones, signs, bit order, parts and header marks. The cycle is shorter, 4,233.64 us instead of
+5,633.96, because the downlink's window shrinks from 3,000 to 1,600 us.
 
 **Block contents**, big-endian unless noted. MCS 6 has two parts of 576 bytes, MCS 10 three of 768, every other rate one (MCS 8: 1,728):
 

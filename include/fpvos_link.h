@@ -33,8 +33,8 @@ typedef struct {
     uint32_t logins, links;       /* times it said so, times it took us */
     int      foreign;             /* it does not serve our address */
     uint8_t  seq, msg_no;
-    uint32_t start_left, key_left;
-    uint8_t  start_no, key_no;
+    uint32_t start_left, width_left, key_left;
+    uint8_t  start_no, key_no, width;
     int      mcs;                 /* the rate last asked for */
     uint32_t mcs_left;            /* replies that still ask */
 } fpvos_link;
@@ -51,6 +51,13 @@ static inline void fpvos_link_init(fpvos_link *l, const uint8_t ground[4], uint8
 static inline void fpvos_link_ask_keyframe(fpvos_link *l) {
     l->key_left = FPVOS_LINK_REPEAT;
     l->key_no = l->msg_no++;
+}
+
+/* The width of the air unit's signal: 2 = 5 MHz, 3 = 10 MHz, 4 = 20 MHz. Its radio takes this from ours; kestrel-air's own command
+ * for it (0x24) comes to nothing there, Open8030 refuses it from its host. */
+static inline void fpvos_link_ask_width(fpvos_link *l, uint8_t width) {
+    l->width = width;
+    l->width_left = FPVOS_LINK_REPEAT;
 }
 
 static inline void fpvos_link_ask_rate(fpvos_link *l, int mcs, uint32_t replies) {
@@ -102,7 +109,7 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
     if (l->login) return 0;
     l->login = 1;
     l->logins++;
-    l->start_left = l->key_left = l->mcs_left = 0u;
+    l->start_left = l->width_left = l->key_left = l->mcs_left = 0u;
     l->mcs = FPVOS_LINK_NO_MCS;
     return 1;
 }
@@ -122,15 +129,20 @@ static inline size_t fpvos_link_next(fpvos_link *l, uint8_t *seq, uint8_t packet
     uint8_t cmd[32];
     const uint8_t on = 1u;
     int n = 0;
+    uint8_t port = OPEN8030_PORT_AIR_CMD;
     if (!l->login && l->start_left) {
         l->start_left--;
         n = ar8030_build_air_cmd(l->start_no, AR8030_CMD_START_VID, &on, 1u, cmd, sizeof cmd);
+    } else if (!l->login && l->width_left) {
+        l->width_left--;
+        n = open8030_port0_encode(9u, &l->width, 1u, cmd, sizeof cmd);
+        port = 0u;
     } else if (!l->login && l->key_left) {
         l->key_left--;
         n = ar8030_build_air_cmd(l->key_no, AR8030_CMD_KEYFRAME, &on, 1u, cmd, sizeof cmd);
     }
     *seq = l->seq++;
-    const int len = open8030_encode_dev_packet(*seq, &rep, OPEN8030_PORT_AIR_CMD, cmd, n > 0 ? (size_t)n : 0u, packet,
+    const int len = open8030_encode_dev_packet(*seq, &rep, port, cmd, n > 0 ? (size_t)n : 0u, packet,
                                                FPVOS_REPLY_PACKET_MAX);
 
     /* As a real receiver does: the request in some replies in a row, then what it was in every other one */
@@ -159,7 +171,7 @@ static inline int fpvos_link_message(fpvos_link *l, uint8_t seq, double carrier_
 /* The same without what is only said some times: what the modem goes on saying by itself */
 static inline fpvos_link fpvos_link_always(const fpvos_link *l) {
     fpvos_link a = *l;
-    a.start_left = a.key_left = a.mcs_left = 0u;
+    a.start_left = a.width_left = a.key_left = a.mcs_left = 0u;
     return a;
 }
 

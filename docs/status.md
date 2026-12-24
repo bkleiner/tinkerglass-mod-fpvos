@@ -108,6 +108,12 @@ DSP is not told to go back to samples and nothing is recorded.
 `FPVOS_JOIN_PROBE=MCS` (7 to 11, with `FPVOS_JOIN_RING`, `FPVOS_JOIN_RING_N=1000` and `--mcs=6`) records a rate we cannot read: after 2 s at
 MCS 6 it has the DSP send samples, asks for that rate for 0.7 s and then for MCS 6 again. It turns the modem's search off. 1000 slots
 are 64 MB, more than `/data` has free: let `FPVOS_JOIN_RING` be a pipe that the computer reads.
+With `FPVOS_JOIN_PROBE_WIDTH=10` (then any MCS from -1 on) it asks for 10 MHz as well, for 2 s, and moves the replies 150 us for as
+long. All samples of the run then come as they are, at 15.36 MS/s; the host cannot keep up with that, so pictures have errors.
+`FPVOS_JOIN_PROBE_WIDTH=20` or `=40` asks for 20 or 40 MHz: the radio then runs at 22.4 or 44.8 MS/s, and the modem sends pieces of 4 or 2 ms
+of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain steps). It needs `--l1c-lite` and `--ant=0` or `1`.
+`FPVOS_JOIN_LPF=MULT` puts another analog filter setting in for the recording (`FPVOS_L1C_LPF_*`), and `FPVOS_JOIN_OSD=1` prints the air
+unit's last OSD screen at the end, which has its temperature.
 
 `FPVOS_GAIN_RAMP=MS` turns the receive gain down by 2 dB every MS from 9 s on, to the lowest there is, for 1 s, and prints the
 correction passes a half burst at each step. `FPVOS_FALL_AT=N` sets the modem's limit for its step down in quarters of a pass a
@@ -209,8 +215,7 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
     `fpvos.so` and `fpvos_view` must be of the same build, or the OSD stays away without a message.
 16. A setting for the rate in the menu (`--mcs=` exists).
 17. More video bitrate. The air unit's encoder takes 57 % of the link's rate (kestrel-air, `radio_tgt_bitrate()`): about 1.8 Mbps
-    at MCS 6 at 5 MHz, 2.8 at MCS 8, 3.7 at MCS 10, our maximum. The wider modes (MCS 6 at 10 MHz 3.7, MCS 10 at 20 MHz 14.9) we do not
-    receive.
+    at MCS 6 at 5 MHz, 2.8 at MCS 8, 3.7 at MCS 10, our maximum. The wider links carry more: below.
     **MCS 8** is 16-QAM with MCS 6's interleaver and signs, rate 3/4 matrix B, 8 words, one part of 1,728 bytes. **MCS 10** is 64-QAM,
     rate 2/3 matrix A, 12 words, three parts. The DSP does both. Live on 2026-12-23 with a strong signal, 15 s at one rate, 0 of 4,956
     blocks failed each time and every picture was right:
@@ -228,6 +233,42 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
     with both antennas from MCS 10 to 8 and to 6, 10 of 1,598 blocks lost at MCS 10, none at the others, no picture damaged, longest
     DSP job 874 us (the bridge gives up at 1,100). With `--no-both` it went down as far as MCS 0 in one run and MCS 3 in another, each
     step taken by the air unit within 100 ms; 1 and 3 pictures had errors.
+    **10 MHz** was recorded and solved first (2026-12-23; signal in architecture.md, "10 MHz"). `ar8030_receive_wide()`,
+    C for tests only, corrects all 1,026 half bursts of recordings at MCS 6, 8 and 10, every checksum right. With noise added
+    (one antenna, SNR by the pilots) 0.5 to 3 % of half bursts are lost at 9.2, 12.0 and 16.3 dB, with up to 44, 30 and 52 passes a
+    half burst; a clean one takes 8, 8 and 12. 8-bit soft values do as well as 16-bit ones. The link stays up at 10 MHz while our
+    replies follow the bursts, tried for 2 s at MCS 6 and 10; the air unit then reports 12.9 Mbps at MCS 10 and aims at 7.4 Mbps of video.
+    Open: after going back to 5 MHz the bursts come at yet another time, and the bench option loses the link then for 1 to 2 s.
+    MCS 3 and below have not been recorded at 10 MHz.
+    With the RXDFE's channel filter bypassed, 11.2 MS/s is enough for 10 MHz: all 342 half bursts of an 8 s run at MCS 6 right, 8 passes
+    each, as at 15.36 MS/s. So the DSP need not resample. In one of the two runs with the bypass the gain control took until after 2 s
+    to turn the gain down, and the link was lost meanwhile; in the other it took less than 1 s. Cause unknown.
+    **20 MHz** is recorded and solved at MCS 6 (2026-12-23, one run of 2 s, link held, 29 whole bursts; same function): 57 of 58 half bursts
+    right, every checksum. In the other the signal fell by 5 dB within the burst, which the receiver takes to have one channel. Pilots' SNR
+    21 dB (median; 17 at the lowest tones, 25 in the middle). The gain stood still meanwhile. Going back to 5 MHz needed a new login.
+    MCS 8 came on 2026-12-24 (30 of 30 half bursts, 120 checksums); MCS 10 has not been recorded at 20 MHz.
+    **40 MHz** is recorded and solved at MCS 6 and 8 (2026-12-24, own AP and L1C firmware, 44.8 MS/s, one run of 2 s each; same function,
+    C for tests only): 20 of 20 and 18 of 18 half bursts right, all 160 and 72 checksums, pilots' SNR 21 to 25 dB.
+    In those two runs the signal fell off by 17 dB towards the band's edges, because the ADC's own filter was on. The L1C now bypasses it at 22.4
+    and 44.8 MS/s as stock does, and the signal is flat to about 3 dB over +-18 MHz (a tone at the very edge loses up to 6). In two
+    pairs of runs, one with the filter and one without, noise added to the samples left the pilots' SNR 4 to 9 dB better without it.
+    **Wide links live** (2026-12-24, `join --width=10`, `20` or `40`; architecture.md, "Wide links"; P1 on the bench, CH 15, strong signal):
+
+    | | time | half bursts failed | link's data | pictures with errors |
+    |---|---|---|---|---|
+    | 10 MHz MCS 8 | 8 s | 0 of 1,744 | 5.9 Mbps | 0 of 460 |
+    | 20 MHz MCS 8 | 22 s | 0 of 6,744 | 10.3 Mbps | 0 of 1,299 |
+    | 40 MHz MCS 8 | 25 s | 0 of 10,882 | 15.1 Mbps | 0 of 1,479 |
+
+    - *Gain.* `FPVOS_GAIN_RAMP=300` at 20 and 40 MHz, MCS 8, down to the lowest gain, 20 to 32 dB: 0 of 7,816 and 0 of 10,414 half bursts failed, 5
+      to 6 passes each at the end. The first step put both antennas on one gain, too much for one of them; it was right again a step later. This makes the signal small in the
+      samples only: the noise of a distant air unit is not in it.
+    - *Changing over.* 38 changes from 5 to 40 MHz and 19 to 20 with the final receiver, 19 and 19 more after the last change to the gain: all held.
+      In about one of eight the start is half a symbol early, and the first burst is lost to finding that out. Before that was seen, such a
+      link stayed up with every block wrong, until the host went back to 5 MHz.
+    - Some changes still cost a picture.
+    Bench: `FPVOS_WIDTH_SHIFT=US` moves the replies at the width asked for. The menu does not ask for a width yet.
+    Not tried: weak signals over the air, the wide links from the menu, other air units. MCS 10 is not received at 20 and 40 MHz.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules

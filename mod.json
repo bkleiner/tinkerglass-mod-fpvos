@@ -38,7 +38,11 @@
   ],
   "assets": [
     "assets/fpvos_dsp_boot.bin",
-    "assets/fpvos_dsp.bin"
+    "assets/fpvos_dsp.bin",
+    "assets/fpvos_burst_boot.bin",
+    "assets/fpvos_burst1.bin",
+    "assets/fpvos_burst2.bin",
+    "assets/fpvos_burst4.bin"
   ],
   "build": {
     "preload": {
@@ -79,6 +83,8 @@
           "service/ar8030_stream.c",
           "service/ar8030_osd.c",
           "service/ar8030_dsp_rx.c",
+          "service/ar8030_burst.c",
+          "service/ar8030_rx_wide.c",
           "service/ar8030_tx.c",
           "service/fpvos_rx.c",
           "service/s2_loader.c",

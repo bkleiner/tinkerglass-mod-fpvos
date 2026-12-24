@@ -1,0 +1,122 @@
+/* The other image for the Sparrow2 radio DSP (dsp/ceva/build_fpvos_burst.py): for the wide links it takes a burst symbol by
+ * symbol straight out of the sample ring, as they arrive, not in blocks of 1 ms. What it, the AP bridge and the host agree on.
+ * A link of 5, 10 or 20 MHz has m = 1, 2 or 4 times 432 used tones; 40 MHz is the signal of 20 MHz played twice as fast.
+ * MCS 6 and 8 only. service/ar8030_burst.c is the same in C, bit for bit.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef FPVOS_BURST_H
+#define FPVOS_BURST_H
+
+#include <stdint.h>
+
+#include "fpvos_track.h"
+
+#define FPVOS_BURST_TONES     432    /* times m: a symbol's used tones, a row */
+#define FPVOS_BURST_PILOTS    24     /* times m, of a data symbol */
+#define FPVOS_BURST_HALF      12     /* data symbols of a half burst, which has 4 m pairs of code words */
+#define FPVOS_BURST_PAIRS     16
+#define FPVOS_BURST_ANTS      2
+
+/* A symbol's window begins in the middle of its prefix. The samples' turn, conjugated, is made of two parts for each antenna:
+ * sample 64 c + b by FINE[b] times COARSE[antenna][c], which has the antenna's weight in it. The bridge makes them; the header
+ * symbols' LEAD brings those into step with symbol 0. */
+#define FPVOS_BURST_FINE      0      /* [64] */
+#define FPVOS_BURST_COARSE    64     /* [2][32] */
+#define FPVOS_BURST_LEAD      128    /* [3] */
+#define FPVOS_BURST_TIMES     131    /* the samples' shift up, before their offsets come off: fpvos_burst_times() */
+#define FPVOS_BURST_TURN_WORDS 132
+
+/* The DSP's numbers of a burst, in words, by the header and then for each data symbol: the pilots' sum (2), that as used, how
+ * often it was doubled for that */
+#define FPVOS_BURST_UP        0      /* how far symbol 0 was shifted up (< 0: down) */
+#define FPVOS_BURST_SIGNS     1      /* which symbol 0: fpvos_burst_sym0() */
+#define FPVOS_BURST_SLOPE     2      /* the sum of the channel's products from tone to tone */
+#define FPVOS_BURST_POWER     4      /* the channel's */
+#define FPVOS_BURST_ALONG     5      /* of symbol 0 what lies along its values, and the size of all of it */
+#define FPVOS_BURST_ALL       6
+#define FPVOS_BURST_RATE      7      /* 1: MCS 6, 2: MCS 8 */
+#define FPVOS_BURST_LESS      8      /* the soft values' factor and shift, by the channel */
+#define FPVOS_BURST_SHIFT     9
+#define FPVOS_BURST_SUMS      16     /* [24][4] */
+#define FPVOS_BURST_NUM_WORDS 112
+
+/* A half burst on its way to the host: these numbers, a head, then the pairs' bits, packed as ar8030_words_bits() reads them */
+#define FPVOS_BURST_HEAD      FPVOS_BURST_NUM_WORDS
+#define FPVOS_BURST_H_RATE    0      /* 0: not decoded */
+#define FPVOS_BURST_H_HALF    1
+#define FPVOS_BURST_H_PAIRS   2
+#define FPVOS_BURST_H_FAILS   16     /* [16]: failing checks of a pair's words, the later one's << 16 */
+#define FPVOS_BURST_H_TOOK    32     /* [16]: passes */
+#define FPVOS_BURST_HEAD_WORDS 48
+#define FPVOS_BURST_BITS      (4 * (FPVOS_BURST_HEAD + FPVOS_BURST_HEAD_WORDS)) /* bytes */
+#define FPVOS_BURST_BYTES     (FPVOS_BURST_BITS + 16 * 7 * 64)
+#define FPVOS_BURST_MOST      6      /* passes for a pair */
+
+/* Soft values in DMEM: [I, Q, how far their sizes are over the border between points][symbol][tone], a word each: this
+ * symbol's in the low half, that of the one six on in the high one, which is the same bit of the pair's other word */
+#define FPVOS_BURST_PLANES    0x2c000
+#define FPVOS_BURST_TABLE     (FPVOS_BURST_PAIRS * 2304) /* words: a rate's cells, pair after pair, bit after bit: their addresses */
+
+/* Where they are in DMEM, besides the other image's mailbox: jobs 1 (a0 = 1,408 samples in the ring, a2 = its end, a3 = its size: what the
+ * antennas have together, as fpvos_comb_measure() has it), 2 (a0 = symbol k's window there, a1 = k | how many << 8, a2, a3), 3 (a0 = pair p's
+ * cells, a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0), and 6 */
+#define FPVOS_BURST_AT_NUM    0x200
+#define FPVOS_BURST_AT_HEAD   0x3c0
+#define FPVOS_BURST_AT_COV    0x480
+#define FPVOS_BURST_AT_TURNS  0x4c0
+#define FPVOS_BURST_AT_DC     0x6d0
+#define FPVOS_BURST_MAGIC     0xb    /* times the other one's, bit by bit */
+#define FPVOS_BURST_CELLS     9216   /* bytes, a pair's */
+#define FPVOS_BURST_VECS(rate) ((rate) == 2u ? 7u : 5u) /* 64 bytes each, a pair's bits */
+
+/* A half burst's slot on USB: 64 bytes of head as ever, the numbers and bits, the bridge's words, the sequence number again */
+#define FPVOS_BURST_SLOT      8192
+#define FPVOS_BURST_SLOT_TLM  7936
+#define FPVOS_BURST_MARK      0x42000000u /* in the head's word 6, | the link's MHz */
+/* The order (DUPLEX_OP_WIDE): a0 = this | MHz, 0 = back to 5 MHz and the first image; a1 = how many ticks (122.88 MHz, signed) later than at
+ * 5 MHz the replies follow the bursts. The bridge changes over once the air unit has. */
+#define FPVOS_BURST_ORDER     0x100u
+#define FPVOS_BURST_ORDER_NOW 0x200u /* bench: at once */
+
+/* Symbol 0 has the even tones only. Its signs are two shift registers' sum, whose distance is one of two; its value is turned by
+ * 33.6 degrees against the pilots. Row place t (0 .. 432 m - 1), either distance; 0: not sent. The sequences: fpvos_burst_seq(). */
+#define FPVOS_BURST_PERIOD    2047
+static inline void fpvos_burst_seq(uint8_t u[FPVOS_BURST_PERIOD], uint8_t v[FPVOS_BURST_PERIOD]) {
+    for (int i = 0; i < FPVOS_BURST_PERIOD; i++) {
+        u[i] = i < 11 ? i == 10 : u[i - 9] ^ u[i - 11];
+        v[i] = i < 11 ? i == 10 : v[i - 3] ^ v[i - 6] ^ v[i - 9] ^ v[i - 11];
+    }
+}
+static inline int fpvos_burst_sym0(const uint8_t *u, const uint8_t *v, int m, int which, int t) {
+    const int start = m == 1 ? 818 : m == 2 ? 602 : 170, at = (start + 1024 * t) % FPVOS_BURST_PERIOD;
+    const int tone = t - 216 * m + (t >= 216 * m);
+    return tone % 2 ? 0 : u[at] ^ v[(at + (which ? 1361 : 330)) % FPVOS_BURST_PERIOD] ? 1 : -1;
+}
+#define FPVOS_BURST_SYM0_RE   27287
+#define FPVOS_BURST_SYM0_IM   18143
+
+/* The shift for samples of this power (the mean of I^2 + Q^2, the louder antenna's): as far up as five times their size fits, turned
+ * and through the transform's first stage; a sample at the converter's end (2047) fits at 3. */
+static inline uint32_t fpvos_burst_times(uint32_t power) {
+    uint32_t s = 8u;
+    while (s > 3u && power > (84000000u >> (2u * s))) s--;
+    return s;
+}
+
+/* The turn for a carrier `step` (1/2^32 of a turn a sample), the antennas' weights w (2^15 is 1), symbols of `symbol` samples */
+static inline void fpvos_burst_turns(int32_t step, const int32_t w[FPVOS_BURST_ANTS][2], uint32_t symbol, uint32_t times, volatile uint32_t *to) {
+    to[FPVOS_BURST_TIMES] = times;
+    for (uint32_t b = 0u; b < 64u; b++) to[FPVOS_BURST_FINE + b] = fpvos_turn16(0u - (uint32_t)step * b, 32767);
+    for (uint32_t c = 0u; c < 32u; c++) {
+        int32_t re, im;
+        fpvos_turn(0u - (uint32_t)step * 64u * c, &re, &im);
+        re >>= 15, im >>= 15;
+        for (uint32_t a = 0u; a < FPVOS_BURST_ANTS; a++) {
+            const int32_t x = (re * w[a][0] - im * w[a][1] + (1 << 14)) >> 15, y = (re * w[a][1] + im * w[a][0] + (1 << 14)) >> 15;
+            to[FPVOS_BURST_COARSE + 32u * a + c] = ((uint32_t)x & 0xffffu) | (uint32_t)y << 16;
+        }
+    }
+    for (uint32_t k = 0u; k < 3u; k++) to[FPVOS_BURST_LEAD + k] = fpvos_turn16((uint32_t)step * k * symbol, 16384);
+}
+
+#endif

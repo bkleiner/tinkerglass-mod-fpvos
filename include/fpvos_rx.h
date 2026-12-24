@@ -77,6 +77,8 @@ typedef struct {
     uint64_t slots_bins;     /* came as symbols (fpvos_rx_use_bins) */
     uint64_t slots_words;    /* came as data bits */
     uint64_t slots_seek;     /* the modem was looking for the air unit */
+    uint64_t slots_wide;     /* came from a wide link */
+    uint64_t halves_wide;    /* with half a burst in them */
     uint64_t bursts_detected;
     uint64_t bursts_locked;
     uint64_t peak_sum;       /* of every locked burst's largest sample, middle half (full scale 2047) */
@@ -135,6 +137,7 @@ void fpvos_rx_use_bins(fpvos_rx *rx, int how);
  * air unit's symbols 0: a receiver that has seen them writes them to "sym0.signs" in the assets directory. Returns nonzero if
  * they are there. */
 int  fpvos_rx_use_search(fpvos_rx *rx, int on);
+int  fpvos_rx_searches(const fpvos_rx *rx);
 /* FPVOS_RX_WORDS: the DSP goes on to the corrected data bits, and nothing here does it for it. It needs the code words' tables,
  * for the host to put where the DSP finds them (s2_bridge_dsp_maps()). `at`: that address; without
  * it (0) the DSP stops at the symbols, as with FPVOS_RX_BINS. */

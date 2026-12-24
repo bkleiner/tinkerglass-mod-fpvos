@@ -32,6 +32,10 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - Memory is tight at MCS 10: its last two planes of soft values lie where the other rates' tables go, and it fetches one pair's
      table at a time. So they are made only after the look for a base rate, which needs that place for tables too.
    - The tables are written by the host at start, to SHARERAM: 12 pairs' at `dsp_maps_base` behind the image, the others at `dsp_maps2_base`. They are never in the image.
+   - **The other image, for links of 10, 20 and 40 MHz** (`dsp/ceva/build_fpvos_burst.py` -> `assets/fpvos_burst_boot.bin`, `fpvos_burst1.bin` (5 MHz,
+     for the bench), `fpvos_burst2.bin` (10 MHz), `fpvos_burst4.bin` (20 and 40)). Jobs: 1 measures 1,408 samples of two antennas,
+     2 takes up to four symbols out of the ring, 3 corrects two pairs of code words, 6 is the reply's symbol as above. At 40 MHz a symbol takes ~21,400
+     packets (34 us), a pass over a pair ~16,000 (26 us). The build runs six cases against `ar8030_burst.c` in the simulator, bit for bit after the transform.
 2. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, < 24 KiB
      in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).

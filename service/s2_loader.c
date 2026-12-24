@@ -48,6 +48,7 @@ _Static_assert(S2_FIQ_WORDS_OFF + 16u <= S2_WIRE_WORDS_TLM && S2_WIRE_WORDS_TLM 
 static size_t slot_wire_bytes(const uint8_t *slot) {
     const uint32_t n = rd_le32(slot + 28u);
     if (n == S2_FIQ_WORDS_BYTES || n == S2_FIQ_SEEK_BYTES) return S2_WIRE_WORDS;
+    if (n == S2_FIQ_BURST_BYTES) return FPVOS_BURST_SLOT;
     return n == S2_FIQ_DDC_BYTES || n == S2_FIQ_BINS_BYTES ? S2_FIQ_SLOT_BYTES / 2u : S2_FIQ_SLOT_BYTES;
 }
 
@@ -1061,6 +1062,42 @@ int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *ima
     return -1;
 }
 
+static uint8_t *g_burst_ref;      /* what was put there */
+static size_t g_burst_image_len;
+int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE]) {
+    const size_t cells_len = 2u * FPVOS_BURST_TABLE * 4u;
+    if (!boot || !image || !cells || boot_len == 0u || boot_len > 0x800u || image_len == 0u ||
+        image_len > (size_t)(TG_S2DSP_DSP_BURST_CELLS_BASE - TG_S2DSP_DSP_BURST_BASE)) return -1;
+    if (write_shm_all((uint32_t)TG_S2DSP_DSP_BURST_BOOT_BASE, boot, boot_len) != 0 ||
+        write_shm_all((uint32_t)TG_S2DSP_DSP_BURST_BASE, image, image_len) != 0 ||
+        write_shm_all((uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE, (const uint8_t *)cells, cells_len) != 0) return -1;
+    free(g_burst_ref);
+    if ((g_burst_ref = malloc(image_len + cells_len))) {
+        memcpy(g_burst_ref, image, image_len);
+        memcpy(g_burst_ref + image_len, cells, cells_len);
+        g_burst_image_len = image_len;
+    }
+    return 0;
+}
+
+int s2_bridge_burst_check(void) {
+    if (!g_burst_ref) return -1;
+    const size_t all = g_burst_image_len + 2u * FPVOS_BURST_TABLE * 4u;
+    for (size_t off = 0u; off < all;) {
+        uint8_t got[4096];
+        const int image = off < g_burst_image_len;
+        const size_t end = image ? g_burst_image_len : all, n = end - off < sizeof got ? end - off : sizeof got;
+        const uint32_t at = image ? (uint32_t)TG_S2DSP_DSP_BURST_BASE + (uint32_t)off : (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE + (uint32_t)(off - g_burst_image_len);
+        if (s2_bridge_read_shm(at, got, (uint32_t)(n + 3u) & ~3u, 1000) != 0) return -1;
+        if (memcmp(got, g_burst_ref + off, n) != 0) {
+            fprintf(stderr, "s2_loader: the burst image or its table was written over at 0x%08x\n", at);
+            return -1;
+        }
+        off += n;
+    }
+    return 0;
+}
+
 uint32_t s2_bridge_dsp_maps(const uint32_t *maps, size_t words) {
     const uint32_t at = (uint32_t)TG_S2DSP_DSP_MAPS_BASE;
     if (!maps || words != FPVOS_MAPS_WORDS) return 0u;
@@ -1218,6 +1255,11 @@ static void slot_unfold(uint8_t slot[S2_FIQ_SLOT_BYTES], size_t wire) {
     if (wire == S2_WIRE_WORDS) {
         memcpy(slot + S2_FIQ_TLM_OFF, slot + S2_WIRE_WORDS_TLM, S2_WIRE_TLM_BYTES);
         memcpy(slot + S2_FIQ_SLOT_BYTES - 4u, slot + S2_WIRE_WORDS - 4u, 4u);
+        return;
+    }
+    if (wire == FPVOS_BURST_SLOT) {
+        memcpy(slot + S2_FIQ_TLM_OFF, slot + FPVOS_BURST_SLOT_TLM, S2_WIRE_TLM_BYTES);
+        memcpy(slot + S2_FIQ_SLOT_BYTES - 4u, slot + FPVOS_BURST_SLOT - 4u, 4u);
         return;
     }
     memcpy(slot + S2_FIQ_TLM_OFF, slot + S2_FIQ_TLM_OFF - wire, S2_FIQ_SLOT_BYTES - S2_FIQ_TLM_OFF);
@@ -1649,6 +1691,15 @@ int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout
 
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms) {
     (void)freq_mhz; (void)bw_code; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE]) {
+    (void)boot; (void)boot_len; (void)image; (void)image_len; (void)cells;
+    return -1;
+}
+
+int s2_bridge_burst_check(void) {
     return -1;
 }
 

@@ -388,14 +388,16 @@ static void rfic_set_rx_trim(const int8_t trim[4])
     }
 }
 
+static uint32_t g_adc_open;
+
 static void rx_adc_enable_lane(uint32_t lane, int enable)
 {
     uint32_t base = AFE_BASE + 0x1000u + lane * 0x100u;
     if (enable) {
         S2_REG32(base + 0x20u) = 3u;
         S2_REG32(base + 0x54u) = 1u;
-        S2_REG32(base + 0x5cu) = 0u;
-        S2_REG32(base + 0x50u) = 1u;
+        S2_REG32(base + 0x5cu) = g_adc_open;
+        S2_REG32(base + 0x50u) = !g_adc_open;
         S2_REG32(base + 0x08u) = 1u;
         S2_REG32(base + 0x0cu) = 1u;
         S2_REG32(base + 0x04u) = 1u;
@@ -425,6 +427,42 @@ static void rfic_emergency_tx_off(void)
     if (g_fem_rx_b1) S2_REG32(RF_GPIO_BANK1) = g_fem_rx_b1;
     if (g_fem_rx_b2) S2_REG32(RF_GPIO_BANK2) = g_fem_rx_b2;
     cm7_dsb();
+}
+
+/* RC-calibrated RX LPF of one port (both its chains). */
+static int rfic_write_lpf(struct rfic_spi_port *spi, uint32_t port, uint32_t lpf_mult)
+{
+    uint32_t rc = (g_port_rc_valid & (1u << port)) ? g_port_rc[port] : 16u;
+    uint32_t cap = fpvos_l1c_lpf_cap(rc, lpf_mult);
+    const uint16_t lpf_seq[5] = { 0x783cu, 0x7c04u, (uint16_t)(0x7700u | cap), 0x7c00u, 0x7800u };
+    for (unsigned i = 0u; i < 5u; i++) {
+        if (!rfic_spi_write(spi, (uint8_t)(lpf_seq[i] >> 8), (uint8_t)(lpf_seq[i] & 0xffu))) return 0;
+    }
+    return 1;
+}
+
+/* The LPF and the ADC's filter alone, for a change of rate on the same channel: no new PLL lock. */
+static enum fpvos_l1c_status rfic_set_lpf(uint32_t lpf_mult, volatile uint32_t check[2])
+{
+    g_adc_open = lpf_mult >> 31;
+    for (uint32_t lane = 0u; lane < 4u; lane++) {
+        uint32_t base = AFE_BASE + 0x1000u + lane * 0x100u;
+        if (!S2_REG32(base)) continue;
+        S2_REG32(base + 0x5cu) = g_adc_open;
+        S2_REG32(base + 0x50u) = !g_adc_open;
+    }
+    for (uint32_t port = 0u; port < 2u; port++) {
+        if (!g_rfic_awake[port]) continue;
+        struct rfic_spi_port spi = rfic_init_port(port);
+        if (!rfic_write_lpf(&spi, port, lpf_mult)) return FPVOS_L1C_TIMEOUT;
+        uint8_t b5 = 0u, b6 = 0u;
+        if (!rfic_spi_write(&spi, 0x7cu, 0x05u) || !rfic_spi_read(&spi, 0x77u, &b5) || !rfic_spi_write(&spi, 0x7cu, 0x06u) ||
+            !rfic_spi_read(&spi, 0x77u, &b6) || !rfic_spi_write(&spi, 0x7cu, 0x00u)) return FPVOS_L1C_TIMEOUT;
+        check[port] = fpvos_l1c_lpf_cap((g_port_rc_valid & (1u << port)) ? g_port_rc[port] : 16u, lpf_mult) |
+                      (uint32_t)b5 << 8 | (uint32_t)b6 << 16 |
+                      (S2_REG32(AFE_BASE + 0x105cu + port * 0x200u) & 1u) << 24;
+    }
+    return FPVOS_L1C_OK;
 }
 
 /* Tune one RFIC port (0 = ANT0/ANT1 RX, 1 = ANT2/ANT3 RX + 5.8 GHz TX ch0/ch1) to Band 4 LO.
@@ -516,14 +554,7 @@ static enum fpvos_l1c_status rfic_tune_port(uint32_t port, uint32_t pair_mask, i
     }
 
     /* 4. Per-port RC-calibrated RX LPF. */
-    uint32_t rc = (g_port_rc_valid & (1u << port)) ? g_port_rc[port] : 16u;
-    uint32_t cap = fpvos_l1c_lpf_cap(rc, lpf_mult);
-    const uint16_t lpf_seq[5] = { 0x783cu, 0x7c04u, (uint16_t)(0x7700u | cap), 0x7c00u, 0x7800u };
-    for (unsigned i = 0u; i < 5u; i++) {
-        if (!rfic_spi_write(&spi, (uint8_t)(lpf_seq[i] >> 8), (uint8_t)(lpf_seq[i] & 0xffu))) {
-            return FPVOS_L1C_TIMEOUT;
-        }
-    }
+    if (!rfic_write_lpf(&spi, port, lpf_mult)) return FPVOS_L1C_TIMEOUT;
 
     /* 4b. Re-apply cached per-antenna analog DCOC if calibrated. */
     for (uint32_t ch = 0u; ch < 2u; ch++) {
@@ -592,6 +623,7 @@ static enum fpvos_l1c_status rfic_start_band4(uint32_t ant_mask, uint32_t nf,
     S2_REG32(RF_GPIO_BANK2) = b2;
     S2_REG32(0x5200c82cu) = 0x000000f0u;
 
+    g_adc_open = lpf_mult >> 31;
     for (uint32_t lane = 0u; lane < 4u; lane++) {
         rx_adc_enable_lane(lane, (mask & (1u << lane)) ? 1 : 0);
     }

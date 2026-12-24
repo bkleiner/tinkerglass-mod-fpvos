@@ -7,7 +7,7 @@
  *   - 247 MHz AFE PLL + 4x RX ADC + AFE_TX2 gate + 780 MHz DSP PLL
  *   - Per-port live MEASURE_RC (RFIC0 + RFIC1) + factory amt.bin Band 4 trims (0x73005000)
  *   - Fast <15 ms Band 4 retune across all 42 fpvOS channels (5470..5970 MHz)
- *   - Configurable RXDFE rate (15.36 / 11.2 / 22.4 / 27.0 / 17.0 MS/s) & 2-ant/4-ant mask
+ *   - Configurable RXDFE rate (15.36 / 11.2 / 22.4 / 44.8 / 27.0 / 17.0 MS/s) & 2-ant/4-ant mask
  *   - Independent 4-antenna RFIC RX gain control (zero stock L1C overwrite)
  *   - Autonomous fpvos_sched TDD TX scheduler (TXDFE2 + AFE_TX2 + RFIC port 1 + MDM_SEQ0)
  *     with hardware-enforced gain <= 0x15, burst <= 2.0 ms, unconditional TX-off, and
@@ -256,6 +256,11 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         if (new_mask != g_mbox.ant_mask) {
             return handle_tune(g_mbox.center_khz, new_mask | (a0 << 8), FPVOS_L1C_GAIN_KEEP);
         }
+        if (rcfg.lpf_mult != g_cur_lpf_mult) {
+            enum fpvos_l1c_status st = rfic_set_lpf(rcfg.lpf_mult, g_mbox.lpf_check);
+            if (st != FPVOS_L1C_OK) return st;
+            g_cur_lpf_mult = rcfg.lpf_mult;
+        }
         rxdfe_switch_rate_live(a0, a2);
         if (g_agc_auto) agc_reset(1);
         g_mbox.rate_mode      = a0;
@@ -265,6 +270,14 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         shm[30]++;
         shm[32] = rcfg.d7;
         return FPVOS_L1C_OK;
+    }
+
+    case FPVOS_L1C_CMD_SET_LPF: {
+        if (g_mbox.state != FPVOS_L1C_STATE_RUNNING) return FPVOS_L1C_NOT_RUNNING;
+        if ((a0 & ~FPVOS_L1C_LPF_ADC_OPEN) < 0x4000u || (a0 & ~FPVOS_L1C_LPF_ADC_OPEN) > 0x40000u) return FPVOS_L1C_BAD_ARG;
+        enum fpvos_l1c_status st = rfic_set_lpf(a0, g_mbox.lpf_check);
+        if (st == FPVOS_L1C_OK) g_cur_lpf_mult = a0;
+        return st;
     }
 
     case FPVOS_L1C_CMD_SET_GAIN_DB: {

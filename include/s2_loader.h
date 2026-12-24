@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fpvos_burst.h"
 #include "fpvos_bins_sched.h"
 
 #ifdef __cplusplus
@@ -79,6 +80,10 @@ int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
 int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout_ms);
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
+/* The DSP's other image, for links of 10, 20 and 40 MHz, and the places of its code words' cells: into memory the radio does not use.
+ * The bridge starts it on an order (FPVOS_BURST_ORDER). _check: is all of it still there? 0: yes */
+int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE]);
+int s2_bridge_burst_check(void);
 int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len);
 int s2_bridge_dsp_status(uint32_t out[16], int timeout_ms);
 /* The code words' tables for our DSP image (fpvos_rx_maps()). Returns where it finds them, 0 on error. */
@@ -108,6 +113,7 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_FIQ_WORDS_BYTES   ((uint32_t)FPVOS_WORDS_END) /* payload of a slot with what the DSP found in the symbols: numbers, data bits */
 #define S2_FIQ_WORDS_OFF     (64u + S2_FIQ_WORDS_BYTES)  /* the same 4 words */
 #define S2_FIQ_TRACK_REPLIES 0x80000000u /* the bridge times the replies; below: bursts it has followed */
+#define S2_FIQ_BURST_BYTES   ((uint32_t)FPVOS_BURST_BYTES) /* payload of a slot of FPVOS_BURST_SLOT bytes: half a burst of a wide link (fpvos_burst.h) */
 #define S2_FIQ_SEEK_BYTES    256u        /* payload while the modem looks for the air unit: FPVOS_SEEK_* (fpvos_search.h) */
 /* On USB such a slot is short: up to these words, then the telemetry and the last word */
 #define S2_WIRE_WORDS        3072u
@@ -245,6 +251,10 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
 #define S2_DUPLEX_OP_RXGAIN  6u /* a0 = 0 or fpvos_rxgain_ctl_pack(trim0, trim1, fem_bypass); a1 = S2_RXGAIN_AUTO or fixed 2 dB steps down */
 #define S2_RXGAIN_AUTO       0xffffffffu
+#define S2_DUPLEX_OP_WIDE    10u /* bench, our own L1C only: a0 = 1: one antenna at 22.4 MS/s, 4 ms at a time, 2: at 44.8, 2 ms at a
+                                  * time, in 6 slots (S2_FIQ_WIDE in word 6); 0: back. a1: the analog filter's setting (FPVOS_L1C_LPF_MULT_*), 0: the rate's own */
+#define S2_FIQ_WIDE          0x57000000u /* | part (0..5) << 8 | antenna; word 7 = bytes, 8 = the clock at the end, 9 = the next
+                                          * reply, 10 = kS/s, 11, 12 = the filter (lpf_check), 13 = the gain steps of ant 0, 1 */
 #define S2_DUPLEX_OP_TURN    7u /* a1 = len: what the DSP is to do and its table (FPVOS_ORDER_*) */
 #define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (samples / 4096, signed); a0 = 0: samples */
 #define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */

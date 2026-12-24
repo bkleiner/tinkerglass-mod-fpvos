@@ -29,6 +29,7 @@
 #include "fpvos_rxdfe.h"
 #include "fpvos_session.h"
 #include "fpvos_view_internal.h"
+#include "fpvos_wide.h"
 #include "open8030_dev.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
@@ -155,7 +156,21 @@ typedef struct {
     int              ring_waits, ring_runs; /* for that; since they did (the first ring_n slots are kept) */
     int              probe_mcs;     /* FPVOS_JOIN_PROBE=MCS (bench): ask for a rate we cannot read, record samples, go back */
     int              probe;         /* PROBE_* */
-    uint64_t         probe_t0, probe_ask, probe_all, probe_bad; /* start, last request; blocks at the highest rate so far, failed */
+    int              wide_req;      /* under a_mu: 2 = tell the bridge to take 22.4 MS/s, 3 = 44.8, 1 = back */
+    int              width;         /* --width=5, 10, 20 or 40: the DSP's other image, for a link of so many MHz; 0: 5 MHz as ever */
+    int              width_state;   /* WIDTH_* */
+    int              width_rate;    /* at which it was asked for, index into k_fpvos_rate */
+    int              width_shift;   /* the replies follow so many us later than at 5 MHz */
+    uint64_t         width_t0, width_ask, width_blocks, width_bad, width_sum; /* since then; last request; blocks before this second */
+    uint32_t         width_tries;
+    int              width_seek;    /* the modem finds the air unit by itself: 1 from the start, 2 since we asked */
+    int              burst_req;     /* under a_mu: tell the bridge */
+    uint32_t         burst_order;
+    uint32_t         burst_head[16]; /* of the last slot from a wide link, and when it came; __atomic */
+    uint64_t         burst_us;
+    double           probe_late;    /* by how much the replies are moved for that, us */
+    int              probe_width;   /* FPVOS_JOIN_PROBE_WIDTH=10, 20 or 40 (bench): the same at so many MHz; 0: 5 MHz as ever */
+    uint64_t         probe_t0, probe_back, probe_ask, probe_all, probe_bad; /* start, last request; blocks at the highest rate so far, failed */
     uint64_t         heard_n;       /* on-rhythm burst count at the last change, and when that was */
     uint64_t         heard_us;
     int              free_run;      /* DRYRUN only: no air unit, synthetic nominal-cycle anchor */
@@ -430,6 +445,9 @@ static void join_ring_end(join_ctx *c) {
 enum { PROBE_OFF = 0, PROBE_WAIT, PROBE_UP, PROBE_BACK, PROBE_DONE };
 #define PROBE_HOLD_US 2000000u /* at the highest rate we can read before it starts */
 #define PROBE_UP_US   700000u  /* how long the other rate is asked for */
+#define PROBE_WIDE_US 2000000u /* the same at 10 MHz: without replies in time the air unit gives up after 1 s */
+#define PROBE_WIDTH_US 40000u  /* from asking for a width to having it, about */
+#define PROBE_LATE_US 150.0    /* at 10 MHz bursts begin so much later in the cycle, and the replies follow them */
 
 /* Every 50 ms once linked. Returns nonzero while the rates' own policy has to keep out of it. */
 static int join_probe(join_ctx *c, uint64_t now, const fpvos_rx_stats *st) {
@@ -438,13 +456,14 @@ static int join_probe(join_ctx *c, uint64_t now, const fpvos_rx_stats *st) {
         c->probe = PROBE_UP;
         c->probe_t0 = now;
         c->probe_ask = 0u;
-        printf("join: probe: recording, asking for MCS %d\n", c->probe_mcs);
+        printf("join: probe: recording, asking for %d MHz and MCS %d\n", c->probe_width ? c->probe_width : 5, c->probe_mcs);
         join_ring_begin(c);
     }
     if (c->probe != PROBE_UP && c->probe != PROBE_BACK) return 0;
     join_ring_end(c);
-    if (c->probe == PROBE_UP && now - c->probe_t0 >= PROBE_UP_US) {
+    if (c->probe == PROBE_UP && now - c->probe_t0 >= (c->probe_width ? PROBE_WIDE_US : PROBE_UP_US)) {
         c->probe = PROBE_BACK;
+        c->probe_back = now;
         c->probe_ask = 0u;
         printf("join: probe: asking for MCS %d again\n", k_fpvos_rate[top].mcs);
     }
@@ -461,10 +480,118 @@ static int join_probe(join_ctx *c, uint64_t now, const fpvos_rx_stats *st) {
     if (!c->probe_ask || now - c->probe_ask >= FPVOS_RATE_ASK_US) {
         c->probe_ask = now;
         pthread_mutex_lock(&c->s_mu);
+        if (c->probe_width) fpvos_link_ask_width(&c->link, c->probe != PROBE_UP ? 2u : c->probe_width == 40 ? 5u : c->probe_width == 20 ? 4u : 3u);
         fpvos_link_ask_rate(&c->link, c->probe == PROBE_UP ? c->probe_mcs : k_fpvos_rate[top].mcs, FPVOS_RATE_RUN);
         pthread_mutex_unlock(&c->s_mu);
     }
     return 1;
+}
+
+/* A wide link (--width): asked for once the 5 MHz one is steady. The bridge changes over by itself as the air unit does, and back
+ * when it loses it, which the slots tell. */
+enum { WIDTH_WAIT = 0, WIDTH_ASKED, WIDTH_ON, WIDTH_BACK };
+#define WIDTH_HOLD_US  1000000u     /* at one rate before it is asked for */
+#define WIDTH_ASK_US   3000000u     /* not wide by then: give up for now */
+#define WIDTH_AGAIN_US 5000000u     /* times the tries so far, up to 6 */
+#define WIDTH_GONE_US  250000u
+#define WIDTH_BACK_US  1500000u
+#define WIDTH_BAD      4u           /* a quarter of a second's blocks failed: back to 5 MHz */
+
+static void join_width_order(join_ctx *c, uint32_t order) {
+    pthread_mutex_lock(&c->a_mu);
+    c->burst_order = order;
+    c->burst_req = 1;
+    pthread_mutex_unlock(&c->a_mu);
+}
+
+static void join_width_ask(join_ctx *c, int mhz, uint64_t now) {
+    c->width_ask = now;
+    pthread_mutex_lock(&c->s_mu);
+    fpvos_link_ask_width(&c->link, mhz == 40 ? 5u : mhz == 20 ? 4u : mhz == 10 ? 3u : 2u);
+    fpvos_link_ask_rate(&c->link, k_fpvos_rate[c->width_rate].mcs, FPVOS_RATE_RUN);
+    pthread_mutex_unlock(&c->s_mu);
+}
+
+/* Every 50 ms. Returns nonzero while the rates' own policy has to keep out of it. */
+static int join_width(join_ctx *c, uint64_t now, const fpvos_rx_stats *st, int linked) {
+    const uint64_t came = __atomic_load_n(&c->burst_us, __ATOMIC_RELAXED);
+    const int wide = came && now < came + WIDTH_GONE_US, top = c->rate.target;
+    const uint32_t taken = __atomic_load_n(&c->burst_head[5], __ATOMIC_RELAXED);
+    const int stat = k_fpvos_rate[c->width_rate].stat;
+    if (!linked && (c->width_state == WIDTH_ASKED || c->width_state == WIDTH_ON)) { /* a login takes 5 MHz */
+        printf("join: width: no login any more\n");
+        join_width_order(c, 0u);
+        c->width_state = WIDTH_BACK;
+        c->width_t0 = now;
+        return 1;
+    }
+    switch (c->width_state) {
+    case WIDTH_WAIT:
+        if (!linked || top < 0 || c->rate.received != top || now - c->rate.since < WIDTH_HOLD_US || !(c->track & S2_FIQ_TRACK_REPLIES)) return 0;
+        if (k_fpvos_rate[top].mcs != 6 && k_fpvos_rate[top].mcs != 8) return 0;
+        if (c->width_tries && now - c->width_t0 < WIDTH_AGAIN_US * (c->width_tries < 6u ? c->width_tries : 6u)) return 0;
+        if (!c->width_seek) { /* the modem has to find its own way back. It could not from the start if the air unit was new */
+            pthread_mutex_lock(&c->rx_mu);
+            c->width_seek = fpvos_rx_searches(c->rx) ? 1 : fpvos_rx_use_search(c->rx, 1) ? 2 : 0;
+            if (c->width_seek == 2) fpvos_rx_use_bins(c->rx, FPVOS_RX_WORDS);
+            pthread_mutex_unlock(&c->rx_mu);
+            if (c->width_seek == 2) printf("join: width: the modem searches by itself from now on\n");
+            if (c->width_seek != 1) {
+                c->rate.since = now;
+                return 0;
+            }
+        }
+        c->width_tries++;
+        c->width_rate = top;
+        c->width_t0 = now;
+        c->width_state = WIDTH_ASKED;
+        printf("join: width: asking for %d MHz at MCS %d\n", c->width, k_fpvos_rate[top].mcs);
+        join_width_order(c, FPVOS_BURST_ORDER | (uint32_t)c->width | (c->width == 5 ? FPVOS_BURST_ORDER_NOW : 0u));
+        if (c->width != 5) join_width_ask(c, c->width, now);
+        return 1;
+    case WIDTH_ASKED:
+        if (wide && taken >= FPVOS_WIDE_SURE) {
+            c->width_state = WIDTH_ON;
+            printf("join: width: %d MHz %u ms later\n", c->width, (unsigned)((now - c->width_t0) / 1000u));
+            c->width_t0 = c->width_sum = now;
+            c->width_blocks = st->coded_blocks[stat];
+            c->width_bad = st->coded_bad[stat];
+        } else if (now - c->width_t0 >= WIDTH_ASK_US) {
+            printf("join: width: no link at %d MHz\n", c->width);
+            join_width_order(c, 0u);
+            join_width_ask(c, 5, now);
+            c->width_state = WIDTH_BACK;
+            c->width_t0 = now;
+        } else if (!wide && c->width != 5 && now - c->width_ask >= FPVOS_RATE_ASK_US) {
+            join_width_ask(c, c->width, now);
+        }
+        return 1;
+    case WIDTH_ON:
+        if (!wide) {
+            printf("join: width: lost after %.1f s\n", (double)(now - c->width_t0) / 1e6);
+            c->width_state = WIDTH_BACK;
+            c->width_t0 = now;
+        } else if (now - c->width_sum >= 1000000u) {
+            const uint64_t all = st->coded_blocks[stat] - c->width_blocks, bad = st->coded_bad[stat] - c->width_bad;
+            if (now - c->width_t0 >= 10000000u) c->width_tries = 1u; /* it holds */
+            if (c->width != 5 && all && bad * WIDTH_BAD > all) {
+                printf("join: width: %llu of %llu blocks failed: back to 5 MHz\n", (unsigned long long)bad, (unsigned long long)all);
+                join_width_ask(c, 5, now);
+                c->width_state = WIDTH_BACK;
+                c->width_t0 = now;
+            }
+            c->width_sum = now;
+            c->width_blocks = st->coded_blocks[stat];
+            c->width_bad = st->coded_bad[stat];
+        }
+        return 1;
+    default:
+        if (wide || now - c->width_t0 < WIDTH_BACK_US) return 1;
+        c->width_state = WIDTH_WAIT;
+        c->width_t0 = now;
+        c->rate.since = now;
+        return 0;
+    }
 }
 
 /* Once a second. Too many of its blocks failed: have the DSP send samples again and record them, once a run. They are
@@ -488,7 +615,10 @@ static void join_ring_when_bad(join_ctx *c, const fpvos_rx_stats *st, uint64_t l
 
 static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
-    join_enqueue(c, slot);
+    uint32_t mark;
+    memcpy(&mark, slot + 24u, 4u);
+    const int wide = (mark & 0xff000000u) == S2_FIQ_WIDE; /* not for the receiver */
+    if (!wide) join_enqueue(c, slot);
     s2_sched_tlm_from_slot(slot, &c->tlm);
     c->tlm_valid = 1;
     memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, 8u);
@@ -506,8 +636,12 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     __atomic_store_n(&c->falls, (uint8_t)(say >> 24), __ATOMIC_RELAXED);
     if (c->say_step == SAY_NEWS && c->say_done) c->packet = (uint8_t)(say >> 16);
     if (len == S2_FIQ_WORDS_BYTES) memcpy(&c->track, slot + S2_FIQ_WORDS_OFF + 12u, 4u);
+    if (len == S2_FIQ_BURST_BYTES) {
+        memcpy(c->burst_head, slot, sizeof c->burst_head);
+        __atomic_store_n(&c->burst_us, join_now_us(), __ATOMIC_RELAXED);
+    }
     if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
-        len != S2_FIQ_SEEK_BYTES &&
+        len != S2_FIQ_SEEK_BYTES && len != S2_FIQ_BURST_BYTES && (c->probe_width < 20 || wide) &&
         !(c->ring_runs && c->ring_head >= c->ring_n)) {
         uint32_t h = c->ring_head;
         memcpy(c->iqring + (size_t)(h % c->ring_n) * S2_FIQ_SLOT_BYTES, slot, S2_FIQ_SLOT_BYTES);
@@ -569,12 +703,12 @@ static int join_say_next(join_ctx *c, uint64_t now) {
     if (c->say_step == SAY_NEWS) {
         if (c->say_login && !l->login) {
             c->say_step = SAY_ALWAYS_GOES_ON;
-        } else if (l->start_left || l->key_left || l->mcs_left) {
+        } else if (l->start_left || l->width_left || l->key_left || l->mcs_left) {
             uint32_t next[FPVOS_LOOP_WORDS], count = 0u;
-            const uint32_t kind = l->start_left || l->key_left ? FPVOS_SAY_COMMAND : FPVOS_SAY_TIMES;
+            const uint32_t kind = l->start_left || l->width_left || l->key_left ? FPVOS_SAY_COMMAND : FPVOS_SAY_TIMES;
             for (;;) { /* the same message in a row is one order */
                 fpvos_link was = *l;
-                const int ok = (l->start_left || l->key_left || l->mcs_left) &&
+                const int ok = (l->start_left || l->width_left || l->key_left || l->mcs_left) &&
                                fpvos_link_message(l, 0u, c->carrier_hz, c->tx_rms, next) == 0;
                 if (!ok || (count && memcmp(next, c->say_msg, sizeof next) != 0) || count == 255u) {
                     if (count) *l = was;
@@ -716,6 +850,25 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
         return 1;
     }
     pthread_mutex_lock(&c->a_mu);
+    if (c->burst_req) {
+        c->burst_req = 0;
+        pk->op = S2_DUPLEX_OP_WIDE;
+        pk->a0 = c->burst_order;
+        pk->a1 = (uint32_t)(int32_t)lround(c->width_shift * JOIN_TICKS_PER_US);
+        pthread_mutex_unlock(&c->a_mu);
+        c->last_pkt_us = now;
+        return 1;
+    }
+    if (c->wide_req) {
+        pk->op = S2_DUPLEX_OP_WIDE;
+        pk->a0 = (uint32_t)c->wide_req - 1u;
+        const char *lpf = getenv("FPVOS_JOIN_LPF");
+        pk->a1 = lpf ? (uint32_t)strtoul(lpf, NULL, 0) : 0u;
+        c->wide_req = 0;
+        pthread_mutex_unlock(&c->a_mu);
+        c->last_pkt_us = now;
+        return 1;
+    }
     if (c->gain_req) {
         c->gain_req = 0;
         pk->op = S2_DUPLEX_OP_RXGAIN;
@@ -897,7 +1050,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") ||
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) ||
                  !strcmp(a, "--both") || !strcmp(a, "--four") || !strcmp(a, "--quad") ||
                  !strncmp(a, "--ants=", 7) || !strcmp(a, "--l1c-lite")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
@@ -981,8 +1134,24 @@ static void *join_ctl_worker(void *arg) {
             break;
         }
         s2_sched_tlm t = c->tlm;
-        if (c->tlm_valid && t.enabled && now - t_anchor >= 1000000u) {
+        /* (a wider signal begins at another time and cannot be read: the replies keep to what was, until the link is lost and
+         * the signal back at 5 MHz) */
+        pthread_mutex_lock(&c->s_mu);
+        const int blind = c->probe_width && !c->link.login && (c->probe == PROBE_UP || c->probe == PROBE_BACK);
+        pthread_mutex_unlock(&c->s_mu);
+        const double late = blind && now - c->probe_t0 >= PROBE_WIDTH_US &&
+                            (c->probe == PROBE_UP || now - c->probe_back < PROBE_WIDTH_US) ? PROBE_LATE_US : 0.0;
+        const int moved = late != c->probe_late;
+        if (moved) printf("join: probe: replies %.0f us later from now on\n", late);
+        if (moved && c->probe_width >= 20) {
+            pthread_mutex_lock(&c->a_mu);
+            c->wide_req = late == 0.0 ? 1 : c->probe_width == 40 ? 3 : 2;
+            pthread_mutex_unlock(&c->a_mu);
+        }
+        if (c->tlm_valid && t.enabled && (moved || (!blind && now - t_anchor >= 1000000u))) {
             t_anchor = now;
+            c->ul_us += late - c->probe_late;
+            c->probe_late = late;
             uint32_t tx = 0u, fr = 0u;
             pthread_mutex_lock(&c->rx_mu);
             const ar8030_rhythm_tracker *rt = fpvos_rx_rhythm(c->rx);
@@ -991,7 +1160,7 @@ static void *join_ctl_worker(void *arg) {
             int ok = join_predict(c, t.next_tx, 0, &tx, &fr) == 0;
             /* only from a fresh rhythm: then any error is real, however large, and is corrected */
             ok = ok && rt && fpvos_rx_unwrap_now(c->rx, t.next_tx, &near64) == 0 &&
-                 near64 - rt->last_tick64 < (int64_t)(200000.0 * JOIN_TICKS_PER_US);
+                 (moved || near64 - rt->last_tick64 < (int64_t)(200000.0 * JOIN_TICKS_PER_US));
             pthread_mutex_unlock(&c->rx_mu);
             int64_t d = ((int64_t)tx - (int64_t)t.next_tx + JOIN_WRAP) % JOIN_WRAP;
             if (d >= JOIN_WRAP / 2) d -= JOIN_WRAP;
@@ -1036,8 +1205,10 @@ static void *join_ctl_worker(void *arg) {
                 }
                 k->falls = falls;
             }
-            const int ask = c->probe && !login && join_probe(c, now, &rs) ? -1 : fpvos_rate_step(&c->rate, now, rs.coded_blocks, rs.coded_bad,
+            const int kept = c->rate.target, held = c->width && join_width(c, now, &rs, !login);
+            int ask = c->probe && !login && join_probe(c, now, &rs) ? -1 : fpvos_rate_step(&c->rate, now, rs.coded_blocks, rs.coded_bad,
                                             !login);
+            if (held && kept >= 0 && !login) c->rate.target = kept, ask = -1;
             if (ask >= 0) {
                 pthread_mutex_lock(&c->s_mu);
                 fpvos_link_ask_rate(&c->link, k_fpvos_rate[ask].mcs, FPVOS_RATE_RUN);
@@ -1049,7 +1220,7 @@ static void *join_ctl_worker(void *arg) {
                 k->fell_from = 0;
             }
             pthread_mutex_lock(&c->s_mu);
-            c->fall_want = fpvos_rate_watch(&c->rate, !login);
+            c->fall_want = held ? -1 : fpvos_rate_watch(&c->rate, !login);
             pthread_mutex_unlock(&c->s_mu);
             if (c->rate.target != was && c->rate.target >= 0)
                 printf("join: rate: MCS %d wanted, receiving MCS %d\n", k_fpvos_rate[c->rate.target].mcs,
@@ -1242,6 +1413,14 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.slots_bins, (unsigned long long)st.slots_words, (unsigned long long)st.slots_ok,
                    c->track & ~S2_FIQ_TRACK_REPLIES, c->track & S2_FIQ_TRACK_REPLIES ? "+replies" : "",
                    kbps, quality, c->rate.requests, k->falls);
+            if (st.slots_wide) {
+                uint32_t h[16];
+                memcpy(h, c->burst_head, sizeof h);
+                printf("join: wide: %u MHz slots=%llu halves=%llu taken=%u missed=%u finds=%u late=%+.2f carrier=%+.1f Hz place=%u lag=%u power=%u/%u over=%x state=%u longest=%u us\n", h[6] & 0xffu,
+                       (unsigned long long)st.slots_wide, (unsigned long long)st.halves_wide, h[5], h[9] & 0xffffu, h[9] >> 16, (int32_t)h[10] / 16.0,
+                       (int32_t)h[8] / 4294967296.0 * 11.2e6 * ((h[6] & 0xffu) == 40u ? 4.0 : (h[6] & 0xffu) == 20u ? 2.0 : 1.0) + 480062.5,
+                       h[11] & 0xfffffu, h[11] >> 20, h[12], h[13], h[14] & 0xffffffu, h[14] >> 24, (unsigned)(h[15] / 123u));
+            }
             k->peak_n = st.bursts_locked;
             k->peak_sum = st.peak_sum;
             k->halves_n = st.halves;
@@ -1467,6 +1646,14 @@ int cmd_join(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--free-run")) c->free_run = 1;
         else if (!strcmp(argv[i], "--no-seek")) c->seek = 0;
+        else if (!strncmp(argv[i], "--width=", 8)) {
+            const char *shift = getenv("FPVOS_WIDTH_SHIFT"); /* bench, us */
+            c->width = atoi(argv[i] + 8);
+            /* At 10 MHz the replies follow the bursts as at 5. At 20 a burst begins 40 us sooner than at 10, the replies stay. At 40 the
+             * time there is for the burst is 1,400 us shorter, and symbol 0, from which we count, comes 89 us sooner in it. */
+            c->width_shift = shift ? atoi(shift) : c->width == 40 ? 40 - 1400 + 89 : c->width == 20 ? 40 : 0;
+            if (c->width != 5 && c->width != 10 && c->width != 20 && c->width != 40) ok = 0;
+        }
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
         else if (!strcmp(argv[i], "--both")) comb_ants = 2;
         else if (!strcmp(argv[i], "--four") || !strcmp(argv[i], "--quad")) comb_ants = 4;
@@ -1494,12 +1681,18 @@ int cmd_join(int argc, char **argv) {
         if (c->ring_n > 1000u) c->ring_n = 1000u;
         c->iqring = malloc((size_t)c->ring_n * S2_FIQ_SLOT_BYTES);
         const char *rb = getenv("FPVOS_JOIN_RING_BAD"), *pr = getenv("FPVOS_JOIN_PROBE");
-        const int up = pr ? atoi(pr) : 0;
-        if (pr && c->iqring && up > 6 && up <= 11) {
+        const char *pw = getenv("FPVOS_JOIN_PROBE_WIDTH");
+        const int up = pr ? atoi(pr) : 0, wide = pw && (atoi(pw) == 10 || atoi(pw) == 20 || atoi(pw) == 40) ? atoi(pw) : 0;
+        if (wide && (!l1c_lite || !stream_f || ant > 1u)) { /* stock's L1C cuts a signal off at +-3.5 MHz */
+            fprintf(stderr, "join: FPVOS_JOIN_PROBE_WIDTH needs --l1c-lite and --ant=0 or 1\n");
+            ok = 0;
+        }
+        if (pr && c->iqring && up > (wide ? -2 : 6) && up <= 11) {
+            c->probe_width = wide;
             c->probe = PROBE_WAIT;
             c->probe_mcs = up;
             c->seek = 0; /* while the modem searches by itself, the DSP cannot be told to go back to samples */
-            printf("join: ring: %u slots for %s with a probe of MCS %d\n", c->ring_n, c->ring_path, up);
+            printf("join: ring: %u slots for %s with a probe of MCS %d at %d MHz\n", c->ring_n, c->ring_path, up, wide ? wide : 5);
         } else if (rb && c->iqring) {
             c->ring_bad = atoi(rb);
             c->ring_waits = 1;
@@ -1522,10 +1715,15 @@ int cmd_join(int argc, char **argv) {
     if (comb_ants == 4 && l1c_lite) fe.rx_off = 1u; /* RFIC1 hosts ANT2/3 RX + 5.8 GHz TX: mute ANT2/3 during TX */
     if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
     else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
+    if (c->width && c->rate.max > fpvos_rate_index(8)) c->rate.max = fpvos_rate_index(8); /* a wide link's highest */
+    if (c->width && (!l1c_lite || !stream_f || ant > 1u || comb_ants != 2 || !c->seek || c->probe_width)) {
+        fprintf(stderr, "join: --width needs --l1c-lite, --ant=0 or 1, both antennas and the modem's search\n");
+        ok = 0;
+    }
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--no-rx-mute] [--no-seek] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40] [--no-rx-mute] [--no-seek] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
         free(c);
         return 2;
     }
@@ -1630,6 +1828,7 @@ int cmd_join(int argc, char **argv) {
             fpvos_rx_maps(c->rx, maps);
             fpvos_rx_use_maps(c->rx, s2_bridge_dsp_maps(maps, FPVOS_MAPS_WORDS));
         }
+        if (c->width && (!own_dsp || fpvos_burst_image_load(c->width == 40 ? 4 : c->width / 5) != 0)) c->width = 0;
         /* An air unit in bind mode sends 2.5 MHz half-clock bursts (11,267.8 us cycle,
          * docs/architecture.md), which the 5 MHz receiver never locks to. Probe for them
          * on the same slots so a missing lock is reported as bind mode instead of "no air unit". */
@@ -1818,7 +2017,8 @@ int cmd_join(int argc, char **argv) {
         uint32_t got = 0u;
         /* Locked: let the DSP resample. The lock phase needs raw samples, it also looks for bind mode. */
         pthread_mutex_lock(&c->rx_mu);
-        const uint32_t ddc_f = stream_f && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
+        /* (10 MHz does not fit into 5.6 MS/s: all of it comes as the radio delivers it) */
+        const uint32_t ddc_f = stream_f && !c->probe_width && fpvos_rx_takes_resampled(c->rx) ? S2_STREAM_F_DDC : 0u;
         c->use_bins = ddc_f ? FPVOS_RX_WORDS : FPVOS_RX_SAMPLES;
         fpvos_rx_use_bins(c->rx, c->use_bins);
         pthread_mutex_unlock(&c->rx_mu);
@@ -1844,6 +2044,7 @@ int cmd_join(int argc, char **argv) {
     if (cfg_ok) {
         (void)s2_bridge_sched_stop(&fin, 2000);
         jp_report();
+        if (c->width) printf("join: width: the image and its table %s\n", s2_bridge_burst_check() == 0 ? "are as they were put there" : "have CHANGED");
         printf("join: done epochs=%u fires=%u done=%u misses=%u late=%u wd=%u orders=%u (%u again) video_au=%u rxq_ovf=%u (last_wait=%u hold=%u slots=%u/%u rej=%u)\n",
                epochs, fin.fires, fin.done, fin.misses, fin.late, fin.wd_trips, c->say_no, c->say_again,
                c->video_aus, c->rxq_ovf, fin.last_wait, fin.txdfe_hold, fin.slot_state[0], fin.slot_state[1],
@@ -1895,6 +2096,19 @@ int cmd_join(int argc, char **argv) {
     /* First of all the stock radio: nothing that can go wrong below may leave ours running. */
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
     fprintf(stderr, "fpvos_view: stock O4 radio %s\n", fpvos_radio_stock() == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
+    if (c->rx && getenv("FPVOS_JOIN_OSD")) { /* bench: the last OSD screen, for the air unit's temperature */
+        const ar8030_osd_screen *o = &fpvos_rx_osd(c->rx)->screen;
+        for (int r = 0; r < AR8030_OSD_ROWS; r++) {
+            char line[AR8030_OSD_COLS + 1];
+            int used = 0;
+            for (int k = 0; k < AR8030_OSD_COLS; k++) {
+                const uint8_t v = o->cell[r][k];
+                line[k] = v > 32u && v < 127u ? (char)v : v == 32u || !v ? ' ' : '~';
+                if (line[k] != ' ') used = k + 1;
+            }
+            if (used) printf("join: osd %2d: %.*s\n", r, used, line);
+        }
+    }
     if (c->rx) fpvos_rx_destroy(c->rx);
     if (au_thr_ok) {
         pthread_mutex_lock(&c->au_mu);

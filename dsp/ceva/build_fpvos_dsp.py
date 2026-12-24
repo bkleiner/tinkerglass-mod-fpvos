@@ -465,12 +465,12 @@ def rows_at(a: ca.CevaAsm, label: str, n_src: int, body, n: int = ROW_VECS, stor
     a.nop(2)
 
 
-def times_rows(a: ca.CevaAsm, label: str, by: int | None) -> None:
+def times_rows(a: ca.CevaAsm, label: str, by: int | None, n: int = ROW_VECS) -> None:
     """A row from r0 times the conjugates of the row at `by` (0: r1 is set), or of vi9 in every place, to r2. Three vectors a pass."""
     if by:
         a.mov32_r(by, 1)
     a.mov32_r(64, "s0")
-    a.mov32_d(ROW_VECS // 3 - 1, 1)
+    a.mov32_d(n // 3 - 1, 1)
     a.nop(7)
     a.mov_lci0(1)
     a.nop(3)
@@ -490,13 +490,13 @@ def times_rows(a: ca.CevaAsm, label: str, by: int | None) -> None:
     a.nop(2)
 
 
-def emit_smooth(a: ca.CevaAsm, label: str, dst: int) -> None:
-    """dst = SUM over 11 tones, mirrored at the ends."""
-    n = ROW // 4
+def emit_smooth(a: ca.CevaAsm, label: str, dst: int, src: int = SUM, vecs: int = ROW_VECS) -> None:
+    """dst = the row at src, which has room for 5 words on both sides, over 11 tones, mirrored at the ends."""
+    n = vecs * 16
     for i in range(1, 6):
         for to, of in ((-i, i), (n - 1 + i, n - 1 - i)):
-            load(a, SUM + 4 * of, 2)
-            store(a, 2, SUM + 4 * to)
+            load(a, src + 4 * of, 2)
+            store(a, 2, src + 4 * to)
 
     def first() -> None:
         a.vmpyxp_conj("vi0", "vi3", "vi2")
@@ -516,13 +516,13 @@ def emit_smooth(a: ca.CevaAsm, label: str, dst: int) -> None:
         fill(a, 0, "vi3")
         if i:
             a.mov32_r(dst, 3)
-            rows(a, f"{label}_{i}", [SUM - 4 * i, SUM + 4 * i], dst, more)
+            rows(a, f"{label}_{i}", [src - 4 * i, src + 4 * i], dst, more, vecs)
         else:
-            rows(a, f"{label}_{i}", [SUM], dst, first)
+            rows(a, f"{label}_{i}", [src], dst, first, vecs)
 
 
-def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body) -> None:
-    """a4, a5: the sums of the low and of the high halves of what body makes in vi2 of the rows at `src`."""
+def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body, n: int = ROW_VECS, tmp: int = SUMS) -> None:
+    """a4, a5: the sums of the low and of the high halves of what body makes in vi2 of the rows at `src`. tmp: two vectors."""
     a.vmovi(16, 0)
     a.vmovi(-16, 1)
     a.vxor("vo0", "vo0", "vo0")
@@ -543,13 +543,13 @@ def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body) -> None:
     for i, at in enumerate(src):
         a.mov32_r(at, i)
     a.nop(2)
-    rows_at(a, label, len(src), add, store=False)
-    a.mov32_r(SUMS, 3)
+    rows_at(a, label, len(src), add, n, store=False)
+    a.mov32_r(tmp, 3)
     a.nop(3)
     a.vstdw("vo0", 3, mode="s0")
     a.vstdw("vo1", 3, mode="s0")
     a.nop(2)
-    a.mov32_r(SUMS, 3)
+    a.mov32_r(tmp, 3)
     a.mov32_d(0, 4)
     a.mov32_d(0, 5)
     a.nop(5)
@@ -561,7 +561,7 @@ def emit_sums(a: ca.CevaAsm, label: str, src: list[int], body) -> None:
     a.nop(1)
 
 
-def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: int) -> None:
+def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: int, tmp: int = SUMS) -> None:
     """a7: how far to shift n vectors up (< 0: down, by `downs` at most) for their highest bit to be `top`."""
     a.vmovi(-15, 1)
     a.vxor("vi4", "vi4", "vi4")
@@ -581,16 +581,16 @@ def emit_highest(a: ca.CevaAsm, label: str, src: int, n: int, top: int, downs: i
     a.mov32_r(src, 0)
     a.nop(3)
     rows_at(a, label, 1, seen, n, store=False)
-    emit_highest_of(a, top, downs)
+    emit_highest_of(a, top, downs, tmp)
 
 
-def emit_highest_of(a: ca.CevaAsm, top: int, downs: int) -> None:
+def emit_highest_of(a: ca.CevaAsm, top: int, downs: int, tmp: int = SUMS) -> None:
     """The same from the bits seen, in vi4."""
-    a.mov32_r(SUMS, 1)
+    a.mov32_r(tmp, 1)
     a.nop(3)
     a.vstdw("vi4", 1)
     a.nop(2)
-    a.mov32_r(SUMS, 1)
+    a.mov32_r(tmp, 1)
     a.mov32_d(0, 4)
     a.nop(5)
     for _ in range(16):
@@ -1922,7 +1922,7 @@ def emit_rate(a: ca.CevaAsm) -> None:
     store(a, 2, RATE_AT)
 
 
-def emit_reply(a: ca.CevaAsm) -> None:
+def emit_reply(a: ca.CevaAsm, tables: kern.FftTableLayout = FFT_TABLES) -> None:
     """The tones are the same value or its opposite. Put in backwards (carrier f at bin -f), the transform is the inverse one."""
     load_arg(a, 0, 0)
     a.mov32_d(REPLY_MSG, 1)
@@ -1971,7 +1971,7 @@ def emit_reply(a: ca.CevaAsm) -> None:
     a.nop(5)
     store(a, 0, FFT_ARG)
     store(a, 1, FFT_OUT)
-    kern.emit_fourstep_fft_body(a, FFT512, FFT_TABLES, FFT_ARG, FFT_OUT, 0)
+    kern.emit_fourstep_fft_body(a, FFT512, tables, FFT_ARG, FFT_OUT, 0)
     a.mov32_r(REPLY_SYM + SYMBOL * 4 - REPLY_CP * 4, 0)
     a.mov32_r(REPLY_SYM, 1)
     a.mov32_r(64, "s0")
