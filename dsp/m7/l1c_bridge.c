@@ -133,10 +133,10 @@ struct fpvos_l1c_shm {
     volatile uint32_t dsp_ours;       /* +0x88: AP -> L1C: our DSP image runs, drop the messages to the stock one */
     volatile uint32_t dsp_dropped;    /* +0x8c: messages dropped */
     volatile uint32_t rx_rate2;       /* +0x90: AP -> L1C: FIQ_MAGIC: receive at 11.2 MS/s */
-    volatile uint32_t rxdfe_ctl;      /* +0x94: AP -> L1C: FPVOS_RXDFE_CTL_* (0 = HW DCOC + safe boot-cal IQMC on) */
+    volatile uint32_t unused94;       /* +0x94 */
     volatile uint32_t rxdfe_desc18;   /* +0x98: last RXDFE desc+0x18 (d[6]) after DCOC/IQMC guard */
 };
-_Static_assert(offsetof(struct fpvos_l1c_shm, rxdfe_ctl) == 0x94u, "rxdfe_ctl offset");
+_Static_assert(offsetof(struct fpvos_l1c_shm, rxdfe_desc18) == 0x98u, "rxdfe_desc18 offset");
 
 struct fpvos_rfc_cmd {
     volatile uint32_t arm_magic;                   /* +0x00: 'RFC1' arms one-shot; L1C clears to 0 */
@@ -702,7 +702,7 @@ int fpvos_l1c_rxdfe_body(uint32_t path, void *cfg, void *desc) {
                     fpvos_rxdfe_cal_entry((const uint32_t *)(uintptr_t)TG_S2DSP_L1C_IQ_CAL_SHM,
                                           FPVOS_RXDFE_CAL_BAND_5G8, path, &cal);
                 }
-                fpvos_rxdfe_apply_hw_cal(d, &cal, st->rxdfe_ctl);
+                fpvos_rxdfe_apply_hw_cal(d, &cal);
             }
         }
         st->rxdfe_desc18 = d[6];

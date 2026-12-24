@@ -27,17 +27,8 @@
 #define FPVOS_GAIN_LOOK            8u       /* ms */
 #define FPVOS_GAIN_PATIENCE        8u       /* looks in a row that were too quiet */
 #define FPVOS_GAIN_MAX_UP          2u       /* a step up too far costs more than a slow recovery */
-#define FPVOS_GAIN_TRIM_MIN        (-12)
-#define FPVOS_GAIN_TRIM_MAX        12
 
-/* Optional packed control word in DUPLEX_OP_RXGAIN a0 (0 = legacy: keep current trims/FEM):
- *   bits [7:0]   : signed int8 gain-table trim for antenna 0 (-12..+12 steps)
- *   bits [15:8]  : signed int8 gain-table trim for antenna 1 (-12..+12 steps)
- *   bits [23:16] : external FEM Bank 2 LNA bypass mask (strictly masked to 0x14: pins 18 & 20)
- *   bit  31      : valid flag (1 = apply trims and FEM bypass mask) */
-#define FPVOS_RXGAIN_CTL_VALID     0x80000000u
-#define FPVOS_RXGAIN_FEM_BYP_MASK  0x14u
-/* Bench, without the valid flag: what a wide link has to get over (join: FPVOS_GAP) */
+/* Bench, in DUPLEX_OP_RXGAIN a0: what a wide link has to get over (join: FPVOS_GAP) */
 #define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's */
 #define FPVOS_RXGAIN_MUTE          0x02000000u /* no replies */
 #define FPVOS_RXGAIN_SHIFT         0x04000000u /* once: the next burst is looked for 1 ms too late, as if the air unit had moved */
@@ -52,44 +43,9 @@ typedef struct {
 #define FPVOS_RXGAIN_FN     static inline
 #endif
 
-static inline uint32_t fpvos_rxgain_ctl_pack(int8_t trim0, int8_t trim1, uint8_t fem_bypass_mask) {
-    if (trim0 < FPVOS_GAIN_TRIM_MIN) trim0 = FPVOS_GAIN_TRIM_MIN;
-    if (trim0 > FPVOS_GAIN_TRIM_MAX) trim0 = FPVOS_GAIN_TRIM_MAX;
-    if (trim1 < FPVOS_GAIN_TRIM_MIN) trim1 = FPVOS_GAIN_TRIM_MIN;
-    if (trim1 > FPVOS_GAIN_TRIM_MAX) trim1 = FPVOS_GAIN_TRIM_MAX;
-    return FPVOS_RXGAIN_CTL_VALID
-         | ((uint32_t)(uint8_t)trim0)
-         | ((uint32_t)(uint8_t)trim1 << 8)
-         | ((uint32_t)(fem_bypass_mask & FPVOS_RXGAIN_FEM_BYP_MASK) << 16);
-}
-
-static inline int8_t fpvos_rxgain_ctl_trim(uint32_t ctl, uint32_t ant) {
-    if (!(ctl & FPVOS_RXGAIN_CTL_VALID) || ant > 1u) return 0;
-    int8_t t = (int8_t)((ctl >> (ant * 8u)) & 0xffu);
-    if (t < FPVOS_GAIN_TRIM_MIN) t = FPVOS_GAIN_TRIM_MIN;
-    if (t > FPVOS_GAIN_TRIM_MAX) t = FPVOS_GAIN_TRIM_MAX;
-    return t;
-}
-
-static inline uint8_t fpvos_rxgain_ctl_fem_bypass(uint32_t ctl) {
-    if (!(ctl & FPVOS_RXGAIN_CTL_VALID)) return 0u;
-    return (uint8_t)((ctl >> 16) & FPVOS_RXGAIN_FEM_BYP_MASK);
-}
-
-/* Clamped Band 4 RFIC gain table index [0 .. steps-1] from stock base, AGC down, and signed trim. */
-static inline uint32_t fpvos_rx_gain_index(uint32_t base, uint32_t down, int32_t trim, uint32_t steps) {
-    if (steps == 0u) return 0u;
-    if (trim < FPVOS_GAIN_TRIM_MIN) trim = FPVOS_GAIN_TRIM_MIN;
-    if (trim > FPVOS_GAIN_TRIM_MAX) trim = FPVOS_GAIN_TRIM_MAX;
-    int32_t k = (int32_t)base + (int32_t)down + trim;
-    if (k < 0) k = 0;
-    if ((uint32_t)k >= steps) k = (int32_t)(steps - 1u);
-    return (uint32_t)k;
-}
-
-/* True when AGC is pinned at max attenuation while power still clips -> external FEM LNA bypass needed. */
-static inline int fpvos_rx_gain_needs_lna_bypass(uint32_t down, uint32_t power) {
-    return down >= FPVOS_GAIN_MAX_DOWN && power > FPVOS_GAIN_CLIP;
+/* Index into the Band 4 gain table: `down` steps below `base`, at most the last one */
+static inline uint32_t fpvos_rx_gain_index(uint32_t base, uint32_t down, uint32_t steps) {
+    return !steps ? 0u : base + down < steps ? base + down : steps - 1u;
 }
 
 /* The radio has the new gain: the ms under way was still received at the old one */

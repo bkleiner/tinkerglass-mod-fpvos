@@ -1223,42 +1223,17 @@ static void test_bb28_and_rfc_tx_builders(void) {
     assert(prog.desc_words[13] == 0x301001eau);                   /* TXDFE2 STOP strobe */
     assert((prog.desc_words[14] & 0xf8000000u) == 0x90000000u);   /* unconditional TX-off SPI0 cmd */
 
-    /* Opt-in internal AFE lane strobes target 0x3e/0x3f for TXDFE2/3 (omitted by default) */
-    {
-        ar8030_s2_rfc_tx_fe_opts gfe;
-        memset(&gfe, 0, sizeof gfe);
-        gfe.afe_gpio_en = 1u;
-        ar8030_s2_rfc_tx_prog gp;
-        assert(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x00u, 0x20u, 205824u, &gfe, &gp) == 0);
-        assert(gp.desc_count == 22u);
-        assert(gp.desc_words[7] == 0x238d0001u);                  /* pin 0x3e = 1 */
-        assert(gp.desc_words[15] == 0x238c0001u);                 /* pin 0x3e = 0 */
-        assert(gp.desc_words[16] == 0x238e0001u);                 /* pin 0x3f = 0 */
-    }
-
-    /* Extended front-end opts: MIPI RFFE FEM switch + Bank-1 FEM + optional RFIC bank-0 TX strobe */
+    /* The FEM's switch, around the burst */
     {
         ar8030_s2_rfc_tx_fe_opts fe;
         memset(&fe, 0, sizeof fe);
-        fe.tx_strobe_reg[0] = 0x26u;
-        fe.rffe_en = 1u;
-        fe.rffe_port = 1u;
-        fe.rffe_usid = 0xau;
-        fe.rffe_tx_mode = 0x03u;
-        fe.rffe_rx_mode = 0x01u;
         fe.fem_bank1_en = 1u;
         fe.fem_bank1_tx = 0x57u;
         fe.fem_bank1_rx = 0x4bu;
         ar8030_s2_rfc_tx_prog pfe;
         assert(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x00u, 0x20u, 204800u, &fe, &pfe) == 0);
-        assert(pfe.spi_count == 20u); /* 6 TX-on SPI + 6 TX-off SPI + 8 RFFE FIFO words (strobe ignored) */
-        assert(pfe.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
-        assert(pfe.desc_words[7] == ar8030_s2_rfc_rffe_cmd(1u, 2u, 12u));
-        assert(pfe.desc_words[8] == 0x29570001u);
-        assert(pfe.spi_words[12] == 0x01a00001u && pfe.spi_words[13] == 0x03u);
-        assert(pfe.spi_words[14] == 0x01a0001cu && pfe.spi_words[15] == 0x07u);
-        assert(pfe.spi_words[16] == 0x01a00001u && pfe.spi_words[17] == 0x01u);
-        assert(pfe.spi_words[18] == 0x01a0001cu && pfe.spi_words[19] == 0x07u);
+        assert(pfe.spi_count == 12u && pfe.desc_count <= AR8030_S2_RFC_MAX_DESC_WORDS);
+        assert(pfe.desc_words[7] == 0x29570001u);
     }
 
     /* Leading wait split / patch */

@@ -176,39 +176,21 @@ typedef struct {
 } ar8030_ul_slot;
 
 typedef struct {
-    uint8_t  tx_strobe_reg[2]; /* unused: was an RX-chain DCOC strobe (0x21/0x29) experiment; ignored */
-    uint8_t  rffe_en;          /* nonzero to emit MIPI RFFE FEM TX-on / unconditional RX-restore pairs */
-    uint8_t  rffe_port;        /* MIPI RFFE master port (0..3) */
-    uint8_t  rffe_usid;        /* MIPI RFFE slave USID (0..15) */
-    uint8_t  rffe_tx_mode;     /* FEM reg 0x01 value for TX mode */
-    uint8_t  rffe_rx_mode;     /* FEM reg 0x01 value for RX restore */
-    uint8_t  rffe_ant_sw;      /* nonzero: write reg 0x00 (antenna switch, one-hot 1/2/4) instead of 0x01, as stock L1C
-                                * 0x73055536 does on the antenna command: port 2 = chain 0, port 3 = chain 1, USID 0x0b */
-    uint8_t  afe_gpio_en;      /* nonzero: emit internal AFE lane T/R strobes (0x3e/0x3f); 0 (default) omits them so RXDFE reports stay continuous */
-    uint8_t  no_gpio;          /* nonzero: force-omit AFE RFC GPIO strobes even if afe_gpio_en is set */
     uint8_t  fem_bank1_en;     /* nonzero: emit RFC GPIO_BANK 1 (0x5200c814, 5.8G FEM) TX-on & unconditional RX-restore */
     uint8_t  fem_bank1_tx;     /* Bank 1 byte for TX (e.g. G3 Ch0 PA TX = 0x57, keeping Ch1/RX2/3 in RX) */
     uint8_t  fem_bank1_rx;     /* Bank 1 byte for RX restore (e.g. G3 all-RX = 0x4b) */
     uint8_t  fem_bank2_en;     /* nonzero: emit RFC GPIO_BANK 2 (0x5200c818, antenna/aux switch) TX & restore writes */
     uint8_t  fem_bank2_tx;     /* Bank 2 byte during TX */
     uint8_t  fem_bank2_rx;     /* Bank 2 byte restored after TX (G3 idle: 0x02) */
-    uint8_t  tx_bank_init;     /* 5G TX chain banks 3 (ch0) / 8 (ch1), stock 5.8 GHz values: 1 = tank tuning only
-                                * (0x45/0x41, stock BLLK 0x12bfc), 2 = tank + bias/LPF init (s2-docs 04 TX banks) */
-    uint8_t  tx_aux;           /* nonzero: stock's second 5G enable variant (fw 1600 L1C 0x13188): after 0x10/0x38=0x07 write
-                                * bank 3/8 0x72=0x91, then 0x16/0x3e=0x7b instead of 0x6b */
-    uint8_t  tx_wake;          /* nonzero: broadcast TX banks (0x78c3, bank 2) 0x42=0x69 wake before TX, 0x68 sleep after
-                                * (s2-docs 04 idle deep wake/sleep; TX chains may be asleep outside a stock link) */
     uint8_t  rx_off;           /* nonzero: 5G RX chain of the transmitting RFIC (ant 2/3) off before TX (0x2000/0x2800),
                                 * restore 0x2001,0x217d,0x217c after; ant 0/1 stay on */
     uint8_t  rx_mute;          /* nonzero: both 5G RX chains of the other RFIC (ant 0/1) off during the burst, as stock does
                                 * for its own TX (s2-docs 07), to avoid the DC steps in the 1 ms after our reply. Off right
                                 * after the TXDFE start strobe (the start time stays), on again after TX off */
-    uint8_t  tx_route;         /* nonzero: write 5G TX block +1 (0x11/0x39) before TX on; 0x0b = normal output.
-                                * Boot IqCali leaves it at 0x4b (internal loopback) on goggles that never TX. */
 } ar8030_s2_rfc_tx_fe_opts;
 
 typedef struct {
-    uint32_t spi_words[AR8030_S2_RFC_MAX_SPI_WORDS]; /* RFC FIFO words: 16-bit SPI or 32-bit MIPI RFFE */
+    uint32_t spi_words[AR8030_S2_RFC_MAX_SPI_WORDS]; /* RFC FIFO words: 16-bit SPI words */
     uint32_t desc_words[AR8030_S2_RFC_MAX_DESC_WORDS];
     uint16_t spi_count;
     uint16_t desc_count;
@@ -268,8 +250,6 @@ int ar8030_rhythm_next_ul_bb28(const ar8030_rhythm_tracker *rt,
  * chain off/on with rx_off or rx_mute.
  * Enforces the TX gain clamp (AR8030_S2_TX_GAIN_SAFE_MIN..MAX) and <= 2.000 ms duration. */
 int      ar8030_s2_tx_gain_is_safe(uint8_t gain_code);
-uint32_t ar8030_s2_rfc_gpio_cmd(uint8_t pin, uint8_t val, uint16_t wait);
-uint32_t ar8030_s2_rfc_rffe_cmd(uint8_t rffe_port, uint8_t pair_count, uint16_t fifo_off);
 size_t   ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
                                    uint16_t *out_words, size_t max_words);
 size_t   ar8030_s2_build_tx_off_spi(uint16_t *out_words, size_t max_words);

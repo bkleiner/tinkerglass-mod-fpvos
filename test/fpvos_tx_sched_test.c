@@ -174,19 +174,6 @@ static void test_gates(void) {
         CHECK(ar8030_s2_build_rfc_tx_prog(0u, cm, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u, 204800u, &p) == 0);
         CHECK(p.spi_count <= 64u && p.desc_count >= 4u && p.desc_count <= 32u);
         CHECK(fpvos_sched_spi_safe(p.spi_words, p.spi_count));
-        /* RFFE + RFIC strobe program must also pass the LIVE safety gate */
-        ar8030_s2_rfc_tx_fe_opts fe;
-        memset(&fe, 0, sizeof fe);
-        fe.tx_strobe_reg[0] = 0x26u;
-        fe.tx_strobe_reg[1] = 0x2eu;
-        fe.rffe_en = 1u;
-        fe.rffe_port = 0u;
-        fe.rffe_usid = 0x5u;
-        fe.rffe_tx_mode = 0x03u;
-        fe.rffe_rx_mode = 0x01u;
-        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u, 204800u, &fe, &p) == 0);
-        CHECK(p.spi_count <= 64u && p.desc_count <= 32u);
-        CHECK(fpvos_sched_spi_safe(p.spi_words, p.spi_count));
         /* without the TX-off tail the TX chain stays on: must be rejected */
         size_t n_on = ar8030_s2_build_tx_on_spi(cm, AR8030_S2_TX_GAIN_SAFE_MIN, 0x20u, raw_on, 32u);
         for (uint32_t i = 0; i < n_on; i++) spi[i] = raw_on[i];
@@ -230,10 +217,10 @@ static void test_gates(void) {
     CHECK(!fpvos_sched_spi_safe(bank3_bad, 4u));                 /* non-stock bias value */
     uint32_t bc_rx[5] = { 0x0780u, 0x783cu, 0x7c02u, 0x4269u, 0x7800u };
     CHECK(!fpvos_sched_spi_safe(bc_rx, 5u));                     /* RX-bank broadcast is not ours */
-    /* full programs with both options pass the gate */
+    /* full programs pass the gate */
     for (uint8_t cm = 1u; cm <= 3u; cm++) {
         ar8030_s2_rfc_tx_fe_opts fo; memset(&fo, 0, sizeof fo);
-        fo.tx_wake = 1u; fo.rx_off = 1u; fo.tx_route = 0x0bu; fo.tx_bank_init = 2u;
+        fo.rx_off = 1u;
         ar8030_s2_rfc_tx_prog pp;
         CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, 0x15u, 0x20u, 2000u, &fo, &pp) == 0);
         CHECK(fpvos_sched_spi_safe(pp.spi_words, pp.spi_count));
@@ -284,46 +271,15 @@ static void test_gates(void) {
         CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x15u, 0x20u, burst, &fo, &b) != 0); /* port 0 transmits */
     }
     /* stock's second enable variant: exact words only, still must end off */
-    for (uint8_t cm = 1u; cm <= 3u; cm++) {
-        ar8030_s2_rfc_tx_fe_opts fo; memset(&fo, 0, sizeof fo);
-        fo.tx_aux = 1u;
-        ar8030_s2_rfc_tx_prog pp;
-        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, 0x15u, 0x20u, 2000u, &fo, &pp) == 0);
-        CHECK(fpvos_sched_spi_safe(pp.spi_words, pp.spi_count));
-        fo.tx_wake = 1u; fo.rx_off = 1u; fo.tx_route = 0x0bu; fo.tx_bank_init = 2u;
-        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, 0x15u, 0x20u, 2000u, &fo, &pp) == 0);
-        CHECK(pp.spi_count <= 64u && fpvos_sched_spi_safe(pp.spi_words, pp.spi_count));
-    }
     uint32_t aux_ok[11] = { 0x0780u, 0x7c00u, 0x1715u, 0x160fu, 0x1007u, 0x7c03u, 0x7291u, 0x7c00u, 0x167bu, 0x1000u, 0x160fu };
     CHECK(fpvos_sched_spi_safe(aux_ok, 11u));
     CHECK(!fpvos_sched_spi_safe(aux_ok, 9u));                    /* TX left on */
     uint32_t aux_bad[4] = { 0x0780u, 0x7c03u, 0x72ffu, 0x7c00u };
     CHECK(!fpvos_sched_spi_safe(aux_bad, 4u));                   /* non-stock value */
-    /* full stock deep wake: exact words only */
-    for (uint8_t cm = 1u; cm <= 3u; cm++) {
-        ar8030_s2_rfc_tx_fe_opts fo; memset(&fo, 0, sizeof fo);
-        fo.tx_wake = 2u; fo.rx_off = 1u; fo.tx_route = 0x0bu; fo.tx_aux = 1u;
-        ar8030_s2_rfc_tx_prog pp;
-        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, 0x15u, 0x20u, 2000u, &fo, &pp) == 0);
-        CHECK(pp.spi_count <= 64u && fpvos_sched_spi_safe(pp.spi_words, pp.spi_count));
-        fo.tx_bank_init = 1u;
-        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, cm, 0x15u, 0x20u, 2000u, &fo, &pp) != 0);
-    }
     uint32_t bank1_bad[4] = { 0x0780u, 0x7c01u, 0x5400u, 0x7c00u };
     CHECK(!fpvos_sched_spi_safe(bank1_bad, 4u));                 /* sleep value would stop the LO */
     uint32_t rxbank_bad[6] = { 0x0780u, 0x783cu, 0x7c04u, 0x4368u, 0x7800u, 0x7c00u };
     CHECK(!fpvos_sched_spi_safe(rxbank_bad, 6u));                /* RX banks may only be woken */
-    /* chain 0 antenna switch select: RFFE port 2, USID 0x0b, reg 0x00 = one-hot, then the 0x1c trigger */
-    {
-        ar8030_s2_rfc_tx_fe_opts fo; memset(&fo, 0, sizeof fo);
-        fo.rffe_en = 1u; fo.rffe_port = 2u; fo.rffe_usid = 0x0bu; fo.rffe_ant_sw = 1u; fo.rffe_tx_mode = fo.rffe_rx_mode = 2u;
-        ar8030_s2_rfc_tx_prog pp;
-        CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x15u, 0x20u, 2000u, &fo, &pp) == 0);
-        CHECK(fpvos_sched_spi_safe(pp.spi_words, pp.spi_count));
-        uint32_t k = pp.spi_count - 8u;
-        CHECK(pp.spi_words[k] == 0x01b00000u && pp.spi_words[k + 1u] == 2u);
-        CHECK(pp.spi_words[k + 2u] == 0x01b0001cu && pp.spi_words[k + 3u] == 7u);
-    }
     uint32_t bcast[3] = { 0x0780u, 0x78c3u, 0x7c00u };
     CHECK(!fpvos_sched_spi_safe(bcast, 3u));                     /* broadcast/bank writes */
 

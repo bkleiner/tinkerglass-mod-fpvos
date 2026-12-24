@@ -611,12 +611,11 @@ static uint32_t bb_now(void);
  * (and is shared with timed 5.8 GHz TX bursts, while port 0 is shared with rx_mute): all writes wait for
  * fpvos_sched_spi0_free() away from our reply. Touches bank-0 RX gain registers 0x25/0x2d only, never TX ones. */
 #define RXGAIN_STEPS        FPVOS_GAIN_TABLE_STEPS
-#define RF_GPIO_BANK2       ((uint32_t)TG_S2DSP_RF_GPIO_BANK2_MMIO)
 #define RXGAIN_WORD(i)      REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_WORD + 4u * (i)) /* [24:17] = gain byte */
 #define RXGAIN_EVERY        8u /* frames (1 ms) between rewrites */
 #define RXGAIN_AUTO         0xffffffffu
 #define RXGAIN_OURS         79872u      /* 650 us: half a ms, and the switching */
-static uint32_t g_rxg_on, g_rxg_fix, g_rxg_ctl, g_rxg_fem_set, g_rxg_base[4], g_rxg_n, g_rxg_err, g_rxg_tlm[4], g_rxg_due;
+static uint32_t g_rxg_on, g_rxg_fix, g_rxg_base[4], g_rxg_n, g_rxg_err, g_rxg_tlm[4], g_rxg_due;
 static fpvos_rx_gain g_rxg[4];
 
 __attribute__((noinline, minsize))
@@ -665,7 +664,7 @@ static void rxgain_apply(void) {
             }
             uint32_t base = (g_rxg_fix == RXGAIN_AUTO) ? g_rxg_base[a] : 0u;
             uint32_t down = (g_rxg_fix == RXGAIN_AUTO) ? g_rxg[a].down : (g_rxg_fix & 63u);
-            packed |= fpvos_rx_gain_index(base, down, fpvos_rxgain_ctl_trim(g_rxg_ctl, a), RXGAIN_STEPS) << (a << 3);
+            packed |= fpvos_rx_gain_index(base, down, RXGAIN_STEPS) << (a << 3);
         }
         g_rxg_on = 1u;
         uint32_t bad = (l1c_lite_rpc(FPVOS_L1C_CMD_SET_GAIN_STEPS, n_ant == 4u ? 0x0fu : 0x03u, packed, 0u) != FPVOS_L1C_OK);
@@ -697,7 +696,7 @@ static void rxgain_apply(void) {
             for (uint32_t ch = 0u; ch < 2u; ch++) {
                 const uint32_t a = 2u * p + ch;
                 const uint32_t down = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : g_rxg_fix & 63u;
-                const uint32_t k = fpvos_rx_gain_index(g_rxg_base[a], down, fpvos_rxgain_ctl_trim(g_rxg_ctl, a), RXGAIN_STEPS);
+                const uint32_t k = fpvos_rx_gain_index(g_rxg_base[a], down, RXGAIN_STEPS);
                 const uint32_t byte = REG32(t + 4u * k) & 0xffu;
                 if (!bad) bad = rfspi_write(p, (ch ? 0x2d00u : 0x2500u) | byte);
                 g_rxg_tlm[a] = 0x80000000u | down << 24 | (g_rxg_err & 0xffu) << 16 | k << 8 | byte;
@@ -706,11 +705,6 @@ static void rxgain_apply(void) {
             }
             g_rxg_err += bad;
         }
-    }
-    const uint32_t byp = fpvos_rxgain_ctl_fem_bypass(g_rxg_ctl);
-    if (byp || g_rxg_fem_set) {
-        REG32(RF_GPIO_BANK2) = (REG32(RF_GPIO_BANK2) & ~FPVOS_RXGAIN_FEM_BYP_MASK) | byp;
-        g_rxg_fem_set = byp;
     }
 }
 
@@ -1345,7 +1339,6 @@ static uint32_t duplex_poll(void *dev, uint32_t max_pkts) {
                 g_ul_known = 1u;
             }
         } else if (h->cmd == DUPLEX_OP_RXGAIN) {
-            if (h->a0 & FPVOS_RXGAIN_CTL_VALID) g_rxg_ctl = h->a0;
             g_rxg_fix = h->a1;
             g_rxg_due = 1u;
         } else if (h->cmd == DUPLEX_OP_TURN && h->a1 == 4u * FPVOS_ORDER_WORDS && g_dsp_state == DSP_RUNS) {
@@ -1884,7 +1877,6 @@ static void fpvos_ap_task(void *arg) {
             async_pool_init();
             uint32_t last_seq = l1c[8u]; /* st->last_seq at +0x20 */
             l1c[1u] = ant_sel;
-            l1c[37u] = (req->a0 >> 14) & 3u; /* rxdfe_ctl: DCOC_OFF (bit 0 = 0x4000), IQMC_OFF (bit 1 = 0x8000) */
             __asm__ volatile("dsb sy" ::: "memory");
             uint32_t dump = get_live_dump_base();
             if (ring) {

@@ -820,13 +820,12 @@ static void duplex_reset(void) {
 
 /* ---- RX gain (SPI port 0 ANT0/1 + SPI port 1 ANT2/3, or standalone L1C RPC) ---- */
 #define RXGAIN_STEPS        FPVOS_GAIN_TABLE_STEPS
-#define RF_GPIO_BANK2       ((uint32_t)TG_S2DSP_RF_GPIO_BANK2_MMIO)
 #define RXGAIN_WORD(i)      REG32((uint32_t)TG_S2DSP_L1C_RX_GAIN_WORD + 4u * (i))
 #define RXGAIN_EVERY        8u
 #define RXGAIN_AUTO         0xffffffffu
 #define RXGAIN_OURS         79872u
 static uint32_t g_bench;                /* FPVOS_RXGAIN_BLIND, _MUTE, _SHIFT */
-static uint32_t g_rxg_on, g_rxg_fix, g_rxg_ctl, g_rxg_fem_set, g_rxg_base[4], g_rxg_n, g_rxg_err, g_rxg_tlm[4], g_rxg_due;
+static uint32_t g_rxg_on, g_rxg_fix, g_rxg_base[4], g_rxg_n, g_rxg_err, g_rxg_tlm[4], g_rxg_due;
 static fpvos_rx_gain g_rxg[4];
 
 static uint32_t rfspi_write(uint32_t port, uint32_t word) {
@@ -873,7 +872,7 @@ static uint32_t rxgain_lite_steps(uint32_t n_ant) {
     for (uint32_t a = 0u; a < n_ant; a++) {
         uint32_t base = (g_rxg_fix == RXGAIN_AUTO) ? g_rxg_base[a] : 0u;
         uint32_t down = (g_rxg_fix == RXGAIN_AUTO) ? g_rxg[a].down : (g_rxg_fix & 63u);
-        uint32_t k = fpvos_rx_gain_index(base, down, fpvos_rxgain_ctl_trim(g_rxg_ctl, a), RXGAIN_STEPS);
+        uint32_t k = fpvos_rx_gain_index(base, down, RXGAIN_STEPS);
         packed |= (k << (a << 3));
     }
     return packed;
@@ -887,14 +886,6 @@ static void rxgain_lite_done(uint32_t n_ant, uint32_t bad) {
         if (!bad) fpvos_rx_gain_written(&g_rxg[a]);
     }
     g_rxg_err += bad;
-}
-
-static void rxgain_fem(void) {
-    const uint32_t byp = fpvos_rxgain_ctl_fem_bypass(g_rxg_ctl);
-    if (byp || g_rxg_fem_set) {
-        REG32(RF_GPIO_BANK2) = (REG32(RF_GPIO_BANK2) & ~FPVOS_RXGAIN_FEM_BYP_MASK) | byp;
-        g_rxg_fem_set = byp;
-    }
 }
 
 static void rxgain_apply(void) {
@@ -921,7 +912,7 @@ static void rxgain_apply(void) {
             for (uint32_t ch = 0u; ch < 2u; ch++) {
                 const uint32_t a = 2u * p + ch;
                 const uint32_t down = g_rxg_fix == RXGAIN_AUTO ? g_rxg[a].down : g_rxg_fix & 63u;
-                const uint32_t k = fpvos_rx_gain_index(g_rxg_base[a], down, fpvos_rxgain_ctl_trim(g_rxg_ctl, a), RXGAIN_STEPS);
+                const uint32_t k = fpvos_rx_gain_index(g_rxg_base[a], down, RXGAIN_STEPS);
                 const uint32_t byte = REG32(t + 4u * k) & 0xffu;
                 if (!bad) bad = rfspi_write(p, (ch ? 0x2d00u : 0x2500u) | byte);
                 g_rxg_tlm[a] = 0x80000000u | (down << 24) | ((g_rxg_err & 0xffu) << 16) | (k << 8) | byte;
@@ -931,7 +922,6 @@ static void rxgain_apply(void) {
             g_rxg_err += bad;
         }
     }
-    rxgain_fem();
 }
 
 static void rxgain_keep(void) {
@@ -1909,9 +1899,8 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
             }
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_RXGAIN) {
-            if (h.a0 & FPVOS_RXGAIN_CTL_VALID) g_rxg_ctl = h.a0;
             g_rxg_fix = h.a1;
-            g_bench = h.a0 & FPVOS_RXGAIN_CTL_VALID ? 0u : h.a0;
+            g_bench = h.a0;
             g_rxg_due = 1u;
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_TURN && h.a1 == 4u * FPVOS_ORDER_WORDS && g_dsp_state == DSP_RUNS) {
@@ -2566,7 +2555,6 @@ static void burst_gain_set(void) {
     if (burst_us_to(next) < 600) return;
     g_rxg_due = 0u;
     g_b.gain_seq = l1c_lite_post(FPVOS_L1C_CMD_SET_GAIN_STEPS, 0x03u, rxgain_lite_steps(2u), 0u);
-    rxgain_fem();
 }
 
 /* The next step, if there is one. Never waits. 1: the DSP is gone, or the air unit; 2: burst_change() is due */
@@ -3009,7 +2997,6 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         }
         uint32_t last_seq = l1c[8u];
         l1c[1u] = ant_sel;
-        l1c[37u] = (req->a0 >> 14) & 3u; /* rxdfe_ctl: DCOC_OFF (bit 0 = 0x4000), IQMC_OFF (bit 1 = 0x8000) */
         cm7_dsb();
         uint32_t dump = get_live_dump_base();
         if (ring) {

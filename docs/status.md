@@ -17,8 +17,8 @@ From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS
 aircraft in Select Aircraft ends it; BACK does not. It needs the assets below in `/data/tinkerglass/data/fpvos`
 and a paired air unit.
 
-A session runs our own L1C firmware (`join --l1c-lite`) since 2026-12-24; `FPVOS_L1C_STOCK=1` in its environment goes back to
-DJI's with our hooks. `join` by hand still takes DJI's unless told otherwise. On the bench our AP firmware linked in 14 of 14
+Sessions run our own L1C firmware since 2026-12-24, and `join` by hand too since 2026-12-25; `FPVOS_L1C_STOCK=1` in the environment goes back to
+DJI's with our hooks (5 MHz only). On the bench our AP firmware linked in 14 of 14
 starts with our L1C, and in 31 of 34 with DJI's. From the menu: 2 of 2, 858 and 375 pictures, none lost. Pairing is untried
 with it.
 
@@ -45,18 +45,20 @@ Not tried yet:
 On the bench:
 
 ```sh
-fpvos_view join --assets=DIR --bind --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=20  # pair
-fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=16  # link
+fpvos_view join --assets=DIR --live-tx --seconds=20 --bind            # pair
+fpvos_view join --assets=DIR --live-tx --seconds=16                   # link, 5 MHz
+fpvos_view join --assets=DIR --live-tx --seconds=16 --width=auto:20   # as the menu starts it
 ```
 
 - Start the pairing run, then press the air unit's button. The other way round, wait 8 s after its `pairing: start`: before
   that it cannot be locked to. It pairs on CH 15 only.
-- `--ant=1`: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
+- Without `--live-tx` nothing is transmitted. The other defaults are what the menu uses, but for the width.
+- `--ant=1` is the default: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
 - At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; not tried on the goggles yet). `--no-follow` keeps the header's.
 - The modem looks for the air unit itself, and again after a loss, once `pair` names it and unless pairing. An air unit switched
   on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
-- `--ul-us=3285` puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
+- `--ul-us=3285`, the default, puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
   because the latency constant (125740 ticks) was calibrated on leakage.
 - It logs in only while the air unit broadcasts that it has no link.
 
@@ -89,8 +91,6 @@ With the replies made on the modem and the goggles' own address, P1, 2026-12-24:
 mode (first heard with the stream running, so `SAY_BURST` works), took us at once and stayed linked for the 15 s until we
 stopped, past the end of its pairing mode: 954 of 954 pictures. Then linked again with the `pair` file (583 of 583) and from an
 empty directory (582 of 582). A link lost after pairing, in the same run, is only tried in the host test.
-
-Switch for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring).
 
 `join` chooses the air unit's rate by the failed blocks, and the modem steps down by itself (item 17). For the bench, `--mcs=auto:3` sets a maximum and `--mcs=3` (or
 -1, 0, 5, 6, 8, 10) keeps one rate. Tried on the goggles: `--mcs=0` and `--mcs=-1`, 8 s
@@ -151,7 +151,7 @@ are 64 MB, more than `/data` has free: let `FPVOS_JOIN_RING` be a pipe that the 
 With `FPVOS_JOIN_PROBE_WIDTH=10` (then any MCS from -1 on) it asks for 10 MHz as well, for 2 s, and moves the replies 150 us for as
 long. All samples of the run then come as they are, at 15.36 MS/s; the host cannot keep up with that, so pictures have errors.
 `FPVOS_JOIN_PROBE_WIDTH=20` or `=40` asks for 20 or 40 MHz: the radio then runs at 22.4 or 44.8 MS/s, and the modem sends pieces of 4 or 2 ms
-of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain steps). It needs `--l1c-lite` and `--ant=0` or `1`.
+of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain steps). It needs our own L1C and `--ant=0` or `1`.
 `FPVOS_JOIN_LPF=MULT` puts another analog filter setting in for the recording (`FPVOS_L1C_LPF_*`), and `FPVOS_JOIN_OSD=1` prints the air
 unit's last OSD screen at the end, which has its temperature.
 
@@ -265,7 +265,7 @@ About 20 us is expected; measure it, then set it. If so, 75 passes fit at 20 MHz
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
 7. Pairing from the menu, and longer runs. Comes first.
-8. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
+8. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround.
 9. Some stock RFC programs may still overlap a reply (`stock_mid`).
 10. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 12 a pair; about
     80 % of the DSP's time is free), and the receive correction per antenna (worth 0.05 dB at 15 dB SNR, 1.5 dB at 30 dB).

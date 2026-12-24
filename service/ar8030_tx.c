@@ -281,89 +281,30 @@ static uint32_t rfc_spi_cmd(uint8_t spi_port, uint16_t word_count, uint16_t fifo
            ((uint32_t)fifo_off & 0xffffu);
 }
 
-uint32_t ar8030_s2_rfc_gpio_cmd(uint8_t pin, uint8_t val, uint16_t wait) {
-    return 0x20000000u |
-           (((uint32_t)(pin >> 3) & 0xfu) << 23) |
-           (((uint32_t)(pin & 7u)) << 17) |
-           (((uint32_t)(val & 1u)) << 16) |
-           (uint32_t)wait;
-}
-
-uint32_t ar8030_s2_rfc_rffe_cmd(uint8_t rffe_port, uint8_t pair_count, uint16_t fifo_off) {
-    uint32_t pc = (pair_count > 0u) ? (uint32_t)(pair_count - 1u) : 0u;
-    return 0xe0000000u |
-           (((uint32_t)rffe_port & 0x3u) << 24) |
-           (1u << 23) |
-           ((pc & 0xfu) << 19) |
-           ((uint32_t)fifo_off & 0xffffu);
-}
-
 static size_t build_tx_on_spi_ex(uint8_t chain_mask, uint8_t gain_code, const ar8030_s2_rfc_tx_fe_opts *fe,
                                  uint16_t *out_words, size_t max_words) {
     uint8_t cm = chain_mask & 0x3u;
     if (!out_words || cm == 0u || !ar8030_s2_tx_gain_is_safe(gain_code)) return 0u;
     size_t n = 0u;
-    if (max_words < 44u) return 0u;
-    uint8_t tx_route = fe ? fe->tx_route : 0u;
-    uint8_t tx_aux = fe ? fe->tx_aux : 0u;
+    if (max_words < 12u) return 0u;
 
     out_words[n++] = 0x0780u;                  /* RFIC SPI bus framing header */
-    if (fe && fe->tx_wake == 2u) {             /* full stock deep wake (fw 1600 L1C 0x7301b602), incl. common bank 1 */
-        static const uint16_t k_wake[] = { 0x7c01u, 0x4269u, 0x5d29u, 0x5eb9u, 0x783cu, 0x7c04u, 0x4369u, 0x78c3u, 0x7c02u,
-                                           0x4269u, 0x7800u, 0x7c00u, 0x7c01u, 0x471fu, 0x541fu, 0x7c00u, 0x7c01u, 0x5627u,
-                                           0x7c00u };
-        if (fe->tx_bank_init) return 0u;       /* would not fit the word buffer */
-        for (size_t i = 0u; i < sizeof k_wake / sizeof k_wake[0]; i++) out_words[n++] = k_wake[i];
-    } else if (fe && fe->tx_wake) {            /* s2-docs 04 "idle deep wake": all TX banks 0x42 = 0x69 */
-        out_words[n++] = rfic_word(0x78u, 0xc3u);
-        out_words[n++] = rfic_word(0x7cu, 0x02u);
-        out_words[n++] = rfic_word(0x42u, 0x69u);
-        out_words[n++] = rfic_word(0x78u, 0x00u);
-    }
-    if (fe && fe->tx_bank_init) {
-        for (uint32_t ch = 0u; ch < 2u; ch++) {
-            if (!(cm & (1u << ch))) continue;
-            out_words[n++] = rfic_word(0x7cu, ch ? 0x08u : 0x03u);
-            out_words[n++] = rfic_word(0x45u, 0x00u); /* 5G TX tank, stock LUT idx 42..47 (>= 5826 MHz) */
-            out_words[n++] = rfic_word(0x41u, 0x00u);
-            if (fe->tx_bank_init < 2u) continue;
-            out_words[n++] = rfic_word(0x42u, 0x69u);
-            out_words[n++] = rfic_word(0x43u, 0x07u);
-            out_words[n++] = rfic_word(0x44u, 0x22u);
-            out_words[n++] = rfic_word(0x46u, 0xf3u);
-            out_words[n++] = rfic_word(0x47u, 0x0fu);
-            out_words[n++] = rfic_word(0x4bu, 0x16u);
-            out_words[n++] = rfic_word(0x40u, 0x64u); /* TX LPF, 20 MHz mode at this unit's RC cal */
-        }
-    }
     out_words[n++] = rfic_word(0x7cu, 0x00u);  /* Bank 0: 5G TX chain blocks 0x10.. (ch0) / 0x38.. (ch1) */
     if (fe && fe->rx_off) {                    /* 5G RX chains of the transmitting RFIC off during TX */
         if (cm & 1u) out_words[n++] = rfic_word(0x20u, 0x00u);
         if (cm & 2u) out_words[n++] = rfic_word(0x28u, 0x00u);
     }
     if (cm & 1u) {
-        if (tx_route) out_words[n++] = rfic_word(0x11u, tx_route); /* TX block +1: output route, not IqCali loopback */
         out_words[n++] = rfic_word(0x17u, gain_code); /* 5G TX ch0 gain (stock L1C 0x12b28) */
         out_words[n++] = rfic_word(0x16u, 0x0fu);     /* stock L1C 0x13304 enable sequence */
         out_words[n++] = rfic_word(0x10u, 0x07u);     /* 5G TX ch0 on */
-        if (tx_aux) {
-            out_words[n++] = rfic_word(0x7cu, 0x03u);
-            out_words[n++] = rfic_word(0x72u, 0x91u);
-            out_words[n++] = rfic_word(0x7cu, 0x00u);
-        }
-        out_words[n++] = rfic_word(0x16u, tx_aux ? 0x7bu : 0x6bu);
+        out_words[n++] = rfic_word(0x16u, 0x6bu);
     }
     if (cm & 2u) {
-        if (tx_route) out_words[n++] = rfic_word(0x39u, tx_route);
         out_words[n++] = rfic_word(0x3fu, gain_code); /* 5G TX ch1 gain */
         out_words[n++] = rfic_word(0x3eu, 0x0fu);
         out_words[n++] = rfic_word(0x38u, 0x07u);     /* 5G TX ch1 on */
-        if (tx_aux) {
-            out_words[n++] = rfic_word(0x7cu, 0x08u);
-            out_words[n++] = rfic_word(0x72u, 0x91u);
-            out_words[n++] = rfic_word(0x7cu, 0x00u);
-        }
-        out_words[n++] = rfic_word(0x3eu, tx_aux ? 0x7bu : 0x6bu);
+        out_words[n++] = rfic_word(0x3eu, 0x6bu);
     }
     return n;
 }
@@ -376,8 +317,8 @@ int ar8030_s2_tx_gain_is_safe(uint8_t gain_code) {
 size_t ar8030_s2_build_tx_on_spi(uint8_t chain_mask, uint8_t gain_code, uint8_t tx_lpf_code,
                                  uint16_t *out_words, size_t max_words) {
     (void)tx_lpf_code; /* the TX LPF (bank 2/3/8/9 reg 0x40) is left as stock configured it */
-    uint16_t tmp[44];
-    size_t n = build_tx_on_spi_ex(chain_mask, gain_code, NULL, tmp, 44u);
+    uint16_t tmp[12];
+    size_t n = build_tx_on_spi_ex(chain_mask, gain_code, NULL, tmp, 12u);
     if (n == 0u || n > max_words) return 0u;
     memcpy(out_words, tmp, n * sizeof(uint16_t));
     return n;
@@ -409,27 +350,19 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
     if (!out || spi_port > 1u || cm == 0u) return -1;
     if (!ar8030_s2_tx_gain_is_safe(gain_code)) return -2;
     if (burst_ticks == 0u || burst_ticks > AR8030_S2_MAX_TX_BURST_TICKS) return -3;
-    if (fe && fe->rffe_en && (fe->rffe_port > 3u || fe->rffe_usid > 15u)) return -7;
     const int mute = fe && fe->rx_mute;
     if (mute && spi_port == AR8030_S2_RX_5G_SPI_PORT) return -9; /* that RFIC transmits: rx_off is for it */
 
     memset(out, 0, sizeof *out);
     (void)tx_lpf_code;
-    uint16_t spi_on[44], spi_rx[24];
-    size_t n_on = build_tx_on_spi_ex(cm, gain_code, fe, spi_on, 44u);
-    if (n_on < 2u || n_on > 64u) return -4;
+    uint16_t spi_on[12], spi_rx[12];
+    size_t n_on = build_tx_on_spi_ex(cm, gain_code, fe, spi_on, 12u);
+    if (n_on < 2u) return -4;
 
-    size_t n_rx = ar8030_s2_build_tx_off_spi(spi_rx, 24u);
+    size_t n_rx = ar8030_s2_build_tx_off_spi(spi_rx, 12u);
     if (n_rx >= 4u && fe && fe->rx_off) {      /* stock RX restore (s2-docs 07 TX timeline) */
         if (cm & 1u) { spi_rx[n_rx++] = rfic_word(0x20u, 0x01u); spi_rx[n_rx++] = rfic_word(0x21u, 0x7du); spi_rx[n_rx++] = rfic_word(0x21u, 0x7cu); }
         if (cm & 2u) { spi_rx[n_rx++] = rfic_word(0x28u, 0x01u); spi_rx[n_rx++] = rfic_word(0x29u, 0x7du); spi_rx[n_rx++] = rfic_word(0x29u, 0x7cu); }
-    }
-    if (n_rx >= 4u && fe && fe->tx_wake == 1u) {     /* back to the idle deep-sleep TX state */
-        spi_rx[n_rx++] = rfic_word(0x78u, 0xc3u);
-        spi_rx[n_rx++] = rfic_word(0x7cu, 0x02u);
-        spi_rx[n_rx++] = rfic_word(0x42u, 0x68u);
-        spi_rx[n_rx++] = rfic_word(0x78u, 0x00u);
-        spi_rx[n_rx++] = rfic_word(0x7cu, 0x00u);
     }
     if (n_rx < 4u || n_on + n_rx > AR8030_S2_RFC_MAX_SPI_WORDS) return -5;
 
@@ -448,34 +381,15 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
         for (size_t i = 0u; i < 8u; i++) out->spi_words[fifo_n++] = k_rx_mute_on[i];
     }
 
-    uint16_t off_rffe_on = 0u, off_rffe_rx = 0u;
-    int has_rffe = (fe && fe->rffe_en) ? 1 : 0;
-    if (has_rffe) {
-        if (fifo_n + 8u > AR8030_S2_RFC_MAX_SPI_WORDS) return -8;
-        uint32_t usid_sh = ((uint32_t)fe->rffe_usid & 0xfu) << 20;
-        uint32_t mode_reg = fe->rffe_ant_sw ? 0x01000000u : 0x01000001u; /* reg 0x00 antenna switch / 0x01 FEM mode */
-        off_rffe_on = (uint16_t)fifo_n;
-        out->spi_words[fifo_n++] = mode_reg | usid_sh;
-        out->spi_words[fifo_n++] = (uint32_t)fe->rffe_tx_mode;
-        out->spi_words[fifo_n++] = 0x0100001cu | usid_sh; /* RFFE reg 0x1c: PM_TRIG = 7 */
-        out->spi_words[fifo_n++] = 0x07u;
-        off_rffe_rx = (uint16_t)fifo_n;
-        out->spi_words[fifo_n++] = mode_reg | usid_sh;    /* RX restore */
-        out->spi_words[fifo_n++] = (uint32_t)fe->rffe_rx_mode;
-        out->spi_words[fifo_n++] = 0x0100001cu | usid_sh; /* RFFE reg 0x1c: PM_TRIG = 7 */
-        out->spi_words[fifo_n++] = 0x07u;
-    }
-
     /* Hardware-bounded RFC slot microcode (Goggles 3 Band-4 5.8 GHz -> TXDFE 0/1, lanes 0..1):
      *   0. Two leading WAIT words (desc_words[2..3]) = delay from program start to pre-slot
-     *   1. TX-on RFIC SPI burst + optional MIPI RFFE FEM TX switch + optional AFE lane strobe (0x3e/0x3f)
+     *   1. TX-on RFIC SPI burst + FEM switch to TX
      *   2. Synchronized TXDFE/1 start strobe + TX gate ON (+2,700 ticks = 22.0 us)
      *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE/1 stop strobe
-     *   4. TX gate OFF (+490 ticks = 4.0 us) + optional AFE GPIO TX-off + optional RFFE RX restore
+     *   4. TX gate OFF (+490 ticks = 4.0 us) + FEM switch back to RX
      *   5. Unconditional RFIC TX-off SPI burst (both 5G TX chains off, RX registers untouched)
      * With rx_mute: ant 0/1 off between 2 and 3, on again after 5. */
     uint32_t tx_mask_sh = ((uint32_t)cm) << (18u + AR8030_S2_TXDFE_5G_LANE);
-    uint8_t gpio_base = (uint8_t)(0x3cu + AR8030_S2_TXDFE_5G_LANE);
     uint16_t d = 0u;
     out->desc_words[d++] = 0x383c0028u;
     out->desc_words[d++] = 0x00000027u;
@@ -485,14 +399,10 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
     out->desc_words[d++] = 0x00000001u;
     out->desc_words[d++] = 0x00000001u;
     out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_on, off_spi_on);
-    if (has_rffe) out->desc_words[d++] = ar8030_s2_rfc_rffe_cmd(fe->rffe_port, 2u, off_rffe_on);
     int has_fem1 = (fe && fe->fem_bank1_en) ? 1 : 0;
     if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_tx << 16);
     int has_fem2 = (fe && fe->fem_bank2_en) ? 1 : 0;
     if (has_fem2) out->desc_words[d++] = 0x2a000001u | ((uint32_t)fe->fem_bank2_tx << 16);
-    int gpio = (fe && fe->afe_gpio_en && !fe->no_gpio) ? 1 : 0;
-    if (gpio && (cm & 1u)) out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd(gpio_base, 1u, 1u);
-    if (gpio && (cm & 2u)) out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd((uint8_t)(gpio_base + 1u), 1u, 1u);
     out->desc_words[d++] = 0x38800001u | tx_mask_sh;
     out->desc_words[d++] = 0x30010000u | tx_mask_sh | 0x0a8cu;
     if (mute) out->desc_words[d++] = rfc_spi_cmd(AR8030_S2_RX_5G_SPI_PORT, 4u, off_mute);
@@ -503,16 +413,11 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
         rem -= 0xffffu;
     }
     if (rem == 0u) rem = 1u;
-    if (d + 10u + (has_rffe ? 1u : 0u) + (has_fem1 ? 1u : 0u) + (has_fem2 ? 1u : 0u) + (mute ? 2u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+    if (d + 10u + (has_fem1 ? 1u : 0u) + (has_fem2 ? 1u : 0u) + (mute ? 2u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
     out->desc_words[d++] = 0x38800000u | tx_mask_sh | rem; /* remainder on the TX gate (stock FUN_7301bdde) */
     out->desc_words[d++] = 0x300001eau | tx_mask_sh;
-    if (gpio) {
-        out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd(gpio_base, 0u, 1u);
-        out->desc_words[d++] = ar8030_s2_rfc_gpio_cmd((uint8_t)(gpio_base + 1u), 0u, 1u);
-    }
     if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_rx << 16);
     if (has_fem2) out->desc_words[d++] = 0x2a000001u | ((uint32_t)fe->fem_bank2_rx << 16);
-    if (has_rffe) out->desc_words[d++] = ar8030_s2_rfc_rffe_cmd(fe->rffe_port, 2u, off_rffe_rx);
     out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx); /* TX off */
     if (mute) {
         out->desc_words[d++] = AR8030_S2_RFC_SPI_WORD_TICKS * (uint32_t)n_rx;

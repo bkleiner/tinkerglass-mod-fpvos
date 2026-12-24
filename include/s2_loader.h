@@ -104,8 +104,6 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_STREAM_F_BOTH     0x1000u     /* with RING and DDC, once our DSP image runs: antennas 0 and 1 combined (16-bit);
                                           * the antenna is then the one for samples as they are */
 #define S2_STREAM_F_QUAD     0x2000u     /* with RING and DDC, once our DSP image runs: all 4 antennas combined (native 4x8-bit) */
-#define S2_STREAM_F_DCOC_OFF 0x4000u     /* bench A/B: bypass hardware RXDFE digital DCOC (d[6] bit 22) */
-#define S2_STREAM_F_IQMC_OFF 0x8000u     /* bench A/B: bypass hardware RXDFE IQMC (d[6] bits 21:20) */
 #define S2_FIQ_SLOT_BYTES    65536u      /* 64 B hdr + 61,440 B IQ + pad + seq_tail @ 0xfffc */
 #define S2_FIQ_PAYLOAD_BYTES 61440u      /* 15,360 complex int16 = 1.000 ms @ 15.36 MS/s */
 #define S2_FIQ_BINS_BYTES    22528u      /* payload of a slot with symbols our DSP image has transformed: up to 11 x 512 bins */
@@ -251,7 +249,7 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_DUPLEX_OP_SAY     9u /* what the modem's replies say: fpvos_reply_loop.h */
 #define S2_DUPLEX_OP_HB      3u /* keep the L1C heartbeat watchdog fed (send >= every 50 ms) */
 #define S2_DUPLEX_OP_ANCHOR  4u /* a0 = anchor_tx, a1 = anchor_frac */
-#define S2_DUPLEX_OP_RXGAIN  6u /* a0 = 0 or fpvos_rxgain_ctl_pack(trim0, trim1, fem_bypass); a1 = S2_RXGAIN_AUTO or fixed 2 dB steps down */
+#define S2_DUPLEX_OP_RXGAIN  6u /* a0 = 0, or for the bench FPVOS_RXGAIN_*; a1 = S2_RXGAIN_AUTO or fixed 2 dB steps down */
 #define S2_RXGAIN_AUTO       0xffffffffu
 #define S2_DUPLEX_OP_WIDE    10u /* bench, our own L1C only: a0 = 1: one antenna at 22.4 MS/s, 4 ms at a time, 2: at 44.8, 2 ms at a
                                   * time, in 6 slots (S2_FIQ_WIDE in word 6); 0: back. a1: the analog filter's setting (FPVOS_L1C_LPF_MULT_*), 0: the rate's own */

@@ -81,32 +81,10 @@ int main(void) {
     g.quiet = 0u;
     assert(!fpvos_rx_gain_gone(&g, 300u, 0u) && fpvos_rx_gain_gone(&g, 300u, 0u) && g.wait && !fpvos_rx_gain_gone(&g, 300u, 0u) && g.down == 1u);
 
-    /* Per-antenna factory trim index computation & clamping */
-    assert(fpvos_rx_gain_index(0u, 0u, -2, FPVOS_GAIN_TABLE_STEPS) == 0u);
-    assert(fpvos_rx_gain_index(5u, 4u, -2, FPVOS_GAIN_TABLE_STEPS) == 7u);
-    assert(fpvos_rx_gain_index(5u, 4u, 3, FPVOS_GAIN_TABLE_STEPS) == 12u);
-    assert(fpvos_rx_gain_index(40u, 10u, 5, FPVOS_GAIN_TABLE_STEPS) == 43u);
-    assert(fpvos_rx_gain_index(20u, 0u, -50, FPVOS_GAIN_TABLE_STEPS) == 8u); /* clamped to -12 */
-    assert(fpvos_rx_gain_index(20u, 0u, 50, FPVOS_GAIN_TABLE_STEPS) == 32u); /* clamped to +12 */
-    assert(fpvos_rx_gain_index(0u, 0u, 0, 0u) == 0u);
-
-    /* Near-field LNA bypass diagnostic threshold */
-    assert(fpvos_rx_gain_needs_lna_bypass(FPVOS_GAIN_MAX_DOWN, FPVOS_GAIN_CLIP + 1u) == 1);
-    assert(fpvos_rx_gain_needs_lna_bypass(FPVOS_GAIN_MAX_DOWN, FPVOS_GAIN_CLIP) == 0);
-    assert(fpvos_rx_gain_needs_lna_bypass(FPVOS_GAIN_MAX_DOWN - 1u, 8000000u) == 0);
-
-    /* Packed DUPLEX_OP_RXGAIN a0 control word: roundtrip, clamping, strict 0x14 FEM mask, legacy 0 */
-    assert(fpvos_rxgain_ctl_trim(0u, 0u) == 0 && fpvos_rxgain_ctl_trim(0u, 1u) == 0);
-    assert(fpvos_rxgain_ctl_fem_bypass(0u) == 0u);
-    uint32_t ctl = fpvos_rxgain_ctl_pack(-2, 5, 0xffu); /* only 0x14 bits allowed */
-    assert((ctl & FPVOS_RXGAIN_CTL_VALID) != 0u);
-    assert(fpvos_rxgain_ctl_trim(ctl, 0u) == -2);
-    assert(fpvos_rxgain_ctl_trim(ctl, 1u) == 5);
-    assert(fpvos_rxgain_ctl_trim(ctl, 2u) == 0);
-    assert(fpvos_rxgain_ctl_fem_bypass(ctl) == 0x14u);
-    uint32_t ctl2 = fpvos_rxgain_ctl_pack(-30, 30, 0x04u);
-    assert(fpvos_rxgain_ctl_trim(ctl2, 0u) == -12 && fpvos_rxgain_ctl_trim(ctl2, 1u) == 12);
-    assert(fpvos_rxgain_ctl_fem_bypass(ctl2) == 0x04u);
+    /* The gain table's index ends at its last step */
+    assert(fpvos_rx_gain_index(5u, 4u, FPVOS_GAIN_TABLE_STEPS) == 9u);
+    assert(fpvos_rx_gain_index(40u, 10u, FPVOS_GAIN_TABLE_STEPS) == 43u);
+    assert(fpvos_rx_gain_index(0u, 0u, 0u) == 0u);
 
     printf("fpvos_rx_gain_test: OK\n");
     return 0;

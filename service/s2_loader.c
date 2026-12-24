@@ -429,7 +429,7 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
         if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
     }
 
-    /* Standalone L1C path (FPVOS_L1C_LITE=1 / --l1c-lite): zero stock l1c/cp/dsp (and zero stock ap when ap_standalone). */
+    /* Standalone L1C path (unless FPVOS_L1C_STOCK=1): zero stock l1c/cp/dsp (and zero stock ap when ap_standalone). */
     if (plan->l1c_standalone && plan->l1c_standalone_len > 0u) {
         if (plan->l1c_standalone_len > 65536u) {
             s2_fail("standalone L1C image exceeds 64 KiB budget");
@@ -561,23 +561,6 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     if (!known) {
         s2_fail("firmware signature mismatch (w=0x%08x); aborting volatile patch", w);
         goto done;
-    }
-
-    /* Bench aid: FPVOS_LK_DUMP="ADDR:WORDS[,ADDR:WORDS...]" (hex addr, <= 64 words each) prints stock L1C
-     * tables through the LK console before hand-off. Read-only. */
-    for (const char *dp = getenv("FPVOS_LK_DUMP"); dp && *dp;) {
-        unsigned da = 0u, dn = 0u;
-        if (sscanf(dp, "%x:%u", &da, &dn) == 2 && da >= 0x71000000u && da < 0x71280000u && dn <= 64u) {
-            fprintf(stderr, "LKDUMP 0x%08x:", da & ~3u);
-            for (uint32_t di = 0u; di < dn; di++) {
-                uint32_t dv = 0u;
-                if (lk_read_word(tty, (da & ~3u) + di * 4u, &dv) < 0) { fprintf(stderr, " ????????"); break; }
-                fprintf(stderr, " %08x", dv);
-            }
-            fprintf(stderr, "\n");
-        }
-        dp = strchr(dp, ',');
-        if (dp) dp++;
     }
 
     if (plan->l1c_hook && plan->l1c_hook_len > 0u) {

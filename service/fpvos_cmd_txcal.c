@@ -3,11 +3,11 @@
  *
  * Fires single TXDFE2 bursts (Goggles 3 Band-4 minimum gain, RFIC0 5G ch0) through the L1C RFC
  * splice with a chosen leading wait (ar8030_tx.h RFC layout contract) while streaming FIQ1 from
- * RFIC1 RX (default --ant-rx=0, unmuted during RFIC0 TX), finds our own TX leakage in the capture,
+ * RFIC1 RX (--ant-rx=0 or 1, unmuted during RFIC0 TX), finds our own TX leakage in the capture,
  * and prints measured-minus-intended start for each shot plus a linear fit against the wait.
  * The intercept is the correction to add to contract.json s2dsp.rfc_start_latency_ticks; slope ~0.
  *
- *   fpvos_view tx-cal [--live-tx] [--tx-gain=0x80] [--channel=N] [--ant-rx=0] [--shots=5]
+ *   fpvos_view tx-cal [--live-tx] [--tx-gain=0x00] [--channel=N] [--ant-rx=3] [--shots=5]
  *                     [--latency=TICKS] [--assets=DIR] [--no-lock] [--frames=48]
  *                     [--wait=TICKS] [--burst=SAMPLES] [--gap-ms=300] [--no-txdfe]
  *                     [--wave=FILE (raw complex int16)] [--save=PREFIX (per-shot .fiq + .txt)]
@@ -342,35 +342,11 @@ out:
     return onset;
 }
 
-static int parse_rffe_opt(const char *s, ar8030_s2_rfc_tx_fe_opts *fe) {
-    unsigned port = 0, usid = 0, txm = 0, rxm = 0;
-    if (sscanf(s, "%u:%u:%x:%x", &port, &usid, &txm, &rxm) != 4 ||
-        port > 3u || usid > 15u || txm > 0xffu || rxm > 0xffu) {
-        return -1;
-    }
-    fe->rffe_en      = 1u;
-    fe->rffe_port    = (uint8_t)port;
-    fe->rffe_usid    = (uint8_t)usid;
-    fe->rffe_tx_mode = (uint8_t)txm;
-    fe->rffe_rx_mode = (uint8_t)rxm;
-    return 0;
-}
-
-static int parse_strobe_opt(const char *s, ar8030_s2_rfc_tx_fe_opts *fe) {
-    unsigned r0 = 0, r1 = 0;
-    int n = sscanf(s, "%x,%x", &r0, &r1);
-    if (n < 1 || r0 > 0xffu || r1 > 0xffu) return -1;
-    fe->tx_strobe_reg[0] = (uint8_t)r0;
-    fe->tx_strobe_reg[1] = (uint8_t)((n >= 2) ? r1 : 0u);
-    return 0;
-}
-
 int cmd_tx_cal(int argc, char **argv) {
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
     int live_tx = 0, try_lock = 1, n_shots = 5, no_txdfe = 0, gap_ms = 300;
     long force_wait = -1, burst = 0;
     int dump_prog = 0, prog_variant = 0;
-    uint8_t chain_mask = 1u, spi_port = AR8030_S2_TX_5G_SPI_PORT; /* G3: TXDFE2 + AFE_TX2 -> RFIC on SPI1 + Bank1 FEM 0x57 */
     uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant_rx = 3u, n_frames = 48u;
     int32_t latency = AR8030_S2_RFC_START_LATENCY_TICKS;
@@ -387,38 +363,15 @@ int cmd_tx_cal(int argc, char **argv) {
         if (!strcmp(argv[i], "--live-tx")) live_tx = 1;
         else if (!strcmp(argv[i], "--no-lock")) try_lock = 0;
         else if (!strcmp(argv[i], "--no-txdfe")) no_txdfe = 1;
-        else if (!strcmp(argv[i], "--no-gpio")) fe.no_gpio = 1;
-        else if (!strcmp(argv[i], "--afe-gpio")) fe.afe_gpio_en = 1;
-        else if (!strcmp(argv[i], "--no-fem")) fe.fem_bank1_en = 0u;
         else if (!strncmp(argv[i], "--fem2=", 7)) {
             unsigned t2 = 0, r2 = 0;
             if (sscanf(argv[i] + 7, "%x:%x", &t2, &r2) == 2 && t2 <= 0xffu && r2 <= 0xffu) {
                 fe.fem_bank2_en = 1u; fe.fem_bank2_tx = (uint8_t)t2; fe.fem_bank2_rx = (uint8_t)r2;
             }
         }
-        else if (!strcmp(argv[i], "--tx-tank")) fe.tx_bank_init = 1u;
-        else if (!strcmp(argv[i], "--tx-bank-init")) fe.tx_bank_init = 2u;
-        else if (!strcmp(argv[i], "--tx-wake")) fe.tx_wake = 1u;
-        else if (!strcmp(argv[i], "--tx-aux")) fe.tx_aux = 1u;
         else if (!strcmp(argv[i], "--rx-off")) fe.rx_off = 1u;
-        else if (!strncmp(argv[i], "--tx-route=", 11)) fe.tx_route = (uint8_t)strtoul(argv[i] + 11, NULL, 16);
-        else if (!strcmp(argv[i], "--fem-tx")) { fe.fem_bank1_en = 1; fe.fem_bank1_tx = 0x57u; fe.fem_bank1_rx = 0x4bu; }
-        else if (!strncmp(argv[i], "--fem-tx=", 9)) {
-            fe.fem_bank1_en = 1;
-            fe.fem_bank1_tx = (uint8_t)strtoul(argv[i] + 9, NULL, 16);
-            fe.fem_bank1_rx = 0x4bu;
-        }
         else if (!strcmp(argv[i], "--env")) g_txcal_env = 1;
         else if (!strcmp(argv[i], "--dump-prog")) dump_prog = 1;
-        else if (!strncmp(argv[i], "--chain-mask=", 13)) {
-            chain_mask = (uint8_t)strtoul(argv[i] + 13, NULL, 0);
-            if (chain_mask < 1u || chain_mask > 3u) { fprintf(stderr, "tx-cal: --chain-mask=1..3\n"); return 2; }
-        }
-        else if (!strncmp(argv[i], "--spi-port=", 11)) {
-            unsigned long p = strtoul(argv[i] + 11, NULL, 0);
-            if (p > 1u) { fprintf(stderr, "tx-cal: --spi-port=0|1\n"); return 2; }
-            spi_port = (uint8_t)p;
-        }
         else if (!strncmp(argv[i], "--prog=", 7)) {
             /* bench isolation of the live program's middle section (header/wait/tail kept):
              * spi = RFIC SPI bursts only, gate = TX gate/trigger + burst wait only, rx = RX-restore SPI only */
@@ -481,16 +434,6 @@ int cmd_tx_cal(int argc, char **argv) {
             g_txcal_wave = argv[i] + 7;
         } else if (!strncmp(argv[i], "--save=", 7)) {
             save_prefix = argv[i] + 7;
-        } else if (!strncmp(argv[i], "--rffe=", 7)) {
-            if (parse_rffe_opt(argv[i] + 7, &fe) != 0) {
-                fprintf(stderr, "tx-cal: bad --rffe=PORT:USID:TXHEX:RXHEX\n");
-                return 2;
-            }
-        } else if (!strncmp(argv[i], "--tx-strobe=", 12)) {
-            if (parse_strobe_opt(argv[i] + 12, &fe) != 0) {
-                fprintf(stderr, "tx-cal: bad --tx-strobe=R0HEX[,R1HEX]\n");
-                return 2;
-            }
         }
     }
     if (n_shots < 1) n_shots = 1;
@@ -575,7 +518,7 @@ int cmd_tx_cal(int argc, char **argv) {
     uint32_t tx_desc[AR8030_S2_TXDFE_DESC_WORDS];
     uint32_t burst_ticks = ar8030_s2_txdfe_burst_ticks_at((uint32_t)n_wave, FPVOS_REPLY_TX_HZ);
     if (burst_ticks == 0u ||
-        ar8030_s2_build_rfc_tx_prog_ex(spi_port, chain_mask, tx_gain, 0x20u, burst_ticks, &fe, &txprog) != 0) {
+        ar8030_s2_build_rfc_tx_prog_ex(AR8030_S2_TX_5G_SPI_PORT, 1u, tx_gain, 0x20u, burst_ticks, &fe, &txprog) != 0) {
         goto unlock;
     }
     /* When --no-txdfe is used without an explicit --prog=gate / --prog=gate-on override,

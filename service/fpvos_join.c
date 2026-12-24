@@ -102,11 +102,8 @@ typedef struct {
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
     int              use_bins;
-    uint32_t         gain_ant, gain_down, gain_ctl, gain_tlm[4], comb_tlm, comb_tlm2, comb_excl;
-    int              comb_ants;  /* 1, 2 (--both, default), or 4 (--quad / --four / --ants=4) */
-    uint8_t          fem_lna_bypass; /* bench opt-in: Bank 2 pins 18/20 (subset of 0x14) */
-    int              amt_trim_en;    /* --amt-trim / FPVOS_AMT_TRIM=1 */
-    fpvos_amt_b4_trims amt_trims;
+    uint32_t         gain_ant, gain_down, gain_bench, gain_tlm[4], comb_tlm, comb_tlm2, comb_excl;
+    int              comb_ants;  /* 1 (--no-both), 2, or 4 (--quad) */
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
@@ -1022,7 +1019,7 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     if (c->gain_req) {
         c->gain_req = 0;
         pk->op = S2_DUPLEX_OP_RXGAIN;
-        pk->a0 = c->gain_ctl;
+        pk->a0 = c->gain_bench;
         pk->a1 = c->gain_down;
         pthread_mutex_unlock(&c->a_mu);
         c->last_pkt_us = now;
@@ -1065,27 +1062,7 @@ static int join_predict(const join_ctx *c, uint32_t near_lin, int dir, uint32_t 
     return 0;
 }
 
-/* 5G TX chain mask for the RFC program (1 = ch0, the only lane the bridge feeds via TXDFE/AFE_TX). */
-static uint8_t g_join_chain_mask = 1u;
-static uint8_t g_join_spi_port = AR8030_S2_TX_5G_SPI_PORT; /* --spi-port: RFC SPI master of the RFIC that gets the TX-on/off bursts */
-/* TXDFE digital level overrides (-1 = builder default): w[1][27:24] shift (stock raw-IQ path: 10..12)
- * and w[16][8:0] digital gain (stock raw-IQ path: 0xc0). */
-static int g_join_dfe_shift = -1;
-static int g_join_dfe_gain = -1;
 static int g_join_rxdfe_report = 0; /* --rxdfe-report */
-static uint8_t g_join_fem_lna_bypass = 0u; /* --fem-lna-bypass[=0x04|0x10|0x14] */
-static int g_join_amt_trim = 0; /* --amt-trim or FPVOS_AMT_TRIM=1 */
-/* --dfe-word=IDX:HEX (bench, repeatable): replace a payload descriptor filter/output word (w[16..28] only,
- * never the DMA address/length words). */
-static uint32_t g_join_dfe_word[13];
-static uint32_t g_join_dfe_word_set = 0u;
-
-static void join_dfe_level(uint32_t *d) {
-    for (uint32_t i = 0u; i < 13u; i++)
-        if (g_join_dfe_word_set & (1u << i)) d[16u + i] = g_join_dfe_word[i];
-    if (g_join_dfe_shift >= 0) d[1] = (d[1] & ~(0xfu << 24)) | ((uint32_t)g_join_dfe_shift << 24);
-    if (g_join_dfe_gain >= 0) d[16] = (d[16] & ~0x1ffu) | (uint32_t)g_join_dfe_gain;
-}
 
 static void join_fill_args(int argc, char **argv, int *ok, const char **assets, int *bind, uint8_t *ch,
                            uint8_t *gain, int *live, uint32_t *ant, double *carrier_hz,
@@ -1128,94 +1105,18 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
                 *ok = 0;
             }
         }
-        else if (!strncmp(a, "--rffe=", 7)) {
-            unsigned port = 0, usid = 0, txm = 0, rxm = 0;
-            if (sscanf(a + 7, "%u:%u:%x:%x", &port, &usid, &txm, &rxm) == 4 &&
-                port <= 3u && usid <= 15u && txm <= 0xffu && rxm <= 0xffu) {
-                fe->rffe_en = 1u; fe->rffe_port = (uint8_t)port; fe->rffe_usid = (uint8_t)usid;
-                fe->rffe_tx_mode = (uint8_t)txm; fe->rffe_rx_mode = (uint8_t)rxm;
-            } else {
-                fprintf(stderr, "join: bad --rffe=PORT:USID:TXHEX:RXHEX\n");
-                *ok = 0;
-            }
-        } else if (!strncmp(a, "--ant-sw=", 9)) { /* chain 0 antenna switch: RFFE port 2, USID 0x0b, reg 0x00 */
-            unsigned v = (unsigned)strtoul(a + 9, NULL, 0);
-            if (v == 1u || v == 2u || v == 4u) {
-                fe->rffe_en = 1u; fe->rffe_port = 2u; fe->rffe_usid = 0x0bu; fe->rffe_ant_sw = 1u;
-                fe->rffe_tx_mode = (uint8_t)v; fe->rffe_rx_mode = (uint8_t)v;
-            } else { fprintf(stderr, "join: --ant-sw=1|2|4\n"); *ok = 0; }
-        } else if (!strncmp(a, "--tx-strobe=", 12)) {
-            unsigned r0 = 0, r1 = 0;
-            int n = sscanf(a + 12, "%x,%x", &r0, &r1);
-            if (n >= 1 && r0 <= 0xffu && r1 <= 0xffu) {
-                fe->tx_strobe_reg[0] = (uint8_t)r0;
-                fe->tx_strobe_reg[1] = (uint8_t)((n >= 2) ? r1 : 0u);
-            } else {
-                fprintf(stderr, "join: bad --tx-strobe=R0HEX[,R1HEX]\n");
-                *ok = 0;
-            }
-        } else if (!strcmp(a, "--no-gpio")) fe->no_gpio = 1u;
-        else if (!strcmp(a, "--afe-gpio")) fe->afe_gpio_en = 1u;
-        else if (!strcmp(a, "--no-fem")) fe->fem_bank1_en = 0u;
         else if (!strncmp(a, "--fem2=", 7)) {
             unsigned t2 = 0, r2 = 0;
             if (sscanf(a + 7, "%x:%x", &t2, &r2) == 2 && t2 <= 0xffu && r2 <= 0xffu) {
                 fe->fem_bank2_en = 1u; fe->fem_bank2_tx = (uint8_t)t2; fe->fem_bank2_rx = (uint8_t)r2;
             }
         }
-        else if (!strncmp(a, "--spi-port=", 11)) {
-            if (!strcmp(a + 11, "0") || !strcmp(a + 11, "1")) g_join_spi_port = (uint8_t)(a[11] - '0');
-            else { fprintf(stderr, "join: --spi-port=0|1\n"); *ok = 0; }
-        }
-        else if (!strncmp(a, "--chain-mask=", 13)) {
-            unsigned long cmv = strtoul(a + 13, NULL, 0);
-            if (cmv >= 1u && cmv <= 3u) g_join_chain_mask = (uint8_t)cmv;
-            else { fprintf(stderr, "join: --chain-mask=1..3\n"); *ok = 0; }
-        }
-        else if (!strncmp(a, "--dfe-word=", 11)) {
-            unsigned wi = 0u, wv = 0u;
-            if (sscanf(a + 11, "%u:%x", &wi, &wv) == 2 && wi >= 16u && wi <= 28u) {
-                g_join_dfe_word[wi - 16u] = wv;
-                g_join_dfe_word_set |= 1u << (wi - 16u);
-            } else { fprintf(stderr, "join: --dfe-word=16..28:HEX\n"); *ok = 0; }
-        }
-        else if (!strncmp(a, "--dfe-shift=", 12) || !strncmp(a, "--dfe-gain=", 11)) {
-            int is_shift = a[6] == 's';
-            unsigned long dv = strtoul(a + (is_shift ? 12 : 11), NULL, 0);
-            if (dv > (is_shift ? 12u : 0xc0u)) { fprintf(stderr, "join: --dfe-shift=0..12 --dfe-gain=0..0xc0\n"); *ok = 0; }
-            else if (is_shift) g_join_dfe_shift = (int)dv;
-            else g_join_dfe_gain = (int)dv;
-        }
-        else if (!strcmp(a, "--tx-tank")) fe->tx_bank_init = 1u;
-        else if (!strcmp(a, "--tx-bank-init")) fe->tx_bank_init = 2u;
-        else if (!strcmp(a, "--tx-wake")) fe->tx_wake = 1u;
-        else if (!strcmp(a, "--tx-wake=full")) fe->tx_wake = 2u;
-        else if (!strcmp(a, "--tx-aux")) fe->tx_aux = 1u;
         else if (!strcmp(a, "--rx-off")) fe->rx_off = 1u;   /* ant 2/3 */
         else if (!strcmp(a, "--no-rx-mute")) fe->rx_mute = 0u; /* ant 0/1 */
-        else if (!strncmp(a, "--tx-route=", 11)) fe->tx_route = (uint8_t)strtoul(a + 11, NULL, 16);
-        else if (!strncmp(a, "--fem-tx=", 9)) {
-            fe->fem_bank1_en = 1u;
-            fe->fem_bank1_tx = (uint8_t)strtoul(a + 9, NULL, 16);
-            fe->fem_bank1_rx = 0x4bu;
-        }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strcmp(a, "--no-follow") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
-                 !strcmp(a, "--both") || !strcmp(a, "--four") || !strcmp(a, "--quad") ||
-                 !strncmp(a, "--ants=", 7) || !strcmp(a, "--l1c-lite")) { /* handled by cmd_join */ }
+                 !strcmp(a, "--quad")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
-        else if (!strcmp(a, "--amt-trim")) g_join_amt_trim = 1;
-        else if (!strcmp(a, "--fem-lna-bypass")) g_join_fem_lna_bypass = (uint8_t)TG_S2DSP_RF_FEM_LNA_BYPASS_MASK;
-        else if (!strncmp(a, "--fem-lna-bypass=", 17)) {
-            unsigned long m = strtoul(a + 17, NULL, 0);
-            if (m != 0u && (m & ~(unsigned long)TG_S2DSP_RF_FEM_LNA_BYPASS_MASK) == 0u) {
-                g_join_fem_lna_bypass = (uint8_t)m;
-            } else {
-                fprintf(stderr, "join: --fem-lna-bypass mask must be a nonzero subset of 0x%02x (0x04, 0x10, 0x14)\n",
-                        (unsigned)TG_S2DSP_RF_FEM_LNA_BYPASS_MASK);
-                *ok = 0;
-            }
-        }
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
             *ok = 0;
@@ -1229,7 +1130,6 @@ typedef struct {
     uint64_t           t0;      /* run start */
     uint32_t           idle_s, last_dec;
     int                clip_told;
-    int                sweep;
     uint32_t           ramp_ms, ramp_from; /* FPVOS_GAIN_RAMP; where it began, 0: not yet */
     uint64_t           ramp_t0, halves, passes;
     uint8_t            falls;         /* c->falls at the last look */
@@ -1307,7 +1207,6 @@ static void join_status(join_ctx *c, const char *tone, const char *detail, const
  * on the RX rhythm, repeat the handshake if it did not take, and print a 1 s status line. */
 static void *join_ctl_worker(void *arg) {
     join_ctl *k = (join_ctl *)arg;
-    k->sweep = getenv("FPVOS_GAIN_SWEEP") != NULL;
     k->ramp_ms = getenv("FPVOS_GAIN_RAMP") ? (uint32_t)strtoul(getenv("FPVOS_GAIN_RAMP"), NULL, 0) : 0u;
     k->ramp_t0 = join_now_us();
     const char *fade = getenv("FPVOS_FADE");
@@ -1445,7 +1344,7 @@ static void *join_ctl_worker(void *arg) {
         if (gap_now != gapped) {
             gapped = gap_now;
             pthread_mutex_lock(&c->a_mu);
-            c->gain_ctl = gap_now ? gap[0] == 'b' ? FPVOS_RXGAIN_BLIND : gap[0] == 'm' ? FPVOS_RXGAIN_MUTE : FPVOS_RXGAIN_SHIFT : 0u;
+            c->gain_bench = gap_now ? gap[0] == 'b' ? FPVOS_RXGAIN_BLIND : gap[0] == 'm' ? FPVOS_RXGAIN_MUTE : FPVOS_RXGAIN_SHIFT : 0u;
             c->gain_req = 1;
             pthread_mutex_unlock(&c->a_mu);
             printf("join: bench: %s %s, %u replies so far\n", gap, gap_now ? "begins" : "ends", t.fires);
@@ -1465,17 +1364,6 @@ static void *join_ctl_worker(void *arg) {
             printf("join: fade %s: bursts=%llu searching=%llu fires=%u replies %s\n", faded ? "begins" : "ends", (unsigned long long)fs.bursts_locked,
                    (unsigned long long)fs.slots_seek, t.fires, t.enabled ? "on" : "muted");
         }
-        /* FPVOS_GAIN_SWEEP (bench): 4 dB further down every 28 ms, over and over; the slots say which gain they had */
-        if (k->sweep && c->gain_ant < 2u) {
-            uint32_t down = 2u * (uint32_t)((now / 28000u) % 15u);
-            if (down != c->gain_down) {
-                pthread_mutex_lock(&c->a_mu);
-                c->gain_down = down;
-                c->gain_req = 1;
-                pthread_mutex_unlock(&c->a_mu);
-            }
-        }
-
         /* FPVOS_GAIN_RAMP=MS (bench): from 9 s on, 2 dB further down every MS, to the lowest gain; 1 s there, then as usual */
         if (k->ramp_ms && c->gain_ant < 2u && now - k->ramp_t0 >= 9000000u) {
             if (!k->ramp_from) k->ramp_from = 1u + (c->gain_tlm[0] >> 24 & 0x7fu);
@@ -1682,12 +1570,11 @@ static void *join_ctl_worker(void *arg) {
                 const uint32_t d0 = c->gain_tlm[0] >> 24 & 0x7fu, d1 = c->gain_tlm[1] >> 24 & 0x7fu;
                 const int at_floor = (d0 >= FPVOS_GAIN_MAX_DOWN || d1 >= FPVOS_GAIN_MAX_DOWN);
                 const char *hint = c->gain_ant >= 2u ? "try --ant=1"
-                                 : (at_floor && !c->fem_lna_bypass) ? "RFIC at max attenuation: try --fem-lna-bypass or increase antenna separation"
-                                 : c->fem_lna_bypass ? "FEM LNA bypass active; increase antenna separation"
+                                 : at_floor ? "RFIC at max attenuation: increase antenna separation"
                                  : "the gain control should have prevented it";
-                printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped, gain=-%u/-%u dB, fem_byp=0x%02x): %s\n",
+                printf("join: warning: the receiver is overdriven (%llu of %llu bursts clipped, gain=-%u/-%u dB): %s\n",
                        (unsigned long long)st.bursts_clipped, (unsigned long long)st.bursts_locked,
-                       2u * d0, 2u * d1, (unsigned)c->fem_lna_bypass, hint);
+                       2u * d0, 2u * d1, hint);
             }
             fflush(stdout);
         }
@@ -1695,25 +1582,9 @@ static void *join_ctl_worker(void *arg) {
     return NULL;
 }
 
-/* Read-only parser for factory Goggles 3 Band 4 per-antenna gain flatness trims from
- * /cali/sdr/nvram/amt.bin (overridable via FPVOS_AMT_BIN for host/bench testing). Never writes. */
-static int join_load_amt_b4(uint32_t freq_mhz, fpvos_amt_b4_trims *out) {
-    const char *path = getenv("FPVOS_AMT_BIN");
-    if (!path || !path[0]) path = TG_S2DSP_AMT_NVRAM_PATH;
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        (void)fpvos_amt_parse_b4_payload(NULL, 0u, (int)freq_mhz, out);
-        return 0;
-    }
-    uint8_t buf[FPVOS_AMT_B4_MIN_BYTES];
-    size_t got = fread(buf, 1u, sizeof buf, f);
-    fclose(f);
-    return fpvos_amt_parse_b4_file_buf(buf, got, (int)freq_mhz, out);
-}
-
-/* --rxdfe-report: the receiver's DC removal, IQ correction, factory Band 4 trims, live RFIC gain indices,
+/* --rxdfe-report: the receiver's DC removal, IQ correction, live RFIC gain indices,
  * and external FEM GPIO state. Strictly read-only. Stops at the first failed read: the radio waits for us. */
-static void join_rxdfe_report(uint32_t freq_mhz, const fpvos_amt_b4_trims *host_amt) {
+static void join_rxdfe_report(void) {
     uint32_t idx[2], st[7], dcw, cal[FPVOS_RXDFE_CAL_WORDS], snap[8];
     if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_CTRL_BASE + 0xc0u, snap, sizeof snap, 1000) == 0 &&
         (snap[0] | snap[1] | snap[2] | snap[3])) {
@@ -1741,10 +1612,9 @@ static void join_rxdfe_report(uint32_t freq_mhz, const fpvos_amt_b4_trims *host_
     printf("join: rxdfe carrier 0: state [0]=%u [2]=%u [14]=%u, DC flag %u\n",
            st[0] & 0xffu, (st[0] >> 16) & 0xffu, (st[3] >> 16) & 0xffu, dcw & 0xffu);
     {
-        uint32_t l1c_ctl[2] = { 0u, 0u };
-        if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_CTRL_BASE + 0x94u, l1c_ctl, sizeof l1c_ctl, 1000) == 0) {
-            printf("join: rxdfe l1c guard: ctl=0x%x last_w6=0x%08x\n", l1c_ctl[0], l1c_ctl[1]);
-        }
+        uint32_t last_w6 = 0u;
+        if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_CTRL_BASE + 0x98u, &last_w6, sizeof last_w6, 1000) == 0)
+            printf("join: rxdfe l1c guard: last_w6=0x%08x\n", last_w6);
     }
     if (s2_bridge_read_shm((uint32_t)TG_S2DSP_L1C_IQ_CAL_SHM, cal, sizeof cal, 1000) != 0) goto fail;
     for (uint32_t b = 0u; b < FPVOS_RXDFE_CAL_BANDS; b++) {
@@ -1775,29 +1645,7 @@ static void join_rxdfe_report(uint32_t freq_mhz, const fpvos_amt_b4_trims *host_
             }
         }
         if (s2_bridge_read_shm((uint32_t)TG_S2DSP_RF_GPIO_BANK1_MMIO, fem, sizeof fem, 1000) == 0) {
-            uint8_t byp = fpvos_fem_lna_bypass_bits(fem[1]);
-            printf("join: fem gpio: bank1=0x%02x bank2=0x%02x lna_bypass=0x%02x (%s)\n",
-                   fem[0] & 0xffu, fem[1] & 0xffu, (unsigned)byp, byp ? "BYPASS" : "high-gain");
-        }
-        fpvos_amt_b4_trims amt;
-        if (host_amt && host_amt->valid) {
-            amt = *host_amt;
-        } else {
-            uint8_t pay[FPVOS_AMT_B4_PAY_MIN];
-            if (s2_bridge_read_shm((uint32_t)TG_S2DSP_AMT_SHM_BASE, pay, sizeof pay, 1000) == 0) {
-                (void)fpvos_amt_parse_b4_payload(pay, sizeof pay, (int)freq_mhz, &amt);
-            } else {
-                amt.valid = 0u;
-            }
-        }
-        if (amt.valid) {
-            printf("join: amt.bin Band 4 (%u MHz): lna_on=[%+d,%+d,%+d,%+d] lna_byp=[%+d,%+d,%+d,%+d] step=[%u,%u,%u,%u] bin=[%u,%u,%u,%u]\n",
-                   freq_mhz, amt.lna_on[0], amt.lna_on[1], amt.lna_on[2], amt.lna_on[3],
-                   amt.lna_bypass[0], amt.lna_bypass[1], amt.lna_bypass[2], amt.lna_bypass[3],
-                   amt.step_mhz[0], amt.step_mhz[1], amt.step_mhz[2], amt.step_mhz[3],
-                   amt.bin_idx[0], amt.bin_idx[1], amt.bin_idx[2], amt.bin_idx[3]);
-        } else {
-            printf("join: amt.bin Band 4 (%u MHz): unavailable\n", freq_mhz);
+            printf("join: fem gpio: bank1=0x%02x bank2=0x%02x\n", fem[0] & 0xffu, fem[1] & 0xffu);
         }
     }
     return;
@@ -1842,17 +1690,16 @@ static int join_seek(join_ctx *c, uint32_t sel, int tries, int *err, uint32_t *s
     return found;
 }
 
-/* join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx] [--ant=auto|N]
- *      [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS] [--ul-us=US]
- *      [--slots=A,B] [--seconds=N] [--mcs=N|auto[:MAX]] [--no-seek] [--no-both] [--no-follow]
+/* join: as the menu starts it, but at 5 MHz unless --width= says so, and without transmitting unless --live-tx does. The options
+ * are in the usage text below, FPVOS_L1C_STOCK=1 takes DJI's L1C firmware.
  * Without --live-tx (DRYRUN) the scheduler splices a benign no-op RFC program and never enables
  * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
 int cmd_join(int argc, char **argv) {
     const char *assets = NULL;
     int bind = 0, live = 0, ok = 1;
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
-    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MIN;
-    uint32_t ant = 0xffu, secs = 0u;
+    uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MAX;
+    uint32_t ant = 1u, secs = 0u;
     int32_t lat = AR8030_S2_RFC_START_LATENCY_TICKS;
     uint32_t slots[2] = { S2_TX_SLOT0, S2_TX_SLOT1 };
     ar8030_s2_rfc_tx_fe_opts fe;
@@ -1861,6 +1708,9 @@ int cmd_join(int argc, char **argv) {
     fe.fem_bank1_en = 1u;
     fe.fem_bank1_tx = 0x57u;
     fe.fem_bank1_rx = 0x4bu;
+    fe.fem_bank2_en = 1u; /* 6 to 7 dB more on air */
+    fe.fem_bank2_tx = 0x01u;
+    fe.fem_bank2_rx = 0x02u;
     fe.rx_mute = 1u; /* the video after our reply comes out cleaner (s2-docs 07) */
     join_ctx *c = calloc(1, sizeof *c);
     if (!c) return 1;
@@ -1868,31 +1718,13 @@ int cmd_join(int argc, char **argv) {
     c->fall_want = c->say_fall = -1;
     c->fall_limit = getenv("FPVOS_FALL_AT") ? (uint32_t)strtoul(getenv("FPVOS_FALL_AT"), NULL, 0) & 31u : 0u;
     c->tx_rms = 500.0f;
-    c->ul_us = 3298.0 - FPVOS_REPLY_LEAD_US;
+    c->ul_us = 3285.0; /* on air some 20 us later: the latency was calibrated on leakage (docs/status.md) */
     (void)fpvos_rate_parse(&c->rate, "auto"); /* --mcs= is for the bench */
     join_fill_args(argc, argv, &ok, &assets, &bind, &ch, &gain, &live, &ant, &c->carrier_hz, &lat, &c->ul_us, slots, &secs, &fe, &c->rate);
     /* Receive from the radio's IQ dump ring with the stock search held, so without its 8 ms pauses. */
-    const char *re = getenv("FPVOS_RING");
-    const char *dc_env = getenv("FPVOS_HW_DCOC");
-    const char *iq_env = getenv("FPVOS_HW_IQMC");
-    uint32_t stream_f = (ant < 4u && !(re && re[0] == '0')) ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
-    if (dc_env && dc_env[0] == '0') stream_f |= S2_STREAM_F_DCOC_OFF;
-    if (iq_env && iq_env[0] == '0') stream_f |= S2_STREAM_F_IQMC_OFF;
-    if (getenv("FPVOS_AMT_TRIM") && atoi(getenv("FPVOS_AMT_TRIM")) != 0) g_join_amt_trim = 1;
-    c->fem_lna_bypass = g_join_fem_lna_bypass;
-    c->amt_trim_en = g_join_amt_trim;
-    if (c->fem_lna_bypass) {
-        if (!fe.fem_bank2_en) {
-            fe.fem_bank2_en = 1u;
-            fe.fem_bank2_tx = 0x01u;
-            fe.fem_bank2_rx = (uint8_t)(0x02u | c->fem_lna_bypass);
-        } else {
-            fe.fem_bank2_rx = (uint8_t)(fe.fem_bank2_rx | c->fem_lna_bypass);
-        }
-    }
+    uint32_t stream_f = ant < 4u ? S2_STREAM_F_RING | S2_STREAM_F_HOLD : 0u;
     int comb_ants = 2;
-    const char *lite_env = getenv("FPVOS_L1C_LITE");
-    int l1c_lite = (lite_env && atoi(lite_env) != 0);
+    const int l1c_lite = !fpvos_l1c_stock();
     int lat_explicit = 0;
     c->seek = !bind; /* what is known is the air unit from before */
     for (int i = 2; i < argc; i++) {
@@ -1912,14 +1744,7 @@ int cmd_join(int argc, char **argv) {
         else if (!strcmp(argv[i], "--free-panel")) c->free_panel = 1;
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
         else if (!strcmp(argv[i], "--no-follow")) c->no_follow = 1;
-        else if (!strcmp(argv[i], "--both")) comb_ants = 2;
-        else if (!strcmp(argv[i], "--four") || !strcmp(argv[i], "--quad")) comb_ants = 4;
-        else if (!strncmp(argv[i], "--ants=", 7)) {
-            int na = atoi(argv[i] + 7);
-            if (na == 1 || na == 2 || na == 4) comb_ants = na;
-            else { fprintf(stderr, "join: --ants=1|2|4\n"); ok = 0; }
-        }
-        else if (!strcmp(argv[i], "--l1c-lite")) l1c_lite = 1;
+        else if (!strcmp(argv[i], "--quad")) comb_ants = 4;
         else if (!strncmp(argv[i], "--latency=", 10)) lat_explicit = 1;
     }
     if (l1c_lite && !lat_explicit) lat = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
@@ -1941,7 +1766,7 @@ int cmd_join(int argc, char **argv) {
         const char *pw = getenv("FPVOS_JOIN_PROBE_WIDTH");
         const int up = pr ? atoi(pr) : 0, wide = pw && (atoi(pw) == 10 || atoi(pw) == 20 || atoi(pw) == 40) ? atoi(pw) : 0;
         if (wide && (!l1c_lite || !stream_f || ant > 1u)) { /* stock's L1C cuts a signal off at +-3.5 MHz */
-            fprintf(stderr, "join: FPVOS_JOIN_PROBE_WIDTH needs --l1c-lite and --ant=0 or 1\n");
+            fprintf(stderr, "join: FPVOS_JOIN_PROBE_WIDTH needs our own L1C and --ant=0 or 1\n");
             ok = 0;
         }
         if (pr && c->iqring && up > (wide ? -2 : 6) && up <= 11) {
@@ -1968,20 +1793,22 @@ int cmd_join(int argc, char **argv) {
         fprintf(stderr, "join: --free-run with --live-tx requires --seconds=1..3 (bench scheduler test)\n");
         ok = 0;
     }
-    if (ant == 2u || ant == 3u || g_join_spi_port == AR8030_S2_RX_5G_SPI_PORT) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
+    if (ant == 2u || ant == 3u) fe.rx_mute = 0u; /* it is for ant 0 and 1 */
     if (comb_ants == 4 && l1c_lite) fe.rx_off = 1u; /* RFIC1 hosts ANT2/3 RX + 5.8 GHz TX: mute ANT2/3 during TX */
     if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
     else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
     if (c->width && !c->widths.fixed && c->probe) c->width = 0;
     if (c->width && c->widths.fixed && c->rate.max > fpvos_rate_index(8)) c->rate.max = fpvos_rate_index(8); /* a wide link's highest */
     if (c->width && (!l1c_lite || !stream_f || ant > 1u || comb_ants != 2 || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
-        fprintf(stderr, "join: --width needs --l1c-lite, --ant=0 or 1, both antennas and the modem's search\n");
+        fprintf(stderr, "join: --width needs our own L1C, --ant=0 or 1, both antennas and the modem's search\n");
         ok = 0;
     }
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
-        fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
-                        "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]] [--no-rx-mute] [--no-seek] [--no-follow] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
+        fprintf(stderr, "usage: fpvos_view join --assets=DIR [--live-tx] [--bind] [--channel=N] [--seconds=N]\n"
+                        "         [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]]\n"
+                        "         [--ant=0..3|auto] [--no-both|--quad] [--no-seek] [--no-follow] [--no-rx-mute] [--rx-off]\n"
+                        "         [--tx-gain=0x00..0x15] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
+                        "         [--free-run] [--rxdfe-report]\n");
         free(c);
         return 2;
     }
@@ -2045,22 +1872,6 @@ int cmd_join(int argc, char **argv) {
     }
     int tuned = 0;
     uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
-    if (join_load_amt_b4(freq_mhz, &c->amt_trims)) {
-        printf("join: amt.bin Band 4 (%u MHz): lna_on=[%+d,%+d,%+d,%+d] lna_byp=[%+d,%+d,%+d,%+d] step=[%u,%u,%u,%u] bin=[%u,%u,%u,%u]\n",
-               freq_mhz, c->amt_trims.lna_on[0], c->amt_trims.lna_on[1], c->amt_trims.lna_on[2], c->amt_trims.lna_on[3],
-               c->amt_trims.lna_bypass[0], c->amt_trims.lna_bypass[1], c->amt_trims.lna_bypass[2], c->amt_trims.lna_bypass[3],
-               c->amt_trims.step_mhz[0], c->amt_trims.step_mhz[1], c->amt_trims.step_mhz[2], c->amt_trims.step_mhz[3],
-               c->amt_trims.bin_idx[0], c->amt_trims.bin_idx[1], c->amt_trims.bin_idx[2], c->amt_trims.bin_idx[3]);
-    }
-    {
-        int8_t trim01[2] = { 0, 0 };
-        fpvos_amt_residual_trim(&c->amt_trims, c->fem_lna_bypass != 0u, c->amt_trim_en, trim01);
-        if (trim01[0] || trim01[1] || c->fem_lna_bypass) {
-            c->gain_ctl = fpvos_rxgain_ctl_pack(trim01[0], trim01[1], c->fem_lna_bypass);
-            printf("join: rxgain ctl: trim=[%+d,%+d] fem_lna_bypass=0x%02x\n",
-                   trim01[0], trim01[1], (unsigned)c->fem_lna_bypass);
-        }
-    }
     s2_rx_stats rst;
     memset(&rst, 0, sizeof rst);
     if ((tuned = loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0)) {
@@ -2191,11 +2002,10 @@ int cmd_join(int argc, char **argv) {
         ar8030_s2_rfc_tx_prog prog;
         uint32_t td[2][AR8030_S2_TXDFE_DESC_WORDS];
         if (live) {
-            cfg_ok = ar8030_s2_build_rfc_tx_prog_ex(g_join_spi_port, g_join_chain_mask, gain, 0x20u, sc.burst_ticks, &fe, &prog) == 0 &&
+            cfg_ok = ar8030_s2_build_rfc_tx_prog_ex(AR8030_S2_TX_5G_SPI_PORT, 1u, gain, 0x20u, sc.burst_ticks, &fe, &prog) == 0 &&
                      ar8030_s2_build_txdfe_desc(c->slot_addr[0], FPVOS_REPLY_OUT_SAMPLES, 0x50u, td[0]) == 0 &&
                      ar8030_s2_build_txdfe_desc(c->slot_addr[1], FPVOS_REPLY_OUT_SAMPLES, 0x51u, td[1]) == 0 &&
                      ar8030_s2_txdfe_rate(td[0], FPVOS_REPLY_TX_HZ) == 0 && ar8030_s2_txdfe_rate(td[1], FPVOS_REPLY_TX_HZ) == 0;
-            if (cfg_ok) { join_dfe_level(td[0]); join_dfe_level(td[1]); }
             sc.flags = S2_SCHED_F_LIVE | S2_SCHED_F_WAIT;
             sc.spi_words = prog.spi_words;
             sc.spi_cnt = prog.spi_count;
@@ -2352,7 +2162,7 @@ int cmd_join(int argc, char **argv) {
         pthread_mutex_unlock(&c->q_mu);
         pthread_join(rx_thr, NULL);
     }
-    if (g_join_rxdfe_report && tuned) join_rxdfe_report(freq_mhz, &c->amt_trims);
+    if (g_join_rxdfe_report && tuned) join_rxdfe_report();
     /* First of all the stock radio: nothing that can go wrong below may leave ours running. */
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");
     fprintf(stderr, "fpvos_view: stock O4 radio %s\n", fpvos_radio_stock() == 0 ? "is back" : "RESTORE FAILED: reboot the goggles");
