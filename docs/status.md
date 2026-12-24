@@ -53,7 +53,7 @@ fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=
   that it cannot be locked to. It pairs on CH 15 only.
 - `--ant=1`: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
-- The modem looks for the air unit itself, and again after a loss, once `sym0.signs` is there and unless pairing. An air unit switched
+- The modem looks for the air unit itself, and again after a loss, once `pair` names it and unless pairing. An air unit switched
   on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
 - `--ul-us=3285` puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
   because the latency constant (125740 ticks) was calibrated on leakage.
@@ -64,7 +64,6 @@ The assets directory is made at run time and **never committed**. `join` needs n
 | File | Content |
 |---|---|
 | `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it, and for pairing, `join` takes the address of these goggles, made from their chip's serial (`fpvos_ground.h`) |
-| `sym0.signs` | written by the receiver: the air unit's two symbols 0, so that the modem can look for it at once |
 
 ## Replies
 
@@ -324,7 +323,25 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
     - A session that begins with pairing stayed at 5 MHz to its end (3 Mbit/s). It goes up now once the air unit has taken us. Tried without pairing: `join --no-seek
       --width=auto:40` begins the same way and was at 40 MHz, MCS 8 in a run of 25 s.
     Bench: `FPVOS_WIDTH_SHIFT=US` moves the replies at the width asked for.
-    Not tried: weak signals over the air, the setting on tinkerglass's own page, the way up after a real pairing, other air units. MCS 10 is not received at 20 and 40 MHz.
+    Not tried: weak signals over the air, the setting on tinkerglass's own page, the way up after a real pairing. MCS 10 is not received at 20 and 40 MHz.
+    **All rates but MCS 10, and a new choice of rate and width** (2026-12-25, installed the same day, not flown yet; P1 on the bench, 73 C, strong signal, installed pair file copied):
+
+    | | half bursts failed | pictures with errors |
+    |---|---|---|
+    | 20 MHz held at MCS -1 / at MCS 0, 7 s each | 0 of 2,079 / 0 of 2,164 | 0 / 0 of 343 |
+    | 40 MHz held at MCS 3 / at MCS 0, 7 s each | 0 of 2,634 / 0 of 2,734 | 0 / 1 of 343 (at the change-over) |
+    | by itself up to 40 MHz, 14 s | 0 of 5,142 | 0 of 765 |
+    | by itself up to 20 MHz, 0.25 s without a signal every 3 s, 5 times (the final version) | 425 of 8,228 | 19 of 1,317 |
+    | by itself up to 40 MHz, gain down to the lowest, 2 dB every 0.7 s, 40 s | 13 of 16,040 | 2 of 2,335 |
+
+    - It was never below 20 MHz in the last two, and there was one login each. After each gap it was at MCS 8 again before the next one, 2.75 s later, and the decoder reported 1 to 11 damaged pictures,
+      against 24 to 35 before the host asked for a keyframe as soon as a gap is over (`fpvos_gap_over()`). The first wide burst comes 3.5 s into the link (before: 7).
+    - The tables at `dsp_burst_thin_base` were unchanged at the end of all runs.
+    - The limits come from the simulator. A signal weak through distance, and a flight, are still to come. So is MCS 10 at 20 and 40 MHz: its soft values do not fit as they are.
+    - A second air unit (2026-12-24) lost the link at every step to 20 MHz until its symbol 0 came from its address; since then up to 40 MHz and back with one login.
+      In flight the signal then fell by 30 to 40 dB and the link stayed at 20 MHz for 40 s with every block wrong: the step down looked only at bursts of the rate asked for.
+      Changed (`fpvos_width.h`); in the next session it was back at 5 MHz within 1 s. But the air unit had not always gone there too: 1 to 2 s without a picture and a new login, or
+      minutes at MCS 0. It is now asked until it has, and the modem waits for three missing bursts before it leaves a wide link; these two in the host test only or not at all so far. Open: on the bench the air unit once sent no more video from a step from 40 to 20 MHz on, the link staying up.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules

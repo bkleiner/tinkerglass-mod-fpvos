@@ -4,8 +4,9 @@
  * The receiver chooses the rate: the header of its replies carries a request, repeated until the air unit's
  * bursts arrive at that rate (fpvos_link.h puts it there).
  *
- * Pure logic with no I/O or clock, for the host test. The policy goes by failed blocks only. Whether a higher rate
- * would work is not known before it is tried, so one that failed is left alone for a while, longer each time.
+ * Pure logic with no I/O or clock, for the host test. The same at every width (fpvos_width.h). The error correction's passes say how
+ * much is in reserve, so the next rate is asked for as soon as there is enough for it. Should it not hold all the same, it is left
+ * alone for a while, longer each time; not so with half the passes, 3 to 5 dB more: then it was a gap in the signal, not the rate.
  * The way down is quicker than that: the modem asks for the next lower rate by itself (fpvos_reply_loop.h), and
  * fpvos_rate_fell() takes note of it. What is here goes down too, for what the modem does not see.
  *
@@ -25,17 +26,22 @@
 
 #define FPVOS_RATE_ASK_US      250000u  /* a request takes ~60 ms to get on air, the answer some more */
 #define FPVOS_RATE_ASK_MAX     8u       /* automatic: a higher rate not given after this many requests is left alone */
-#define FPVOS_RATE_SETTLE_US   1500000u /* at a rate at least this long before trying the next */
+#define FPVOS_RATE_LEAST_US    300000u  /* at a rate at least this long before the next, as Open8030 */
+#define FPVOS_RATE_LOOK_N      24u      /* half bursts for a quick look (350 to 470 come in a second): one step down with more than 1 in 8 failed */
+#define FPVOS_RATE_WINDOW_N    64u      /* for a full one: down with more than 1 failed, up with none */
+#define FPVOS_RATE_GONE_US     150000u  /* 3 in 4 failed for so long, whatever the rate: to MCS 3 at once */
+#define FPVOS_RATE_BLOCK_US    1000000u /* a rate that failed is not tried for this long, then twice as long ... */
+#define FPVOS_RATE_BLOCK_MAX   32000000u
 #define FPVOS_RATE_SILENT_US   300000u  /* nothing decoded for this long: a step down */
-#define FPVOS_RATE_FAST_N      40u      /* blocks for a quick look: down with more than 1 in 8 failed */
-#define FPVOS_RATE_WINDOW_N    256u     /* blocks for a full one: down with more than 4 failed, up with at most 1 */
-#define FPVOS_RATE_BLOCK_US    5000000u /* a rate that failed is not tried for this long, then twice as long ... */
-#define FPVOS_RATE_BLOCK_MAX   80000000u
 
 /* lowest first; `stat` is the rate's place in fpvos_rx_stats.coded_blocks */
 static const struct { int mcs; int stat; } k_fpvos_rate[FPVOS_RATES] = {
     { -1, 6 }, { 0, 5 }, { 3, 0 }, { 5, 1 }, { 6, 2 }, { 8, 3 }, { 10, 4 },
 };
+/* Twice the pairs of code words a half burst has per 5 MHz (MCS -1 has one pair at 5 MHz as well), and 1/100 passes a pair up to which there
+ * is enough for the next rate, with 1 dB to spare (fpvos_width.h's table). MCS 10 is not received on a wide link. */
+static const struct { uint8_t pairs2, up; } k_fpvos_reserve[FPVOS_RATES] = { { 1, 140 }, { 2, 170 }, { 4, 185 }, { 4, 110 }, { 8, 170 }, { 8, 90 }, { 12, 0 } };
+#define FPVOS_RATE_WIDE_TOP    5
 
 typedef struct {
     int      on, automatic;
@@ -49,6 +55,10 @@ typedef struct {
     uint32_t n, bad;    /* blocks at the target since it was reached or the window began */
     uint64_t blocked_until[FPVOS_RATES];
     uint32_t block_us[FPVOS_RATES];
+    uint32_t refused;   /* bit i: the air unit did not go there when asked */
+    uint32_t wide;      /* the width in 5 MHz: 1, 2, 4, and 4 for 40 too */
+    uint64_t passes, passes0; /* so far; when the window began */
+    uint64_t fine;      /* when it was last not nearly all that failed */
 } fpvos_rate;
 
 static inline int fpvos_rate_index(int mcs) {
@@ -61,6 +71,7 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
     memset(r, 0, sizeof *r);
     r->target = r->received = -1;
     r->max = FPVOS_RATE_AUTO;
+    r->wide = 1u;
     if (!strncmp(s, "auto", 4)) {
         r->automatic = 1;
         s += 4;
@@ -74,18 +85,49 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
     return 0;
 }
 
+static inline int fpvos_rate_top(const fpvos_rate *r) { return r->wide > 1u && r->max > FPVOS_RATE_WIDE_TOP ? FPVOS_RATE_WIDE_TOP : r->max; }
+
 static inline void fpvos_rate_go(fpvos_rate *r, int target, uint64_t now_us) {
     r->target = target;
     r->asks = 0u;
     r->last_ask = 0u;
     r->since = now_us;
     r->n = r->bad = 0u;
+    r->passes0 = r->passes;
 }
 
 static inline void fpvos_rate_block(fpvos_rate *r, int i, uint64_t now_us) {
     r->block_us[i] = !r->block_us[i] ? FPVOS_RATE_BLOCK_US
                    : r->block_us[i] >= FPVOS_RATE_BLOCK_MAX / 2u ? FPVOS_RATE_BLOCK_MAX : r->block_us[i] * 2u;
     r->blocked_until[i] = now_us + r->block_us[i];
+}
+
+/* Before each fpvos_rate_step(): how wide the link is (in 5 MHz; 4 for 40) and the passes so far. What failed at another width
+ * says nothing here. */
+static inline void fpvos_rate_width(fpvos_rate *r, uint64_t now_us, uint32_t wide, uint64_t passes) {
+    r->passes = passes;
+    if (wide == r->wide) return;
+    r->fine = now_us;
+    r->wide = wide;
+    r->n = r->bad = 0u;
+    r->passes0 = passes;
+    memset(r->blocked_until, 0, sizeof r->blocked_until);
+    memset(r->block_us, 0, sizeof r->block_us);
+}
+
+/* A gap in the signal, seen in the counters over all rates: nonzero once when it is over, the time to ask for a keyframe. What was lost
+ * damages every picture until the next one, and one asked for before would get lost as well. */
+#define FPVOS_GAP_N            8u       /* so many half bursts lost since all was well */
+typedef struct { uint64_t n, bad; uint32_t lost; } fpvos_gap;
+static inline int fpvos_gap_over(fpvos_gap *g, uint64_t n, uint64_t bad) {
+    const uint64_t dn = n - g->n, db = bad - g->bad;
+    g->n = n;
+    g->bad = bad;
+    if (db) g->lost += (uint32_t)db;
+    if (db || dn < 4u) return 0;
+    const int over = g->lost >= FPVOS_GAP_N;
+    g->lost = 0u;
+    return over;
 }
 
 /* Which rate (an index) the modem is to watch and leave for the next lower one by itself; -1: none */
@@ -101,12 +143,10 @@ static inline int fpvos_rate_fell(fpvos_rate *r, int from, uint64_t now_us) {
     return 1;
 }
 
-/* Call about every 50 ms with the receiver's block counters. `linked`: the handshake is over.
- * Returns the index of the rate to request now, or -1. */
-static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t blocks[FPVOS_RATE_STATS],
-                                  const uint64_t bad[FPVOS_RATE_STATS], int linked) {
-    if (!r->on) return -1;
-    uint64_t dn[FPVOS_RATES], db[FPVOS_RATES], most = 0u;
+/* The new blocks since the last call, in dn and db; notes at which rate they came */
+static inline void fpvos_rate_count(fpvos_rate *r, uint64_t now_us, const uint64_t blocks[FPVOS_RATE_STATS], const uint64_t bad[FPVOS_RATE_STATS],
+                                    uint64_t dn[FPVOS_RATES], uint64_t db[FPVOS_RATES]) {
+    uint64_t most = 0u;
     int came = -1;
     for (int i = 0; i < FPVOS_RATES; i++) {
         const int s = k_fpvos_rate[i].stat;
@@ -118,8 +158,83 @@ static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t
     }
     if (came >= 0) {
         r->received = came;
+        r->refused &= ~(1u << came);
         r->last_block = now_us;
     }
+}
+
+/* In place of fpvos_rate_step() while the link's width is the matter (fpvos_width.h): what is lost now, or the silence of a
+ * change that failed, says nothing about the rate at 5 MHz. */
+static inline void fpvos_rate_hold(fpvos_rate *r, uint64_t now_us, const uint64_t blocks[FPVOS_RATE_STATS], const uint64_t bad[FPVOS_RATE_STATS]) {
+    uint64_t dn[FPVOS_RATES], db[FPVOS_RATES];
+    if (!r->on) return;
+    fpvos_rate_count(r, now_us, blocks, bad, dn, db);
+    r->last_block = now_us;
+    r->n = r->bad = 0u;
+    r->passes0 = r->passes;
+}
+
+/* fpvos_rate_step()'s choice of the target */
+static inline void fpvos_rate_choose(fpvos_rate *r, uint64_t now_us, const uint64_t dn[FPVOS_RATES], const uint64_t db[FPVOS_RATES]) {
+    const int t = r->target, top = fpvos_rate_top(r);
+    const int low = 2;                  /* MCS 3 */
+    int others = 0;
+    uint64_t n = 0u, bad = 0u;
+    for (int i = 0; i < FPVOS_RATES; i++) others |= i != t && dn[i], n += dn[i], bad += db[i];
+    if (n && 4u * bad < 3u * n) r->fine = now_us;
+    if (t > top) {
+        fpvos_rate_go(r, top, now_us);
+        return;
+    }
+    if (r->wide == 1u && now_us - r->last_block > FPVOS_RATE_SILENT_US) { /* (a wide link is given up then: fpvos_width.h) */
+        r->last_block = r->fine = now_us;
+        if (t > 0) { fpvos_rate_block(r, t, now_us); fpvos_rate_go(r, t - 1, now_us); }
+        return;
+    }
+    if (t > low && now_us - r->fine >= FPVOS_RATE_GONE_US) {
+        fpvos_rate_block(r, t, now_us);
+        fpvos_rate_go(r, low, now_us);
+        return;
+    }
+    if (others) { /* the passes are not of this rate alone */
+        r->n = r->bad = 0u;
+        r->passes0 = r->passes;
+        if (r->asks >= FPVOS_RATE_ASK_MAX && r->received < t) {
+            r->refused |= 1u << t;
+            fpvos_rate_block(r, t, now_us);
+            fpvos_rate_go(r, r->received, now_us);
+        }
+        return;
+    }
+    r->n += (uint32_t)dn[t];
+    r->bad += (uint32_t)db[t];
+    const int full = r->n >= FPVOS_RATE_WINDOW_N;
+    if (r->n < FPVOS_RATE_LOOK_N || (!full && 8u * r->bad <= r->n)) return;
+    if (8u * r->bad > r->n || r->bad > 1u) {
+        if (t > 0) {
+            fpvos_rate_block(r, t, now_us);
+            fpvos_rate_go(r, t - 1, now_us);
+        } else {
+            r->n = r->bad = 0u;
+            r->passes0 = r->passes;
+        }
+        return;
+    }
+    const uint64_t took = 200u * (r->passes - r->passes0), most = (uint64_t)k_fpvos_reserve[t].up * (t || r->wide > 1u ? k_fpvos_reserve[t].pairs2 * r->wide : 2u) * r->n;
+    const int good = !r->bad && took <= most, plenty = 2u * took <= most;
+    if (now_us - r->since >= 2u * (uint64_t)FPVOS_RATE_BLOCK_US) r->block_us[t] = 0u; /* it holds */
+    r->n = r->bad = 0u;
+    r->passes0 = r->passes;
+    if (good && t < top && now_us - r->since >= FPVOS_RATE_LEAST_US && ((plenty && !(r->refused >> (t + 1) & 1u)) || now_us >= r->blocked_until[t + 1])) fpvos_rate_go(r, t + 1, now_us);
+}
+
+/* Call about every 50 ms with the receiver's block counters. `linked`: the handshake is over.
+ * Returns the index of the rate to request now, or -1. */
+static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t blocks[FPVOS_RATE_STATS],
+                                  const uint64_t bad[FPVOS_RATE_STATS], int linked) {
+    if (!r->on) return -1;
+    uint64_t dn[FPVOS_RATES], db[FPVOS_RATES];
+    fpvos_rate_count(r, now_us, blocks, bad, dn, db);
     if (!linked) { /* also a new handshake: it starts over at MCS -1 */
         r->target = -1;
         return -1;
@@ -130,30 +245,8 @@ static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t
         r->last_block = now_us;
     }
 
-    if (r->automatic) {
-        const int t = r->target;
-        if (now_us - r->last_block > FPVOS_RATE_SILENT_US) {
-            r->last_block = now_us;
-            if (t > 0) { fpvos_rate_block(r, t, now_us); fpvos_rate_go(r, t - 1, now_us); }
-        } else if (r->received == t) {
-            r->n += (uint32_t)dn[t];
-            r->bad += (uint32_t)db[t];
-            const int full = r->n >= FPVOS_RATE_WINDOW_N;
-            if ((r->n >= FPVOS_RATE_FAST_N && r->bad * 8u > r->n) || (full && r->bad > 4u)) {
-                if (t > 0) { fpvos_rate_block(r, t, now_us); fpvos_rate_go(r, t - 1, now_us); }
-                else r->n = r->bad = 0u;
-            } else if (full) {
-                const int good = r->bad <= 1u;
-                r->n = r->bad = 0u;
-                if (good && now_us - r->since >= 2u * (uint64_t)FPVOS_RATE_BLOCK_US) r->block_us[t] = 0u; /* it holds */
-                if (good && t < r->max && now_us - r->since >= FPVOS_RATE_SETTLE_US && now_us >= r->blocked_until[t + 1])
-                    fpvos_rate_go(r, t + 1, now_us);
-            }
-        } else if (r->asks >= FPVOS_RATE_ASK_MAX && r->received < t) {
-            fpvos_rate_block(r, t, now_us);
-            fpvos_rate_go(r, r->received, now_us);
-        }
-    }
+    if (!r->automatic && r->target != fpvos_rate_top(r)) fpvos_rate_go(r, fpvos_rate_top(r), now_us);
+    if (r->automatic) fpvos_rate_choose(r, now_us, dn, db);
     if (r->received == r->target) {
         r->asks = 0u;
         return -1;

@@ -75,8 +75,8 @@ position, the period and a table that takes out the offset (`fpvos_rx_next_order
 end in each 1 ms block (`fpvos_bins_sched.h`) and has the DSP transform just those. The slot then carries up to 11 x 512
 bins instead of 5,600 samples. Without samples there are no cyclic prefixes to compare, so the pilots tell how late a
 burst was and what is left of the carrier offset (`ar8030_pilot_drift_5m()`), and the next order follows them. When bursts
-stop coming the receiver orders samples again. All this is only the way in: it lasts until symbol 0's signs are known, a
-fraction of a second.
+stop coming the receiver orders samples again. All this is only the way in: it lasts until symbol 0's signs are known. They follow from
+the air unit's address (`fpvos_rx_use_air()`), so that is the first packet that tells it, or our `pair` file.
 
 **Soft values on the DSP.** Once symbol 0's signs are known too, the DSP goes on (`ar8030_slot_soft()` is its arithmetic
 in C). Symbol 0 gives a first channel, that tells the signs of the two header symbols, and all three, smoothed over 11
@@ -129,6 +129,7 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 
 - *Memory.* The images, the tables of the code words' cells and the slots for USB lie at `dsp_burst_base` to 0x73278000, which the radio does not
   use: `join` compares the image and the tables with what it wrote at the end of every run. The ring and the first image's tables stay where they were.
+  Symbol 0 in the image is one air unit's (`FPVOS_BURST_ID_BUILT`): `join` writes the real one's over it ahead of its first order for a width.
 - *The change-over.* The host asks the air unit for the width and gives the bridge the order (`FPVOS_BURST_ORDER`). When two bursts in a row are
   missing, the air unit has changed: the bridge stops the replies, boots the DSP with the other image, sets the radio's rate, and measures where the
   ring's pointer is against the radio's clock. Data flows again 0.1 s after the request.
@@ -153,11 +154,18 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Back.* With the order to leave (`FPVOS_BURST_ORDER_LEAVE`) after three missing bursts, else after 0.5 s without one, or at once when the login is gone, the
   bridge boots the first image again, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: a reset
   with the DSP's DMA under way stops the bus, and the bridge with it. The air unit is back at 5 MHz by itself after about 1 s without replies.
-- *Which width* (`fpvos_width.h`, run by the host). Up step by step: 5 MHz, 20 MHz at MCS 6, 20 at MCS 8, 40 at MCS 8, as far as the setting goes; 10 MHz only
-  if that is the most allowed, because it needs another image. The measure is how many passes the error correction takes, which tells the reserve
-  long before a block fails: up after 1 s with enough for the next step, down after 0.2 s with too little for this one. A step that did not hold is left alone
-  for 5 s, then twice as long each time, up to 80 s. While the link is wide the rates' own policy (`fpvos_rate.h`) and the modem's quick step down rest.
+- *Which rates.* MCS -1, 0, 3, 5, 6 and 8 at every width. MCS 10 is received at 5 MHz only (`ar8030_rx_wide.c` knows it at the others too). The tables of
+  the cells take 32 bits an entry for MCS 6 and 8 and 16 for the others (`dsp_burst_thin_base`), else they would not fit.
+- *Which width* (`fpvos_width.h`, run by the host). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
+  another image. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
+  error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more; to 40
+  after 1 s with enough at MCS 8. Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 or when the rate falls below that; from 20 to 5
+  when not even MCS 0 has held for 0.5 s, or when most of 1 s failed and the rate stayed the same all the same (the air unit does not hear our requests). A step that did not
+  hold is left alone for 2 s, and twice as long, up to 32 s, if it fails again within a minute of being tried again. After every step down the host asks for a keyframe.
+  While the width changes, the rates' policy (`fpvos_rate.h`) and the modem's quick step down rest, and nothing lost then counts against a rate.
   Pairing takes 5 MHz and the host's search; once the air unit has taken us the modem searches by itself and the width goes up as in any session.
+- *Whether it is back.* The base rates come at 5 MHz whatever width the air unit is set to, so they do not tell. After a return the host goes on asking for
+  5 MHz until 8 half bursts at MCS 3 or up have come right (`fpvos_width_owes()`). Else the first faster burst is a wide one again and nothing but the base rates works.
 - *The setting* is read once a second. A change to or from 10 MHz ends the receiver, and the session starts it again; any other is made while linked.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll
@@ -241,8 +249,9 @@ A burst has a preamble and 27 symbols: 1 reference, 2 BPSK header, 2 blocks of 1
 The code is the QC-LDPC of IEEE 802.16e (`n = 2304`, `z = 96`; `ar8030_ldpc.c`). A block has 1 (MCS -1), 2 (MCS 0),
 4 (MCS 3, 5) 8 (MCS 6, 8) or 12 (MCS 10) code words. Two sequences lie on top of them, the same at every rate and in every burst:
 
-- **Symbol 0** is a fixed +/-1 pattern on every other tone (216). It belongs to the pair: beacons of an unlinked air unit
-  have another one. The receiver learns it from the first burst whose data are right and settles every later burst's sign
+- **Symbol 0** is a fixed +/-1 pattern on every other tone (216). It is the air unit's: the distance of two shift registers is
+  `(1361 - 1024 * id) % 2047`, `id` being the XOR of its 4 address bytes, and 0 as long as it has no link (`fpvos_burst_sym0()`, all widths; exact for two
+  units). So it changes at the login. From samples the receiver learns it from the first burst whose data are right and settles every later burst's sign
   with it (coherence ~0.99; another pattern gives < 0.2).
 - **Tone signs**, `x^11 + x^9 + 1` along the carriers (DC counted), one carrier later with each data symbol. They turn the
   sign of both bits of a tone; the in-phase one is inverted on even symbols. The amplitude bits of 16-QAM and 64-QAM have none.
@@ -272,7 +281,7 @@ The ARM decodes a base-rate burst whose beginning is missing if one of its halve
 places on in their sequence, not 144. The data tones' signs are the same sequence at `(tone - symbol) % 2047`, the tone counted from
 DC. The scrambler and codes are the same. Half a burst has 16 code words at MCS 6 and 8 (2,304 and 3,456 bytes) and 24 at MCS 10 (4,608 bytes, six parts).
 In the bit order `u = 34 + 8 * (r / 16) - (r % 16) / 2`, `start = u + 48 * (r % 2)`, and the list is entered five rows further on with every
-step. 20 tones of header symbol 1 tell the three rates apart.
+step. 27 tones of header symbol 1 tell the rates apart (`ar8030_marks_10m`).
 - *Asking for it:* internal command 9 on payload port 0 with one byte, 2 for 5 MHz, 3 for 10, 4 for 20, 5 for 40. The rate is kept. kestrel-air's own
   command `0x24` does nothing there: the radio refuses it from its host.
 - *The change* comes about 40 ms later. The bursts then begin 150 us later in the cycle, and the replies, unchanged themselves, have to follow. Without
@@ -285,7 +294,14 @@ step. 20 tones of header symbol 1 tell the three rates apart.
 words, 4,608 bytes in eight parts of 576. In the bit order `u = 34 + 8 * (r / 32) - (r % 32) / 4`, `start = u + 48 * (r % 2)`, `T` is the third
 itself, and the list is entered three rows further on with every step (times the four bits of a tone; 7, 11 or 15 would do the same). The burst is as
 long as at 5 MHz and begins ~110 us later in the cycle. At MCS 8 the order is the same, the code is rate 3/4 matrix B, and half a burst is 6,912 bytes
-in four parts of 1,728. 24 tones of header symbol 1 tell the two rates apart (`ar8030_marks_20m`). MCS 10 is not known here.
+in four parts of 1,728. 56 tones of header symbol 1 tell the rates apart (`ar8030_marks_20m`).
+
+**The other rates at 10, 20 and 40 MHz** (`ar8030_interleaver_wide()`; recordings of 2026-12-25, 781 of 781 bursts right with every checksum: all rates at
+20 MHz, MCS 3, 8 and 10 at 40, all but 6 at 10). With `held` bits a tone (1 at MCS 0, 2 at 3 and 5, 4 at 6 and 8, 6 at 10) half a burst has `4 * held` code words at
+10 MHz and `8 * held` at 20 and 40. `u`, `start` and the list are as above; the list is entered 5 rows on with every step at 10 MHz, 15 at the others, times `held`. Which
+third a bit belongs to is its rank by `T` among all that have the same place in a third; at MCS 10 two may be alike, and the later one is first.
+MCS -1 is MCS 0 at half the width, each bit on two tones: the upper half of a symbol's data tones repeats the lower. The base rates come as wide as the others
+and have their bit on I only. A part is 576 bytes at rate 1/2, 1,728 at 3/4, 768 at 2/3. MCS 4 and 7 come if asked for and fit the same rule; Open8030 does not use them, nor do we.
 
 **40 MHz** (`ar8030_rx_wide.c`; from recordings at MCS 6 and 8). The 20 MHz signal played twice as fast, in every respect: 2,048 + 128 samples a
 symbol at 44.8 MS/s, a burst of 1.35 ms, the same tones, signs, bit order, parts and header marks. The cycle is shorter, 4,233.64 us instead of
@@ -331,11 +347,12 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   for a rate, `f3 05 00 c8` for MCS 6. It is repeated until the rate arrives; then the command goes to 0 and the rest
   stays. About half of a real receiver's connected headers carry two 24-bit numbers there instead, and flags in the last
   nibble (`8` none, `e` the second, `f` both). The second stays within some 200 counts from reply to reply: probably ranging. We send none.
-- **Choosing the rate** (`fpvos_rate.h`) goes by failed blocks; `join --mcs=` can hold one rate or set a maximum. **Down** is
+- **Choosing the rate** (`fpvos_rate.h`), the same at every width; `join --mcs=` can hold one rate or set a maximum. **Up** as soon as the correction's passes show 1 dB
+  more than the next rate needs, after 0.3 s at the least. **Down** one step when 1 in 8 of 24 half bursts failed; when 3 in 4 fail for 0.15 s, to MCS 3 at once. It is
   quicker, from MCS 3 to 10 on the modem (`fpvos_loop_heard()`): the host gives it the finished request for the next lower rate in advance
   (`FPVOS_SAY_FALL`). The AP averages the correction passes of about 8 half bursts, from the DSP's report. At 3 a pair (2.5 at MCS 10), or
-  after three failed half bursts in a row, it sends that request in the next three replies and counts it in its telemetry; the
-  host then takes the lower rate as its own and leaves the higher one alone for 5 s or longer. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
+  after two or three failed half bursts in a row, it sends that request in the next three replies and counts it in its telemetry; the
+  host then takes the lower rate as its own and leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
   the modem cannot see stay with the host.
 - **Two phases:** a login (report state 1, slot 8), then connected replies (state 2, slot 0). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link. So we log in only while it broadcasts that it
@@ -357,7 +374,7 @@ is the same byte for byte. The air unit also skips numbers now and then without 
 - **Video** (`ar8030_stream.c`): H.265 Annex B in `0x80` records with a 42-byte header, checksums and an
   `ee 29 55 9f` trailer.
 - **OSD and telemetry** (`ar8030_osd.c`): `FE A5` packets; type 2 is a 53x20 MSP DisplayPort screen, type 5 the air
-  unit's temperature, power and standby state.
+  unit's temperature, power, standby state, and whether its encoder runs or holds the video back. The log has them once a second (`air=`).
 - **Commands to the air unit** (`ar8030_osd.c`): `FE A5` + CRC-32C; keyframe `0x20`, power `0x22`, standby `0x23`,
   width `0x24`, rate strategy `0x25`, start video `0x28`. They go to payload port 3. After a login we send start video, then a
   keyframe request, each in 8 replies in a row with one message number; later only keyframe requests. If no video comes for

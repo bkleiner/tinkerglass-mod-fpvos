@@ -18,18 +18,25 @@ const ar8030_width *ar8030_width_of(int mhz) {
     return mhz == 10 ? &k_10 : mhz == 20 || mhz == 40 ? &k_20 : NULL;
 }
 
-/* 10 MHz. From recordings of all three rates, 171 bursts each: no other tone differs between them in every burst. */
+const int8_t ar8030_rates_wide[AR8030_RATES_WIDE] = { 6, 8, 3, 5, 0, -1, 10 };
+
+/* From recordings of all seven rates, 6 to 63 bursts each at 10 MHz and 60 to 89 at 20 and 40 (24 of MCS 8): no other tone differs
+ * between them in every burst. */
 const ar8030_mark_wide ar8030_marks_10m[AR8030_MARKS_10M] = {
-    { -391, 5 }, { -371, 2 }, { -349, 2 }, { -243, 5 }, { -184, 4 }, { -158, 5 }, { -155, 3 }, { -60, 5 }, { 42, 2 }, {
-    59, 4 }, { 164, 2 }, { 210, 2 }, { 284, 3 }, { 289, 5 }, { 300, 4 }, { 335, 4 }, { 355, 5 }, { 363, 3 }, { 369, 4 },
-    { 381, 2 },
+    { -391, 117 }, { -371, 10 }, { -349, 10 }, { -243, 117 }, { -184, 64 }, { -158, 117 }, { -155, 51 },
+    { -112, 32 }, { -84, 60 }, { -60, 117 }, { 59, 76 }, { 73, 32 }, { 85, 60 }, { 164, 10 }, { 172, 60 },
+    { 210, 10 }, { 284, 63 }, { 289, 117 }, { 299, 60 }, { 300, 76 }, { 309, 95 }, { 335, 76 }, { 355, 117 },
+    { 363, 63 }, { 369, 64 }, { 381, 10 }, { 400, 32 },
 };
 
-/* 20 and 40 MHz. From 40 MHz recordings of MCS 6 and 8 (10 and 9 bursts), then right in all 54 of three at 20 MHz. */
 const ar8030_mark_wide ar8030_marks_20m[AR8030_MARKS_20M] = {
-    { 16, 2 }, { 55, 1 }, { 57, 1 }, { 117, 2 }, { 119, 2 }, { 132, 1 }, { 172, 1 }, { 189, 2 }, { 254, 1 },
-    { 317, 2 }, { 343, 1 }, { 475, 2 }, { 484, 1 }, { 536, 2 }, { 565, 2 }, { 581, 2 }, { 618, 2 }, { 626, 2 },
-    { 637, 1 }, { 641, 1 }, { 652, 2 }, { 688, 2 }, { 711, 2 }, { 819, 1 },
+    { 16, 10 }, { 42, 51 }, { 55, 117 }, { 57, 117 }, { 63, 76 }, { 84, 51 }, { 117, 10 }, { 119, 10 },
+    { 132, 117 }, { 172, 117 }, { 189, 10 }, { 190, 51 }, { 248, 32 }, { 254, 117 }, { 264, 32 }, { 275, 76 },
+    { 282, 67 }, { 317, 10 }, { 318, 95 }, { 321, 67 }, { 343, 117 }, { 382, 63 }, { 464, 60 }, { 474, 51 },
+    { 475, 10 }, { 484, 117 }, { 505, 67 }, { 536, 10 }, { 556, 63 }, { 561, 63 }, { 565, 10 }, { 581, 10 },
+    { 600, 63 }, { 605, 32 }, { 614, 64 }, { 618, 10 }, { 626, 10 }, { 637, 117 }, { 640, 63 }, { 641, 117 },
+    { 652, 10 }, { 685, 64 }, { 688, 10 }, { 693, 95 }, { 697, 67 }, { 698, 32 }, { 708, 95 }, { 711, 10 },
+    { 741, 60 }, { 787, 76 }, { 794, 67 }, { 813, 51 }, { 819, 117 }, { 828, 64 }, { 832, 67 }, { 841, 95 },
 };
 
 static ar8030_cf mul(ar8030_cf a, ar8030_cf b) { return (ar8030_cf){ a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re }; }
@@ -130,17 +137,25 @@ static int decode_half(int mhz, const ar8030_cf (*z)[N], const float weight[N], 
     static uint32_t map[AR8030_WORDS_WIDE * L];
     static int16_t air[AR8030_WORDS_WIDE * L];
     static uint8_t white[AR8030_BYTES_WIDE * 8];
-    const int tones = ar8030_width_of(mhz)->data, words = ar8030_interleaver_wide(mhz, b->mcs, map), held = words * L / (S * tones), each = held / 2;
-    const ar8030_ldpc_rate rate = b->mcs == 6 ? AR8030_LDPC_R12 : b->mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R23;
-    const int k = L - ar8030_ldpc_checks(rate), hopeless = rate == AR8030_LDPC_R12 ? 440 : rate == AR8030_LDPC_R34 ? 260 : 330;
+    const int tones = ar8030_width_of(mhz)->data, words = ar8030_interleaver_wide(mhz, b->mcs, map);
+    const int own = b->mcs == -1 ? tones / 2 : tones, held = words * L / (S * own), each = held / 2; /* MCS -1: each bit on two tones */
+    const ar8030_ldpc_rate rate = b->mcs == 10 ? AR8030_LDPC_R23 : b->mcs == 8 || b->mcs == 5 ? AR8030_LDPC_R34 : AR8030_LDPC_R12;
+    const int k = L - ar8030_ldpc_checks(rate), hopeless = b->mcs <= 0 ? 500 : rate == AR8030_LDPC_R12 ? 440 : rate == AR8030_LDPC_R34 ? 260 : 330;
     /* The outer point to 3/4 of the DSP's limit */
-    const float outer = held == 4 ? 3.0f / sqrtf(10.0f) : 7.0f / sqrtf(42.0f), border = held == 4 ? 2.0f / sqrtf(10.0f) : 4.0f / sqrtf(42.0f);
+    const float outer = held == 1 ? 1.0f : held == 2 ? 1.0f / sqrtf(2.0f) : held == 4 ? 3.0f / sqrtf(10.0f) : 7.0f / sqrtf(42.0f), border = held == 4 ? 2.0f / sqrtf(10.0f) : 4.0f / sqrtf(42.0f);
+    memset(air, 0, sizeof air);
+    b->words = words;
     for (int s = 0; s < S; s++) {
         for (int j = 0; j < tones; j++) {
             const int at = (s + half * S) * tones + j, t = data[at];
             const float scale = 0.75f * AR8030_SOFT_LIMIT / outer * weight[t] * size[s + half * S];
             for (int a = 0; a < 2; a++) {
                 const float v = a ? z[s + half * S][t].im : z[s + half * S][t].re, over = fabsf(v) - border;
+                if (held == 1) {
+                    const float x = (in_phase[at] ? v : -v) * scale;
+                    if (a == 0) air[s * own + j % own] += (int16_t)lroundf(x > AR8030_SOFT_LIMIT ? AR8030_SOFT_LIMIT : x < -AR8030_SOFT_LIMIT ? -AR8030_SOFT_LIMIT : x);
+                    continue;
+                }
                 const float soft[3] = { (a ? quadrature : in_phase)[at] ? v : -v, over, fabsf(over) - border / 2.0f };
                 for (int i = 0; i < each; i++) {
                     const float x = soft[i] * scale;
@@ -291,10 +306,9 @@ int ar8030_receive_wide(int mhz, const ar8030_cf *x, int n, int at, int reach, i
     }
     b->snr_db = (float)(-10.0 * log10(noise / (24 * np) + 1e-9));
     for (int s = 0; s < 24; s++) sizes[s] = sizes[s] * sizes[s] / (most_size * most_size); /* a weaker symbol counts less, as on the DSP */
-    static const int k_mcs[3] = { 6, 8, 10 };
     double most = -1e9;
     const ar8030_mark_wide *mark = mhz >= 20 ? ar8030_marks_20m : ar8030_marks_10m;
-    for (int r = 0; r < (mhz >= 20 ? 2 : 3); r++) {
+    for (int r = 0; r < AR8030_RATES_WIDE; r++) {
         double score = 0.0;
         int wrong = 0;
         for (int m = 0; m < (mhz >= 20 ? AR8030_MARKS_20M : AR8030_MARKS_10M); m++) {
@@ -302,9 +316,8 @@ int ar8030_receive_wide(int mhz, const ar8030_cf *x, int n, int at, int reach, i
             score += v;
             wrong += v < 0.0;
         }
-        if (score > most) most = score, b->mcs = k_mcs[r], b->marks_wrong = wrong;
+        if (score > most) most = score, b->mcs = ar8030_rates_wide[r], b->marks_wrong = wrong;
     }
-    b->words = mhz >= 20 ? 32 : b->mcs == 10 ? 24 : 16;
     for (int half = 0; half < 2; half++) (void)decode_half(mhz, (const ar8030_cf (*)[N])y + 3, weight, sizes, half, pair_passes ? pair_passes : 6, data, in_phase, quadrature, b);
     return 0;
 }

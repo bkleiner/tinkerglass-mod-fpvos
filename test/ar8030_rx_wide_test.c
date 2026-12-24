@@ -54,23 +54,27 @@ static void encode(ar8030_ldpc_rate rate, uint8_t *word) {
 static void test_order(void) {
     static uint32_t at[AR8030_WORDS_WIDE * L];
     static uint8_t seen[AR8030_WORDS_WIDE * L];
-    static const struct { int mhz, mcs, words; } k_map[] = { { 10, 6, 16 }, { 10, 8, 16 }, { 10, 10, 24 }, { 20, 6, 32 }, { 20, 8, 32 }, { 40, 6, 32 }, { 40, 8, 32 } };
-    uint64_t sums[7]; /* FNV-1a, of the orders that decoded the recordings */
-    for (int m = 0; m < 7; m++) {
-        const int n = k_map[m].words * L;
-        assert(ar8030_interleaver_wide(k_map[m].mhz, k_map[m].mcs, at) == k_map[m].words);
+    static const int k_mhz[3] = { 10, 20, 40 }, k_words[AR8030_RATES_WIDE] = { 32, 32, 16, 16, 8, 4, 48 }; /* at 20 and 40 MHz */
+    static const uint64_t k_sum[2][AR8030_RATES_WIDE] = { /* FNV-1a, of the orders that decoded the recordings */
+        { 0xbaaba86a0fd6ba85ull, 0xbaaba86a0fd6ba85ull, 0x871a7e904a572225ull, 0x871a7e904a572225ull,
+          0xe2d7c7fd88e9a26dull, 0x17da08ce9f80e995ull, 0x352db39d3888f455ull },
+        { 0xb334121fce61b965ull, 0xb334121fce61b965ull, 0xa8e8c0a8bd579dc5ull, 0xa8e8c0a8bd579dc5ull,
+          0x14fb86a0b1e3a2e5ull, 0xe2d7c7fd88e9a26dull, 0xa3fd57807c9ed145ull },
+    };
+    for (int m = 0; m < 3; m++) for (int r = 0; r < AR8030_RATES_WIDE; r++) {
+        const int words = m ? k_words[r] : k_words[r] / 2, n = words * L;
+        assert(ar8030_interleaver_wide(k_mhz[m], ar8030_rates_wide[r], at) == words);
         memset(seen, 0, sizeof seen);
-        sums[m] = 0xcbf29ce484222325ull;
+        uint64_t sum = 0xcbf29ce484222325ull;
         for (int i = 0; i < n; i++) {
             assert((int)at[i] < n && !seen[at[i]]);
             seen[at[i]] = 1u;
-            sums[m] = ((sums[m] ^ (at[i] & 0xffu)) * 0x100000001b3ull ^ (uint64_t)(at[i] >> 8)) * 0x100000001b3ull;
+            sum = ((sum ^ (at[i] & 0xffu)) * 0x100000001b3ull ^ (uint64_t)(at[i] >> 8)) * 0x100000001b3ull;
             if (i < n / 2) assert(((int)at[i] + n / 2) % n == (int)at[i + n / 2]); /* words in pairs, six symbols apart, as at 5 MHz */
         }
+        assert(sum == k_sum[m > 0][r]);
     }
-    assert(sums[0] == 0xbaaba86a0fd6ba85ull && sums[1] == sums[0] && sums[2] == 0x352db39d3888f455ull && sums[3] == 0xb334121fce61b965ull);
-    assert(sums[4] == sums[3] && sums[5] == sums[3] && sums[6] == sums[3]);
-    assert(ar8030_interleaver_wide(10, 3, at) == 0 && ar8030_interleaver_wide(20, 10, at) == 0 && ar8030_interleaver_wide(40, 10, at) == 0 && ar8030_interleaver_wide(5, 6, at) == 0);
+    assert(ar8030_interleaver_wide(10, 4, at) == 0 && ar8030_interleaver_wide(40, 7, at) == 0 && ar8030_interleaver_wide(5, 6, at) == 0);
 }
 
 static void test_burst(int mhz, int mcs, double snr_db, double carrier, int bad_at) {
@@ -85,6 +89,8 @@ static void test_burst(int mhz, int mcs, double snr_db, double carrier, int bad_
     const ar8030_ldpc_rate rate = mcs == 6 ? AR8030_LDPC_R12 : mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R23;
     const int k = L - ar8030_ldpc_checks(rate), words = ar8030_interleaver_wide(mhz, mcs, map), held = words * L / (12 * tones);
     const float size = (float)(sqrt(places / 2.0) * pow(10.0, -snr_db / 20.0));
+    int index = 0;
+    while (ar8030_rates_wide[index] != mcs) index++;
     ar8030_tones_wide(mhz, pilots, signs, data, in_phase, quadrature);
     ar8030_data_scrambler(white, (size_t)(words * k));
     memset(sent, 0, sizeof sent);
@@ -94,7 +100,7 @@ static void test_burst(int mhz, int mcs, double snr_db, double carrier, int bad_
         for (int t = 1; t < places && s < 3; t++) if (t != mid && (s || t % 2)) bins[(t - mid + fft) % fft].re = rnd() >> 31 ? 1.0f : -1.0f;
         const ar8030_mark_wide *mark = mhz >= 20 ? ar8030_marks_20m : ar8030_marks_10m;
         for (int m = 0; m < (mhz >= 20 ? AR8030_MARKS_20M : AR8030_MARKS_10M) && s == 1; m++)
-            bins[(mark[m].tone + fft) % fft].re = mark[m].positive >> (mcs / 2 - 3) & 1 ? 1.0f : -1.0f;
+            bins[(mark[m].tone + fft) % fft].re = mark[m].positive >> index & 1 ? 1.0f : -1.0f;
         if (s >= 3) {
             const int d = s - 3, half = d / 12;
             if (d % 12 == 0) {
@@ -158,6 +164,8 @@ int main(void) {
     test_burst(20, 8, 16.0, 0.4, 0);
     test_burst(40, 6, 13.0, -0.3, 0);
     test_burst(40, 8, 30.0, 1.2, 0);
+    test_burst(20, 10, 22.0, -0.7, 0);
+    test_burst(40, 10, 24.0, 0.9, 0);
     static ar8030_cf quiet[LEN];
     static ar8030_burst_wide b;
     for (int i = 0; i < LEN; i++) quiet[i] = (ar8030_cf){ noise(), noise() };

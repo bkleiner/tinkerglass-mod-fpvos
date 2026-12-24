@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "fpvos_bins_sched.h"
+#include "fpvos_burst.h"
 #include "fpvos_reply_layout.h"
 
 #ifndef FPVOS_LOOP_FN
@@ -113,19 +114,12 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
     return 1u;
 }
 
-/* The DSP is through with symbols k .. k + count - 1. `words`: FPVOS_WORDS_HEAD's, of a half burst if its last symbol was among
- * them. The air unit changes some 60 ms after a request; until then this one is made again and again. */
-FPVOS_LOOP_FN void fpvos_loop_heard(fpvos_reply_loop *l, const volatile uint32_t *words, uint32_t k, uint32_t count) {
-    const uint32_t rate = words[0], half = words[1], pairs = words[2];
-    if (!l->fall_rate || rate - 1u >= FPVOS_WORDS_RATES || half > 1u || pairs - 1u >= FPVOS_WORDS_PAIRS || 14u + 12u * half - k >= count) return;
+/* A half burst at `rate`, as the DSP's first image counts them: the passes of all its pairs, and whether one failed. The air unit changes
+ * some 60 ms after a request; until then this one is made again and again. */
+FPVOS_LOOP_FN void fpvos_loop_half(fpvos_reply_loop *l, uint32_t rate, uint32_t pairs, uint32_t cost, uint32_t failed) {
     if (rate > FPVOS_WORDS_WIDE) {      /* a base rate, whole or not: it is down already, and what the host asks for must get through */
         l->level = 0u;
         return;
-    }
-    uint32_t cost = 0u, failed = 0u;
-    for (uint32_t p = 0u; p < pairs; p++) {
-        failed |= words[FPVOS_WORDS_FAILS + p];
-        cost += words[FPVOS_WORDS_TOOK + p];
     }
     if (failed) {
         cost = FPVOS_FALL_FAILED * pairs;
@@ -139,6 +133,30 @@ FPVOS_LOOP_FN void fpvos_loop_heard(fpvos_reply_loop *l, const volatile uint32_t
     l->fall_left = FPVOS_FALL_TIMES;
     l->falls++;
     fpvos_loop_copy(l->always[1], l->always[0]); /* it may name the higher rate */
+}
+
+/* The DSP is through with symbols k .. k + count - 1. `words`: FPVOS_WORDS_HEAD's, of a half burst if its last symbol was among them */
+FPVOS_LOOP_FN void fpvos_loop_heard(fpvos_reply_loop *l, const volatile uint32_t *words, uint32_t k, uint32_t count) {
+    const uint32_t rate = words[0], half = words[1], pairs = words[2];
+    if (!l->fall_rate || rate - 1u >= FPVOS_WORDS_RATES || half > 1u || pairs - 1u >= FPVOS_WORDS_PAIRS || 14u + 12u * half - k >= count) return;
+    uint32_t cost = 0u, failed = 0u;
+    for (uint32_t p = 0u; p < pairs; p++) {
+        failed |= words[FPVOS_WORDS_FAILS + p];
+        cost += words[FPVOS_WORDS_TOOK + p];
+    }
+    fpvos_loop_half(l, rate, pairs, cost, failed);
+}
+
+/* The same of a wide link: `head` as FPVOS_BURST_AT_HEAD has it, whose rates are in another order */
+FPVOS_LOOP_FN void fpvos_loop_heard_wide(fpvos_reply_loop *l, const volatile uint32_t *head) {
+    const uint32_t rate = head[FPVOS_BURST_H_RATE], pairs = head[FPVOS_BURST_H_PAIRS];
+    if (!l->fall_rate || rate - 1u >= FPVOS_BURST_RATES || pairs - 1u >= FPVOS_BURST_PAIRS) return;
+    uint32_t cost = 0u, failed = 0u;
+    for (uint32_t p = 0u; p < pairs; p++) {
+        failed |= head[FPVOS_BURST_H_FAILS + p];
+        cost += head[FPVOS_BURST_H_TOOK + p];
+    }
+    fpvos_loop_half(l, rate < 3u ? rate + 2u : rate < 5u ? rate - 2u : FPVOS_WORDS_WIDE + 1u, pairs, cost, failed);
 }
 
 /* The next reply's message */

@@ -53,6 +53,13 @@ static void encode(ar8030_ldpc_rate rate, uint8_t *word) {
     assert(ar8030_ldpc_syndrome_at(rate, word, NULL, NULL) == 0);
 }
 
+static int rate_of(int mcs) {
+    int r = 0;
+    while (ar8030_rates_wide[r] != mcs) r++;
+    return r + 1;
+}
+static ar8030_ldpc_rate code_of(int mcs) { return mcs == 5 || mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R12; }
+
 /* A burst from sample LEAD on, 12-bit samples, `loud` in the mean on antenna 0 (0.7 times that on 1), the noise `snr_db` below it on
  * each. `sent`: its code words' data bits, a byte a bit, half by half. `which`: symbol 0. Returns the samples. */
 int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
@@ -62,8 +69,8 @@ int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr
     static ar8030_cf bins[2048], air[LEN];
     static float point[24][AR8030_BURST_TONES][2];
     static uint8_t is_data[24][AR8030_BURST_TONES];
-    const int n = t->tones, fft = t->fft, cp = fft / 16, pairs = 4 * t->m, r = mcs == 8, len = LEAD + 27 * t->symbol + 512;
-    const ar8030_ldpc_rate rate = r ? AR8030_LDPC_R34 : AR8030_LDPC_R12;
+    const int n = t->tones, fft = t->fft, cp = fft / 16, rate_no = rate_of(mcs), pairs = (int)fpvos_burst_pairs((uint32_t)rate_no, (uint32_t)t->m), r = rate_no - 1, len = LEAD + 27 * t->symbol + 512;
+    const ar8030_ldpc_rate rate = code_of(mcs);
     const int data = L - ar8030_ldpc_checks(rate);
     int turn[AR8030_LDPC_COLS];
     g_seed = seed;
@@ -76,12 +83,15 @@ int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr
             for (int i = 0; i < data; i++) word[i] = (uint8_t)(rnd() >> 31);
             encode(rate, word);
             for (int i = 0; i < L; i++) {
-                const int at = (int)(t->cells[r][w % pairs * L + i] - FPVOS_BURST_PLANES) / 4, bit = i / Z * Z + (i % Z + turn[i / Z]) % Z;
+              for (int again = 0; again <= (mcs == -1); again++) {
+                const int at = ar8030_burst_cell(t, rate_no, w % pairs, again, i), bit = i / Z * Z + (i % Z + turn[i / Z]) % Z;
                 const int plane = at / (12 * n), d = half * 12 + (at / n + (w < pairs ? 0 : 6)) % 12, tone = at % n, a = plane % 2;
                 const int up = word[bit] ^ (bit >= data); /* the soft value is above 0 */
-                is_data[d][tone] = 1u;
+                is_data[d][tone] = mcs > 0;
+                if (mcs == 3 || mcs == 5) point[d][tone][a] = 1.0f / sqrtf(2.0f);
                 if (plane < 2) point[d][tone][a] *= (up ^ t->turned[d][tone] ^ (a == 0 && d % 2 == 0)) ? 1.0f : -1.0f;
                 else point[d][tone][a] *= (up ? 3.0f : 1.0f) / sqrtf(10.0f);
+              }
             }
         }
     }
@@ -156,6 +166,39 @@ static void test_tables(void) {
     assert(used == 216 && differ > 80 && differ < 136);
 }
 
+/* Symbol 0 as it was received from an air unit whose address bytes give 0x8c, with a link and without: a bit a tone, 1: positive */
+static void test_sym0(void) {
+    static const uint8_t k_heard[2][27] = {
+        { 0x5f, 0xff, 0x89, 0x85, 0x10, 0x90, 0x17, 0x94, 0x23, 0x72, 0xc8, 0xa2, 0xaa, 0x80, 0x2b, 0xc6, 0x42, 0x62, 0x39, 0xc5, 0xb1, 0xc6, 0x95, 0x74, 0x9d, 0x65, 0x38 },
+        { 0x38, 0x45, 0x65, 0x05, 0x22, 0x8c, 0x39, 0x82, 0x7b, 0x36, 0xb9, 0x6d, 0xfa, 0x69, 0x17, 0xd6, 0xcf, 0x9f, 0x6e, 0xfa, 0x6b, 0x3b, 0xd0, 0x7b, 0xc2, 0xae, 0x00 },
+    };
+    static uint8_t u[FPVOS_BURST_PERIOD], v[FPVOS_BURST_PERIOD];
+    static uint32_t row[AR8030_BURST_TONES];
+    fpvos_burst_seq(u, v);
+    for (int w = 0; w < 2; w++) {
+        int n = 0;
+        for (int t = 0; t < FPVOS_BURST_TONES; t++) {
+            const int sign = fpvos_burst_sym0(u, v, 1, w ? 0 : 0x8c, t);
+            if (sign) assert(sign == (k_heard[w][n / 8] >> n % 8 & 1 ? 1 : -1)), n++;
+        }
+        assert(n == 216);
+    }
+    for (int m = 1; m <= 4; m *= 2) { /* the row for the image: where the one it was built with is not alike */
+        assert(ar8030_burst_tables_make(&g_tab, m) == 0);
+        for (int id = 0; id < 256; id++) {
+            int same = 0;
+            assert(ar8030_burst_sym0_row(m, (uint8_t)id, row) == m * FPVOS_BURST_TONES);
+            for (int t = 0; t < m * FPVOS_BURST_TONES; t++) {
+                const int s = g_tab.sym0[id == 0][t], as_built = (int16_t)(row[t] & 0xffffu) == s * FPVOS_BURST_SYM0_RE && (int16_t)(row[t] >> 16) == s * FPVOS_BURST_SYM0_IM;
+                assert(!(row[t] & 0xffffu) == !s);
+                same += s && as_built;
+            }
+            if (id == 0 || id == FPVOS_BURST_ID_BUILT) assert(same == 216 * m);
+            else assert(same < 216 * m * 7 / 10);
+        }
+    }
+}
+
 /* `lost`: this data symbol is not there */
 static void test_burst(int m, int mcs, int which, double snr_db, double carrier, double loud, int lost) {
     static ar8030_ci16 x[LEN][2], row[AR8030_BURST_TONES];
@@ -172,15 +215,15 @@ static void test_burst(int m, int mcs, int which, double snr_db, double carrier,
     for (int k = 0; k < 27; k++) {
         ar8030_burst_row(&g_tab, turns, dc, (const ar8030_ci16 (*)[2])x + LEAD + 8 + g_tab.fft / 32 + k * g_tab.symbol, row);
         ar8030_burst_symbol(&g_tab, &st, turns, k, row);
-        if (k == 2) assert(st.num[FPVOS_BURST_RATE] == (mcs == 8 ? 2 : 1) && st.num[FPVOS_BURST_SIGNS] == which);
+        if (k == 2) assert(st.num[FPVOS_BURST_RATE] == rate_of(mcs) && st.num[FPVOS_BURST_SIGNS] == which);
         if (k != 14 && k != 26) continue;
-        const int half = k == 26, pairs = 4 * m, data = L - ar8030_ldpc_checks(mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R12);
-        const int left = ar8030_burst_decode(&g_tab, &st, half, 6 * pairs, head, packed);
+        const int half = k == 26, pairs = (int)fpvos_burst_pairs((uint32_t)rate_of(mcs), (uint32_t)m), data = L - ar8030_ldpc_checks(code_of(mcs));
+        const int left = ar8030_burst_decode(&g_tab, &st, half, 12 * pairs, head, packed);
         int passes = 0;
-        ar8030_words_bits(packed, mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R12, pairs, bits);
+        ar8030_words_bits(packed, code_of(mcs), pairs, bits);
         for (int p = 0; p < pairs; p++) passes += (int)head[FPVOS_BURST_H_TOOK + p];
         printf("m %d, MCS %d, %.0f dB, half %d: %d words wrong, %d passes\n", m, mcs, snr_db, half, left, passes);
-        assert(left == 0 && head[0] == (mcs == 8 ? 2u : 1u) && head[1] == (uint32_t)half && head[2] == (uint32_t)pairs);
+        assert(left == 0 && head[0] == (uint32_t)rate_of(mcs) && head[1] == (uint32_t)half && head[2] == (uint32_t)pairs);
         for (int v = 0; v < 2 * pairs; v++) assert(memcmp(bits + v * data, sent[half * 2 * pairs + v], (size_t)data) == 0);
     }
 }
@@ -192,7 +235,7 @@ static void test_reference(int m, int mcs) {
     static uint8_t sent[2 * WORDS][L], white[WORDS * L];
     static ar8030_burst_wide b;
     if (g_tab.m != m) assert(ar8030_burst_tables_make(&g_tab, m) == 0);
-    const int n = burst_test_make(&g_tab, mcs, 0, 25.0, 0.3, 500.0, 3u, x, sent), words = 8 * m, data = mcs == 8 ? 1728 : 1152;
+    const int n = burst_test_make(&g_tab, mcs, 0, 25.0, 0.3, 500.0, 3u, x, sent), words = 2 * (int)fpvos_burst_pairs((uint32_t)rate_of(mcs), (uint32_t)m), data = L - ar8030_ldpc_checks(code_of(mcs));
     for (int i = 0; i < n; i++) y[i] = (ar8030_cf){ x[i][0].i + 7.0f, x[i][0].q - 3.0f };
     assert(ar8030_receive_wide(5 * m, y, n, LEAD + 60, 200, 0, &b) == 0 && b.mcs == mcs && b.words == words);
     ar8030_data_scrambler(white, (size_t)(words * data));
@@ -203,6 +246,7 @@ static void test_reference(int m, int mcs) {
 
 int main(void) {
     test_tables();
+    test_sym0();
     test_burst(1, 6, 0, 30.0, -1.4, 500.0, 0);
     test_burst(1, 8, 1, 17.0, 0.3, 60.0, 0);
     test_burst(1, 6, 1, 25.0, 0.3, 60.0, 5);
@@ -212,6 +256,20 @@ int main(void) {
     test_burst(4, 6, 1, 25.0, -22.6, 20.0, 9);
     test_burst(4, 8, 0, 30.0, -44.4, 800.0, 0);
     test_burst(4, 8, 1, 17.0, -22.6, 300.0, 0);
+    /* The slower rates, each where it still has to work */
+    test_burst(1, 3, 0, 10.0, 0.3, 300.0, 0);
+    test_burst(1, 5, 1, 14.0, 0.3, 300.0, 0);
+    test_burst(2, -1, 0, 1.0, 1.2, 300.0, 0);
+    test_burst(2, 0, 1, 4.0, 1.2, 300.0, 0);
+    test_burst(2, 3, 0, 7.0, 1.2, 300.0, 0);
+    test_burst(2, 5, 0, 11.0, 1.2, 300.0, 0);
+    test_burst(4, -1, 1, 1.0, -44.4, 300.0, 0);
+    test_burst(4, 0, 0, 4.0, -22.6, 300.0, 0);
+    test_burst(4, 3, 1, 7.0, -44.4, 300.0, 0);
+    test_burst(4, 5, 0, 11.0, -22.6, 300.0, 0);
+    test_burst(4, 3, 0, 25.0, -44.4, 60.0, 5);
+    static const int k_slow[4] = { -1, 0, 3, 5 };
+    for (int m = 2; m <= 4; m += 2) for (int i = 0; i < 4; i++) test_reference(m, k_slow[i]);
     test_reference(2, 6);
     test_reference(4, 8);
     puts("ar8030_burst_test: ok");

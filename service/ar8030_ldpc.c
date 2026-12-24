@@ -135,18 +135,32 @@ int ar8030_interleaver(int mcs, uint16_t *at) {
     return words;
 }
 
-/* The same at 10 and 20 MHz, and 40 is as 20: twice and four times the rows. The start is another, and the list is entered five or three rows
- * further on with every step. */
+/* The same at 10 and 20 MHz, and 40 is as 20: twice and four times the rows. The start is another, and the list is entered five or fifteen
+ * rows further on with every step. MCS -1 has the order MCS 0 has at half the width. */
 int ar8030_interleaver_wide(int mhz, int mcs, uint32_t *at) {
     enum { THIRD = 768, ROW = 48 };
-    const unsigned more = mhz >= 20 ? 2u : 1u, far = more == 2u ? 3u : 5u;
-    const unsigned held = mhz != 10 && ((mhz != 20 && mhz != 40) || mcs == 10) ? 0u : mcs == 6 || mcs == 8 ? 4u : mcs == 10 ? 6u : 0u, words = 4u * more * held;
-    for (unsigned p = 0; p < words * AR8030_LDPC_N; p++) {
-        const unsigned row = p / held / ROW, k = p / held % ROW;
-        const unsigned v = (34u + 8u * (row / (16u * more)) - row % (16u * more) / (2u * more) + 48u * (row % 2u) + 27u * k) % 96u;
-        const unsigned in = (p + 384u + 240u * (held - 1u - p % held) + far * ROW * held * (k + 1u)) % THIRD;
-        const unsigned third = held == 6u ? (12u * v + 11u - (2u + 11u * (in % ROW) + 16u - in / ROW) % 16u) / 16u % (3u * words) : v * more / 2u;
-        at[third * THIRD + k_in_third[in]] = p;
+    if (mhz != 10 && mhz != 20 && mhz != 40) return 0;
+    if (mcs == -1) {
+        static uint16_t narrow[2 * AR8030_LDPC_N];
+        if (mhz >= 20) return ar8030_interleaver_wide(10, 0, at);
+        const int words = ar8030_interleaver(0, narrow);
+        for (int i = 0; i < words * AR8030_LDPC_N; i++) at[i] = narrow[i];
+        return words;
+    }
+    const unsigned more = mhz >= 20 ? 2u : 1u, far = more == 2u ? 15u : 5u;
+    const unsigned held = mcs == 0 ? 1u : mcs == 3 || mcs == 5 ? 2u : mcs == 6 || mcs == 8 ? 4u : mcs == 10 ? 6u : 0u, words = 4u * more * held;
+    static uint8_t next[THIRD][97];
+    memset(next, 0, sizeof next);
+    /* A step's third goes by its rank among all with the same place in one. At 6 bits a step two may be alike: then the later one is first */
+    for (int count = held == 6u; count >= 0; count--) {
+        for (unsigned p = 0; p < words * AR8030_LDPC_N; p++) {
+            const unsigned row = p / held / ROW, k = p / held % ROW;
+            const unsigned v = (34u + 8u * (row / (16u * more)) - row % (16u * more) / (2u * more) + 48u * (row % 2u) + 27u * k) % 96u;
+            const unsigned in = (p + 384u + 240u * (held - 1u - p % held) + far * ROW * held * (k + 1u)) % THIRD;
+            if (count) next[in][v]++;
+            else at[(held == 6u ? --next[in][v] : v * more * held / 8u) * THIRD + k_in_third[in]] = p;
+        }
+        for (unsigned in = 0; count && in < THIRD; in++) for (unsigned v = 1; v < 96u; v++) next[in][v] = (uint8_t)(next[in][v] + next[in][v - 1u]);
     }
     return (int)words;
 }

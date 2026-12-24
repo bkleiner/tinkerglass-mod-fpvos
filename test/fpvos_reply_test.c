@@ -188,6 +188,23 @@ static void test_fall(void) {
     assert(l.falls == before);
     for (int j = 0; j < 100; j++) HALF(6u, 0u);
     assert(l.falls > before);
+    /* a wide link: the other image counts its rates in another order, and has up to 16 pairs */
+    static const uint32_t as[FPVOS_BURST_RATES][2] = { { 3u, 16u }, { 4u, 16u }, { 1u, 8u }, { 2u, 8u }, { 0u, 4u }, { 0u, 2u } }; /* MCS 6, 8, 3, 5, 0, -1 */
+    for (uint32_t i = 0u; i < FPVOS_BURST_RATES; i++) {
+        uint32_t wide[FPVOS_BURST_HEAD_WORDS] = { 0u };
+        const uint32_t is = l.falls;
+        wide[FPVOS_BURST_H_RATE] = i + 1u;
+        wide[FPVOS_BURST_H_PAIRS] = as[i][1];
+        while (l.fall_left) fpvos_loop_next(&l, got);
+        assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_FALL, FPVOS_FALL_AT(as[i][0] ? as[i][0] : 1u, FPVOS_FALL_LIMIT), ++no)) == 1u);
+        for (uint32_t p = 0u; p < as[i][1]; p++) wide[FPVOS_BURST_H_TOOK + p] = 1u;
+        for (int j = 0; j < 100; j++) fpvos_loop_heard_wide(&l, wide);
+        wide[FPVOS_BURST_H_FAILS + as[i][1] - 1u] = 9u; /* one bad burst is nothing yet, three half bursts in a row are */
+        for (int j = 0; j < 2; j++) fpvos_loop_heard_wide(&l, wide);
+        assert(l.falls == is);
+        fpvos_loop_heard_wide(&l, wide);
+        assert(l.falls == is + (as[i][0] != 0u));
+    }
     fpvos_loop_reset(&l);
     assert(l.falls > 2u && !l.fall_rate); /* the host goes by its changes */
 #undef HALF

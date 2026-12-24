@@ -498,6 +498,8 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     assert(st.video_bytes > 0u);
     assert(osd->air.count == 1u);
     assert(osd->air.temp_c == 54);
+    fpvos_rx_get_stats(rx, &st);
+    assert(st.air.temp_c == 54 && st.air.count == osd->air.count);
     assert(osd->screen.count == 1u);
     assert(osd->screen.cell[1][3] == 'O' && osd->screen.cell[1][4] == 'K');
     assert(st.osd_screens == 1u);

@@ -58,7 +58,6 @@ typedef struct {
     int                mode_2m5;        /* 0 = 5 MHz (5.6 MS/s), 1 = 2.5 MHz bind (2.8 MS/s) */
     int                offset_override; /* nonzero: use offset_hz instead of mode default */
     double             offset_hz;       /* custom RX NCO shift in Hz */
-    const char        *assets_dir;      /* optional: where the air unit's symbols 0 are kept between runs */
     ar8030_au_cb       on_au;           /* optional H.265 Annex-B Access Unit callback */
     FILE              *video_save;      /* optional: the video bytes as they leave the link layer (bench) */
     ar8030_damage_cb   on_damage;       /* optional H.265 stream damage callback */
@@ -93,6 +92,7 @@ typedef struct {
     uint64_t video_bytes;
     uint64_t video_frames;
     uint64_t osd_screens;
+    ar8030_air_report air;      /* the air unit's last report: temperature, power, low power; count 0: none yet */
     double   bb_dt_min_us;
     double   bb_dt_max_us;
     double   bb_dt_sum_us;
@@ -134,10 +134,12 @@ typedef struct {
 enum { FPVOS_RX_SAMPLES = 0, FPVOS_RX_BINS, FPVOS_RX_WORDS }; /* how far the DSP may go; the last needs symbol 0 to be known */
 void fpvos_rx_use_bins(fpvos_rx *rx, int how);
 /* From now on the modem finds the bursts, and finds them again, by itself (fpvos_search.h). It needs FPVOS_RX_WORDS and both of the
- * air unit's symbols 0: a receiver that has seen them writes them to "sym0.signs" in the assets directory. Returns nonzero if
- * they are there. */
+ * air unit's symbols 0, from fpvos_rx_use_air() or once both were seen. Returns nonzero if they are known. */
 int  fpvos_rx_use_search(fpvos_rx *rx, int on);
 int  fpvos_rx_searches(const fpvos_rx *rx);
+/* The air unit's symbols 0, with a link and without: `id` is the XOR of its 4 address bytes (fpvos_reply_identity()). Without this they
+ * are learnt, and at the login, when the symbol changes, that costs 8 bursts. May be called from on_mac. */
+void fpvos_rx_use_air(fpvos_rx *rx, uint8_t id);
 /* FPVOS_RX_WORDS: the DSP goes on to the corrected data bits, and nothing here does it for it. It needs the code words' tables,
  * for the host to put where the DSP finds them (s2_bridge_dsp_maps()). `at`: that address; without
  * it (0) the DSP stops at the symbols, as with FPVOS_RX_BINS. */

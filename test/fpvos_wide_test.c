@@ -25,12 +25,12 @@ static void test_aligned(uint32_t mhz) {
     fpvos_burst_seq(u, v);
     const int half = 216 * (int)s.m, edge = (int)s.fft / 4;
     for (int which = 0; which < 2; which++) for (int t = 0; t < 2 * half; t++) {
-        const int sign = fpvos_burst_sym0(u, v, (int)s.m, which, t);
+        const int sign = fpvos_burst_sym0(u, v, (int)s.m, which ? 0 : 0x8c, t);
         sym0[which][t] = ((uint32_t)(sign * FPVOS_BURST_SYM0_RE) & 0xffffu) | (uint32_t)(sign * FPVOS_BURST_SYM0_IM) << 16;
     }
     for (int by = -edge + 24; by <= edge - 24; by += 8) {
         for (int t = 0; t < 2 * half; t++) {
-            const int tone = t - half + (t >= half), sign = fpvos_burst_sym0(u, v, (int)s.m, 0, t);
+            const int tone = t - half + (t >= half), sign = fpvos_burst_sym0(u, v, (int)s.m, 0x8c, t);
             const double turn = -2.0 * 3.14159265358979323846 * tone * by / s.fft + 0.7, size = 1400.0 * (1.0 + 0.4 * cos(tone * 0.01));
             const double re = sign * size * cos(turn) + rand() % 601 - 300, im = sign * size * sin(turn) + rand() % 601 - 300;
             row[0][t] = ((uint32_t)lround(re) & 0xffffu) | (uint32_t)lround(im) << 16;

@@ -165,7 +165,6 @@ struct fpvos_rx {
     unsigned              sym0_seen;      /* a bit each */
     int                   sym0_known;
     unsigned              sym0_ver;       /* goes up when they change */
-    unsigned              sym0_saved;     /* the one in the file */
     int                   search;         /* the modem finds the bursts */
     unsigned              search_wait;    /* slots until it is told (again) */
     ar8030_ldpc_map       ldpc_map[FPVOS_LDPC_SETS];
@@ -294,6 +293,7 @@ static void push_osd_bytes(fpvos_rx *rx, const uint8_t *data, size_t len) {
     if (!data || len == 0u) return;
     const int fresh = ar8030_osd_push(&rx->osd, data, len);
     rx->stats.osd_screens = rx->osd.screen.count;
+    rx->stats.air = rx->osd.air;
     if (fresh && rx->cfg.on_osd) rx->cfg.on_osd(&rx->osd.screen, rx->cfg.cb_ctx);
 }
 
@@ -603,8 +603,9 @@ static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
     const uint8_t *head = slot + 64u + 4u * FPVOS_BURST_HEAD;
     const uint32_t r = rd_le32(head + 4u * FPVOS_BURST_H_RATE), half = rd_le32(head + 4u * FPVOS_BURST_H_HALF), pairs = rd_le32(head + 4u * FPVOS_BURST_H_PAIRS);
     rx->stats.slots_wide++;
-    if ((r != 1u && r != 2u) || half > 1u || (pairs != 4u && pairs != 8u && pairs != 16u)) return;
-    const size_t rate = r == 2u ? 3u : 2u; /* k_ldpc_mcs[] */
+    if (r < 1u || r > FPVOS_BURST_RATES || half > 1u || (pairs != fpvos_burst_pairs(r, 4u) && pairs != fpvos_burst_pairs(r, 2u) && pairs != fpvos_burst_pairs(r, 1u)) || !pairs) return;
+    static const uint8_t k_rate[FPVOS_BURST_RATES] = { 2, 3, 0, 1, FPVOS_LDPC_BASE, FPVOS_LDPC_SLOW }; /* to k_ldpc_mcs[] */
+    const size_t rate = k_rate[r - 1u], parts = pairs / (k_ldpc_code[rate] == AR8030_LDPC_R34 ? 4u : 2u);
     const size_t n = 2u * pairs * (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[rate])) / 8u;
     int whole = 1, macs = 0;
     for (uint32_t p = 0u; p < pairs; p++) {
@@ -612,7 +613,7 @@ static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
         rx->stats.passes += rd_le32(head + 4u * (FPVOS_BURST_H_TOOK + p));
     }
     ar8030_words_bits(slot + 64u + FPVOS_BURST_BITS, k_ldpc_code[rate], (int)pairs, rx->wide_data);
-    const int ok = take_data(rx, rx->wide_data, n, pairs / 4u * (r == 2u ? 1u : 2u), whole, (int)half, &macs);
+    const int ok = take_data(rx, rx->wide_data, n, parts ? parts : 1u, whole, (int)half, &macs);
     rx->stats.halves++;
     rx->stats.halves_wide++;
     rx->stats.coded_blocks[rate]++;
@@ -1401,56 +1402,33 @@ static void bins_slot(fpvos_rx *rx, const uint8_t *slot, int64_t start, int word
     if (k0 + count == AR8030_DL_SYMBOLS) bins_close(rx);
 }
 
-/* Symbol 0's signs belong to the pair and stay: kept from one start to the next. */
-#define SYM0_FILE "sym0.signs"
-static int sym0_load(fpvos_rx *rx) {
-    char path[512];
-    int8_t sign[2][AR8030_TONES_5M + 1];
-    int ok = 1;
-    if (rx->sym0_seen == 3u) return 1;
-    if (!rx->cfg.assets_dir) return 0;
-    snprintf(path, sizeof path, "%s/" SYM0_FILE, rx->cfg.assets_dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    for (int i = 0; i < 2; i++) {
-        int n = 0;
-        ok = ok && fread(sign[i], 1u, AR8030_TONES_5M, f) == AR8030_TONES_5M;
-        for (int t = 0; ok && t < (int)AR8030_TONES_5M; t++) {
-            n += sign[i][t] != 0;
-            ok = sign[i][t] >= -1 && sign[i][t] <= 1;
-        }
-        ok = ok && n == (int)AR8030_TONES_5M / 2;
-    }
-    fclose(f);
-    if (!ok) return 0;
-    for (int i = 0; i < 2; i++) memcpy(rx->sym0_sign[i], sign[i], AR8030_TONES_5M);
-    rx->sym0_seen = 3u;
-    rx->sym0_known = 1;
-    rx->sym0_saved = ++rx->sym0_ver;
-    return 1;
-}
-
-static void sym0_save(fpvos_rx *rx) {
-    char path[512], tmp[520];
-    if (rx->sym0_seen != 3u || rx->sym0_ver == rx->sym0_saved || !rx->cfg.assets_dir) return;
-    snprintf(path, sizeof path, "%s/" SYM0_FILE, rx->cfg.assets_dir);
-    snprintf(tmp, sizeof tmp, "%s.new", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
-    int ok = fwrite(rx->sym0_sign, 1u, sizeof rx->sym0_sign, f) == sizeof rx->sym0_sign;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, path) != 0) (void)remove(tmp);
-}
-
 int fpvos_rx_searches(const fpvos_rx *rx) { return rx->search; }
 
 static void search_manage(fpvos_rx *rx, int samples);
 int fpvos_rx_use_search(fpvos_rx *rx, int on) {
     if (!rx) return 0;
-    rx->search = on && rx->maps_at && sym0_load(rx);
+    rx->search = on && rx->maps_at && rx->sym0_seen == 3u;
     rx->search_wait = 0u;
     if (rx->search && rx->bins_live) search_manage(rx, 1); /* the DSP sends data bits already, but where the host told it */
     return rx->search;
+}
+
+void fpvos_rx_use_air(fpvos_rx *rx, uint8_t id) {
+    uint8_t u[FPVOS_BURST_PERIOD], v[FPVOS_BURST_PERIOD];
+    int8_t sign[2][AR8030_TONES_5M];
+    if (!rx) return;
+    fpvos_burst_seq(u, v);
+    for (int i = 0; i < 2; i++)
+        for (int t = 0; t < (int)AR8030_TONES_5M; t++) sign[i][t] = (int8_t)fpvos_burst_sym0(u, v, 1, i ? 0 : id, t);
+    rx->sym0_known = 1;
+    rx->words_lost = 0u;
+    if (rx->sym0_seen == 3u && !memcmp(rx->sym0_sign, sign, sizeof sign)) return;
+    memcpy(rx->sym0_sign, sign, sizeof sign);
+    rx->sym0_last = 0;
+    rx->sym0_seen = 3u;
+    rx->sym0_ver++;
+    rx->search_wait = 0u;
+    if (rx->search && rx->bins_live) search_manage(rx, 1); /* it searches with another one's */
 }
 
 /* The modem searches: it gets the tables, and no positions. `samples`: it does not search yet, it still sends samples. */
@@ -1664,7 +1642,6 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
 
 void fpvos_rx_destroy(fpvos_rx *rx) {
     if (!rx) return;
-    sym0_save(rx);
     pthread_mutex_lock(&rx->job_mu);
     rx->job_quit = 1;
     pthread_cond_broadcast(&rx->job_cv);

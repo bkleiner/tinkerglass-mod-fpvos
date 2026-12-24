@@ -133,6 +133,7 @@
     "dsp_burst_cells_base": 1931608064,
     "dsp_burst_out_base": 1931902976,
     "dsp_burst_boot_base": 1933199360,
+    "dsp_burst_thin_base": 1933201408,
     "dsp_magic": 1146507334,
     "rfc_spi_base": 1375766528,
     "rfc_spi_stride": 2048,

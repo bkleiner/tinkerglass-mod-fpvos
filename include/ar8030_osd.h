@@ -51,6 +51,10 @@ typedef struct {
     float    dbm;       /* smoothed TSSI dBm, 0 if unreported */
     int8_t   low_power; /* 1 = standby/low-power, 0 = normal, -1 = unknown */
     int8_t   low_setting; /* 1: its setting is low power while disarmed, 0: not, -1 = unknown (type 4, every 2 s) */
+    int8_t   encoder;   /* 1: its video encoder runs, -1 = unknown */
+    int8_t   paused;    /* 1: it holds the video back until told to start, -1 = unknown */
+    uint8_t  no_picture; /* counts reads of the encoder that brought nothing */
+    uint8_t  not_sent;   /* counts packets its radio did not take, 0..15 */
     uint64_t count;
 } ar8030_air_report;
 

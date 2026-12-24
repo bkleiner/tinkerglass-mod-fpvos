@@ -544,7 +544,6 @@ int cmd_tx_cal(int argc, char **argv) {
         uint8_t *lock_buf = malloc((size_t)lock_frames * S2_FIQ_SLOT_BYTES);
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
-        rcfg.assets_dir = assets_dir;
         rx = fpvos_rx_create(&rcfg);
         uint32_t got = 0;
         if (rx && lock_buf &&

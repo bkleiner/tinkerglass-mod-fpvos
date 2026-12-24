@@ -267,22 +267,25 @@ static void test_osd_and_air_commands(void) {
     ar8030_osd_init(&p);
 
     /* Type 5 air unit report */
-    uint8_t rep[48];
+    uint8_t rep[50];
     memset(rep, 0, sizeof rep);
     rep[0] = 0xfe; rep[1] = 0xa5;
-    uint16_t rlen = (uint16_t)(34u << 4);
+    uint16_t rlen = (uint16_t)(39u << 4);
     rep[4] = (uint8_t)(rlen & 0xffu);
     rep[5] = (uint8_t)(rlen >> 8);
     rep[6] = 5;
     rep[7] = 52;          /* 52 C */
     rep[15] = 100;        /* power = 100 */
-    rep[35] = 1;          /* low_power = 1 */
+    rep[35] = 1 | 4;      /* low power, the encoder does not run, the video is held back */
+    rep[43] = 7;
+    rep[44] = 0x53;       /* a counter, 3 packets not sent */
     rep[36] = 84;         /* 84 / 4 = 21.0 dBm */
     assert(ar8030_osd_push(&p, rep, sizeof rep) == 0);
     assert(p.air.count == 1);
     assert(p.air.temp_c == 52);
     assert(p.air.power == 100);
-    assert(p.air.low_power == 1);
+    assert(p.air.low_power == 1 && p.air.encoder == 0 && p.air.paused == 1);
+    assert(p.air.no_picture == 7 && p.air.not_sent == 3);
     assert(p.air.dbm > 20.9f && p.air.dbm < 21.1f);
 
     /* Type 4: the version, its last byte is the low power setting; behind it another report */

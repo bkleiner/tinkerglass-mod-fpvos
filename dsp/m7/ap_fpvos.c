@@ -685,6 +685,9 @@ static void sched_hb(void) {
 static int sched_slot_write_chk(uint32_t addr, uint32_t len, uint32_t wait_ms) {
     struct fpvos_sched *sc = SCHED;
     if ((addr & 3u) != 0u || (len & 3u) != 0u || len == 0u) return 0;
+    /* the image for wide links, which the DSP only reads as it boots: the air unit's symbol 0 */
+    if (addr >= (uint32_t)TG_S2DSP_DSP_BURST_BASE && addr < (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE &&
+        len <= (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE - addr) return 1;
     for (uint32_t k = 0u; k < 2u; k++) {
         uint32_t b = sc->slot[k].addr;
         if (b < TXDFE_WIN_MIN || b + TX_BUF_MAX_BYTES > TXDFE_WIN_END) continue;
@@ -2246,7 +2249,9 @@ static uint32_t burst_leaves(void) {
         if (g_b.t.taken >= FPVOS_WIDE_SURE) g_b.was = 0u;
         else if (!(g_burst_go & FPVOS_BURST_ORDER_LEAVE)) return bb_since(g_b.was_bb) > BURST_TRY_BB ? g_b.was : 0u;
     }
-    if (g_b.t.missed < (g_b.t.taken >= FPVOS_WIDE_SURE ? 1u : 3u) && g_b.state != BURST_FIND) return 0u;
+    /* It has announced no change. Back to 5 MHz one burst that stays away is not enough: that is wanted when the signal is weak, and from there
+     * is no way back here without a new login. */
+    if (g_b.t.missed < (g_b.t.taken >= FPVOS_WIDE_SURE && !(g_burst_go & FPVOS_BURST_ORDER_LEAVE) ? 1u : 3u) && g_b.state != BURST_FIND) return 0u;
     return burst_to();
 }
 
@@ -2428,7 +2433,8 @@ static int32_t burst_us_to(uint32_t at) {
 
 static void burst_pairs(void) {
     const fpvos_wide_track *t = &g_b.t;
-    const uint32_t rate = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), pairs = 4u * t->s.m, vecs = FPVOS_BURST_VECS(rate), p = g_b.pair;
+    const uint32_t rate = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), pairs = fpvos_burst_pairs(rate, t->s.m), vecs = FPVOS_BURST_VECS(rate), p = g_b.pair;
+    const uint32_t most = (rate >= 5u ? FPVOS_BURST_MOST_BASE : FPVOS_BURST_MOST) * pairs, now = pairs - p < 2u ? 1u : 2u;
     const uint32_t to = BURST_OUT(g_b.made) + 64u;
     /* Until when: the first half before the ring goes over symbol 15, with time for the second; that before the next burst */
     const int32_t next = burst_us_to(fpvos_wide_add(&t->s, t->at, (int32_t)t->period)), ring = (int32_t)(FPVOS_WIDE_RING * 25u / (t->s.per_ms / 40u));
@@ -2439,9 +2445,9 @@ static void burst_pairs(void) {
         if (over < left) left = over;
     }
     left = (left - (int32_t)(pairs - p) * BURST_PAIR_US) / BURST_PASS_US;
-    left = left < 0 ? 0 : left > (int32_t)(FPVOS_BURST_MOST * pairs) ? (int32_t)(FPVOS_BURST_MOST * pairs) : left;
-    BURST_DSP(DSP_MB + 0x18u) = p + 2u == pairs ? to : 0u;
-    burst_job(BURST_CORRECT, 3u, (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE + (rate == 2u ? 4u * FPVOS_BURST_TABLE : 0u) + FPVOS_BURST_CELLS * p, p | 2u << 8,
+    left = left < 0 ? 0 : left > (int32_t)most ? (int32_t)most : left;
+    BURST_DSP(DSP_MB + 0x18u) = p + now == pairs ? to : 0u;
+    burst_job(BURST_CORRECT, 3u, (rate < 3u ? (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE : (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE) + fpvos_burst_cells(rate, p), p | now << 8,
               to + FPVOS_BURST_BITS + 64u * vecs * p, (uint32_t)left);
 }
 
@@ -2540,10 +2546,13 @@ static uint32_t burst_step(void) {
             g_b.pair = 0u;
             g_b.state = BURST_PAIRS;
         }
-    } else if (was == BURST_CORRECT) {
-        g_b.pair += 2u;
-        if (g_b.pair == 4u * t->s.m) {
-            if (g_b.made - g_b.sent < BURST_SLOTS - 2u) burst_tell(1u);
+    }
+    if (was == BURST_CORRECT || (was == BURST_WINDOWS && g_b.state == BURST_PAIRS)) {
+        const uint32_t pairs = fpvos_burst_pairs(BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), t->s.m); /* 0: a rate the DSP has no words for */
+        if (was == BURST_CORRECT) g_b.pair += 2u;
+        if (g_b.pair >= pairs) {
+            if (pairs) fpvos_loop_heard_wide(&g_loop, &BURST_DSP(FPVOS_BURST_AT_HEAD));
+            if (g_b.made - g_b.sent < BURST_SLOTS - 2u) burst_tell(pairs != 0u);
             else g_b.overruns += 1u << 12;
             g_b.state = BURST_SYMBOLS;
             if (g_b.half) {
@@ -2673,6 +2682,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         int in_img = (addr >= FIQ_RING_BASE && addr <= FIQ_RING_BASE + FIQ_RING_SLOTS * FIQ_SLOT_BYTES - len) ||
                      (addr >= boot && addr <= boot + MAX_SHM_XFER - len) ||
                      (addr >= (uint32_t)TG_S2DSP_DSP_BURST_BASE && addr <= (uint32_t)TG_S2DSP_DSP_BURST_OUT_BASE - len) ||
+                     (addr >= (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE && addr <= (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE + 4u * FPVOS_BURST_THIN_ALL - len) ||
                      (addr >= (uint32_t)TG_S2DSP_DSP_MAPS2_BASE &&
                       addr <= (uint32_t)TG_S2DSP_DSP_MAPS2_BASE + 0x10000u - len);
         if (len == 0u || len > MAX_SHM_XFER || !in_img) {

@@ -12,7 +12,9 @@
 static struct {
     uint64_t now, n[FPVOS_RATE_STATS], bad[FPVOS_RATE_STATS], when;
     int      rate, wanted, limit; /* above `limit` a third of the blocks fails */
-    int      deaf, silent, moves;
+    int      deaf, silent, moves, held;
+    int      honest;  /* the passes at `limit` show that it is the limit; else 3/4 of what the next rate may have */
+    uint64_t passes;
     unsigned acc;
 } A;
 
@@ -32,6 +34,9 @@ static void run(fpvos_rate *r, double seconds, int linked) {
             A.n[k_fpvos_rate[A.rate].stat]++;
             if (A.rate > A.limit && ++A.acc % 3u == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
         }
+        if (A.held) { fpvos_rate_hold(r, A.now, A.n, A.bad); continue; }
+        if (A.rate >= A.limit && !A.silent) A.passes += (A.honest ? 200u : k_fpvos_reserve[A.rate].up * 3u / 4u) * k_fpvos_reserve[A.rate].pairs2 * 15u / 200u;
+        fpvos_rate_width(r, A.now, r->wide, A.passes);
         const int ask = fpvos_rate_step(r, A.now, A.n, A.bad, linked);
         assert(ask <= r->max);
         if (ask >= 0 && !A.deaf) { A.wanted = ask; A.when = A.now + 100000u; }
@@ -82,9 +87,13 @@ int main(void) {
     assert(A.rate == 6 && A.moves == 6);
     run(&r, 60, 1);
     assert(A.moves == 6);
-    begin(&r, "auto", 0, 5); /* MCS 10 is too much: MCS 8 nearly all of the time */
+    begin(&r, "auto", 0, 5); /* MCS 10 is too much though the passes hardly show it: tried again ever more rarely */
     run(&r, 300, 1);
-    assert(A.rate == 5 && A.moves >= 7 && A.moves <= 21);
+    assert(A.rate == 5 && A.moves >= 7 && A.moves <= 5 + 2 * 14);
+    begin(&r, "auto", 0, 5); /* they do: never tried */
+    A.honest = 1;
+    run(&r, 300, 1);
+    assert(A.rate == 5 && A.moves == 5);
     begin(&r, "auto:6", 0, 5);
     run(&r, 60, 1);
     assert(A.rate == 4 && A.moves == 4);
@@ -103,9 +112,11 @@ int main(void) {
     A.wanted = 5;
     A.when = A.now + 60000u;
     assert(fpvos_rate_fell(&r, 6, A.now) == 1 && fpvos_rate_fell(&r, 6, A.now) == 0 && r.target == 5);
-    run(&r, 4, 1);
+    A.limit = 5;
+    run(&r, 0.8, 1);
     assert(A.rate == 5 && A.moves == 1 && fpvos_rate_watch(&r, 1) == 5);
-    run(&r, 5, 1);
+    A.limit = 6;
+    run(&r, 1, 1);
     assert(A.rate == 6);
     begin(&r, "8", 5, 5);
     run(&r, 1, 1);
@@ -122,7 +133,7 @@ int main(void) {
     assert(A.rate == 1);
     A.moves = 0;
     run(&r, 300, 1);
-    assert(A.moves >= 4 && A.moves <= 16);
+    assert(A.moves >= 4 && A.moves <= 2 * 14);
     A.limit = 4; /* and better again */
     run(&r, 100, 1);
     assert(A.rate == 4);
@@ -131,7 +142,7 @@ int main(void) {
     begin(&r, "auto", 2, 4);
     A.deaf = 1;
     run(&r, 60, 1);
-    assert(r.requests <= 8u * 6u);
+    assert(r.requests <= 8u * 7u);
 
     /* nothing decoded: down to the lowest */
     begin(&r, "auto", 4, 4);
@@ -139,6 +150,39 @@ int main(void) {
     A.silent = 1;
     run(&r, 2, 1);
     assert(r.target == 0 && A.wanted == 0);
+
+    /* silence while the width changes is no mark against the rate: after the new login it is back as quickly as at first */
+    begin(&r, "auto", 1, 4);
+    run(&r, 12, 1);
+    assert(A.rate == 4 && r.received == 4);
+    A.silent = A.held = 1;
+    run(&r, 1.2, 1);
+    assert(r.target == 4 && !r.block_us[4] && !r.blocked_until[4]);
+    A.held = 0;
+    run(&r, 0.3, 0);
+    A.silent = 0;
+    A.rate = A.wanted = 1;
+    run(&r, 12, 1);
+    assert(A.rate == 4);
+
+    /* a wide link (test/fpvos_width_test.c has the rest): MCS 10 is not for it, and what failed at another width does not count there */
+    begin(&r, "auto", 6, 6);
+    run(&r, 3, 1);
+    fpvos_rate_go(&r, 6, A.now);
+    fpvos_rate_block(&r, 5, A.now);
+    fpvos_rate_width(&r, A.now, 2u, 0u);
+    assert(!r.blocked_until[5] && !r.block_us[5]);
+    run(&r, 1, 1);
+    assert(r.target == 5 && A.rate == 5);
+    fpvos_rate_width(&r, A.now, 1u, 0u);
+    run(&r, 12, 1);
+    assert(A.rate == 6);
+
+    /* a keyframe once a gap is over, not for a few lost ones and not while more get lost */
+    fpvos_gap g = { 0 };
+    assert(!fpvos_gap_over(&g, 18u, 0u) && !fpvos_gap_over(&g, 36u, 7u) && !fpvos_gap_over(&g, 54u, 7u));
+    assert(!fpvos_gap_over(&g, 72u, 12u) && !fpvos_gap_over(&g, 90u, 16u) && !fpvos_gap_over(&g, 90u, 16u) && !fpvos_gap_over(&g, 108u, 17u));
+    assert(fpvos_gap_over(&g, 126u, 17u) && !fpvos_gap_over(&g, 144u, 17u));
 
     assert(fpvos_rate_quality(0, 0) == 0 && fpvos_rate_quality(300, 0) == 100 && fpvos_rate_quality(100, 1) == 80);
     assert(fpvos_rate_quality(100, 5) == 55 && fpvos_rate_quality(100, 100) == 1);

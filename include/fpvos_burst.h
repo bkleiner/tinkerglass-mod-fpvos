@@ -1,7 +1,7 @@
 /* The other image for the Sparrow2 radio DSP (dsp/ceva/build_fpvos_burst.py): for the wide links it takes a burst symbol by
  * symbol straight out of the sample ring, as they arrive, not in blocks of 1 ms. What it, the AP bridge and the host agree on.
  * A link of 5, 10 or 20 MHz has m = 1, 2 or 4 times 432 used tones; 40 MHz is the signal of 20 MHz played twice as fast.
- * MCS 6 and 8 only. service/ar8030_burst.c is the same in C, bit for bit.
+ * service/ar8030_burst.c is the same in C, bit for bit.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #ifndef FPVOS_BURST_H
@@ -34,7 +34,7 @@
 #define FPVOS_BURST_POWER     4      /* the channel's */
 #define FPVOS_BURST_ALONG     5      /* of symbol 0 what lies along its values, and the size of all of it */
 #define FPVOS_BURST_ALL       6
-#define FPVOS_BURST_RATE      7      /* 1: MCS 6, 2: MCS 8 */
+#define FPVOS_BURST_RATE      7      /* 1 + the place in ar8030_rates_wide[]: MCS 6, 8, 3, 5, 0, -1, 10 */
 #define FPVOS_BURST_LESS      8      /* the soft values' factor and shift, by the channel */
 #define FPVOS_BURST_SHIFT     9
 #define FPVOS_BURST_SUMS      16     /* [24][4] */
@@ -51,11 +51,17 @@
 #define FPVOS_BURST_BITS      (4 * (FPVOS_BURST_HEAD + FPVOS_BURST_HEAD_WORDS)) /* bytes */
 #define FPVOS_BURST_BYTES     (FPVOS_BURST_BITS + 16 * 7 * 64)
 #define FPVOS_BURST_MOST      6      /* passes for a pair */
+#define FPVOS_BURST_MOST_BASE 12     /* at MCS 0 and -1 */
+#define FPVOS_BURST_RATES     6      /* that are decoded: not 7, MCS 10, whose soft values do not fit */
 
 /* Soft values in DMEM: [I, Q, how far their sizes are over the border between points][symbol][tone], a word each: this
  * symbol's in the low half, that of the one six on in the high one, which is the same bit of the pair's other word */
 #define FPVOS_BURST_PLANES    0x2c000
 #define FPVOS_BURST_TABLE     (FPVOS_BURST_PAIRS * 2304) /* words: a rate's cells, pair after pair, bit after bit: their addresses */
+/* So at MCS 6 and 8. The others' are half as big: 32 bits' cells in 16 words, by their number in the planes, those of bits 16 to 31 in the
+ * upper halves. They lie elsewhere (dsp_burst_thin_base), rate after rate; at MCS -1, where a bit is on two tones, a pair has two tables. */
+#define FPVOS_BURST_THIN      1152   /* words, a pair's */
+#define FPVOS_BURST_THIN_ALL  (24 * FPVOS_BURST_THIN)
 
 /* Where they are in DMEM, besides the other image's mailbox: jobs 1 (a0 = 1,408 samples in the ring, a2 = its end, a3 = its size: what the
  * antennas have together, as fpvos_comb_measure() has it), 2 (a0 = symbol k's window there, a1 = k | how many << 8, a2, a3), 3 (a0 = pair p's
@@ -65,11 +71,17 @@
 #define FPVOS_BURST_AT_COV    0x480
 #define FPVOS_BURST_AT_TURNS  0x4c0
 #define FPVOS_BURST_AT_DC     0x6d0
-#define FPVOS_BURST_AT_SYM0   0x8000 /* the two symbols 0 there are, a row each */
+#define FPVOS_BURST_AT_SYM0   0x8000 /* the two symbols 0 there are, a row each: the air unit's own, the one without a link */
 #define FPVOS_BURST_AT_SAID   0x36800 /* the three header symbols by the channel, row after row, until the next symbols come */
 #define FPVOS_BURST_MAGIC     0xb    /* times the other one's, bit by bit */
 #define FPVOS_BURST_CELLS     9216   /* bytes, a pair's */
-#define FPVOS_BURST_VECS(rate) ((rate) == 2u ? 7u : 5u) /* 64 bytes each, a pair's bits */
+#define FPVOS_BURST_VECS(rate) ((rate) == 2u || (rate) == 4u ? 7u : 5u) /* 64 bytes each, a pair's bits */
+static inline uint32_t fpvos_burst_pairs(uint32_t rate, uint32_t m) { return rate < 1u || rate > FPVOS_BURST_RATES ? 0u : rate < 3u ? 4u * m : rate < 5u ? 2u * m : rate == 5u ? m : m / 2u; }
+/* Where a pair's cells are: bytes from dsp_burst_cells_base (MCS 6 and 8), or from dsp_burst_thin_base */
+static inline uint32_t fpvos_burst_cells(uint32_t rate, uint32_t pair) {
+    if (rate < 3u) return (rate == 2u ? 4u * FPVOS_BURST_TABLE : 0u) + FPVOS_BURST_CELLS * pair;
+    return 4u * FPVOS_BURST_THIN * (rate == 3u ? pair : rate == 4u ? 8u + pair : rate == 5u ? 16u + pair : 20u + 2u * pair);
+}
 
 /* A half burst's slot on USB: 64 bytes of head as ever, the numbers and bits, the bridge's words, the sequence number again */
 #define FPVOS_BURST_SLOT      8192
@@ -82,8 +94,9 @@
 #define FPVOS_BURST_ORDER_LEAVE 0x400u /* back to 5 MHz, once the air unit has gone there. An order for 20 MHz at 40, or for 40 at 20, is
                                         * carried out in the same way: these have one image */
 
-/* Symbol 0 has the even tones only. Its signs are two shift registers' sum, whose distance is one of two; its value is turned by
- * 33.6 degrees against the pilots. Row place t (0 .. 432 m - 1), either distance; 0: not sent. The sequences: fpvos_burst_seq(). */
+/* Symbol 0 has the even tones only. Its signs are two shift registers' sum, whose distance is the air unit's: `id` is the XOR of its
+ * 4 address bytes, 0 while it has no link. Its value is turned by 33.6 degrees against the pilots. Row place t (0 .. 432 m - 1);
+ * 0: not sent. The sequences: fpvos_burst_seq(). */
 #define FPVOS_BURST_PERIOD    2047
 static inline void fpvos_burst_seq(uint8_t u[FPVOS_BURST_PERIOD], uint8_t v[FPVOS_BURST_PERIOD]) {
     for (int i = 0; i < FPVOS_BURST_PERIOD; i++) {
@@ -91,11 +104,12 @@ static inline void fpvos_burst_seq(uint8_t u[FPVOS_BURST_PERIOD], uint8_t v[FPVO
         v[i] = i < 11 ? i == 10 : v[i - 3] ^ v[i - 6] ^ v[i - 9] ^ v[i - 11];
     }
 }
-static inline int fpvos_burst_sym0(const uint8_t *u, const uint8_t *v, int m, int which, int t) {
+static inline int fpvos_burst_sym0(const uint8_t *u, const uint8_t *v, int m, int id, int t) {
     const int start = m == 1 ? 818 : m == 2 ? 602 : 170, at = (start + 1024 * t) % FPVOS_BURST_PERIOD;
     const int tone = t - 216 * m + (t >= 216 * m);
-    return tone % 2 ? 0 : u[at] ^ v[(at + (which ? 1361 : 330)) % FPVOS_BURST_PERIOD] ? 1 : -1;
+    return tone % 2 ? 0 : u[at] ^ v[(at + 1361 + 1023 * id) % FPVOS_BURST_PERIOD] ? 1 : -1;
 }
+#define FPVOS_BURST_ID_BUILT  0x0f /* in the image as it is built; the host puts the air unit's there before it asks for a width */
 #define FPVOS_BURST_SYM0_RE   27287
 #define FPVOS_BURST_SYM0_IM   18143
 

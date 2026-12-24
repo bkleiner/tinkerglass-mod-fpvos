@@ -17,8 +17,8 @@ extern "C" {
 
 enum {
     AR8030_PLACES_MOST = 1730, AR8030_DATA_MOST = 1536, AR8030_PILOTS_MOST = 96, AR8030_FFT_MOST = 2048, /* 20 and 40 MHz */
-    AR8030_WORDS_WIDE = 32,     /* a half burst's code words, at most: 20 and 40 MHz; at 10 MHz 16, and 24 at MCS 10 */
-    AR8030_BYTES_WIDE = 6912    /* its data, at most */
+    AR8030_WORDS_WIDE = 48,     /* a half burst's code words, at most: 20 and 40 MHz; at 10 MHz 16, and 24 at MCS 10 */
+    AR8030_BYTES_WIDE = 9216    /* its data, at most */
 };
 
 typedef struct {
@@ -27,20 +27,22 @@ typedef struct {
 } ar8030_width;
 const ar8030_width *ar8030_width_of(int mhz); /* 10, 20 or 40, else NULL. 40 MHz is the signal of 20, played twice as fast */
 
-/* As ar8030_interleaver(): where on air a rate's code bits are, for 12 data symbols. Returns the words, 0 for a rate that has
- * not been seen at this width (at 20 and 40 MHz all but MCS 6 and 8). */
+/* As ar8030_interleaver(): where on air a rate's code bits are, for 12 data symbols. Returns the words, 0 for a rate
+ * there is none for. All of MCS -1, 0, 3, 5, 6, 8 and 10 were received at 10 and 20 MHz, 3, 8 and 10 at 40. */
 int  ar8030_interleaver_wide(int mhz, int mcs, uint32_t *at);
 /* Places of each symbol's pilots and data tones, the pilots' signs, and what the data tones' signs are turned by */
 void ar8030_tones_wide(int mhz, uint16_t *pilots, int8_t *signs, uint16_t *data, uint8_t *in_phase, uint8_t *quadrature);
-/* Header symbol 1's tones that tell the rates apart at 10 MHz, and at 20 and 40 (MCS 6 and 8 only). `positive`: at MCS 6 (bit 0), 8 (bit 1), 10 (bit 2) */
-#define AR8030_MARKS_10M 20
-#define AR8030_MARKS_20M 24
+/* Header symbol 1's tones that tell the rates apart at 10 MHz, and at 20 and 40. `positive`: at ar8030_rates_wide[r] (bit r) */
+#define AR8030_MARKS_10M 27
+#define AR8030_MARKS_20M 56
+#define AR8030_RATES_WIDE 7
+extern const int8_t ar8030_rates_wide[AR8030_RATES_WIDE]; /* 6, 8, 3, 5, 0, -1, 10 */
 typedef struct { int16_t tone; uint8_t positive; } ar8030_mark_wide;
 extern const ar8030_mark_wide ar8030_marks_10m[AR8030_MARKS_10M];
 extern const ar8030_mark_wide ar8030_marks_20m[AR8030_MARKS_20M];
 
 typedef struct {
-    int    mcs, words;          /* 6, 8 or 10; of half a burst */
+    int    mcs, words;          /* words of half a burst */
     int    at;                  /* where symbol 0's prefix begins */
     float  carrier;             /* offset in tones */
     float  snr_db;              /* by the pilots */

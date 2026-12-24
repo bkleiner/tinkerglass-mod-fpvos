@@ -75,7 +75,8 @@ void ar8030_osd_init(ar8030_osd_parser *p) {
     if (!p) return;
     memset(p, 0, sizeof *p);
     p->air.temp_c = AR8030_NO_TEMP;
-    p->air.low_power = p->air.low_setting = -1;
+    p->air.low_power = p->air.encoder = p->air.paused = -1;
+    p->air.low_setting = -1;
 }
 
 int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
@@ -97,6 +98,13 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
                 p->air.dbm = (p->air.dbm != 0.0f) ? (p->air.dbm + (cur - p->air.dbm) / 4.0f) : cur;
             }
             p->air.low_power = (len >= 30u && i + 36u <= n) ? (int8_t)(d[i + 35u] & 1u) : (int8_t)-1;
+            const int state = len >= 30u && i + 36u <= n;
+            p->air.encoder = state ? (int8_t)(d[i + 35u] >> 1 & 1u) : (int8_t)-1;
+            p->air.paused = state ? (int8_t)(d[i + 35u] >> 2 & 1u) : (int8_t)-1;
+            if (len >= 39u && i + 45u <= n) {
+                p->air.no_picture = d[i + 43u];
+                p->air.not_sent = d[i + 44u] & 15u;
+            }
             p->air.count++;
             i += 7u + len;
         } else if (type == 4u && len >= 16u && i + 22u <= n) {

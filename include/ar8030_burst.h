@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-enum { AR8030_BURST_TONES = 4 * FPVOS_BURST_TONES, AR8030_BURST_PILOTS = 4 * FPVOS_BURST_PILOTS, AR8030_BURST_WORDS = 2 * FPVOS_BURST_PAIRS, AR8030_BURST_MARKS = 24 };
+enum { AR8030_BURST_TONES = 4 * FPVOS_BURST_TONES, AR8030_BURST_PILOTS = 4 * FPVOS_BURST_PILOTS, AR8030_BURST_WORDS = 2 * FPVOS_BURST_PAIRS, AR8030_BURST_MARKS = 56 };
 
 /* What the DSP has in its memory for a width */
 typedef struct {
@@ -24,10 +24,16 @@ typedef struct {
     uint8_t  turned[24][AR8030_BURST_TONES];                            /* 1: Q is turned over; I half that is too, but not in even symbols */
     int8_t   sym0[2][AR8030_BURST_TONES];
     int      marks;
-    struct { uint16_t at; uint8_t positive; } mark[AR8030_BURST_MARKS]; /* place, from symbol 1's first on; at MCS 6 (bit 0), 8 (bit 1) */
-    uint32_t cells[2][FPVOS_BURST_TABLE];                               /* MCS 6, 8 */
+    struct { uint16_t at; uint8_t positive; } mark[AR8030_BURST_MARKS]; /* place, from symbol 1's first on; at rate r + 1 (bit r) */
+    uint8_t  rates;                                                     /* those known at this width: bit r is rate r + 1 */
+    uint32_t cells[2][FPVOS_BURST_TABLE], thin[FPVOS_BURST_THIN_ALL];   /* MCS 6, 8; the others but 10 */
 } ar8030_burst_tables;
-int  ar8030_burst_tables_make(ar8030_burst_tables *t, int m); /* 0, or -1 */
+int  ar8030_burst_tables_make(ar8030_burst_tables *t, int m); /* 0, or -1. sym0[0] is FPVOS_BURST_ID_BUILT's */
+/* Which soft value is bit i of a pair's earlier word (the later one's is six symbols on): plane * 12 * tones + symbol * tones + tone. `half`: at
+ * MCS -1 0 or 1, for either of the two that are added */
+int  ar8030_burst_cell(const ar8030_burst_tables *t, int rate, int pair, int half, int i);
+/* Symbol 0 of the air unit `id` as the image holds it (its first row). Returns how many words. */
+int  ar8030_burst_sym0_row(int m, uint8_t id, uint32_t row[AR8030_BURST_TONES]);
 
 typedef struct {
     ar8030_ci16 head[3][AR8030_BURST_TONES], said[3][AR8030_BURST_TONES], h[AR8030_BURST_TONES];
