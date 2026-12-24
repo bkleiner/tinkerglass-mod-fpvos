@@ -47,7 +47,7 @@ static int list(tg_ui *ui, int *ch) {
         }
         it[n++] = (tg_ui_item){ .label = "Air unit", .kind = TG_ITEM_HEADER };
         const int pair = n;
-        snprintf(pair_on, sizeof pair_on, "On CH %d. Start pairing on the air unit 10 s before", *ch);
+        snprintf(pair_on, sizeof pair_on, "On CH %d. Choose this, then press the air unit's pairing button", TG_FPVOS_PAIRING_CHANNEL);
         it[n++] = (tg_ui_item){ .label = "Pair", .detail = pair_on, .kind = TG_ITEM_ACTION };
         const int stop = on ? n : -1;
         if (on) it[n++] = (tg_ui_item){ .label = "Stop fpvOS", .detail = "Back to O4", .kind = TG_ITEM_ACTION };
@@ -65,7 +65,10 @@ static int list(tg_ui *ui, int *ch) {
         if (k == TG_UI_DOWN) sel = tg_ui_move(it, n, sel, 1);
         if (k != TG_UI_OK) continue;
         if (sel == stop) return DO_STOP;
-        if (sel == pair) return DO_PAIR;
+        if (sel == pair) {
+            *ch = TG_FPVOS_PAIRING_CHANNEL; /* air units pair on this one only */
+            return DO_PAIR;
+        }
         if (sel >= 1 && sel <= FPVOS_NCH) {
             *ch = FPVOS_CH[sel - 1].index;
             return DO_WATCH;

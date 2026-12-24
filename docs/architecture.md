@@ -51,8 +51,9 @@ be closed within one, and a crash of the receiver must not leave our firmware on
   Choosing another aircraft writes `run/fpvos/leave`, on which the supervisor ends the session; so does the list before
   it starts another channel. Another mod's row is held back then, because that mod would take the radio before it is
   back: it has to be chosen again. The channel is kept in `fpvos.conf` in the data directory.
-- **Pairing.** `session --pair` answers with the bind replies until the air unit was linked and lost, then with the usual
-  ones.
+- **Pairing.** `session --pair` answers any air unit in pairing mode, with the pairing flag set, until that one took us and left
+  pairing mode; from then on as with any paired one. Air units pair on CH 15 only. We pair with an address made from the
+  goggles' chip serial (`fpvos_ground.h`), so it is the same after our files are gone; a `pair` file from before keeps its own.
 - **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). The lease
   claims BACK: it ends the session unless a menu is open. While the radio loads there is no lease yet, and BACK is DJI's.
 - **Recording.** The Record button leads to the goggles' own recorder (`record.c`), which ends with the session.

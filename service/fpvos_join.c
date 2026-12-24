@@ -18,6 +18,7 @@
 
 #include "fpvos_tx_sched.h"
 #include "ar8030_tx.h"
+#include "fpvos_ground.h"
 #include "fpvos_link.h"
 #include "fpvos_reply_loop.h"
 #include "fpvos_rate.h"
@@ -64,6 +65,7 @@
 #define JOIN_EPOCH_FRAMES   S2_DUPLEX_MAX_FRAMES
 #define JOIN_ANCHOR_LEAD_US 30000.0
 #define JOIN_SAY_US         10000u  /* an order that is not taken by then is sent again */
+#define JOIN_PRESS          "Press the air unit's pairing button"
 #define JOIN_LOGIN_US       2000000u /* a login that takes longer: all orders anew */
 #define JOIN_HB_US          40000u
 
@@ -107,6 +109,7 @@ typedef struct {
     /* what to say and how; the modem makes the replies */
     fpvos_link       link;               /* s_mu */
     int              refused;            /* said that the air unit serves another ground */
+    int              pairing;            /* --bind */
     char             pair_path[512];
     double           carrier_hz;         /* the uplink's centre from the radio's */
     float            tx_rms;
@@ -285,8 +288,17 @@ static void join_pair_save(const join_ctx *c, const fpvos_link *l) {
     if (!ok || rename(tmp, c->pair_path) != 0) (void)remove(tmp);
 }
 
-/* Our address stays: the air unit has to know it. A new one means pairing again. */
-static void join_pair_load(join_ctx *c, uint8_t ground[4], uint8_t air[4], int *have_ground, int *have_air) {
+static int join_ground_own(uint8_t ground[4]) {
+    char line[4096];
+    FILE *f = fopen(TG_FPVOS_GROUND_SERIAL_FILE, "r");
+    const int ok = f && fgets(line, sizeof line, f) && fpvos_ground_from_cmdline(line, TG_FPVOS_GROUND_SERIAL_KEY, ground) == 0;
+    if (f) fclose(f);
+    return ok ? 0 : -1;
+}
+
+/* Our address: the one the air unit knows from the pairing before, else the one of these goggles (fpvos_ground.h), which is
+ * also what we pair with. A random one only if they have none. */
+static void join_pair_load(join_ctx *c, int bind, uint8_t ground[4], uint8_t air[4], int *have_ground, int *have_air) {
     char line[64], name[8];
     unsigned v[4];
     *have_ground = *have_air = 0;
@@ -299,6 +311,13 @@ static void join_pair_load(join_ctx *c, uint8_t ground[4], uint8_t air[4], int *
         *(to == ground ? have_ground : have_air) = 1;
     }
     if (f) fclose(f);
+    if (*have_ground && !bind) return;
+    if (join_ground_own(ground) == 0) {
+        *have_ground = 1;
+        *have_air = 0;
+        return;
+    }
+    printf("join: these goggles have no serial to make an address from\n");
     if (*have_ground) return;
     f = fopen("/dev/urandom", "rb");
     *have_ground = f && fread(ground, 1u, 4u, f) == 4u;
@@ -995,6 +1014,7 @@ static void *join_ctl_worker(void *arg) {
         pthread_mutex_lock(&c->s_mu);
         const int login = c->link.login || !c->link.have_air;
         const uint32_t logins = c->link.logins;
+        const int unpaired = c->pairing && !c->link.links;
         pthread_mutex_unlock(&c->s_mu);
 
         if (c->rate.on) {
@@ -1139,7 +1159,7 @@ static void *join_ctl_worker(void *arg) {
             } else if (c->live_tx && !c->free_run && now - c->heard_us > JOIN_LOST_US) {
                 printf("join: air unit lost for %u s, stopping TX\n", (unsigned)(JOIN_LOST_US / 1000000u));
                 fflush(stdout);
-                c->end = FPVOS_END_LOST;
+                c->end = unpaired ? FPVOS_END_NO_AIR_UNIT : FPVOS_END_LOST; /* the session goes on pairing until it was taken */
                 g_stop = 1;
                 break;
             }
@@ -1177,7 +1197,8 @@ static void *join_ctl_worker(void *arg) {
                     c->level = level;
                     c->level_us = now;
                 }
-                if (aus) join_status(c, "green", "Video", "Video", c->level);
+                if (aus) join_status(c, "green", c->pairing ? "Paired, video" : "Video", "Video", c->level);
+                else if (unpaired) join_status(c, "amber", JOIN_PRESS, "Pairing", -1);
                 else join_status(c, "amber", "Linking", "Linking", -1);
                 fpvos_session_log_cap();
             }
@@ -1515,13 +1536,14 @@ int cmd_join(int argc, char **argv) {
     uint8_t ground[4] = { 0 }, air[4] = { 0 };
     int have_ground = 0, have_air = 0;
     snprintf(c->pair_path, sizeof c->pair_path, "%s/pair", assets);
-    join_pair_load(c, ground, air, &have_ground, &have_air);
+    join_pair_load(c, bind, ground, air, &have_ground, &have_air);
     if (!have_ground) {
         fprintf(stderr, "join: no address\n");
         free(c);
         return 1;
     }
     fpvos_link_init(&c->link, ground, ch, bind, (uint8_t)(join_now_us() >> 16));
+    c->pairing = bind;
     if (have_air && !bind) {
         memcpy(c->link.air, air, 4u);
         c->link.have_air = 1;
@@ -1626,7 +1648,8 @@ int cmd_join(int argc, char **argv) {
     const int lock_tries = c->session ? JOIN_LOCK_TRIES_SESSION : JOIN_LOCK_TRIES;
     if (c->session && tuned) {
         fpvos_video_show_ui(c->vout, 1);
-        join_status(c, "amber", "Waiting for the air unit", "Waiting", -1);
+        if (bind) join_status(c, "amber", JOIN_PRESS, "Pairing", -1);
+        else join_status(c, "amber", "Waiting for the air unit", "Waiting", -1);
     }
     int lock_err = 0;
     /* The modem finds the bursts itself, if this air unit is known. Else, or if it finds none: samples, as below. */

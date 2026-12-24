@@ -14,7 +14,10 @@
     "open8030_cmd_magic": 74,
     "open8030_channel_count": 42,
     "open8030_default_channel": 15,
-    "open8030_default_freq_khz": 5839000
+    "open8030_default_freq_khz": 5839000,
+    "pairing_channel": 15,
+    "ground_serial_file": "/proc/cmdline",
+    "ground_serial_key": "chip_sn"
   },
   "ar8030": {
     "$comment": "Verified AR8030/fpvOS OFDM PHY & TDD geometry (from apoorv1in/fpvDROID and gehee/Open8030).",

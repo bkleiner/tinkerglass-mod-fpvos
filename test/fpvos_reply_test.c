@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "ar8030_phy.h"
+#include "fpvos_ground.h"
 #include "fpvos_link.h"
 #include "fpvos_reply.h"
 #include "fpvos_reply_loop.h"
@@ -364,6 +365,32 @@ static void test_link(void) {
     (void)fpvos_link_next(&l, &seq, packet, ctl);
     assert(packet[12] == (1u | 8u << 2 | 0x40u));
     assert(hear(&l, 0x420du, k_ground) == 2);
+    assert(hear(&l, 9u, other) == 1 && l.bind);                   /* lost before it was done: pairing goes on */
+    assert(hear(&l, 0x420du, k_ground) == 2 && l.bind);
+    assert(hear(&l, 1u, other) == 0 && l.bind && !l.login);       /* not one that serves another ground */
+    assert(hear(&l, 1u, k_ground) == 1 && !l.bind && l.login);    /* lost once it was: an ordinary login */
+    (void)fpvos_link_next(&l, &seq, packet, ctl);
+    assert(packet[12] == (1u | 8u << 2));
+    assert(hear(&l, 9u, other) == 0 && hear(&l, 0x4305u, k_ground) == 2);
+
+    fpvos_link_init(&l, k_ground, 15u, 1, 0u);                    /* its time was up while we logged in */
+    assert(hear(&l, 9u, other) == 1);
+    assert(hear(&l, 1u, other) == 0 && l.bind);                   /* without us: wait for the next pairing */
+    assert(hear(&l, 0x4205u, other) == 0 && l.bind);
+    assert(hear(&l, 0x4205u, k_ground) == 2 && !l.bind);
+}
+
+static void test_ground(void) {
+    uint8_t a[4], b[4];
+    assert(fpvos_ground_from_serial("1a2b3c4d5e6f708134", 18u, a) == 0);
+    assert(a[0] == 0x1b && a[1] == 0x65 && a[2] == 0xbc && a[3] == 0x80); /* never to change, see fpvos_ground.h */
+    assert(fpvos_ground_from_serial("1a2b3c4d5e6f708135", 18u, b) == 0 && memcmp(a, b, 4u) != 0);
+    assert(fpvos_ground_from_cmdline("quiet x_chip_sn=1a2b3c4d5e6f708135 chip_sn=1a2b3c4d5e6f708134 board_sn=1\n", "chip_sn", b) == 0);
+    assert(!memcmp(a, b, 4u));
+    assert(fpvos_ground_from_cmdline("chip_sn=1a2b3c4d5e6f708134", "chip_sn", b) == 0 && !memcmp(a, b, 4u));
+    assert(fpvos_ground_from_cmdline("quiet board_sn=1a2b3c4d5e6f708134", "chip_sn", b) == -1);
+    assert(fpvos_ground_from_cmdline("chip_sn= quiet", "chip_sn", b) == -1);
+    assert(fpvos_ground_from_cmdline("chip_sn=000000000000000000 quiet", "chip_sn", b) == -1);
 }
 
 /* A command reply as recorded from a real receiver, but for its address */
@@ -404,6 +431,7 @@ int main(void) {
     test_loop();
     test_fall();
     test_link();
+    test_ground();
     test_command_layout();
     printf("fpvos_reply_test: ok\n");
     return 0;

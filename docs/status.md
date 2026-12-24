@@ -30,7 +30,7 @@ Not tried yet:
 2. BACK while it waits for the air unit.
 3. With an armed O4 aircraft, and with Analog on: it is refused, and Home says why.
 4. Another aircraft than the one DJI's UI has: DJI asks and switches after the session ended.
-5. Pair from the list: `join` was made to pair and stop, here it goes on until the link is lost. Is that enough?
+5. Pair from the list. The same pairing from the bench works and goes on into the video (2026-12-24, "Pairing" below).
 6. Record: the REC sign, a file on the card, and that it is closed when the session ends.
 7. Open at power-on: once after switching on, not after a restart of the UI. The row next to OPENOFDM.
 
@@ -41,7 +41,8 @@ fpvos_view join --assets=DIR --bind --live-tx --tx-gain=0x15 --fem2=01:02 --ant=
 fpvos_view join --assets=DIR        --live-tx --tx-gain=0x15 --fem2=01:02 --ant=1 --ul-us=3285 --seconds=16  # link
 ```
 
-- Start the pairing run at least 8 s after the air unit's `pairing: start`.
+- Start the pairing run, then press the air unit's button. The other way round, wait 8 s after its `pairing: start`: before
+  that it cannot be locked to. It pairs on CH 15 only.
 - `--ant=1`: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
 - The modem looks for the air unit itself, and again after a loss, once `sym0.signs` is there and unless pairing. An air unit switched
@@ -54,7 +55,7 @@ The assets directory is made at run time and **never committed**. `join` needs n
 
 | File | Content |
 |---|---|
-| `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it `join` makes up an address, and the air unit has to be paired again |
+| `pair` | written by `join`: our address and the air unit's, as `ground e1e2e3e4` and `air ...`. Without it, and for pairing, `join` takes the address of these goggles, made from their chip's serial (`fpvos_ground.h`) |
 | `sym0.signs` | written by the receiver: the air unit's two symbols 0, so that the modem can look for it at once |
 
 ## Replies
@@ -72,7 +73,14 @@ On air with the P1, CH 15, runs of 4 to 15 s. How they are made: architecture.md
   1.5 s at the lowest gain (which loses nothing here) no reply was skipped. A restart of the stream (every 65 s) costs about 5.
 - Offline: all 923 connected replies of fpvDROID's `join.bin` come out with the same signs on all 3,024 tones, and three
   waveforms correlate 0.993 to 0.994 with those the P1 accepted. The DSP's symbols are 43 dB above their error.
-- Not tried: an air unit first heard once the stream runs (`SAY_BURST`: the host rewrites both slots), pairing with a new address, `--mcs=3`, a session from the menu, runs of minutes.
+- Not tried: `--mcs=3`, pairing from the menu, runs of minutes.
+
+## Pairing
+
+With the replies made on the modem and the goggles' own address, P1, 2026-12-24: the goggles listened, the P1 went into pairing
+mode (first heard with the stream running, so `SAY_BURST` works), took us at once and stayed linked for the 15 s until we
+stopped, past the end of its pairing mode: 954 of 954 pictures. Then linked again with the `pair` file (583 of 583) and from an
+empty directory (582 of 582). A link lost after pairing, in the same run, is only tried in the host test.
 
 Switch for comparison: `FPVOS_RING=0` (RXDFE banks instead of the IQ dump ring).
 
@@ -170,7 +178,7 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
    antennas 2 and 3. `sum=` in the status line is each antenna's share.
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
-7. Pairing with the replies made here, a session from the menu, and longer runs ("Replies" above). Comes first.
+7. Pairing from the menu, and longer runs. Comes first.
 8. Recalibrate the TX latency on lane 2, then drop the `--ul-us` workaround. Make `--fem2=01:02` the default if confirmed.
 9. Some stock RFC programs may still overlap a reply (`stock_mid`).
 10. More of the modem: more correction passes for weak words while the block has time left (the limits are 20 a job, 6 a pair; about

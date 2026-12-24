@@ -27,7 +27,7 @@
 typedef struct {
     uint8_t  ground[4], air[4];   /* our address and the air unit's */
     int      have_air;
-    int      bind;                /* pair with any air unit in pairing mode */
+    int      bind;                /* pair with any air unit in pairing mode; 0 once that one is done with it */
     uint8_t  channel;
     int      login;               /* the air unit has no link: report state 1 */
     uint32_t logins, links;       /* times it said so, times it took us */
@@ -58,6 +58,16 @@ static inline void fpvos_link_ask_rate(fpvos_link *l, int mcs, uint32_t replies)
     l->mcs_left = replies;
 }
 
+/* The air unit we were pairing with has left pairing mode, and with us: it offers its slot to our address, or gives it. */
+static inline int fpvos_link_paired(const fpvos_link *l, const open8030_ap_full_ctrl *full, const uint8_t *b) {
+    const unsigned slot = full->slot_records[0] & 7u;
+    open8030_ap_ext ext;
+    if (!l->have_air || memcmp(full->peer_id, l->air, 4u) != 0) return 0;
+    if (slot == 5u) return (full->ext_bitmap & 1u) && full->length >= 43u && (b[32] & 1u) && !memcmp(b + 35, l->ground, 4u);
+    return slot == 1u && open8030_parse_ap_ext(b + 28, (size_t)full->length - 28u, full->slot_records[0], &ext) == 0 &&
+           open8030_ap_ext_allows_peer(&ext, l->ground);
+}
+
 /* A packet from the air unit. Returns 1 if this began a login, 2 if it took us, else 0. */
 static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt) {
     open8030_ap_full_ctrl full;
@@ -65,7 +75,10 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
     if (!b || open8030_parse_ap_full(b, pkt->outband_len, &full) != 0) return 0;
     const unsigned slot = full.slot_records[0] & 7u;
     const int pairing = (full.slot_records[0] & 8u) != 0;
-    if (pairing != l->bind) return 0;
+    if (pairing != l->bind) {
+        if (pairing || !fpvos_link_paired(l, &full, b)) return 0;
+        l->bind = 0; /* from here on as with any paired one, or a lost link would never come back */
+    }
 
     if (slot == 5u && (full.ext_bitmap & 1u) && full.length >= 43u && (b[32] & 1u) && !memcmp(b + 35, l->ground, 4u) &&
         l->have_air && !memcmp(full.peer_id, l->air, 4u)) {
