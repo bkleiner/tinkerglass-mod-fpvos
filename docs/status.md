@@ -185,8 +185,11 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
 5. **Combining antennas 0 and 1** (the default since 2026-12-23, `--no-both` for one). On four recordings of both antennas with noise added: 2.9 dB
    over one antenna when both are equally good (3.0 is the most there is), 1.5..2.1 dB with the bench's 2..4 dB between them.
    Live on a weak signal never worse than the better antenna, and fewer correction passes when both are alike (above). DSP jobs
-   avg 268 us and at most 460 on a strong signal, 740 on a weak one (one antenna: 185 and 362), none late. Next:
-   antennas 2 and 3. `sum=` in the status line is each antenna's share.
+   avg 268 us and at most 460 on a strong signal, 740 on a weak one (one antenna: 185 and 362), none late. `sum=` in
+   the status line is each antenna's share.
+   **All four antennas** (`--quad`, own L1C, 16 bit over the 0x52110000 DMA) work live since 2026-12-24, 5 MHz only: 14 s up to
+   MCS 10, 0 of 1,664 blocks failed there, 820 of 820 pictures, DSP jobs avg 506 us and at most 799. Not measured: what the
+   two more antennas gain on a weak signal. Still an option of the bench, the menu's sessions use two. Wide links use two.
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
 7. Pairing from the menu, and longer runs. Comes first.

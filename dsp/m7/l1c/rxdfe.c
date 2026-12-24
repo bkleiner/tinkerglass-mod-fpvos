@@ -289,7 +289,9 @@ static void rxdfe_fire_start_seq(uint32_t ant_mask)
         0x21000001u | (fem_b2 << 16),
         0x29000001u | (fem_b1 << 16),
         0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
-        0x38800001u | m, 0x30010a8cu | m, 0x3800000au | m, 0x10000000u,
+        /* Only waits before the RX gate, no TX gate (0x3880) or TXDFE start (0x3001): lane 2 is our transmitter, and
+         * started with nothing queued it takes no burst any more (four antennas then never logged in). */
+        0x00000001u, 0x00000a8cu, 0x3800000au | m, 0x10000000u,
         0x00000001u, 0x00000001u,
     };
     for (uint32_t i = 0u; i < 14u; i++) S2_REG32(MDM_SEQ0_RAM + i * 4u) = seq_on[i];
@@ -325,8 +327,8 @@ static void rxdfe_strobe_boundary(void)
     S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
     S2_REG32(MDM_SEQ0_RAM + 0x00u) = 0x00000001u;
-    S2_REG32(MDM_SEQ0_RAM + 0x04u) = 0x38800001u | m;
-    S2_REG32(MDM_SEQ0_RAM + 0x08u) = 0x30010010u | m;
+    S2_REG32(MDM_SEQ0_RAM + 0x04u) = 0x00000001u; /* waits, as in rxdfe_fire_start_seq(): nothing for the TXDFE */
+    S2_REG32(MDM_SEQ0_RAM + 0x08u) = 0x00000010u;
     S2_REG32(MDM_SEQ0_RAM + 0x0cu) = 0x3800000au | m;
     S2_REG32(MDM_SEQ0_RAM + 0x10u) = 0x10000000u;
     cm7_dsb();

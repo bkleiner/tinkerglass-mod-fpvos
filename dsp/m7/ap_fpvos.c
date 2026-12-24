@@ -958,6 +958,9 @@ static void rxgain_keep(void) {
 #define RING_INSIDE         12288u
 #define RING_WRITTEN_TICKS  36864u
 #define RING_STAMP_TICKS    5560u
+/* A block over the other DMA is stamped with RING_STAMP_TICKS of the ms after it, 109 us after its last sample is written, and
+ * the replies' delay was found with that. Measured live: without this the bursts seem 108..109 us early with Door 2. */
+#define DOOR2_STAMP_TICKS   13394u
 #define DOOR2_WR_CNT        ((uint32_t)TG_S2DSP_RXDFE_DOOR2_WR_CNT)
 #define DOOR2_LANE_STRIDE   ((uint32_t)TG_S2DSP_RXDFE_DOOR2_LANE_STRIDE)
 #define DOOR2_RING_WORDS    ((uint32_t)TG_S2DSP_RXDFE_DOOR2_RING_WORDS)
@@ -1019,7 +1022,7 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
         uint32_t end_s = g_d2_rd_samps + DOOR2_BLK_SAMPS;
         uint32_t dt_samps = g_d2_wr_samps - end_s;
         uint32_t dt_ticks = (dt_samps * 384u) / 35u;
-        uint32_t meas_lin = fpvos_sched_sub(fpvos_sched_lin(g_rr_bb), dt_ticks);
+        uint32_t meas_lin = (fpvos_sched_sub(fpvos_sched_lin(g_rr_bb), dt_ticks) + DOOR2_STAMP_TICKS) % FPVOS_SCHED_WRAP;
         if (!g_d2_have_lin) {
             g_d2_end_lin = meas_lin;
             g_d2_have_lin = 1u;
