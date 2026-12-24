@@ -1,7 +1,7 @@
 /*
  * s2_loader.h — Volatile Sparrow2 (C5) bootloader/LK staging and stock O4 recovery.
  *
- * Loads optional volatile Cortex-M7 (AP/L1C) hooks into Sparrow2 RAM on DJI
+ * Loads our own Cortex-M7 (AP/L1C) firmware into Sparrow2 RAM on DJI
  * Goggles 3 (zv902, fw 01.00.1600) without modifying /system, /vendor, or radio
  * flash. Every error path or exit restores DJI's stock O4 radio via
  * s2_radio_stock().
@@ -22,14 +22,10 @@ extern "C" {
 #endif
 
 typedef struct {
-    const uint8_t *ap_hook;           /* optional AP M7 volatile image (NULL to skip) */
-    size_t         ap_hook_len;
-    int            ap_standalone;     /* nonzero: standalone bare-metal AP @ 0x400 (no stock ap.img) */
-    const uint8_t *l1c_hook;          /* optional L1C M7 volatile hook @ 0x73069000 (NULL to skip) */
-    size_t         l1c_hook_len;
-    const uint8_t *l1c_standalone;    /* optional standalone L1C firmware @ 0x71000000 (no stock l1c/cp/dsp) */
-    size_t         l1c_standalone_len;
-    int            widen_5g_band;     /* nonzero: widen 5 GHz RFIC table to 5470..5970 MHz */
+    const uint8_t *ap;                /* AP M7 firmware @ 0x400 */
+    size_t         ap_len;
+    const uint8_t *l1c;               /* L1C M7 firmware @ 0x71000000 */
+    size_t         l1c_len;
 } s2_load_plan;
 
 typedef struct {
@@ -81,7 +77,7 @@ int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
 /* After s2_bridge_dsp_image(): the image's other part, the program for links of 10, 20 and 40 MHz, and the places of its code words' cells: into
- * memory our own L1C does not use (the stock one does). The DSP then starts with both. The bridge goes over to it on an order (FPVOS_BURST_ORDER). _check: is all of it still there? 0: yes */
+ * memory the L1C does not use. The DSP then starts with both. The bridge goes over to it on an order (FPVOS_BURST_ORDER). _check: is all of it still there? 0: yes */
 int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE], const uint32_t thin[FPVOS_BURST_THIN_ALL]);
 /* Its symbol 0 (ar8030_burst_sym0_row()) is to be another: returns where it has to be written, 0: nowhere. Only for the check to know it. */
 uint32_t s2_bridge_burst_sym0(const uint32_t *row, size_t words);
@@ -99,8 +95,7 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 #define S2_FIQ_MAGIC         0x31514946u /* 'FIQ1' */
 #define S2_L1C_STAT_MAGIC    0x43314c46u /* 'FL1C' */
 /* Added to the antenna of a stream: */
-#define S2_STREAM_F_RING     0x100u      /* take the samples from the radio's IQ dump ring (6 ms), not the L1C's copy */
-#define S2_STREAM_F_HOLD     0x200u      /* with it: stop the stock search, which pauses the receiver for 8 ms at a time */
+#define S2_STREAM_F_RING     0x100u      /* take the samples from the radio's IQ dump ring (6 ms), not the L1C's copy; it never pauses */
 #define S2_STREAM_F_BOTH     0x1000u     /* with RING and DDC, once our DSP image runs: antennas 0 and 1 combined (16-bit);
                                           * the antenna is then the one for samples as they are */
 #define S2_STREAM_F_QUAD     0x2000u     /* with RING and DDC, once our DSP image runs: all 4 antennas combined (native 4x8-bit) */
@@ -162,7 +157,7 @@ typedef struct {
 typedef int (*s2_fiq_slot_cb)(const uint8_t slot[S2_FIQ_SLOT_BYTES], void *ctx);
 
 int s2_bridge_l1c_stat(s2_l1c_stat *out, int timeout_ms);
-/* Submit a one-shot slot-synchronous RFC timed-sequencer SPI program via L1C's RFC hook.
+/* Submit a one-shot slot-synchronous RFC timed-sequencer SPI program by the L1C.
  * `target_sf`: 0 = fire on next idle 1 ms slot; `0x80000000 | sf` = fire on exact bb28 subframe. */
 int s2_bridge_rfc_splice(uint32_t target_sf,
                          const uint32_t *spi_words, size_t spi_cnt,
@@ -268,8 +263,7 @@ typedef struct {
 /* Return 1 with *pkt filled to send one host packet now, 0 if nothing to send. */
 typedef int (*s2_duplex_pull_cb)(void *ctx, s2_duplex_pkt *pkt);
 
-/* Like s2_bridge_stream_fiq_cb (n_frames <= S2_DUPLEX_MAX_FRAMES, or S2_DUPLEX_CONTINUOUS on
- * standalone DWC3 AP for unlimited continuous streaming without 65 s epoch restarts), while sending
+/* Like s2_bridge_stream_fiq_cb (n_frames <= S2_DUPLEX_MAX_FRAMES, or S2_DUPLEX_CONTINUOUS), while sending
  * host packets from `pull` on bulk-OUT for the AP to apply between frames. */
 int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                             s2_fiq_slot_cb cb, void *ctx,
@@ -277,10 +271,7 @@ int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,
                             const volatile int *stop,
                             uint32_t *out_frames, int timeout_ms);
 
-/* Returns 1 if the active Sparrow2 bridge is standalone DWC3 AP (1209:5332), 0 if stock ap.img. */
-int s2_bridge_is_standalone(void);
-/* Stop dji_sdrs_agent, reset Sparrow2, stage stock firmware + volatile plan, and start.
- * Refuses to patch if expected fw 01.00.1600 words do not match. Returns 0 on success. */
+/* Stop dji_sdrs_agent, reset Sparrow2, stage our firmware in its RAM, and start. Returns 0 on success. */
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop_flag);
 
 /* Reset Sparrow2 and restart DJI's stock dji_sdrs_agent (restores stock O4).

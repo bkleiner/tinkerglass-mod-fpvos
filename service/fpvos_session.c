@@ -179,9 +179,8 @@ static pid_t child_start(const char *assets, int channel, int pair) {
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     snprintf(w, sizeof w, "--width=auto:%d", fpvos_setting_width());
-    char *argv[9] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx" };
-    int n = 6;
-    if (!fpvos_l1c_stock()) argv[n++] = w; /* DJI's L1C has 5 MHz only */
+    char *argv[9] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx", w };
+    int n = 7;
     if (pair) argv[n++] = (char *)"--bind";
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();

@@ -46,7 +46,7 @@ static inline uint32_t bb_timer_read(void)
 #define RXDFE_STAT_WORDS  36u
 #define RXDFE_Q_TARGET    4u
 
-#define IQ_RING_DEFAULT   0x732f0000u /* matches ap_bridge.c IQ_RING_BASE (below 0x733a8000) */
+#define IQ_RING_DEFAULT   0x732f0000u /* matches ap_fpvos.c IQ_RING_BASE (below 0x733a8000) */
 #define FIQ_RING_BASE     0x73280000u
 #define FIQ_RING_SLOTS    4u
 #define FIQ_SLOT_BYTES    0x10000u

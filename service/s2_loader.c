@@ -81,52 +81,17 @@ static void sched_tlm_parse(const uint32_t *w, size_t nwords, s2_sched_tlm *out)
 #define SET_DIR    TG_PATH_RADIO_FIRMWARE_SET "/"
 #define CALI_DIR   TG_PATH_RADIO_CALIBRATION "/"
 
-/* Goggles 3 fw 01.00.1600 volatile RAM staging addresses (matches mods/analog). */
-#define S2_HOOK_AT         0x00051000u
-#define S2_HOOK_MAX        0x00006000u
-#define S2_START_SLOT      0x00000898u
-#define S2_START_WORD      0x0000a625u
-#define S2_L1C_IPC_STOCK   0xfa9df00bu /* bl #0x73062822 at 0x730572e4 (zv902 01.00.1600) */
-#define S2_L1C_IPC_PATCHED 0xfe8cf011u /* bl #0x73069000 at 0x730572e4 */
-#define S2_L1C_RFC_STOCK   0xfc38f7f5u /* bl #0x0000d330 at 0x71017abc (zv902 01.00.1600) */
-#define S2_L1C_RFC_PATCHED 0xfaa0f035u /* bl #0x0004d000 at 0x71017abc */
-#define S2_L1C_RXDFE_PATCH 0xfee7f037u /* bl #0x0004d010 at 0x7101523e (halfword-aligned) */
-#define S2_L1C_SCAN_STOCK  0x45497b61u /* ldrb r1,[r4,#0xd]; cmp r1,r9 at 0x7302a878 */
-#define S2_L1C_SCAN_PATCH  0xfbc8f03eu /* bl #0x7306900c (fpvos_l1c_scan_lock_entry) */
+#define S2_L1C_MAX         65536u
 #define S2_DOWNLOAD_BUF    0x61128000u
-#define S2_LK_AFTER_AP     0x6110bcc9u
 
+/* What DJI's bootloader and our two M7 images need of DJI's; not its l1c, cp, dsp and ap images. */
 static const struct { const char *part, *file; } k_stage[] = {
     { "modem-pub_key",         FW_DIR  "bootarea.img" },
     { "modem-sparrow-scp",     SET_DIR "scp.img" },
     { "modem-sparrow-info",    SET_DIR "share_info.bin" },
     { "modem-sparrow-amt",     CALI_DIR "amt.bin" },
-    { "modem-sparrow-pwr",     SET_DIR "pwr.bin" },
-    { "modem-sparrow-cpnvram", SET_DIR "cp_nvram.bin" },
     { "modem-sparrow-rfnvram", CALI_DIR "rf_nvram.bin" },
     { "modem-sparrow-ipc",     SET_DIR "ipc.bin" },
-    { "modem-sparrow-dsp",     SET_DIR "dsp.img" },
-    { "modem-sparrow-l1c",     SET_DIR "l1c.img" },
-    { "modem-sparrow-cp",      SET_DIR "cp.img" },
-    { "modem-sparrow-ap",      SET_DIR "ap.img" },
-};
-
-/* Minimal cold-boot staging for standalone fpvos_l1c_standalone.bin (zero stock l1c/cp/dsp). */
-static const struct { const char *part, *file; } k_stage_l1c_lite[] = {
-    { "modem-pub_key",         FW_DIR  "bootarea.img" },
-    { "modem-sparrow-scp",     SET_DIR "scp.img" },
-    { "modem-sparrow-info",    SET_DIR "share_info.bin" },
-    { "modem-sparrow-amt",     CALI_DIR "amt.bin" },
-    { "modem-sparrow-rfnvram", CALI_DIR "rf_nvram.bin" },
-    { "modem-sparrow-ipc",     SET_DIR "ipc.bin" },
-};
-
-/* Calibrated 5725-5875 MHz RFIC band entry widened to 5470-5970 MHz (fpvOS CH 15..28). */
-static const struct { uint32_t addr, stock, wide; } k_band_5g[] = {
-    { 0x71047078u, 0x09ea08ecu, 0x00000000u }, { 0x71047084u, 0x0a8009ebu, 0x0adf08ecu },
-    { 0x71047088u, 0x00575d3cu, 0x00537924u }, { 0x71047090u, 0x0ab30a81u, 0x00000000u },
-    { 0x710493f4u, 0x08ec0888u, 0x00000888u }, { 0x710493f8u, 0x0a8109ebu, 0x000008ecu },
-    { 0x71049408u, 0x009600ffu, 0x01f40000u }, { 0x7104940cu, 0x02270032u, 0x02270000u },
 };
 
 static uint64_t mono_us(void) {
@@ -390,15 +355,9 @@ int s2_radio_stock(int wait) {
 }
 
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
-    if (!plan) return -1;
-    if (plan->ap_standalone) {
-        if (!plan->ap_hook || plan->ap_hook_len < 256u ||
-            plan->ap_hook_len > (size_t)TG_S2DSP_AP_STANDALONE_MAX) {
-            return s2_fail("standalone AP image size invalid (%zu B, max %u B)",
-                           plan->ap_hook_len, (unsigned)TG_S2DSP_AP_STANDALONE_MAX);
-        }
-    } else if (plan->ap_hook && plan->ap_hook_len > S2_HOOK_MAX) {
-        return s2_fail("AP hook exceeds 24 KiB budget");
+    if (!plan || !plan->ap || plan->ap_len < 256u || plan->ap_len > (size_t)TG_S2DSP_AP_STANDALONE_MAX ||
+        !plan->l1c || plan->l1c_len < 256u || plan->l1c_len > S2_L1C_MAX) {
+        return s2_fail("firmware image size invalid");
     }
     if (set_agent(0, AGENT_MS) < 0) return -1;
     if (reset_radio(2000) < 0) return -1;
@@ -424,290 +383,93 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
     if (r < 0) { s2_fail("no LK console prompt"); goto done; }
     r = -1;
 
-    /* Hold boot after stock ap.img only when flashing stock ap.img (standalone AP skips ap.img). */
-    if (!plan->ap_standalone) {
-        if (lk_cmd(tty, out, sizeof out, "mb 0x%x 0x57", S2_LK_AFTER_AP) < 0) goto done;
-    }
-
-    /* Standalone L1C path (unless FPVOS_L1C_STOCK=1): zero stock l1c/cp/dsp (and zero stock ap when ap_standalone). */
-    if (plan->l1c_standalone && plan->l1c_standalone_len > 0u) {
-        if (plan->l1c_standalone_len > 65536u) {
-            s2_fail("standalone L1C image exceeds 64 KiB budget");
-            goto done;
-        }
-        for (size_t i = 0; i < sizeof k_stage_l1c_lite / sizeof *k_stage_l1c_lite; i++) {
-            if ((stop && *stop) || fb_file(fd, k_stage_l1c_lite[i].part, k_stage_l1c_lite[i].file) < 0) goto done;
-        }
-        /* Zero shared L1C control/RFC/TXDFE/sched SHARERAM blocks (0x733f8100..0x733f86ff). */
-        uint8_t zeros[1536];
-        memset(zeros, 0, sizeof zeros);
-        uint32_t l1c_ctrl = (uint32_t)TG_S2DSP_L1C_CTRL_BASE;
-        uint32_t l1c_itcm = (uint32_t)TG_S2DSP_L1C_ITCM_GLOBAL;
-        uint32_t l1c_dtcm = (uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL;
-        size_t slen = (plan->l1c_standalone_len + 0xfffu) & ~(size_t)0xfffu;
-        uint32_t vec0 = rd_le32(plan->l1c_standalone), vec1 = rd_le32(plan->l1c_standalone + 4u);
-        uint32_t rb0 = 0u, rb1 = 0u;
-        if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
-            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_ctrl, (unsigned)sizeof zeros) < 0 ||
-            fb_send(fd, NULL, plan->l1c_standalone, plan->l1c_standalone_len) < 0 ||
-            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_itcm, (unsigned)slen) < 0 ||
-            lk_read_word(tty, l1c_itcm, &rb0) < 0 || rb0 != vec0 ||
-            lk_read_word(tty, l1c_itcm + 4u, &rb1) < 0 || rb1 != vec1) {
-            s2_fail("standalone L1C staging/verify failed at 0x%08x", l1c_itcm);
-            goto done;
-        }
-        /* Kick standalone L1C out of reset (exact LK tbb[7] sequence). */
-        uint32_t rv = 0u;
-        if (lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_SYS_GATE1, 0u) < 0 ||
-            lk_read_word(tty, (uint32_t)TG_S2DSP_L1C_RST_STAT, &rv) < 0 ||
-            lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_RST_CLR, (~rv) | (1u << 4)) < 0 ||
-            lk_read_word(tty, (uint32_t)TG_S2DSP_L1C_RST_STAT, &rv) < 0 ||
-            lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_RST_SET, rv | (1u << 4)) < 0 ||
-            lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_SYS_GATE0, 0u) < 0) {
-            s2_fail("standalone L1C reset kickoff failed");
-            goto done;
-        }
-        /* Confirm standalone L1C mailbox magic, version, and advancing heartbeat via single aligned dw. */
-        uint32_t magic = 0u, ver = 0u, hb0 = 0u, hb1 = 0u;
-        int alive = 0;
-        for (int i = 0; i < 20 && (!stop || !*stop); i++) {
-            usleep(50000);
-            uint32_t m = 0u, v = 0u, h = 0u;
-            if (lk_read_3words(tty, l1c_dtcm, &m, &v, &h) == 0) {
-                magic = m; ver = v; hb1 = h;
-                if (m == (uint32_t)TG_S2DSP_L1C_LITE_MAGIC && v == 1u) {
-                    if (hb0 == 0u) hb0 = h;
-                    else if (h != hb0) { alive = 1; break; }
-                }
-            }
-        }
-        if (!alive) {
-            uint32_t state = 0u, afe = 0u, txid = 0u, cfsr = 0u, hfsr = 0u;
-            char dump[1024];
-            if (lk_cmd(tty, dump, sizeof dump, "dw 0x%x 32", l1c_dtcm) == 0) {
-                fprintf(stderr, "s2_loader: standalone L1C mbox dump:\n%s\n", dump);
-            }
-            (void)lk_read_word(tty, l1c_dtcm + 0x0cu, &state);
-            (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe);
-            (void)lk_read_word(tty, l1c_dtcm + 0x6cu, &txid);
-            (void)lk_read_word(tty, l1c_dtcm + 0x94u, &cfsr);
-            (void)lk_read_word(tty, l1c_dtcm + 0x98u, &hfsr);
-            s2_fail("standalone L1C did not publish advancing heartbeat (magic=0x%08x ver=%u hb=%u state=%u afe=%u txid=0x%08x cfsr=0x%08x hfsr=0x%08x)",
-                    magic, ver, hb1, state, afe, txid, cfsr, hfsr);
-            goto done;
-        }
-        uint32_t afe_ok = 0u;
-        (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe_ok);
-        fprintf(stderr, "s2_loader: standalone L1C alive (%zu B -> 0x%08x, ver=%u hb=%u->%u afe=%u)\n",
-                plan->l1c_standalone_len, l1c_itcm, ver, hb0, hb1, afe_ok);
-
-        if (plan->ap_standalone) {
-            size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
-            uint32_t ap_base = (uint32_t)TG_S2DSP_AP_STANDALONE_BASE;
-            uint32_t avec0 = rd_le32(plan->ap_hook + 0u), avec1 = rd_le32(plan->ap_hook + 4u);
-            uint32_t arb0 = 0u, arb1 = 0u;
-            if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
-                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, ap_base, (unsigned)alen) < 0 ||
-                lk_read_word(tty, ap_base, &arb0) < 0 || arb0 != avec0 ||
-                lk_read_word(tty, ap_base + 4u, &arb1) < 0 || arb1 != avec1) {
-                s2_fail("standalone AP staging/verify failed at 0x%08x (got 0x%08x/0x%08x, want 0x%08x/0x%08x)",
-                        ap_base, arb0, arb1, avec0, avec1);
-                goto done;
-            }
-            fprintf(stderr, "s2_loader: staged standalone DWC3 AP at 0x%08x (%zu B, sp=0x%08x pc=0x%08x, standalone L1C)\n",
-                    ap_base, plan->ap_hook_len, avec0, avec1);
-        } else {
-            /* Stage stock ap.img (held at S2_LK_AFTER_AP) + our AP bridge hook and chain AP. */
-            if ((stop && *stop) || fb_file(fd, "modem-sparrow-ap", SET_DIR "ap.img") < 0) goto done;
-            uint32_t sw = 0u;
-            if (lk_read_word(tty, S2_START_SLOT, &sw) != 0 || sw != S2_START_WORD) {
-                s2_fail("AP firmware signature mismatch (0x%x=0x%08x)", S2_START_SLOT, sw);
-                goto done;
-            }
-            if (plan->ap_hook && plan->ap_hook_len > 0u) {
-                size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
-                if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
-                    lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, S2_HOOK_AT, (unsigned)alen) < 0 ||
-                    lk_write_word(tty, S2_START_SLOT, S2_HOOK_AT | 1u) < 0) {
-                    goto done;
-                }
-                fprintf(stderr, "s2_loader: staged AP bridge hook at 0x%08x (%zu B, standalone L1C mode)\n",
-                        S2_HOOK_AT, plan->ap_hook_len);
-            }
-        }
-        if (lk_write_word(tty, 0xe000e010u, 0x00000004u) < 0 ||
-            lk_write_word(tty, 0x48040024u, 0x00736867u) < 0 ||
-            lk_write_word(tty, 0x48040028u, 0x00000001u) < 0) {
-            goto done;
-        }
-        fprintf(stderr, "s2_loader: chaining %s AP at 0x400 (standalone L1C)...\n",
-                plan->ap_standalone ? "standalone DWC3" : "stock");
-        tcflush(tty, TCIFLUSH);
-        if (write(tty, "chain 0x400\r", 12) == 12) r = 0;
-        goto done;
-    }
-    size_t stage_n = sizeof k_stage / sizeof *k_stage;
-    if (plan->ap_standalone && stage_n > 0u) stage_n--; /* skip modem-sparrow-ap */
-    for (size_t i = 0; i < stage_n; i++) {
+    for (size_t i = 0; i < sizeof k_stage / sizeof *k_stage; i++) {
         if ((stop && *stop) || fb_file(fd, k_stage[i].part, k_stage[i].file) < 0) goto done;
     }
-
-    /* Firmware safety gate: verify expected fw 01.00.1600 words before touching AP/L1C RAM. */
-    uint32_t w = 0;
-    int known = plan->ap_standalone ? 1 : (lk_read_word(tty, S2_START_SLOT, &w) == 0 && w == S2_START_WORD);
-    for (size_t i = 0; known && i < sizeof k_band_5g / sizeof *k_band_5g; i++) {
-        known = lk_read_word(tty, k_band_5g[i].addr, &w) == 0 && w == k_band_5g[i].stock;
-    }
-    if (!known) {
-        s2_fail("firmware signature mismatch (w=0x%08x); aborting volatile patch", w);
+    /* Zero shared L1C control/RFC/TXDFE/sched SHARERAM blocks (0x733f8100..0x733f86ff). */
+    uint8_t zeros[1536];
+    memset(zeros, 0, sizeof zeros);
+    uint32_t l1c_ctrl = (uint32_t)TG_S2DSP_L1C_CTRL_BASE;
+    uint32_t l1c_itcm = (uint32_t)TG_S2DSP_L1C_ITCM_GLOBAL;
+    uint32_t l1c_dtcm = (uint32_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    size_t slen = (plan->l1c_len + 0xfffu) & ~(size_t)0xfffu;
+    uint32_t vec0 = rd_le32(plan->l1c), vec1 = rd_le32(plan->l1c + 4u);
+    uint32_t rb0 = 0u, rb1 = 0u;
+    if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
+        lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_ctrl, (unsigned)sizeof zeros) < 0 ||
+        fb_send(fd, NULL, plan->l1c, plan->l1c_len) < 0 ||
+        lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_itcm, (unsigned)slen) < 0 ||
+        lk_read_word(tty, l1c_itcm, &rb0) < 0 || rb0 != vec0 ||
+        lk_read_word(tty, l1c_itcm + 4u, &rb1) < 0 || rb1 != vec1) {
+        s2_fail("standalone L1C staging/verify failed at 0x%08x", l1c_itcm);
         goto done;
     }
-
-    if (plan->l1c_hook && plan->l1c_hook_len > 0u) {
-        uint32_t ipc_site = (uint32_t)TG_S2DSP_L1C_IPC_HOOK_SITE;
-        uint32_t l1c_base = (uint32_t)TG_S2DSP_L1C_HOOK_BASE;
-        uint32_t l1c_ctrl = (uint32_t)TG_S2DSP_L1C_CTRL_BASE;
-        uint32_t cur_ipc = 0u, cur_tail = 0u;
-        if (lk_read_word(tty, ipc_site, &cur_ipc) < 0 || cur_ipc != S2_L1C_IPC_STOCK) {
-            s2_fail("L1C IPC site 0x%08x mismatch (got 0x%08x, want 0x%08x)",
-                    ipc_site, cur_ipc, S2_L1C_IPC_STOCK);
-            goto done;
-        }
-        if (lk_read_word(tty, l1c_base, &cur_tail) < 0 || cur_tail != 0u) {
-            s2_fail("L1C hook target 0x%08x not empty (got 0x%08x)", l1c_base, cur_tail);
-            goto done;
-        }
-        /* Zero shared L1C control/stat, RFC cmd, TXDFE desc and TX scheduler blocks (0x733f8100..0x733f86ff). */
-        uint8_t zeros[1536];
-        memset(zeros, 0, sizeof zeros);
-        size_t llen = (plan->l1c_hook_len + 0xffu) & ~(size_t)0xffu;
-        if (fb_send(fd, NULL, zeros, sizeof zeros) < 0 ||
-            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_ctrl, (unsigned)sizeof zeros) < 0 ||
-            fb_send(fd, NULL, plan->l1c_hook, plan->l1c_hook_len) < 0 ||
-            lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, l1c_base, (unsigned)llen) < 0 ||
-            lk_write_word(tty, ipc_site, S2_L1C_IPC_PATCHED) < 0 ||
-            lk_read_word(tty, ipc_site, &cur_ipc) < 0 || cur_ipc != S2_L1C_IPC_PATCHED) {
-            s2_fail("L1C hook staging/verify failed at 0x%08x", l1c_base);
-            goto done;
-        }
-        /* Stage optional 16-byte BLLK ITCM tail veneer @ 0x7104d000 -> 0x73069005 & patch RFC BL @ 0x71017abc. */
-        uint32_t rfc_site = (uint32_t)TG_S2DSP_L1C_RFC_HOOK_SITE;
-        uint32_t rfc_ven  = (uint32_t)TG_S2DSP_L1C_RFC_VENEER_BASE;
-        uint32_t cur_rfc = 0u;
-        if (lk_read_word(tty, rfc_site, &cur_rfc) == 0 && cur_rfc == S2_L1C_RFC_STOCK) {
-            /* movw r12, #0x9005; movt r12, #0x7306; bx r12; nop; nop; nop */
-            static const uint32_t k_veneer[4] = { 0x0c05f249u, 0x3c06f2c7u, 0xbf004760u, 0xbf00bf00u };
-            int vok = 1;
-            for (uint32_t vi = 0u; vi < 4u && vok; vi++) {
-                uint32_t rb = 0u;
-                vok = (lk_write_word(tty, rfc_ven + vi * 4u, k_veneer[vi]) == 0 &&
-                       lk_read_word(tty, rfc_ven + vi * 4u, &rb) == 0 && rb == k_veneer[vi]);
-            }
-            if (!vok ||
-                lk_write_word(tty, rfc_site, S2_L1C_RFC_PATCHED) < 0 ||
-                lk_read_word(tty, rfc_site, &cur_rfc) < 0 || cur_rfc != S2_L1C_RFC_PATCHED) {
-                s2_fail("L1C RFC veneer/BL patch failed at 0x%08x", rfc_site);
-                goto done;
-            }
-            fprintf(stderr, "s2_loader: staged L1C RXDFE+RFC bridge at 0x%08x (%zu B, IPC @ 0x%08x, RFC @ 0x%08x)\n",
-                    l1c_base, plan->l1c_hook_len, ipc_site, rfc_site);
-        } else {
-            fprintf(stderr, "s2_loader: staged L1C RXDFE bridge at 0x%08x (%zu B, BL @ 0x%08x; RFC 0x%08x=0x%08x skipped)\n",
-                    l1c_base, plan->l1c_hook_len, ipc_site, rfc_site, cur_rfc);
-        }
-        /* Stage 16-byte RXDFE veneer @ 0x7104d010 -> 0x73069009 & patch halfword-aligned BL @ 0x7101523e. */
-        uint32_t dfe_site = (uint32_t)TG_S2DSP_L1C_RXDFE_HOOK_SITE;
-        uint32_t dfe_ven  = (uint32_t)TG_S2DSP_L1C_RXDFE_VENEER_BASE;
-        uint32_t dfe_a0 = dfe_site & ~3u;
-        uint32_t dw0 = 0u, dw1 = 0u;
-        if (lk_read_word(tty, dfe_a0, &dw0) == 0 && lk_read_word(tty, dfe_a0 + 4u, &dw1) == 0) {
-            uint16_t hw1 = (uint16_t)(dw0 >> 16);
-            uint16_t hw2 = (uint16_t)(dw1 & 0xffffu);
-            if ((hw1 & 0xf800u) == 0xf000u && (hw2 & 0xd000u) == 0xd000u) {
-                static const uint32_t k_dfe_ven[4] = { 0x0c09f249u, 0x3c06f2c7u, 0xbf004760u, 0xbf00bf00u };
-                int vok = 1;
-                for (uint32_t vi = 0u; vi < 4u && vok; vi++) {
-                    uint32_t rb = 0u;
-                    vok = (lk_write_word(tty, dfe_ven + vi * 4u, k_dfe_ven[vi]) == 0 &&
-                           lk_read_word(tty, dfe_ven + vi * 4u, &rb) == 0 && rb == k_dfe_ven[vi]);
-                }
-                uint32_t nw[2] = {
-                    (dw0 & 0x0000ffffu) | ((S2_L1C_RXDFE_PATCH & 0xffffu) << 16),
-                    (dw1 & 0xffff0000u) | (S2_L1C_RXDFE_PATCH >> 16),
-                };
-                uint32_t rb0 = 0u, rb1 = 0u;
-                if (vok &&
-                    fb_send(fd, NULL, (const uint8_t *)nw, sizeof nw) == 0 &&
-                    lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x8", S2_DOWNLOAD_BUF, dfe_a0) == 0 &&
-                    lk_read_word(tty, dfe_a0, &rb0) == 0 && rb0 == nw[0] &&
-                    lk_read_word(tty, dfe_a0 + 4u, &rb1) == 0 && rb1 == nw[1]) {
-                    fprintf(stderr, "s2_loader: patched L1C RXDFE_COMMIT BL @ 0x%08x (stock=0x%04x%04x -> 0x%08x)\n",
-                            dfe_site, hw2, hw1, S2_L1C_RXDFE_PATCH);
-                } else {
-                    s2_fail("L1C RXDFE veneer/BL patch failed at 0x%08x", dfe_site);
-                    goto done;
-                }
-            }
-
-            /* 4th L1C vector: Band-4 scan-lock @ 0x7302a878 -> 0x7306900c */
-            uint32_t sl_site = TG_S2DSP_L1C_SCAN_LOCK_SITE;
-            uint32_t sl_orig = 0u, sl_rb = 0u;
-            if (lk_read_word(tty, sl_site, &sl_orig) == 0 && sl_orig == S2_L1C_SCAN_STOCK) {
-                if (lk_write_word(tty, sl_site, S2_L1C_SCAN_PATCH) == 0 &&
-                    lk_read_word(tty, sl_site, &sl_rb) == 0 && sl_rb == S2_L1C_SCAN_PATCH) {
-                    fprintf(stderr, "s2_loader: patched L1C SCAN_LOCK BL @ 0x%08x (stock=0x%08x -> 0x%08x)\n",
-                            sl_site, sl_orig, sl_rb);
-                } else {
-                    s2_fail("L1C SCAN_LOCK patch failed at 0x%08x", sl_site);
-                    goto done;
-                }
-            } else {
-                fprintf(stderr, "s2_loader: note: L1C SCAN_LOCK @ 0x%08x=0x%08x (want 0x%08x), skipped\n",
-                        sl_site, sl_orig, S2_L1C_SCAN_STOCK);
+    /* Kick standalone L1C out of reset (exact LK tbb[7] sequence). */
+    uint32_t rv = 0u;
+    if (lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_SYS_GATE1, 0u) < 0 ||
+        lk_read_word(tty, (uint32_t)TG_S2DSP_L1C_RST_STAT, &rv) < 0 ||
+        lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_RST_CLR, (~rv) | (1u << 4)) < 0 ||
+        lk_read_word(tty, (uint32_t)TG_S2DSP_L1C_RST_STAT, &rv) < 0 ||
+        lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_RST_SET, rv | (1u << 4)) < 0 ||
+        lk_write_word(tty, (uint32_t)TG_S2DSP_L1C_SYS_GATE0, 0u) < 0) {
+        s2_fail("standalone L1C reset kickoff failed");
+        goto done;
+    }
+    /* Confirm standalone L1C mailbox magic, version, and advancing heartbeat via single aligned dw. */
+    uint32_t magic = 0u, ver = 0u, hb0 = 0u, hb1 = 0u;
+    int alive = 0;
+    for (int i = 0; i < 20 && (!stop || !*stop); i++) {
+        usleep(50000);
+        uint32_t m = 0u, v = 0u, h = 0u;
+        if (lk_read_3words(tty, l1c_dtcm, &m, &v, &h) == 0) {
+            magic = m; ver = v; hb1 = h;
+            if (m == (uint32_t)TG_S2DSP_L1C_LITE_MAGIC && v == 1u) {
+                if (hb0 == 0u) hb0 = h;
+                else if (h != hb0) { alive = 1; break; }
             }
         }
     }
-
-    if (plan->ap_hook && plan->ap_hook_len > 0u) {
-        size_t alen = (plan->ap_hook_len + 0xfffu) & ~(size_t)0xfffu;
-        if (plan->ap_standalone) {
-            uint32_t ap_base = (uint32_t)TG_S2DSP_AP_STANDALONE_BASE;
-            uint32_t vec0 = rd_le32(plan->ap_hook + 0u), vec1 = rd_le32(plan->ap_hook + 4u);
-            uint32_t rb0 = 0u, rb1 = 0u;
-            if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
-                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, ap_base, (unsigned)alen) < 0 ||
-                lk_read_word(tty, ap_base, &rb0) < 0 || rb0 != vec0 ||
-                lk_read_word(tty, ap_base + 4u, &rb1) < 0 || rb1 != vec1) {
-                s2_fail("standalone AP staging/verify failed at 0x%08x (got 0x%08x/0x%08x, want 0x%08x/0x%08x)",
-                        ap_base, rb0, rb1, vec0, vec1);
-                goto done;
-            }
-            fprintf(stderr, "s2_loader: staged standalone DWC3 AP at 0x%08x (%zu B, sp=0x%08x pc=0x%08x)\n",
-                    ap_base, plan->ap_hook_len, vec0, vec1);
-        } else {
-            if (fb_send(fd, NULL, plan->ap_hook, plan->ap_hook_len) < 0 ||
-                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, S2_HOOK_AT, (unsigned)alen) < 0 ||
-                lk_write_word(tty, S2_START_SLOT, S2_HOOK_AT | 1u) < 0) {
-                goto done;
-            }
-            fprintf(stderr, "s2_loader: staged AP bridge hook at 0x%08x (%zu B)\n", S2_HOOK_AT, plan->ap_hook_len);
+    if (!alive) {
+        uint32_t state = 0u, afe = 0u, txid = 0u, cfsr = 0u, hfsr = 0u;
+        char dump[1024];
+        if (lk_cmd(tty, dump, sizeof dump, "dw 0x%x 32", l1c_dtcm) == 0) {
+            fprintf(stderr, "s2_loader: standalone L1C mbox dump:\n%s\n", dump);
         }
+        (void)lk_read_word(tty, l1c_dtcm + 0x0cu, &state);
+        (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe);
+        (void)lk_read_word(tty, l1c_dtcm + 0x6cu, &txid);
+        (void)lk_read_word(tty, l1c_dtcm + 0x94u, &cfsr);
+        (void)lk_read_word(tty, l1c_dtcm + 0x98u, &hfsr);
+        s2_fail("standalone L1C did not publish advancing heartbeat (magic=0x%08x ver=%u hb=%u state=%u afe=%u txid=0x%08x cfsr=0x%08x hfsr=0x%08x)",
+                magic, ver, hb1, state, afe, txid, cfsr, hfsr);
+        goto done;
     }
+    uint32_t afe_ok = 0u;
+    (void)lk_read_word(tty, l1c_dtcm + 0x2cu, &afe_ok);
+    fprintf(stderr, "s2_loader: standalone L1C alive (%zu B -> 0x%08x, ver=%u hb=%u->%u afe=%u)\n",
+            plan->l1c_len, l1c_itcm, ver, hb0, hb1, afe_ok);
 
-    if (plan->widen_5g_band) {
-        for (size_t i = 0; i < sizeof k_band_5g / sizeof *k_band_5g; i++) {
-            if (lk_write_word(tty, k_band_5g[i].addr, k_band_5g[i].wide) < 0) goto done;
-        }
+    size_t alen = (plan->ap_len + 0xfffu) & ~(size_t)0xfffu;
+    uint32_t ap_base = (uint32_t)TG_S2DSP_AP_STANDALONE_BASE;
+    uint32_t avec0 = rd_le32(plan->ap + 0u), avec1 = rd_le32(plan->ap + 4u);
+    uint32_t arb0 = 0u, arb1 = 0u;
+    if (fb_send(fd, NULL, plan->ap, plan->ap_len) < 0 ||
+        lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF, ap_base, (unsigned)alen) < 0 ||
+        lk_read_word(tty, ap_base, &arb0) < 0 || arb0 != avec0 ||
+        lk_read_word(tty, ap_base + 4u, &arb1) < 0 || arb1 != avec1) {
+        s2_fail("standalone AP staging/verify failed at 0x%08x (got 0x%08x/0x%08x, want 0x%08x/0x%08x)",
+                ap_base, arb0, arb1, avec0, avec1);
+        goto done;
     }
-
-    /* Clean AP hand-off matching LK's stock exit hook (stop SysTick + sysctrl flags + chain 0x400),
-     * without re-flashing dsp.img or touching the already-running CEVA-XC DSP. */
+    fprintf(stderr, "s2_loader: staged standalone DWC3 AP at 0x%08x (%zu B, sp=0x%08x pc=0x%08x, standalone L1C)\n",
+            ap_base, plan->ap_len, avec0, avec1);
+    /* As LK leaves for the AP: SysTick off, sysctrl flags, chain 0x400 */
     if (lk_write_word(tty, 0xe000e010u, 0x00000004u) < 0 ||
         lk_write_word(tty, 0x48040024u, 0x00736867u) < 0 ||
         lk_write_word(tty, 0x48040028u, 0x00000001u) < 0) {
         goto done;
     }
-    fprintf(stderr, "s2_loader: chaining %s AP at 0x400...\n", plan->ap_standalone ? "standalone DWC3" : "stock");
+    fprintf(stderr, "s2_loader: chaining standalone DWC3 AP at 0x400 (standalone L1C)...\n");
     tcflush(tty, TCIFLUSH);
     if (write(tty, "chain 0x400\r", 12) == 12) r = 0;
 
@@ -716,22 +478,14 @@ done:
     close(fd);
     if (r < 0) return -1;
 
-    int live = plan->ap_standalone
-             ? usb_wait((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, 8000, stop)
-             : usb_wait(0x2ca3, 0x1020, 10000, stop);
-    if (live < 0) {
-        return s2_fail("Sparrow2 %s did not enumerate after volatile load",
-                       plan->ap_standalone ? "standalone DWC3 USB3 (1209:5332)" : "stock USB (2ca3:1020)");
-    }
+    int live = usb_wait((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, 8000, stop);
+    if (live < 0) return s2_fail("Sparrow2 standalone DWC3 USB3 (1209:5332) did not enumerate after volatile load");
     close(live);
-    if (plan->ap_standalone) {
-        fprintf(stderr, "s2_loader: standalone Sparrow2 DWC3 USB 3.0 (%04x:%04x) ready\n",
-                (unsigned)TG_S2DSP_USB_VID, (unsigned)TG_S2DSP_USB_PID);
-    }
+    fprintf(stderr, "s2_loader: standalone Sparrow2 DWC3 USB 3.0 (%04x:%04x) ready\n",
+            (unsigned)TG_S2DSP_USB_VID, (unsigned)TG_S2DSP_USB_PID);
     return 0;
 }
 
-#define FPVS_USB_IFACE      10u
 #define FPVS_MAGIC          0x53565046u
 #define FPVS_CMD_RDSHM      2u
 #define FPVS_CMD_TUNE_5G    4u
@@ -756,50 +510,20 @@ done:
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
 
-static int bridge_open(int *out_ep_in, int *out_ep_out, int *out_standalone) {
+/* Our AP firmware: interface 0, EP 0x01/0x81 */
+static int bridge_open(int *out_ep_in, int *out_ep_out) {
     char path[64];
-    /* Prefer standalone bare-metal DWC3 USB 3.0 AP (1209:5332, interface 0, EP 0x01/0x81). */
-    if (usb_find((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, path)) {
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) return -1;
-        unsigned iface = 0u;
-        if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) {
-            close(fd);
-            return -1;
-        }
-        *out_ep_in = (int)TG_S2DSP_USB_EP_IN;
-        *out_ep_out = (int)TG_S2DSP_USB_EP_OUT;
-        if (out_standalone) *out_standalone = 1;
-        return fd;
-    }
-    if (!usb_find(0x2ca3, 0x1020, path)) return -1;
+    if (!usb_find((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, path)) return -1;
     int fd = open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
-
-    uint8_t desc[4096];
-    ssize_t n = pread(fd, desc, sizeof desc, 0);
-    int ours = 0, ep_in = 0, ep_out = 0;
-    for (ssize_t i = 0; i + 2 <= n && desc[i] >= 2 && i + desc[i] <= n; i += desc[i]) {
-        if (desc[i + 1] == 4 && desc[i] >= 9) ours = (desc[i + 2] == FPVS_USB_IFACE && desc[i + 3] == 0);
-        if (desc[i + 1] == 5 && desc[i] >= 7 && ours && (desc[i + 3] & 3) == 2) {
-            if (desc[i + 2] & 0x80) ep_in = desc[i + 2];
-            else ep_out = desc[i + 2];
-        }
-    }
-    unsigned iface = FPVS_USB_IFACE;
-    if (!ep_in || !ep_out || ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) {
+    unsigned iface = 0u;
+    if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface) < 0) {
         close(fd);
         return -1;
     }
-    *out_ep_in = ep_in;
-    *out_ep_out = ep_out;
-    if (out_standalone) *out_standalone = 0;
+    *out_ep_in = (int)TG_S2DSP_USB_EP_IN;
+    *out_ep_out = (int)TG_S2DSP_USB_EP_OUT;
     return fd;
-}
-
-int s2_bridge_is_standalone(void) {
-    char path[64];
-    return usb_find((int)TG_S2DSP_USB_VID, (int)TG_S2DSP_USB_PID, path) ? 1 : 0;
 }
 
 static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
@@ -808,8 +532,8 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
                           uint32_t *out_status, int timeout_ms) {
     uint64_t deadline = mono_us() + (uint64_t)timeout_ms * 1000u;
     do {
-        int ep_in = 0, ep_out = 0, standalone = 0;
-        int fd = bridge_open(&ep_in, &ep_out, &standalone);
+        int ep_in = 0, ep_out = 0;
+        int fd = bridge_open(&ep_in, &ep_out);
         if (fd >= 0) {
             struct fpvs_req req = { FPVS_MAGIC, cmd, a0, a1 };
             struct fpvs_rsp rsp;
@@ -1278,20 +1002,14 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
     uint8_t *slot_buf = malloc(S2_FIQ_SLOT_BYTES);
     if (!slot_buf) return -1;
 
-    int ep_in = 0, ep_out = 0, standalone = 0;
-    int fd = bridge_open(&ep_in, &ep_out, &standalone);
+    int ep_in = 0, ep_out = 0;
+    int fd = bridge_open(&ep_in, &ep_out);
     if (fd < 0) {
         free(slot_buf);
         return -1;
     }
 
     const int continuous = (cmd == FPVS_CMD_STREAM_DUPLEX && n_frames == S2_DUPLEX_CONTINUOUS);
-    if (continuous && !standalone) {
-        close(fd);
-        free(slot_buf);
-        return -1;
-    }
-
     struct fpvs_req req = { FPVS_MAGIC, cmd, ant_select, n_frames };
     struct fpvs_rsp rsp;
     memset(&rsp, 0, sizeof rsp);
@@ -1331,17 +1049,12 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
             inflight++;
         }
 
-        /* Duplex OUT:
-         * - Standalone DWC3 AP (1209:5332): atomic single-URB [16 B hdr | payload] with
-         *   USBDEVFS_URB_ZERO_PACKET (immune to short-after-long length mix-up, no HB filler needed).
-         * - Legacy stock AP (2ca3:1020): 2-URB (header then payload), one URB in flight + HB filler. */
+        /* Duplex OUT: [16 B hdr | payload] in one URB each, with USBDEVFS_URB_ZERO_PACKET */
 #define DUPLEX_OUTQ 8
-        struct usbdevfs_urb ourb[2 * DUPLEX_OUTQ];
+        struct usbdevfs_urb ourb[DUPLEX_OUTQ];
         uint8_t *obuf = pull ? malloc((size_t)DUPLEX_OUTQ * (16u + S2_DUPLEX_MAX_CHUNK)) : NULL;
         int opend[DUPLEX_OUTQ];
         int out_inflight = 0;
-        int pay_q = -1;    /* legacy 2-URB: OUT queue entry whose payload is still to be sent */
-        int filler_q = -1; /* legacy 2-URB: OUT queue entry holding the trailing HB filler */
         memset(ourb, 0, sizeof ourb);
         memset(opend, 0, sizeof opend);
         if (pull && !obuf) ok = 0;
@@ -1358,7 +1071,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 if (!draining) { draining = 1; drain_until = mono_us() + 200000u; }
                 if (end_sent && out_inflight == 0) { aborted = 1; break; }
                 if (mono_us() > drain_until) { aborted = 1; break; }
-                if (!end_sent && out_inflight == 0 && pay_q < 0) {
+                if (!end_sent && out_inflight == 0) {
                     uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_END, 0u, 0u };
                     memcpy(obuf, hdr, sizeof hdr);
                     struct usbdevfs_urb *h = &ourb[0];
@@ -1375,92 +1088,30 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                 }
             }
             const int can_send_out = continuous || (n_frames - got_frames > 4u);
-            if (standalone) {
-                /* Standalone DWC3 AP: atomic single-URB [16 B hdr | payload], up to 4 pipelined. */
-                while (ok && pull && !draining && out_inflight < 4 && can_send_out) {
-                    int q = -1;
-                    for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
-                    if (q < 0) break;
-                    s2_duplex_pkt pk;
-                    memset(&pk, 0, sizeof pk);
-                    if (pull(pull_ctx, &pk) != 1) break;
-                    if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
-                    uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
-                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
-                    memcpy(b, hdr, sizeof hdr);
-                    if (pk.len) memcpy(b + 16u, pk.data, pk.len);
-                    struct usbdevfs_urb *h = &ourb[2 * q];
-                    memset(h, 0, sizeof *h);
-                    h->type = USBDEVFS_URB_TYPE_BULK;
-                    h->endpoint = (unsigned char)ep_out;
-                    h->flags = USBDEVFS_URB_ZERO_PACKET;
-                    h->buffer = b;
-                    h->buffer_length = (int)(16u + pk.len);
-                    h->usercontext = h;
-                    if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
-                    opend[q]++;
-                    out_inflight++;
-                }
-            } else {
-                /* Legacy stock AP: stop sending 4 frames before the end, one URB at a time + HB filler. */
-                if (ok && pay_q >= 0 && out_inflight == 0) {
-                    struct usbdevfs_urb *d = &ourb[2 * pay_q + 1];
-                    pay_q = -1;
-                    if (ioctl(fd, USBDEVFS_SUBMITURB, d) < 0) { ok = 0; break; }
-                    out_inflight++;
-                }
-                while (ok && pull && !draining && out_inflight == 0 && can_send_out) {
-                    int q = -1;
-                    for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
-                    if (q < 0) break;
-                    s2_duplex_pkt pk;
-                    memset(&pk, 0, sizeof pk);
-                    if (pull(pull_ctx, &pk) != 1) break;
-                    if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
-                    uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
-                    uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
-                    memcpy(b, hdr, sizeof hdr);
-                    if (pk.len) memcpy(b + 16u, pk.data, pk.len);
-                    struct usbdevfs_urb *h = &ourb[2 * q];
-                    memset(h, 0, sizeof *h);
-                    h->type = USBDEVFS_URB_TYPE_BULK;
-                    h->endpoint = (unsigned char)ep_out;
-                    h->buffer = b;
-                    h->buffer_length = 16;
-                    h->usercontext = h;
-                    if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
-                    opend[q]++;
-                    out_inflight++;
-                    if (pk.len) {
-                        struct usbdevfs_urb *d = &ourb[2 * q + 1];
-                        *d = *h;
-                        d->buffer = b + 16u;
-                        d->buffer_length = (int)pk.len;
-                        d->usercontext = d;
-                        d->status = 0;
-                        d->actual_length = 0;
-                        opend[q]++;
-                        pay_q = q;
-                    }
-                }
-                if (ok && pull && !draining && filler_q < 0 && out_inflight == 0 && can_send_out) {
-                    for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { filler_q = i; break; }
-                    if (filler_q >= 0) {
-                        uint8_t *b = obuf + (size_t)filler_q * (16u + S2_DUPLEX_MAX_CHUNK);
-                        uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, S2_DUPLEX_OP_HB, 0u, 0u };
-                        memcpy(b, hdr, sizeof hdr);
-                        struct usbdevfs_urb *h = &ourb[2 * filler_q];
-                        memset(h, 0, sizeof *h);
-                        h->type = USBDEVFS_URB_TYPE_BULK;
-                        h->endpoint = (unsigned char)ep_out;
-                        h->buffer = b;
-                        h->buffer_length = 16;
-                        h->usercontext = h;
-                        if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
-                        opend[filler_q]++;
-                        out_inflight++;
-                    }
-                }
+            /* up to 4 on their way */
+            while (ok && pull && !draining && out_inflight < 4 && can_send_out) {
+                int q = -1;
+                for (int i = 0; i < DUPLEX_OUTQ; i++) if (opend[i] == 0) { q = i; break; }
+                if (q < 0) break;
+                s2_duplex_pkt pk;
+                memset(&pk, 0, sizeof pk);
+                if (pull(pull_ctx, &pk) != 1) break;
+                if (pk.len > S2_DUPLEX_MAX_CHUNK || (pk.len & 3u) != 0u) continue;
+                uint8_t *b = obuf + (size_t)q * (16u + S2_DUPLEX_MAX_CHUNK);
+                uint32_t hdr[4] = { FPVS_DUPLEX_MAGIC, pk.op, pk.a0, pk.a1 };
+                memcpy(b, hdr, sizeof hdr);
+                if (pk.len) memcpy(b + 16u, pk.data, pk.len);
+                struct usbdevfs_urb *h = &ourb[q];
+                memset(h, 0, sizeof *h);
+                h->type = USBDEVFS_URB_TYPE_BULK;
+                h->endpoint = (unsigned char)ep_out;
+                h->flags = USBDEVFS_URB_ZERO_PACKET;
+                h->buffer = b;
+                h->buffer_length = (int)(16u + pk.len);
+                h->usercontext = h;
+                if (ioctl(fd, USBDEVFS_SUBMITURB, h) < 0) { ok = 0; break; }
+                opend[q]++;
+                out_inflight++;
             }
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
             int rem_ms;
@@ -1485,10 +1136,9 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
                     ok = 0;
                     break;
                 }
-                if (u >= &ourb[0] && u < &ourb[2 * DUPLEX_OUTQ]) {
+                if (u >= &ourb[0] && u < &ourb[DUPLEX_OUTQ]) {
                     out_inflight--;
-                    opend[(u - &ourb[0]) / 2]--;
-                    if ((int)((u - &ourb[0]) / 2) == filler_q) filler_q = -1;
+                    opend[u - &ourb[0]]--;
                     if (u->status != 0) { ok = 0; break; }
                     continue;
                 }
@@ -1528,7 +1178,7 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
         for (int w = 0; ok && out_inflight > 0 && w < 200; w++) {
             struct usbdevfs_urb *u = NULL;
             if (ioctl(fd, USBDEVFS_REAPURBNDELAY, &u) == 0) {
-                if (u >= &ourb[0] && u < &ourb[2 * DUPLEX_OUTQ]) out_inflight--;
+                if (u >= &ourb[0] && u < &ourb[DUPLEX_OUTQ]) out_inflight--;
                 else inflight--;
             } else {
                 usleep(1000);
@@ -1538,11 +1188,11 @@ static int stream_impl(uint32_t cmd, uint32_t ant_select, uint32_t n_frames,
         if (inflight > 0 || out_inflight > 0) {
             for (int i = 0; i < N_URBS; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &urbs[i]);
             if (out_inflight > 0)
-                for (int i = 0; i < 2 * DUPLEX_OUTQ; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &ourb[i]);
+                for (int i = 0; i < DUPLEX_OUTQ; i++) (void)ioctl(fd, USBDEVFS_DISCARDURB, &ourb[i]);
             while (inflight > 0 || out_inflight > 0) {
                 struct usbdevfs_urb *u = NULL;
                 if (ioctl(fd, USBDEVFS_REAPURB, &u) == 0) {
-                    if (u >= &ourb[0] && u < &ourb[2 * DUPLEX_OUTQ]) out_inflight--;
+                    if (u >= &ourb[0] && u < &ourb[DUPLEX_OUTQ]) out_inflight--;
                     else inflight--;
                 } else if (errno != EINTR) {
                     break;
@@ -1779,10 +1429,6 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
     (void)ant_select; (void)n_frames; (void)out_buf;
     (void)out_cap; (void)out_frames; (void)timeout_ms;
     return -1;
-}
-
-int s2_bridge_is_standalone(void) {
-    return 0;
 }
 
 int s2_bridge_stream_duplex(uint32_t ant_select, uint32_t n_frames,

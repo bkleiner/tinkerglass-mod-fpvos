@@ -61,7 +61,7 @@ extern "C" {
 #define AR8030_S2_RFC_MAX_SPI_WORDS   64u
 #define AR8030_S2_RFC_MAX_DESC_WORDS  32u
 
-/* RFC TX program layout CONTRACT (shared with dsp/m7/l1c_bridge.c, which may re-patch the
+/* RFC TX program layout CONTRACT (shared with dsp/m7/l1c/txdfe.c, which may re-patch the
  * wait at fire time):
  *   desc_words[0..1]  stock slot header (0x383c0028, 0x00000027)
  *   desc_words[2..5]  four leading WAIT words, 0x0000NNNN, each 1..0xffff ticks

@@ -1,6 +1,6 @@
 /*
  * fpvos_tx_sched.h — L1C autonomous one-reply-per-TDD-cycle uplink scheduler: shared
- * SHARERAM layout + freestanding timing math (used by dsp/m7/l1c_bridge.c, the AP bridge,
+ * SHARERAM layout + freestanding timing math (used by dsp/m7/l1c/txdfe.c, ap_fpvos.c,
  * service/s2_loader.c and a host unit test). No libc, no 64-bit division.
  *
  * Timing model (mirrors include/ar8030_tx.h, agent-B contract):
@@ -126,20 +126,6 @@ static inline void fpvos_sched_split(uint32_t w, volatile uint32_t *out) {
         out[i] = take;
         rem -= take;
     }
-}
-
-/* Replace any RFC GPIO_BANK 1 (5.8G FEM, 0x29xxxxxx) writes with tick-identical WAIT
- * words while preserving every 0x383c0028 RXDFE start strobe and SPI burst. Returns count. */
-static inline uint32_t fpvos_sched_strip_fem1(uint32_t *desc, uint32_t dcnt) {
-    uint32_t n = 0u;
-    for (uint32_t i = 0u; i < dcnt; i++) {
-        if ((desc[i] & 0xff000000u) == 0x29000000u) {
-            uint32_t wt = desc[i] & 0x0000ffffu;
-            desc[i] = wt ? wt : 1u;
-            n++;
-        }
-    }
-    return n;
 }
 
 /* Anchor word 1: Q8 fraction in [7:0]; low 24 bits of the measured Q8 cycle in [31:8] (0: keep the period). */

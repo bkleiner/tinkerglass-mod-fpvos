@@ -4,7 +4,7 @@ Clean-room source and build artifacts for code that executes volatilely on the
 DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
 
 1. **Our own DSP image (`dsp/ceva/build_fpvos_dsp.py` -> `assets/fpvos_dsp_boot.bin`, `assets/fpvos_dsp.bin`):**
-   - Replaces the stock DSP firmware at run time while the stock L1C runs on; built with the MIT toolchain in
+   - Replaces the stock DSP firmware at run time; built with the MIT toolchain in
      `dsp/ceva/sdk/`. The build simulates every job with the timing checks on; `--check` compares with `assets/`.
    - Mailbox in DMEM `0x100`: magic, op, a0..a4, jobs done. Job 1 brings one block of the IQ dump ring to the USB buffers.
      Job 2 also resamples it to 5.6 MS/s (41,982 packets without the DMA; the radio delivers 11.2 MS/s once this image runs, so it is a plain 2:1 filter); `ar8030_slot_ddc_run()` is the same in C.
@@ -37,49 +37,26 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      `build_fpvos_dsp.py` first. Job 9 goes from one program to the other. Jobs: 1 measures 1,408 samples of two antennas,
      2 takes up to four symbols out of the ring, 3 corrects two pairs of code words, 6 is the reply's symbol as above. At 40 MHz a symbol takes ~21,400
      packets (34 us), a pass over a pair ~16,000 (26 us). The build runs six cases against `ar8030_burst.c` in the simulator, bit for bit after the transform.
-2. **Cortex-M7 AP bridge (`dsp/m7/ap_bridge.c`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_ap_hook.bin`, < 24 KiB
-     in free AP ITCM `0x00051000`, `.bss` in former LK SRAM `0x61180000`).
+2. **Cortex-M7 AP firmware, "the bridge" (`dsp/m7/ap_fpvos.c`):**
+   - Built via tinkerglass's `build.images` target (`fpvos_ap.bin`, at most 160 KiB, AP ITCM `0x00000400`). Runs in place of
+     DJI's ap.img; there is no cp.img.
+   - USB 3.0 of its own (`s2/s2_dwc3.h`, 1209:5332, EP 0x01 / 0x81), which serves the `FPVS` protocol:
+     - `CMD_READ_SHM`, `CMD_WRITE_SHM`, `CMD_DSP_CTL`: stages our DSP image and LDPC tables in SHARERAM and starts the DSP
+     - `CMD_TUNE_5G`: has the L1C tune
+     - `CMD_TX_INFO`, `CMD_TX_STAGE`, `CMD_TX_STAGE_AT`, `CMD_SCHED_CTL`: replies in SHARERAM (at most 25,600 samples, gains
+       within the safe bounds) and the schedule, one a cycle
+     - `CMD_STREAM_DUPLEX`: what the DSP makes of the IQ dump ring, and orders the other way. `CMD_L1C_STAT`, `CMD_STREAM_FIQ`
+       and `CMD_RFC_SPLICE` are for `tx-cal`
    - Follows the bursts from the DSP's numbers, renews its table of turns and times the replies (`include/fpvos_track.h`).
-   - Runs the replies (`include/fpvos_reply_loop.h`).
-   - Maps SHARERAM `0x73000000..0x733fffff` RW Non-Cacheable via MPU Region 12,
-     calls stock `omc_init`, and serves the `FPVS` protocol over unused USB
-     bulk interface 10 (`usb0bulk10`):
-     - `CMD_READ_SHM`, `CMD_WRITE_SHM`, `CMD_DSP_CTL`: stages our DSP image and
-       LDPC tables in SHARERAM and arms the live DSP swap
-     - `CMD_TUNE_5G`: tunes to 5.8 GHz (`bw=4`, search held, all 4 antennas active)
-     - `CMD_TX_INFO`, `CMD_TX_STAGE`, `CMD_TX_STAGE_AT`, `CMD_SCHED_CTL`:
-       volatile TX staging into SHARERAM (`<= 25,600` samples, Band 4 safe gain
-       bounds) and autonomous one-reply-per-cycle L1C TX scheduling
-     - `CMD_L1C_STAT`, `CMD_STREAM_FIQ`, `CMD_STREAM_DUPLEX`, & `CMD_RFC_SPLICE`:
-       streams the IQ dump ring (with DSP processing) or the 4-slot `FIQ1` ring
-       via async USB3 DMA (`IOCTL_USB_BULK_IN_Z = 0x1061000d`, bounce pool
-       `0x732c0000..0x732dffff`, descriptors `0x73072400`) and queues
-       subframe-targeted RFC descriptor splices.
-3. **Cortex-M7 L1C 4-vector 1 kHz bridge (`dsp/m7/l1c_bridge.c`):**
-   - Built via tinkerglass's `build.images` target (`fpvos_l1c_hook.bin`, 2,330 B
-     linked at `0x73069000` inside L1C MPU Region 8 RWX, zero `.data`/`.bss`,
-     control/telemetry at `0x733f8100`, RFC splice mailbox at `0x733f8200`).
-   - Three volatile Thumb-2 entry vectors (`0x73069000` IPC `0xC44B`, `0x73069004`
-     RFC timed-sequencer via BLLK ITCM veneer `0x7104d000`, `0x73069008` RXDFE
-     config commit via BLLK ITCM veneer `0x7104d010`), each verifying exact stock
-     bytes before patching and chaining untouched to stock L1C routines.
-   - When armed (`FIQ1`), invalidates Cortex-M7 D-cache (`SCB->DCIMVAC`) and copies
-     `61,440 B` (`15,360` complex `int16` = `1.000 ms @ 15.36 MS/s`) into the
-     4-slot × 64 KiB seqlock ring (`0x73280000..0x732bffff`, strictly below stock
-     `0x732f7300`) stamped with live `122.88 MHz` `0x52000028` ticks.
-   - **Verified live on Goggles 3 silicon:**
-     - `2,000/2,000` consecutive `1.000 ms` `FIQ1` frames (`125.00 MiB` in `2,002.5 ms`
-       = **`65.5 MB/s`** sustained async USB3 DMA, **`0` drops**, `bad=0`, `ap_tx = 2000/0`).
-     - Live CH 15 VTX `300 ms` capture locked **8/8 bursts** (`pcoh = 0.920..0.984`,
-       `T_cycle = 5,633.708 µs`, `RMS = 0.241 µs` on native `bb28`).
-     - 1 kHz RFC timed-sequencer splice verified live on exact target subframe
-       (`want_sf=83 -> got_sf=83`, `want_sf=92 -> got_sf=92`, zero RX continuity loss).
+   - Runs the replies (`include/fpvos_reply_loop.h`), sets the gains (`fpvos_rx_gain.h`), follows wide links (`fpvos_wide.h`).
+3. **Cortex-M7 L1C firmware (`dsp/m7/l1c_fpvos.c`, `dsp/m7/l1c/`):**
+   - `fpvos_l1c_standalone.bin`, at most 64 KiB, L1C ITCM `0x71000000`. Runs in place of DJI's l1c.img.
+   - Tuning, gains and rates of the RFIC (`rfic.c`), the receiver and the IQ dump ring (`rxdfe.c`), the replies at their time
+     (`txdfe.c`). It takes orders from the AP through a mailbox (`include/fpvos_l1c_lite.h`).
 
 ## Rules
 
 - No DJI firmware files, decrypted stock binaries, or decompiled vendor code may
   be placed in this directory.
-- Every hook must verify expected stock words/signatures at load time before
-  patching in volatile RAM, and bail out cleanly if firmware does not match
-  `zv902` `01.00.1600`.
+- The loader reads back what it put into volatile RAM before it starts it, and
+  bails out cleanly to DJI's firmware if that or the L1C's sign of life is not right.

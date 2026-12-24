@@ -3,7 +3,7 @@
 """
 build_fpvos_dsp.py: our own image for the Sparrow2 radio DSP (assets/fpvos_dsp_boot.bin, assets/fpvos_dsp.bin).
 
-It replaces the stock DSP firmware while the stock L1C runs on (dsp/m7/ap_bridge.c, dsp_swap). The AP's Cortex-M7 gives it
+It replaces the stock DSP firmware at run time (dsp/m7/ap_fpvos.c, dsp_swap). The AP's Cortex-M7 gives it
 jobs through a mailbox in DMEM; `op` goes back to 0 when a job is done.
 
     build_fpvos_dsp.py            simulate every job with the timing checks on, then write the two files

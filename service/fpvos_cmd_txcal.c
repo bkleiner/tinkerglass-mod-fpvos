@@ -5,7 +5,7 @@
  * splice with a chosen leading wait (ar8030_tx.h RFC layout contract) while streaming FIQ1 from
  * RFIC1 RX (--ant-rx=0 or 1, unmuted during RFIC0 TX), finds our own TX leakage in the capture,
  * and prints measured-minus-intended start for each shot plus a linear fit against the wait.
- * The intercept is the correction to add to contract.json s2dsp.rfc_start_latency_ticks; slope ~0.
+ * The intercept is the correction to add to contract.json s2dsp.l1c_lite_rfc_latency_ticks; slope ~0.
  *
  *   fpvos_view tx-cal [--live-tx] [--tx-gain=0x00] [--channel=N] [--ant-rx=3] [--shots=5]
  *                     [--latency=TICKS] [--assets=DIR] [--no-lock] [--frames=48]
@@ -14,7 +14,7 @@
  *
  * Isolation (live stall debugging): --wait forces the leading wait (2..131070 ticks), --burst
  * shortens the TX window (multiple of 1024 samples), --no-txdfe runs the live RFIC/GPIO program
- * without a TXDFE submit. After every shot the L1C counters are read; when stock L1C stops
+ * without a TXDFE submit. After every shot the L1C counters are read; when the L1C stops
  * advancing (no IPC / RFC calls) the run prints the state, stops shooting and restores stock.
  *
  * Suggested run plan: dryrun; --live-tx --no-txdfe --wait=2; --live-tx --burst=10240 --wait=2;
@@ -349,10 +349,7 @@ int cmd_tx_cal(int argc, char **argv) {
     int dump_prog = 0, prog_variant = 0;
     uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant_rx = 3u, n_frames = 48u;
-    int32_t latency = AR8030_S2_RFC_START_LATENCY_TICKS;
-    const char *lite_env = getenv("FPVOS_L1C_LITE");
-    int l1c_lite = (lite_env && atoi(lite_env) != 0);
-    int lat_explicit = 0;
+    int32_t latency = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
     const char *assets_dir = NULL, *save_prefix = NULL;
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
@@ -425,9 +422,6 @@ int cmd_tx_cal(int argc, char **argv) {
             if (v >= 16 && v <= 256) n_frames = (uint32_t)v;
         } else if (!strncmp(argv[i], "--latency=", 10)) {
             latency = (int32_t)strtol(argv[i] + 10, NULL, 0);
-            lat_explicit = 1;
-        } else if (!strcmp(argv[i], "--l1c-lite")) {
-            l1c_lite = 1;
         } else if (!strncmp(argv[i], "--assets=", 9)) {
             assets_dir = argv[i] + 9;
         } else if (!strncmp(argv[i], "--wave=", 7)) {
@@ -439,28 +433,14 @@ int cmd_tx_cal(int argc, char **argv) {
     if (n_shots < 1) n_shots = 1;
     if (n_shots > TXCAL_MAX_SHOTS) n_shots = TXCAL_MAX_SHOTS;
 
-    if (l1c_lite && !lat_explicit) latency = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
-
     size_t ap_len = 0, l1c_len = 0;
-    int ap_standalone = 1;
-    uint8_t *ap_hook  = fpvos_load_ap_image(&ap_len, &ap_standalone);
-    uint8_t *l1c_hook = load_asset_file(l1c_lite ? "fpvos_l1c_standalone.bin" : "fpvos_l1c_hook.bin",
-                                        l1c_lite ? 65536u : 4096u, &l1c_len);
-    if (!ap_hook || !l1c_hook) {
-        free(ap_hook);
-        free(l1c_hook);
+    uint8_t *ap = fpvos_load_ap_image(&ap_len), *l1c = fpvos_load_l1c_image(&l1c_len);
+    if (!ap || !l1c) {
+        free(ap);
+        free(l1c);
         return 1;
     }
-    s2_load_plan plan = {
-        .ap_hook            = ap_hook,
-        .ap_hook_len        = ap_len,
-        .ap_standalone      = ap_standalone,
-        .l1c_hook           = l1c_lite ? NULL : l1c_hook,
-        .l1c_hook_len       = l1c_lite ? 0u : l1c_len,
-        .l1c_standalone     = l1c_lite ? l1c_hook : NULL,
-        .l1c_standalone_len = l1c_lite ? l1c_len : 0u,
-        .widen_5g_band      = l1c_lite ? 0 : 1,
-    };
+    s2_load_plan plan = { .ap = ap, .ap_len = ap_len, .l1c = l1c, .l1c_len = l1c_len };
 
     int rc = 1;
     uint32_t freq_mhz = open8030_channel_freq_khz(ch) / 1000u;
@@ -698,7 +678,7 @@ int cmd_tx_cal(int argc, char **argv) {
             }
         }
 
-        /* L1C liveness: stock must keep calling IPC (1 kHz) and the RFC commit hook */
+        /* L1C liveness: it must keep running (1 kHz), and the RFC commits */
         s2_l1c_stat cur;
         if (have_prev && s2_bridge_l1c_stat(&cur, 1000) == 0) {
             uint32_t d_ipc = cur.ipc_calls - prev.ipc_calls, d_rfc = cur.rfc_calls - prev.rfc_calls;
@@ -713,7 +693,7 @@ int cmd_tx_cal(int argc, char **argv) {
             if (ok_r) printf(" rxpend=%d/%d", (int)(rxcnt[0] - rxcnt[2]), (int)(rxcnt[1] - rxcnt[3]));
             printf("\n");
             if (d_ipc == 0u || d_rfc == 0u) {
-                printf("  STALL after shot %d: stock L1C stopped (ipc %s, rfc %s); re-reading 3x over 300 ms\n", s,
+                printf("  STALL after shot %d: the L1C stopped (ipc %s, rfc %s); re-reading 3x over 300 ms\n", s,
                        d_ipc ? "alive" : "DEAD", d_rfc ? "alive" : "DEAD");
                 dump_l1c_assert();
                 for (int k = 0; k < 3; k++) {
@@ -747,11 +727,11 @@ int cmd_tx_cal(int argc, char **argv) {
         for (int i = 0; i < n_meas; i++) var += (err_us[i] - mean) * (err_us[i] - mean);
         printf("tx-cal: %d shots: mean err %+.2f us (sd %.2f us), fit err = %+.3f us + %.6f us/wait-tick\n",
                n_meas, mean, sqrt(var / n_meas), icpt, slope);
-        printf("tx-cal: set contract.json s2dsp.rfc_start_latency_ticks = %d (now %d)\n",
+        printf("tx-cal: set contract.json s2dsp.l1c_lite_rfc_latency_ticks = %d (now %d)\n",
                (int)lrint(latency + mean * AR8030_S2_TICKS_PER_US), latency);
         rc = 0;
     } else if (n_meas == 1) {
-        printf("tx-cal: one shot: set rfc_start_latency_ticks = %d (now %d)\n",
+        printf("tx-cal: one shot: set l1c_lite_rfc_latency_ticks = %d (now %d)\n",
                (int)lrint(latency + err_us[0] * AR8030_S2_TICKS_PER_US), latency);
         rc = 0;
     } else if (!live_tx) {
@@ -767,7 +747,7 @@ restore:
 done:
     free(wave);
     free(cap.buf);
-    free(ap_hook);
-    free(l1c_hook);
+    free(ap);
+    free(l1c);
     return rc;
 }

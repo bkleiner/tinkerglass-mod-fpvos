@@ -113,16 +113,6 @@
         "ld": "dsp/m7/ap_fpvos.ld",
         "max": 163840
       },
-      "fpvos_ap_hook.bin": {
-        "src": "dsp/m7/ap_bridge.c",
-        "ld": "dsp/m7/ap_bridge.ld",
-        "max": 24576
-      },
-      "fpvos_l1c_hook.bin": {
-        "src": "dsp/m7/l1c_bridge.c",
-        "ld": "dsp/m7/l1c_bridge.ld",
-        "max": 4096
-      },
       "fpvos_l1c_standalone.bin": {
         "src": "dsp/m7/l1c_fpvos.c",
         "ld": "dsp/m7/l1c_fpvos.ld",

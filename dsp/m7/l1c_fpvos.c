@@ -392,7 +392,7 @@ int main(void)
 
         /* 1. Exact 1 kHz BB_TIMER_0 subframe tick + TX completion once modem timer is active.
          * Calling bb_timer_read() every loop iteration also keeps 0x52000028/2c continuously
-         * refreshed for AP (ap_bridge.c ring_watch / dsp_boot / rxgain_service). */
+         * refreshed for AP (ap_fpvos.c ring_watch / dsp_boot / rxgain_service). */
         if (g_rx_timer_started) {
             uint32_t cur_sf = (bb_timer_read() >> 20) & 0x3ffu;
             if (cur_sf != g_prev_sf) {
@@ -418,7 +418,7 @@ int main(void)
             tx_poll_completion(&g_mbox);
         }
 
-        /* 3. Keep RXDFE descriptor ring fed & watch ap_bridge's L1C_SHM->rx_rate2 toggle. */
+        /* 3. Keep RXDFE descriptor ring fed & watch ap_fpvos.c's L1C_SHM->rx_rate2 toggle. */
         if (g_mbox.state == FPVOS_L1C_STATE_RUNNING) {
             uint32_t done[4], cur = 0u;
             rxdfe_poll(done, &cur);

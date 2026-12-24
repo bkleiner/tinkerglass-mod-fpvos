@@ -9,19 +9,14 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 
 extern volatile sig_atomic_t g_stop;
 
 /* Load an asset (TG mod assets dir) into a malloc'd buffer; NULL on failure. */
 uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len);
-/* Load the AP firmware image (standalone fpvos_ap.bin by default, or fpvos_ap_hook.bin if FPVOS_AP_STOCK=1). */
-uint8_t *fpvos_load_ap_image(size_t *out_len, int *out_standalone);
-/* FPVOS_L1C_STOCK=1: DJI's L1C firmware with our hooks (5 MHz only) in place of our own */
-static inline int fpvos_l1c_stock(void) {
-    const char *s = getenv("FPVOS_L1C_STOCK");
-    return s && *s && *s != '0';
-}
+/* Our two M7 firmware images, malloc'd; NULL on failure. */
+uint8_t *fpvos_load_ap_image(size_t *out_len);
+uint8_t *fpvos_load_l1c_image(size_t *out_len);
 /* Stage our own DSP image after the tune; the ring stream starts it once the search is held. 0 = staged. */
 int fpvos_dsp_image_load(void);
 int fpvos_burst_image_load(int m); /* its other part, for wide links: 5 m MHz (m = 4 for 40 too) */

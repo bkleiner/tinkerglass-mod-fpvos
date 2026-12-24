@@ -2,7 +2,7 @@
 /*
  * fpvos_l1c_lite.h — Standalone Sparrow2 L1C firmware mailbox ABI & pure freestanding
  * Band 4 RF/PLL/RXDFE/TXDFE/RFC helpers (shared between dsp/m7/l1c_fpvos.c,
- * dsp/m7/ap_bridge.c, service/s2_loader.c, and host unit tests).
+ * dsp/m7/ap_fpvos.c, service/s2_loader.c, and host unit tests).
  *
  * No libc, no floating-point, no 64-bit division.
  */
@@ -446,7 +446,7 @@ static inline uint32_t fpvos_l1c_lane_dump_tag(uint32_t lane, uint32_t ant_mask)
 }
 
 /* Build the TXDFE2 end-of-burst 1-symbol flush descriptor d1 from payload descriptor d0
- * (matches l1c_bridge.c txdfe_submit() & stock FUN_00017fb4). */
+ * (matches stock FUN_00017fb4). */
 static inline void fpvos_l1c_txdfe_build_flush(const volatile uint32_t d0[36],
                                                volatile uint32_t d1[36]) {
     for (uint32_t i = 0u; i < 36u; i++) d1[i] = d0[i];

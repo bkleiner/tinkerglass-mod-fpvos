@@ -17,10 +17,9 @@ From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS
 aircraft in Select Aircraft ends it; BACK does not. It needs the assets below in `/data/tinkerglass/data/fpvos`
 and a paired air unit.
 
-Sessions run our own L1C firmware since 2026-12-24, and `join` by hand too since 2026-12-25; `FPVOS_L1C_STOCK=1` in the environment goes back to
-DJI's with our hooks (5 MHz only). On the bench our AP firmware linked in 14 of 14
-starts with our L1C, and in 31 of 34 with DJI's. From the menu: 2 of 2, 858 and 375 pictures, none lost. Pairing is untried
-with it.
+AP and L1C run our own firmware only, since 2026-12-25. The way back to DJI's with our hooks (`ap_bridge.c`, `l1c_bridge.c`,
+`FPVOS_AP_STOCK`, `FPVOS_L1C_STOCK`, `join --rxdfe-report`) is in git before that. On the bench our AP firmware linked in 14 of 14
+starts with our L1C, and in 31 of 34 with DJI's. From the menu: 2 of 2, 858 and 375 pictures, none lost.
 
 Tried on the goggles with the P1 on 2026-12-23, CH 15, next to Analog 0.7.0:
 
@@ -151,7 +150,7 @@ are 64 MB, more than `/data` has free: let `FPVOS_JOIN_RING` be a pipe that the 
 With `FPVOS_JOIN_PROBE_WIDTH=10` (then any MCS from -1 on) it asks for 10 MHz as well, for 2 s, and moves the replies 150 us for as
 long. All samples of the run then come as they are, at 15.36 MS/s; the host cannot keep up with that, so pictures have errors.
 `FPVOS_JOIN_PROBE_WIDTH=20` or `=40` asks for 20 or 40 MHz: the radio then runs at 22.4 or 44.8 MS/s, and the modem sends pieces of 4 or 2 ms
-of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain steps). It needs our own L1C and `--ant=0` or `1`.
+of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain steps). It needs `--ant=0` or `1`.
 `FPVOS_JOIN_LPF=MULT` puts another analog filter setting in for the recording (`FPVOS_L1C_LPF_*`), and `FPVOS_JOIN_OSD=1` prints the air
 unit's last OSD screen at the end, which has its temperature.
 
@@ -215,7 +214,7 @@ Live, before channel tracking was in the image: 5 to 20 to 40 MHz with 1,663 of 
 each with every constant in its place. In that one the signal was gone after a step from 20 to 40 MHz, which changes no program, and did not come back; the air unit was at 74 C. Cause open.
 The code in the wide part must begin at a multiple of 32 bytes in SHARERAM: at one of 16 the chip loaded it wrongly and no wide burst was decoded. The build checks it.
 Not yet live: the image with channel tracking, the time a change takes (`dsp: ... longest change of program`; it was measured by a timer that stands still meanwhile, now by cycles),
-the 10 MHz build, repeated starts, and a run with the stock L1C, which gets the 5 MHz program only.
+the 10 MHz build, and repeated starts.
 
 **Error correction** (2026-12-25, not yet run on the goggles): a pair of code words may take 12 passes instead of 6 if there is time (at MCS 10 still 6), and at rate 1/2 (MCS -1, 0, 3, 6)
 the rows' messages count 7/8 instead of 3/4 (`k_code[].less`, `LESS`). It costs no time and no room. By the simulator, 1 % of the half bursts are lost at so much less signal:

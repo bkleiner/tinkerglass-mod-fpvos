@@ -10,7 +10,7 @@ What works today, how to run it and what is open: [status.md](status.md).
 
 ```text
 Sparrow2 radio (volatile RAM, stock O4 restored on exit)
-  stock L1C (M7)      keeps running the RF; l1c_bridge.c hooks it for timed TX and RX blocks
+  L1C (M7)            l1c_fpvos.c: runs the RF, timed TX, fills the IQ dump ring
                       (ant 0/1 are off while our reply is on air)
   our DSP image       fetches each 1 ms block of the IQ dump ring, finds the air unit in it, adds up
                       antennas 0 and 1 (`--no-both`: takes the one of `--ant=`),
@@ -18,7 +18,7 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
                       the burst's symbols, transforms (FFT) and equalises them, and corrects
                       the errors (LDPC) at every rate
                       and makes the symbols of our replies
-  AP (M7)             ap_bridge.c: USB bulk both ways, DSP jobs, follows the bursts, runs the replies
+  AP (M7)             ap_fpvos.c: USB bulk both ways, DSP jobs, follows the bursts, runs the replies
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
   fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); all of
@@ -34,7 +34,7 @@ Goggles Linux SoC, fpvos_view
 - `fpvos.so` in `dji_glasses` adds the FPVOS row to Select Aircraft, fits DJI's UI to a session, shows the OSD and looks
   after the radio when a session cannot (below). Telemetry is parsed
   (`ar8030_osd.c`) but not shown yet.
-- `ap_bridge.c`, `l1c_bridge.c` and the DSP image are described in [dsp/README.md](../dsp/README.md).
+- `ap_fpvos.c`, `l1c_fpvos.c` and the DSP image are described in [dsp/README.md](../dsp/README.md).
 
 ### Session
 
@@ -218,9 +218,9 @@ Orders are numbered, and the bridge reports the last one it took; the host sends
 a damaged one stays in use, and spoilt every other reply for a whole run. The host sends one USB transfer at a time, because
 the stock driver on the AP mixes up lengths when a short packet comes right behind a long one.
 
-The L1C hook fires one slot per cycle from the measured period and anchor (`fpvos_tx_sched.h`) and stops 200 ms after the
-host's last heartbeat. Every RFC program that switches TX on also switches it off. Nothing of this is on the CP but the hook: the
-stock firmware's real-time tasks run there.
+The L1C fires one slot per cycle from the measured period and anchor (`fpvos_tx_sched.h`) and stops 200 ms after the
+host's last heartbeat. Every RFC program that switches TX on also switches it off. Nothing of this is on the CP,
+which does not run.
 
 5.8 GHz TX on this board is TXDFE lane 2 + AFE_TX 2 + the RFIC on RFC SPI port 1. Radio registers, RFC words, assert
 codes and the TX bring-up history are in the separate Sparrow2 manual (`s2-docs`, chapters 6, 7, 13 and 19).

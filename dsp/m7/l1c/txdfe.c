@@ -277,7 +277,7 @@ static void tx_poll_completion(volatile struct fpvos_l1c_mbox *mb)
     cm7_dsb();
 }
 
-/* Service one-shot L1C_RFC_CMD ('RFC1') for `fpvos_view tx-cal --l1c-lite`. */
+/* Service one-shot L1C_RFC_CMD ('RFC1') for `fpvos_view tx-cal`. */
 static void tx_poll_oneshot(volatile struct fpvos_l1c_mbox *mb)
 {
     struct l1c_rfc_cmd_shm *cmd = (struct l1c_rfc_cmd_shm *)(uintptr_t)L1C_RFC_CMD_ADDR;

@@ -65,7 +65,7 @@ static void test_split(void) {
     CHECK(fpvos_sched_decide(FPVOS_SCHED_WRAP - 100u) == FPVOS_SCHED_MISSED);
 }
 
-/* Mimic l1c_bridge.c sched_slot() over many subframes: exactly one fire per cycle, each tick-exact
+/* One reply per cycle over many subframes: exactly one fire per cycle, each tick-exact
  * on air (sf base + lat_total + wait == target), across the 1024-sf bb28 wrap. */
 static void test_schedule(double period_ticks, uint32_t lat_total, uint32_t start_sf) {
     uint32_t period_q8 = (uint32_t)llround(period_ticks * 256.0);
@@ -329,22 +329,6 @@ static void test_schedule_nonidle(double period_ticks, uint32_t lat_total) {
            period_ticks, fires, expect, late);
 }
 
-static void test_strip_fem1(void) {
-    uint32_t d[7] = {
-        0x383c0028u, 0x294b0001u, 0x92100000u, 0x294b0028u, 0x294b0000u, 0x10000000u, 0x00000001u
-    };
-    uint32_t n = fpvos_sched_strip_fem1(d, 7u);
-    CHECK(n == 3u);
-    CHECK(d[0] == 0x383c0028u);
-    CHECK(d[1] == 0x00000001u);
-    CHECK(d[2] == 0x92100000u);
-    CHECK(d[3] == 0x00000028u);
-    CHECK(d[4] == 0x00000001u);
-    CHECK(d[5] == 0x10000000u);
-    CHECK(d[6] == 0x00000001u);
-    CHECK(fpvos_sched_strip_fem1(d, 7u) == 0u);
-}
-
 int main(void) {
     {   /* anchor word carries the measured period; 0 keeps it, implausible values are ignored */
         const uint32_t nom = 177230321u, meas = 177229146u; /* 5634.000 us, 5633.9626 us */
@@ -363,7 +347,6 @@ int main(void) {
     test_schedule(692293.6, AR8030_S2_PRE_SLOT_ADVANCE + 2000u, 1000u);
     test_schedule(1384587.2, AR8030_S2_PRE_SLOT_ADVANCE, 513u);
     test_schedule_nonidle(692293.6, AR8030_S2_PRE_SLOT_ADVANCE);
-    test_strip_fem1();
     test_catch_up();
     test_gates();
     test_spi0_free();
