@@ -19,6 +19,7 @@
 #include "fpvos_session.h"
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
+#include "tg_status.h"
 #include "tg_ui.h"
 #include "tgc.h"
 
@@ -26,16 +27,27 @@
 
 enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR };
 
-static char g_data[256], g_lock[320], g_leave[320];
+static char g_data[256], g_lock[320], g_leave[320], g_status[320];
 
 static int runs(void) { return fpvos_lock_held(g_lock); }
 
-/* Pick something: DO_*, and the channel in *ch. */
+/* What Home says too, in one line. A failure stays there until the next session. */
+static const char *status_text(int on) {
+    static char text[2 * TG_STATUS_TEXT + 8];
+    static struct stat last;
+    static tg_status s;
+    if (tg_status_load(g_status, &last, &s) < 0 || !tg_status_writer_alive(&s)) return on ? "Starting" : "Off";
+    if (s.tone != TG_TONE_RED) return s.detail;
+    snprintf(text, sizeof text, "%s  ·  %s", s.value, s.detail);
+    return text;
+}
+
+/* Pick something: DO_*, and the channel in *ch. The status, the readings and "on air" are as in the Analog mod's list. */
 static int list(tg_ui *ui, int *ch) {
     int sel = 1 + fpvos_ch_row(*ch);
     for (;;) {
         const int on = runs();
-        char label[FPVOS_NCH][32];
+        char label[FPVOS_NCH][32], now[16];
         tg_ui_item it[FPVOS_NCH + 1];
         int n = 0;
         memset(it, 0, sizeof it);
@@ -44,12 +56,17 @@ static int list(tg_ui *ui, int *ch) {
             snprintf(label[i], sizeof label[i], "CH %d   %d MHz", FPVOS_CH[i].index, FPVOS_CH[i].mhz);
             const int last = FPVOS_CH[i].index == *ch;
             it[n++] = (tg_ui_item){ .label = label[i], .kind = TG_ITEM_ACTION,
-                                    .tag = !last ? NULL : on ? "on" : "last" };
+                                    .tag = !last ? NULL : on ? "on air" : "last" };
         }
 
-        const tg_ui_tab tab = { .label = "Channels", .dot = on ? TG_UI_DOT_GREEN : TG_UI_DOT_GREY };
-        const tg_ui_screen s = { .tabs = &tab, .ntabs = 1, .focus = 1, .head = { .title = "fpvOS" }, .items = it, .n = n,
-                                 .sel = sel, .hint = "BACK  close" };
+        snprintf(now, sizeof now, "CH %d", *ch);
+        const uint32_t dot = on ? TG_UI_DOT_GREEN : TG_UI_DOT_GREY;
+        const tg_ui_tab tab = { .label = "Channels", .icon = TG_ICON_PICTURE, .dot = on ? TG_UI_DOT_GREEN : 0 };
+        const tg_ui_line live[2] = { { .label = "Mode", .value = on ? "fpvOS" : "O4", .dot = dot },
+                                     { .label = "Channel", .value = now, .dot = dot } };
+        const tg_ui_screen s = { .tabs = &tab, .ntabs = 1, .focus = 1,
+                                 .head = { .title = "fpvOS channels", .status = status_text(on) },
+                                 .live = live, .nlive = 2, .items = it, .n = n, .sel = sel, .hint = "BACK  close" };
         (void)tg_ui_load_palette(ui);
         tg_ui_pane(ui, &s);
         tg_ui_present(ui);
@@ -87,6 +104,7 @@ int main(int argc, char **argv) {
     if (!run || !*run) run = TG_PATH_RUN "/fpvos";
     snprintf(g_lock, sizeof g_lock, "%s/" TG_FPVOS_LOCK_FILE, run);
     snprintf(g_leave, sizeof g_leave, "%s/" TG_FPVOS_LEAVE_FILE, run);
+    snprintf(g_status, sizeof g_status, "%s/" TG_HOME_STATUS, run);
 
     int ch = fpvos_ch_load(g_data), what = DO_WATCH;
     if (argc > 1 && !strcmp(argv[1], "--last")) {

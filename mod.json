@@ -180,9 +180,6 @@
       }
     ]
   },
-  "page": {
-    "status": true
-  },
   "links": {
     "source": "https://github.com/bkleiner/tinkerglass-mod-fpvos",
     "issues": "https://github.com/bkleiner/tinkerglass-mod-fpvos/issues"

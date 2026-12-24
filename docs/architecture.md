@@ -61,7 +61,7 @@ be closed within one, and a crash of the receiver must not leave our firmware on
 - **Recovery.** `run/fpvos/radio` holds the boot id from before the radio is loaded until DJI's firmware is back. The
   supervisor restores the radio after a child that crashed. If the supervisor is killed, the child gets SIGTERM; if both
   are, `guard.c` in the preload finds the file without the lock and runs `fpvos_view stock`, up to three times.
-- **Status and log.** Home's row is `run/fpvos/status`. The log is `run/fpvos/fpvos.log`, emptied at 256 KB.
+- **Status and log.** Home's row, and the line at the top of the channel list, are `run/fpvos/status`. The log is `run/fpvos/fpvos.log`, emptied at 256 KB.
 
 ### Receive path
 
