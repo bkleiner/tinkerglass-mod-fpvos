@@ -67,6 +67,20 @@ int main(void) {
     for (n = 0u; !fpvos_rx_gain_ms(&g, 8000000u); n++) { }
     assert(n >= 2u * FPVOS_GAIN_LOOK && g.down == 2u * FPVOS_GAIN_CLIP_STEPS);
 
+    /* Bursts stay away. Too weak: 16 dB up in 8 of them, no further. Loud ones that are not the air unit's: as it is */
+    memset(&g, 0, sizeof g);
+    g.down = 14u;
+    for (n = 0u; n < 100u; n++) {
+        if (fpvos_rx_gain_gone(&g, 300u, 6u)) fpvos_rx_gain_written(&g);
+        if (n == 7u) assert(g.down == 6u);
+    }
+    assert(g.down == 6u);
+    g.down = 3u;
+    for (n = 0u; n < 100u; n++) if (fpvos_rx_gain_gone(&g, n & 1u ? 300u : 80000u, 0u)) fpvos_rx_gain_written(&g);
+    assert(g.down == 3u);
+    g.quiet = 0u;
+    assert(!fpvos_rx_gain_gone(&g, 300u, 0u) && fpvos_rx_gain_gone(&g, 300u, 0u) && g.wait && !fpvos_rx_gain_gone(&g, 300u, 0u) && g.down == 1u);
+
     /* Per-antenna factory trim index computation & clamping */
     assert(fpvos_rx_gain_index(0u, 0u, -2, FPVOS_GAIN_TABLE_STEPS) == 0u);
     assert(fpvos_rx_gain_index(5u, 4u, -2, FPVOS_GAIN_TABLE_STEPS) == 7u);

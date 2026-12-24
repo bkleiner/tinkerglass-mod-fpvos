@@ -128,6 +128,22 @@ static inline int fpvos_wide_aligned(const volatile uint32_t *row, const volatil
     return 1;
 }
 
+/* A burst without symbol 0 as it is at this width, but in the middle 5 MHz only (`row` as above): the air unit is there. Without a link it
+ * sends so whatever its width was, and the login has to be there too. */
+static inline int fpvos_wide_only5(const volatile uint32_t *row, const fpvos_wide_shape *s) {
+    const uint32_t mid = 216u * s->m, half = s->mhz == 40u ? 108u : 216u;
+    uint64_t in = 0u, out = 0u;
+    uint32_t n_in = 0u, n_out = 0u;
+    if (s->mhz == 5u) return 0;
+    for (uint32_t i = 4u; i + 1u < 2u * mid; i += 8u) for (uint32_t k = i; k < i + 2u; k++) {
+        const int32_t re = (int16_t)(row[k] & 0xffffu), im = (int32_t)row[k] >> 16;
+        const uint32_t p = (uint32_t)(re * re) + (uint32_t)(im * im), off = k < mid ? mid - k : k - mid;
+        if (off <= half) in += p, n_in++;
+        else if (off > half + 16u) out += p, n_out++;
+    }
+    return in * n_out > 8u * (out + n_out) * n_in; /* 9 dB, tone by tone */
+}
+
 /* Where to look for the first burst when it is not at its place: 1, -1, 2, -2 .. steps from it. The way there from the try before. */
 static inline int32_t fpvos_wide_aside(uint32_t tries) {
     return tries & 1u ? -(int32_t)(tries + 1u) : (int32_t)(tries + 1u);

@@ -324,7 +324,7 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
       --width=auto:40` begins the same way and was at 40 MHz, MCS 8 in a run of 25 s.
     Bench: `FPVOS_WIDTH_SHIFT=US` moves the replies at the width asked for.
     Not tried: weak signals over the air, the setting on tinkerglass's own page, the way up after a real pairing. MCS 10 is not received at 20 and 40 MHz.
-    **All rates but MCS 10, and a new choice of rate and width** (2026-12-25, installed the same day, not flown yet; P1 on the bench, 73 C, strong signal, installed pair file copied):
+    **All rates but MCS 10, and a new choice of rate and width** (2026-12-25, installed the same day, first flight below; P1 on the bench, 73 C, strong signal, installed pair file copied):
 
     | | half bursts failed | pictures with errors |
     |---|---|---|
@@ -342,6 +342,17 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
       In flight the signal then fell by 30 to 40 dB and the link stayed at 20 MHz for 40 s with every block wrong: the step down looked only at bursts of the rate asked for.
       Changed (`fpvos_width.h`); in the next session it was back at 5 MHz within 1 s. But the air unit had not always gone there too: 1 to 2 s without a picture and a new login, or
       minutes at MCS 0. It is now asked until it has, and the modem waits for three missing bursts before it leaves a wide link; these two in the host test only or not at all so far. Open: on the bench the air unit once sent no more video from a step from 40 to 20 MHz on, the link staying up.
+    **Its first flight: three frozen pictures** (2026-12-25; still, a session of 8 min had none):
+
+    | | what the log says | now |
+    |---|---|---|
+    | 0.4 s | bursts stayed away for 0.38 s, found 0.1 s after the search had begun; the modem had waited for 60 bursts at the old place first | it searches after 4, by turns with the old place, where it goes on replying (`burst_gap()`) |
+    | 1.4 s | as loud as before, but no burst of 20 MHz any more; then the air unit said that it had no link. Why is not known | three bursts that fill only the middle 5 MHz (`fpvos_wide_only5()`): back to 5 MHz at once, not after 0.5 s |
+    | for good | the air unit reported its encoder as stopped, at 94 C, the link at 100 %. Starting the video only ends a pause | after 3 s it is asked for the size of picture it has, which starts camera and encoder anew; from 88 C the goggles say that it is hot |
+
+    - The gain goes up while bursts stay away, by 16 dB at most. Each gap is in the log (`join: gap:`): how long, how far the bursts have moved, how loud it was where they should have been.
+    - Tried on the goggles: `FPVOS_GAP=shift:400:9` (bench; the place is 1 ms off, 4 times): back after 72 to 83 ms, one login. Not tried: `blind` and `mute` of the same switch, the encoder's
+      new start, a flight. `FPVOS_FADE` does nothing to an air unit close by: it is still received at the lowest gain.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules

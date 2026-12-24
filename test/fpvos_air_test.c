@@ -56,6 +56,36 @@ static void test_ask(void) {
 
 static void quiet(fpvos_air_want w, int n) { while (n--) { step(w, 1); assert(say == FPVOS_AIR_SAY_NONE); } }
 
+/* It gets hot: said once, again only after it has cooled down; and not on top of the message that says so already */
+static void test_warm(void) {
+    const fpvos_air_want on = { 0, 1 }, off = { 0, 0 };
+    char text[64];
+    fresh(1, 1, 200, 60);
+    step(on, 1);
+    assert(say == FPVOS_AIR_SAY_LOW);
+    quiet(on, 3);
+    r.temp_c = 88;
+    step(on, 1);
+    assert(say == FPVOS_AIR_SAY_WARM && value == 88 && fpvos_air_text(say, value, text, sizeof text) && !strcmp(text, "Air unit hot (88 C): video may stop"));
+    r.temp_c = 95;
+    quiet(on, 5);
+    r.temp_c = 81;
+    quiet(on, 2);
+    r.temp_c = 92;
+    quiet(on, 2);
+    r.temp_c = 79;
+    quiet(on, 2);
+    r.temp_c = 90;
+    step(on, 1);
+    assert(say == FPVOS_AIR_SAY_WARM);
+    r.temp_c = AR8030_NO_TEMP;
+    quiet(on, 2);
+    fresh(1, 0, 200, 96); /* low power because of that */
+    step(off, 1);
+    assert(say == FPVOS_AIR_SAY_HOT);
+    quiet(off, 5);
+}
+
 static void test_say(void) {
     const fpvos_air_want on = { 0, 1 }, off = { 0, 0 };
     fresh(1, 1, 200, 50);
@@ -142,6 +172,7 @@ static void test_link(void) {
 }
 
 int main(void) {
+    test_warm();
     test_ask();
     test_say();
     test_text();

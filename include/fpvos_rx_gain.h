@@ -37,6 +37,10 @@
  *   bit  31      : valid flag (1 = apply trims and FEM bypass mask) */
 #define FPVOS_RXGAIN_CTL_VALID     0x80000000u
 #define FPVOS_RXGAIN_FEM_BYP_MASK  0x14u
+/* Bench, without the valid flag: what a wide link has to get over (join: FPVOS_GAP) */
+#define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's */
+#define FPVOS_RXGAIN_MUTE          0x02000000u /* no replies */
+#define FPVOS_RXGAIN_SHIFT         0x04000000u /* once: the next burst is looked for 1 ms too late, as if the air unit had moved */
 
 typedef struct {
     uint32_t down;              /* 2 dB steps below the stock gain */
@@ -120,6 +124,22 @@ FPVOS_RXGAIN_FN int fpvos_rx_gain_ms(fpvos_rx_gain *g, uint32_t power) {
     if (down > FPVOS_GAIN_MAX_DOWN) down = FPVOS_GAIN_MAX_DOWN;
     if (down == g->down) return 0;
     g->down = down;
+    g->wait = 1u;
+    return 1;
+}
+
+/* A burst that stayed away, and the power where it should have been. If the signal has become so weak, waiting for a second is no use:
+ * up at every other one, down to `least` steps. Returns nonzero when `down` has changed. */
+#define FPVOS_GAIN_GONE_UP         8u       /* steps, 16 dB: if it comes back as loud as it was, it is only that much too loud */
+static inline int fpvos_rx_gain_gone(fpvos_rx_gain *g, uint32_t power, uint32_t least) {
+    if (g->wait) return 0;
+    if (power >= FPVOS_GAIN_LOW || g->down <= least) {
+        g->quiet = 0u;
+        return 0;
+    }
+    if (++g->quiet < 2u) return 0;
+    g->quiet = 0u;
+    g->down -= g->down - least < FPVOS_GAIN_MAX_UP ? g->down - least : FPVOS_GAIN_MAX_UP;
     g->wait = 1u;
     return 1;
 }

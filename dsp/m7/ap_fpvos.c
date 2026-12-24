@@ -825,6 +825,7 @@ static void duplex_reset(void) {
 #define RXGAIN_EVERY        8u
 #define RXGAIN_AUTO         0xffffffffu
 #define RXGAIN_OURS         79872u
+static uint32_t g_bench;                /* FPVOS_RXGAIN_BLIND, _MUTE, _SHIFT */
 static uint32_t g_rxg_on, g_rxg_fix, g_rxg_ctl, g_rxg_fem_set, g_rxg_base[4], g_rxg_n, g_rxg_err, g_rxg_tlm[4], g_rxg_due;
 static fpvos_rx_gain g_rxg[4];
 
@@ -1896,6 +1897,7 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
         } else if (h.cmd == DUPLEX_OP_RXGAIN) {
             if (h.a0 & FPVOS_RXGAIN_CTL_VALID) g_rxg_ctl = h.a0;
             g_rxg_fix = h.a1;
+            g_bench = h.a0 & FPVOS_RXGAIN_CTL_VALID ? 0u : h.a0;
             g_rxg_due = 1u;
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_TURN && h.a1 == 4u * FPVOS_ORDER_WORDS && g_dsp_state == DSP_RUNS) {
@@ -2036,6 +2038,10 @@ static void ring_begin(uint32_t base, uint32_t ant) {
 #define BURST_JOB_MAX_BB    491520u     /* 4 ms: the DSP is gone */
 #define BURST_TELL_BB       614400u     /* 5 ms: say something at least that often */
 #define BURST_LOST_BB       61440000u   /* 500 ms without a burst: back to 5 MHz. The air unit is there after 1 s without replies */
+#define BURST_GAP_BB        122880000u  /* 1 s if there has been a link at this width: burst_gap() */
+#define BURST_GAP_N         4u          /* so many bursts stay away: a gap */
+#define BURST_GAP_SEEK_BB   2211840u    /* 18 ms, three cycles: a search in it */
+#define BURST_ONLY5         3u          /* so many bursts of 5 MHz: the air unit is there */
 #define BURST_TRY_BB        14745600u   /* 120 ms: the air unit has not changed over, or not back */
 #define BURST_FILLS_BB      36864u      /* 300 us: the ring runs */
 #define BURST_LOOKS_BB      30720u      /* 250 us, one look after the other: what is between two is how far off the place can be */
@@ -2064,6 +2070,9 @@ static struct {
     int32_t  aside_by;                  /* how far from the place they are by now */
     uint32_t halves;                    /* it was so many half symbols too early: fpvos_wide_half() */
     uint32_t finds, overruns, longest, seen_rate;
+    fpvos_wide_track old;               /* a gap: the place it had */
+    uint32_t gap, gap_bb, only5;        /* 0: none, else which part of it, since when; bursts of 5 MHz in it */
+    uint32_t gap_down[2];               /* the gain before it */
     uint32_t was, was_bb;               /* the width before this one while no burst has shown that the air unit is here; since when */
 } g_b;
 
@@ -2119,6 +2128,35 @@ static void burst_find(void) {
     g_b.finds++;
     g_b.anchored = g_b.carried = g_b.says = g_b.gone = 0u;
     sched_stop();
+}
+
+/* Bursts stay away that came before. That can be the signal, which comes back at the old place, or the air unit has moved, or has no link
+ * any more; it drops that after 1 s without a reply. So by turns: a search, in which the replies are off, as they would be found; and
+ * the old place with replies. (Until 2026-12-25: 60 bursts there, then only the search: 0.4 and 1.4 s without a picture) */
+static void burst_anchor(void);
+static void burst_track_copy(fpvos_wide_track *to, const fpvos_wide_track *from) { /* (there is no memcpy() here) */
+    const volatile uint32_t *f = (const volatile uint32_t *)from;
+    volatile uint32_t *t = (volatile uint32_t *)to;
+    for (uint32_t i = 0u; i < sizeof *to / 4u; i++) t[i] = f[i];
+}
+static void burst_gap(void) {
+    if (g_b.gap == 0u) {
+        burst_track_copy(&g_b.old, &g_b.t);
+        g_b.only5 = 0u;
+        for (uint32_t a = 0u; a < 2u; a++) g_b.gap_down[a] = g_rxg[a].down;
+    }
+    g_b.gap++;
+    g_b.gap_bb = bb_now();
+    if (g_b.gap & 1u) {
+        burst_find();
+        return;
+    }
+    for (uint32_t n = 0u; n < 200u && fpvos_wide_from(&g_b.t.s, g_b.old.at, 16u * burst_now()) < fpvos_wide_us(&g_b.t.s, 500); n++) fpvos_wide_next(&g_b.old, 0);
+    burst_track_copy(&g_b.t, &g_b.old);
+    g_b.t.missed = BURST_GAP_N - 3u + 1u; /* three more; not 1: burst_sure() */
+    g_b.state = BURST_QUIET;
+    burst_anchor();
+    g_b.anchored = 1u;
 }
 
 /* As burst_find(), but the place of the next burst that can still be had follows from the replies' clock */
@@ -2231,7 +2269,7 @@ static void burst_on(uint32_t base, uint32_t ant) {
     BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_SIGNS) = 0u;
     g_b.t.step = fpvos_wide_step(&g_b.t.s, g_track.step);
     g_b.job = BURST_NOTHING;
-    g_b.gain_seq = g_b.made = g_b.sent = g_b.finds = g_b.overruns = g_b.longest = g_b.silent = g_b.seen_rate = g_b.was = 0u;
+    g_b.gain_seq = g_b.gap = g_b.made = g_b.sent = g_b.finds = g_b.overruns = g_b.longest = g_b.silent = g_b.seen_rate = g_b.was = 0u;
     g_b.heard_bb = g_b.told_bb = bb_now();
     if (seen) burst_carry(5u, g_carry_tx, g_carry_frac);
     else burst_find();
@@ -2279,7 +2317,7 @@ static void burst_change(uint32_t base, uint32_t ant) {
         return;
     }
     g_b.t.step = fpvos_wide_step(&g_b.t.s, narrow);
-    g_b.t.taken = g_b.t.missed = 0u;
+    g_b.t.taken = g_b.t.missed = g_b.gap = 0u;
     g_b.was = from;
     g_b.was_bb = bb_now();
     if (sure) burst_carry(from, tx, frac);
@@ -2300,12 +2338,16 @@ static void burst_anchor(void) {
     }
     sched_anchor(tx, fpvos_sched_anchor_word(frac, period));
     cm7_dsb();
-    SCHED->enable = FPVOS_SCHED_MAGIC;
+    SCHED->enable = g_bench & FPVOS_RXGAIN_MUTE ? 0u : FPVOS_SCHED_MAGIC;
 }
 
 /* The burst is done or given up: when the next one comes, when its reply is due */
 static void burst_next(int looked) {
     fpvos_wide_track *t = &g_b.t;
+    if (g_bench & FPVOS_RXGAIN_SHIFT) {
+        g_bench &= ~FPVOS_RXGAIN_SHIFT;
+        t->at = fpvos_wide_add(&t->s, t->at, fpvos_wide_us(&t->s, 1000));
+    }
     if (g_b.aside_by) t->at = fpvos_wide_add(&t->s, t->at, -g_b.aside_by); /* found nowhere: the next one is due at the place again */
     g_b.aside_by = 0;
     g_b.aside = 0u;
@@ -2323,7 +2365,12 @@ static void burst_next(int looked) {
         if (g_b.gone) return;
         g_b.anchored = 0u; /* the order was taken back: the replies go on */
     }
-    if (t->missed >= (t->taken >= 8u ? 60u : g_b.carried ? 4u : 2u)) {
+    if (t->missed == 0u && t->taken >= 8u) g_b.gap = 0u; /* (until then the old place stays known) */
+    if (t->taken >= 8u ? t->missed >= BURST_GAP_N + (g_b.gap != 0u) : g_b.gap && t->missed >= 2u && bb_since(g_b.gap_bb) > BURST_GAP_SEEK_BB) {
+        burst_gap();
+        return;
+    }
+    if (t->taken < 8u && t->missed >= (g_b.carried ? 4u : 2u)) {
         burst_find();
         return;
     }
@@ -2418,7 +2465,7 @@ static void burst_tell(uint32_t whole) {
     h[11] = g_b.place | g_b.lag << 20;
     h[12] = g_lite_pwr[0];
     h[13] = g_lite_pwr[1];
-    h[14] = g_b.overruns | g_b.state << 24;
+    h[14] = g_b.overruns | g_b.state << 24 | (g_b.gap ? 0x80000000u : 0u) | (g_b.gap ? g_b.only5 & 7u : 0u) << 28;
     h[15] = g_b.longest;
     REG32(b0 + FPVOS_BURST_SLOT - 4u) = g_rr_seq;
     cm7_dmb();
@@ -2457,6 +2504,14 @@ static void burst_gain(void) {
         for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
     }
 }
+/* Nothing was at the old place */
+static void burst_gain_gone(void) {
+    if (g_b.t.taken < 8u || g_b.t.missed == 0u) return;
+    for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) {
+        const uint32_t from = g_b.gap ? g_b.gap_down[a] : g_rxg[a].down;
+        if (fpvos_rx_gain_gone(&g_rxg[a], g_lite_pwr[a], from < FPVOS_GAIN_GONE_UP ? 0u : from - FPVOS_GAIN_GONE_UP)) g_rxg_due = 1u;
+    }
+}
 /* Between bursts on the air, however far the DSP is with the last one: a signal too strong for the gain takes so many passes that it is
  * never done early, and the gain would stay as it is. The L1C sets it once our reply is out, 0.2 ms before the next burst. */
 static void burst_gain_set(void) {
@@ -2489,7 +2544,7 @@ static uint32_t burst_step(void) {
         g_b.silent++;
         g_b.heard_bb = now;
     }
-    if (g_b.silent * 100u * 122880u >= BURST_LOST_BB) return 1u;
+    if (g_b.silent * 100u * 122880u >= (g_b.gap ? BURST_GAP_BB : BURST_LOST_BB)) return 1u;
     burst_gain_set();
     if (BURST_DSP(DSP_MB + 4u) != 0u) return g_b.job && bb_since(g_b.job_bb) > BURST_JOB_MAX_BB;
     const uint32_t was = g_b.job;
@@ -2504,7 +2559,7 @@ static uint32_t burst_step(void) {
     } else if (was == BURST_WINDOWS) {
         g_b.k += g_b.count;
         if (g_b.k == 3u) {
-            const int32_t along = (int32_t)BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_ALONG), all = (int32_t)BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_ALL);
+            const int32_t along = g_bench & FPVOS_RXGAIN_BLIND ? 0 : (int32_t)BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_ALONG), all = (int32_t)BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_ALL);
             g_b.seen_rate = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE);
             if (!FPVOS_SYM0_FITS(along, all) && g_b.carried == 1u && !g_b.anchored && g_b.aside < BURST_ASIDES) {
                 int32_t by = 0; /* it is near: it says how far itself. Else half symbols after the place, before it */
@@ -2523,6 +2578,12 @@ static uint32_t burst_step(void) {
                 if (g_b.says >= 2u) sched_stop(); /* the last one here gets no reply: that would be on the air when the radio has to change over */
             }
             if (!FPVOS_SYM0_FITS(along, all)) { /* not the air unit's, or not here */
+                if (g_b.gap && g_b.burst_p / 4u > g_b.quiet_p && fpvos_wide_only5(&BURST_DSP(FPVOS_BURST_PLANES), &t->s)) g_b.only5++;
+                if (g_b.only5 >= BURST_ONLY5 && g_b.gap) {
+                    burst_tell(0u);
+                    return 1u;
+                }
+                burst_gain_gone();
                 burst_next(0);
                 burst_tell(0u);
             } else if (g_b.carried && !g_b.anchored) { /* the first one at this width: it gets its reply already */
@@ -2563,6 +2624,7 @@ static uint32_t burst_step(void) {
     }
     if (g_b.state <= BURST_QUIET && g_b.made == g_b.sent && bb_since(g_b.told_bb) > BURST_TELL_BB) burst_tell(0u);
     if (g_b.state <= BURST_QUIET && burst_leaves()) return 2u;
+    if (g_b.gap && g_b.state <= BURST_EDGE && bb_since(g_b.gap_bb) > BURST_GAP_SEEK_BB) burst_gap(); /* nothing on the air */
     /* Samples first, they do not wait; then the replies, then the rest */
     switch (g_b.state) {
     case BURST_FIND: {

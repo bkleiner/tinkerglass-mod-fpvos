@@ -42,6 +42,23 @@ static void test_aligned(uint32_t mhz) {
     }
 }
 
+/* A burst of 5 MHz in the wide one's tones, by a channel with fades and with noise; the wide link's own ones, and noise, are not it */
+static void test_only5(uint32_t mhz) {
+    static uint32_t row[1728];
+    fpvos_wide_shape s;
+    assert(fpvos_wide_shape_of(mhz, &s) == 0);
+    const int half = 216 * (int)s.m, in = mhz == 40u ? 108 : 216;
+    for (int what = 0; what < 4; what++) for (int n = 0; n < 200; n++) {
+        for (int t = 0; t < 2 * half; t++) {
+            const int off = t < half ? half - t : t - half + 1, on = what == 0 ? off <= in : what == 1 ? t % 2 : what == 2;
+            const double size = on ? 2000.0 * (1.0 + 0.5 * cos(t * 0.004 * (1 + n % 7) + n)) : 0.0, a = t * 2.399963 + n;
+            row[t] = ((uint32_t)lround(size * cos(a) + rand() % 601 - 300) & 0xffffu) | (uint32_t)lround(size * sin(a) + rand() % 601 - 300) << 16;
+        }
+        assert(fpvos_wide_only5(row, &s) == (what == 0));
+    }
+    assert(fpvos_wide_shape_of(5u, &s) == 0 && !fpvos_wide_only5(row, &s));
+}
+
 static void test_time(uint32_t mhz) {
     fpvos_wide_shape s;
     assert(fpvos_wide_shape_of(mhz, &s) == 0 && s.wrap % (16u * FPVOS_WIDE_RING) == 0u);
@@ -167,6 +184,9 @@ static void test_says(void) {
 }
 
 int main(void) {
+    test_only5(10u);
+    test_only5(20u);
+    test_only5(40u);
     test_carry();
     test_says();
     const uint32_t mhz[4] = { 5u, 10u, 20u, 40u };

@@ -186,6 +186,11 @@ typedef struct {
     uint32_t         burst_order;
     uint32_t         burst_head[16]; /* of the last slot from a wide link, and when it came; __atomic */
     uint64_t         burst_us;
+    struct {                    /* bursts of a wide link that stay away: USB thread; `over`, `told`: __atomic */
+        uint32_t n, at, mhz, finds, low, high, gain[2], over, told;
+        uint64_t since, us;
+        uint32_t after[16], gain_after[2];
+    } gap;
     double           probe_late;    /* by how much the replies are moved for that, us */
     int              probe_width;   /* FPVOS_JOIN_PROBE_WIDTH=10, 20 or 40 (bench): the same at so many MHz; 0: 5 MHz as ever */
     uint64_t         probe_t0, probe_back, probe_ask, probe_all, probe_bad; /* start, last request; blocks at the highest rate so far, failed */
@@ -694,6 +699,47 @@ static void join_ring_when_bad(join_ctx *c, const fpvos_rx_stats *st, uint64_t l
     }
 }
 
+/* A slot from a wide link: what a gap was like, for the log. The bursts' place tells whether the air unit has moved, the power where they
+ * were to be whether there was a signal. */
+static void join_gap_slot(join_ctx *c) {
+    const uint32_t *h = c->burst_head;
+    const uint32_t taken = h[5], missed = h[9] & 0xffffu, power = h[12] > h[13] ? h[12] : h[13];
+    if (c->gap.over != __atomic_load_n(&c->gap.told, __ATOMIC_ACQUIRE)) return; /* the last one is not in the log yet */
+    if (taken && !missed && !(h[14] >> 31)) {
+        if (c->gap.n >= 4u && c->gap.mhz == (h[6] & 0xffu)) {
+            memcpy(c->gap.after, h, sizeof c->gap.after);
+            memcpy(c->gap.gain_after, c->gain_tlm, sizeof c->gap.gain_after);
+            c->gap.us = join_now_us() - c->gap.since;
+            c->gap.n = 0u;
+            __atomic_store_n(&c->gap.over, c->gap.over + 1u, __ATOMIC_RELEASE);
+            return; /* the values from before it stay until they are in the log */
+        }
+        c->gap.n = 0u;
+        c->gap.at = h[4];
+        c->gap.mhz = h[6] & 0xffu;
+        c->gap.finds = h[9] >> 16;
+        memcpy(c->gap.gain, c->gain_tlm, sizeof c->gap.gain);
+        c->gap.since = join_now_us();
+        return;
+    }
+    if (!c->gap.n++) c->gap.low = c->gap.high = power;
+    if (power < c->gap.low) c->gap.low = power;
+    if (power > c->gap.high) c->gap.high = power;
+}
+
+static void join_gap_report(join_ctx *c) {
+    const uint32_t over = __atomic_load_n(&c->gap.over, __ATOMIC_ACQUIRE);
+    if (over == c->gap.told) return;
+    fpvos_wide_shape s;
+    if (fpvos_wide_shape_of(c->gap.mhz, &s) == 0) {
+        const double period = s.period_q8 / 256.0 / 122.88, away = fpvos_wide_from(&s, c->gap.after[4], c->gap.at) / 16.0 / s.per_ms * 1000.0;
+        printf("join: gap: %u ms at %u MHz, back %+.0f us off its place, %u searches, power there %u to %u (%u/%u after), gain %u/%u, then %u/%u steps down\n",
+               (unsigned)(c->gap.us / 1000u), c->gap.mhz, remainder(away, period), ((c->gap.after[9] >> 16) - c->gap.finds) & 0xffffu, c->gap.low, c->gap.high,
+               c->gap.after[12], c->gap.after[13], c->gap.gain[0] >> 24 & 0x7fu, c->gap.gain[1] >> 24 & 0x7fu, c->gap.gain_after[0] >> 24 & 0x7fu, c->gap.gain_after[1] >> 24 & 0x7fu);
+    }
+    __atomic_store_n(&c->gap.told, over, __ATOMIC_RELEASE);
+}
+
 static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
     uint32_t mark;
@@ -720,6 +766,7 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     if (len == S2_FIQ_BURST_BYTES) {
         memcpy(c->burst_head, slot, sizeof c->burst_head);
         __atomic_store_n(&c->burst_us, join_now_us(), __ATOMIC_RELAXED);
+        join_gap_slot(c);
     }
     if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
         len != S2_FIQ_SEEK_BYTES && len != S2_FIQ_BURST_BYTES && (c->probe_width < 20 || wide) &&
@@ -1193,6 +1240,7 @@ typedef struct {
     ar8030_picture_mode mode_told;    /* what the log says last */
     uint64_t           mode_t;        /* last request for another, and how many */
     uint32_t           mode_asks;
+    uint32_t           video_asks;  /* in a row, without any video */
 } join_ctl;
 
 #define MODE_EVERY_US 4000000u        /* the camera starts anew */
@@ -1213,6 +1261,25 @@ static void join_mode(join_ctx *c, join_ctl *k, uint64_t now) {
     fpvos_link_ask_mode(&c->link, c->mode.width, c->mode.height, c->mode.fps);
     pthread_mutex_unlock(&c->s_mu);
     printf("join: video: asking for %ux%u at %u (%u)\n", c->mode.width, c->mode.height, c->mode.fps, k->mode_asks);
+}
+
+/* The air unit's encoder can be gone for good, with the link as it was (2026-12-25, at 94 C, and probably often before): starting the video
+ * only ends its pause. For a size of picture, also for the one it has, it starts camera and encoder anew. */
+#define JOIN_CAMERA_ASKS  3u
+#define JOIN_CAMERA_EVERY 8u
+static void join_camera(join_ctx *c, join_ctl *k) {
+    if (++k->video_asks % JOIN_CAMERA_EVERY != JOIN_CAMERA_ASKS) return;
+    pthread_mutex_lock(&c->rx_mu);
+    const int gone = fpvos_rx_osd(c->rx)->air.encoder == 0 && !fpvos_rx_osd(c->rx)->air.paused;
+    pthread_mutex_unlock(&c->rx_mu);
+    pthread_mutex_lock(&c->au_mu);
+    const ar8030_picture_mode m = c->mode_seen;
+    pthread_mutex_unlock(&c->au_mu);
+    if (!gone || !m.width) return;
+    pthread_mutex_lock(&c->s_mu);
+    fpvos_link_ask_mode(&c->link, m.width, m.height, m.fps);
+    pthread_mutex_unlock(&c->s_mu);
+    printf("join: its encoder does not run: having it start the camera anew, %ux%u at %u\n", m.width, m.height, m.fps);
 }
 
 /* The air unit's last report, for the log: temperature, power set, power measured, low power; its encoder, reads of that without a
@@ -1240,7 +1307,9 @@ static void *join_ctl_worker(void *arg) {
     const char *fade = getenv("FPVOS_FADE");
     const uint64_t fade_us = fade ? strtoull(fade, NULL, 0) * 1000u : 0u, fade_t0 = join_now_us();
     const uint64_t fade_from = fade && strchr(fade, ':') ? strtoull(strchr(fade, ':') + 1, NULL, 0) * 1000000u : 3000000u;
-    int faded = 0;
+    const char *gap = getenv("FPVOS_GAP"), *gap_ms = gap ? strchr(gap, ':') : NULL, *gap_s = gap_ms ? strchr(gap_ms + 1, ':') : NULL;
+    const uint64_t gap_us = gap_ms ? strtoull(gap_ms + 1, NULL, 0) * 1000u : 0u, gap_from = gap_s ? strtoull(gap_s + 1, NULL, 0) * 1000000u : 9000000u;
+    int faded = 0, gapped = 0;
     join_ctx *c = k->c;
     uint64_t t_status = join_now_us(), t_anchor = t_status;
     k->last_osd = k->video_t0 = t_status;
@@ -1364,6 +1433,17 @@ static void *join_ctl_worker(void *arg) {
                        c->rate.received >= 0 ? k_fpvos_rate[c->rate.received].mcs : -99);
         }
 
+        join_gap_report(c);
+        /* FPVOS_GAP=blind|mute|shift:MS[:S] (bench): from S on every 4 s for that long; what it does is in fpvos_rx_gain.h */
+        const int gap_now = gap_us && now - fade_t0 >= gap_from && (now - fade_t0 - gap_from) % 4000000u < gap_us;
+        if (gap_now != gapped) {
+            gapped = gap_now;
+            pthread_mutex_lock(&c->a_mu);
+            c->gain_ctl = gap_now ? gap[0] == 'b' ? FPVOS_RXGAIN_BLIND : gap[0] == 'm' ? FPVOS_RXGAIN_MUTE : FPVOS_RXGAIN_SHIFT : 0u;
+            c->gain_req = 1;
+            pthread_mutex_unlock(&c->a_mu);
+            printf("join: bench: %s %s, %u replies so far\n", gap, gap_now ? "begins" : "ends", t.fires);
+        }
         /* FPVOS_FADE=MS[:S] (bench): from S on every 3 s nothing is received for that long, the gain being as low as it goes */
         const int fade_now = fade_us && now - fade_t0 >= fade_from && (now - fade_t0) % 3000000u < fade_us;
         if (fade_now != faded && c->gain_ant < 2u) {
@@ -1450,13 +1530,14 @@ static void *join_ctl_worker(void *arg) {
             k->seen = seen;
             k->last_vbytes = ks.video_bytes;
             k->last_key = now;
-            if (vb >= JOIN_KEY_MIN_BYTES) k->video_t0 = now;
+            if (vb >= JOIN_KEY_MIN_BYTES) k->video_t0 = now, k->video_asks = 0u;
             if (now - k->video_t0 >= JOIN_VIDEO_EVERY_US) { /* all replies with the command can get lost */
                 k->video_t0 = now;
                 pthread_mutex_lock(&c->s_mu);
                 fpvos_link_ask_video(&c->link);
                 pthread_mutex_unlock(&c->s_mu);
                 printf("join: linked but no video: asking for it again\n");
+                join_camera(c, k);
             }
             /* a picture may have come since `now` was read */
             if ((spoilt && now - k->last_ask >= JOIN_KEY_EVERY_US / 2u) || (vb >= JOIN_KEY_MIN_BYTES &&
@@ -1584,7 +1665,7 @@ static void *join_ctl_worker(void *arg) {
                 printf("join: wide: %u MHz slots=%llu halves=%llu taken=%u missed=%u finds=%u late=%+.2f carrier=%+.1f Hz place=%u lag=%u power=%u/%u over=%x state=%u longest=%u us\n", h[6] & 0xffu,
                        (unsigned long long)st.slots_wide, (unsigned long long)st.halves_wide, h[5], h[9] & 0xffffu, h[9] >> 16, (int32_t)h[10] / 16.0,
                        (int32_t)h[8] / 4294967296.0 * 11.2e6 * ((h[6] & 0xffu) == 40u ? 4.0 : (h[6] & 0xffu) == 20u ? 2.0 : 1.0) + 480062.5,
-                       h[11] & 0xfffffu, h[11] >> 20, h[12], h[13], h[14] & 0xffffffu, h[14] >> 24, (unsigned)(h[15] / 123u));
+                       h[11] & 0xfffffu, h[11] >> 20, h[12], h[13], h[14] & 0xffffffu, h[14] >> 24 & 15u, (unsigned)(h[15] / 123u));
             }
             k->peak_n = st.bursts_locked;
             k->peak_sum = st.peak_sum;
