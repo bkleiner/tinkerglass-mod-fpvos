@@ -20,6 +20,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 
+#include "fpvos_air.h"
 #include "s2_loader.h"
 
 /* Exit codes of `join --session`: why it ended. */
@@ -83,6 +84,8 @@ void fpvos_session_log_cap(void);
 
 /* The setting "Max bandwidth", MHz */
 int fpvos_setting_width(void);
+/* "Air unit power" and "Low power while disarmed" */
+fpvos_air_want fpvos_setting_air(void);
 
 int cmd_session(int argc, char **argv);
 

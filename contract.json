@@ -10,6 +10,8 @@
     "settings_file": "fpvos.conf",
     "width_key": "max_bandwidth",
     "width_default_mhz": 20,
+    "air_power_key": "air_power",
+    "low_power_key": "low_power",
     "analog_lock": "service.lock",
     "open_ofdm_lock": "open_ofdm/view.lock",
     "log_max_bytes": 262144,
@@ -54,6 +56,7 @@
     "layout_hd": 2,
     "vmt_ancestor": 16,
     "image_opacity": 140,
+    "note_caption": 88,
     "note_kind": 128,
     "note_code": 132
   },

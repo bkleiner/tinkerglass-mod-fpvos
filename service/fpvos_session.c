@@ -141,16 +141,29 @@ static void log_open(void) {
 
 /* ---- settings (mod.json "config") ---- */
 
-int fpvos_setting_width(void) {
+/* What the file says for `key`, "" if nothing */
+static const char *setting(const char *key, char *line, size_t cap) {
     const char *path = getenv("FPVOS_SETTINGS"); /* tests */
-    const size_t key = sizeof TG_FPVOS_WIDTH_KEY - 1u;
-    char line[128];
-    int mhz = 0;
+    const size_t n = strlen(key);
+    int found = 0;
     FILE *f = fopen(path && *path ? path : TG_PATH_CONFIG "/" TG_FPVOS_SETTINGS_FILE, "re");
-    while (f && fgets(line, sizeof line, f))
-        if (!strncmp(line, TG_FPVOS_WIDTH_KEY, key) && line[key] == '=') mhz = fpvos_width_parse(line + key + 1u);
+    while (f && !found && fgets(line, (int)cap, f)) found = !strncmp(line, key, n) && line[n] == '=';
     if (f) fclose(f);
+    return found ? line + n + 1u : "";
+}
+
+int fpvos_setting_width(void) {
+    char line[128];
+    const int mhz = fpvos_width_parse(setting(TG_FPVOS_WIDTH_KEY, line, sizeof line));
     return mhz ? mhz : TG_FPVOS_WIDTH_DEFAULT_MHZ;
+}
+
+fpvos_air_want fpvos_setting_air(void) {
+    char line[128];
+    const int mw = atoi(setting(TG_FPVOS_AIR_POWER_KEY, line, sizeof line)); /* "Keep": 0 */
+    fpvos_air_want w = { .power = mw == 25 || mw == 100 || mw == 200 ? mw : 0 };
+    w.low_power = *setting(TG_FPVOS_LOW_POWER_KEY, line, sizeof line) != '0';
+    return w;
 }
 
 /* ---- the supervisor ---- */

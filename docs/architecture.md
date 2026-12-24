@@ -362,3 +362,7 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   width `0x24`, rate strategy `0x25`, start video `0x28`. They go to payload port 3. After a login we send start video, then a
   keyframe request, each in 8 replies in a row with one message number; later only keyframe requests. If no video comes for
   1 s on a link, both are sent again: when all 8 replies are lost the air unit sends idle packets and nothing else.
+- **The air unit's power** (`fpvos_air.h`): kestrel-air sends at 13 dBm until its flight controller reports armed, unless its
+  setting (`0x23`) is off, and disarmed and hot (from 95 C until under 87 C) also then. Type 5 says about 4 times a second whether it does,
+  type 4 every 2 s what is set. In a session we ask for the mod's settings when the reports name others, 3 times at most. Going to low
+  power or leaving it is shown in DJI's own message box (`stock_osd_say()`), below any message of DJI's.

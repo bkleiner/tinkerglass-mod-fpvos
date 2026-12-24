@@ -20,12 +20,13 @@
 #define FPVOS_OSD_MAGIC    0x32534f46u /* "FOS2" */
 #define FPVOS_OSD_LOST_MS  3000        /* the preload gives the UI back after this long without a message */
 
-enum { FPVOS_OSD_SCREEN = 1, FPVOS_OSD_ALIVE = 2, FPVOS_OSD_BYE = 3 };
+enum { FPVOS_OSD_SCREEN = 1, FPVOS_OSD_ALIVE = 2, FPVOS_OSD_BYE = 3, FPVOS_OSD_SAY = 4 };
 
 typedef struct {
     uint32_t magic;
     uint32_t type;
-    int32_t  kbps, quality;  /* only with FPVOS_OSD_ALIVE: video rate, 0..100 for the signal bars */
+    int32_t  kbps, quality;  /* only with FPVOS_OSD_ALIVE: video rate, 0..100 for the signal bars. With FPVOS_OSD_SAY: a
+                              * FPVOS_AIR_SAY_* and its value (fpvos_air.h) */
     uint8_t  cell[AR8030_OSD_ROWS][AR8030_OSD_COLS]; /* only with FPVOS_OSD_SCREEN */
     uint8_t  page[AR8030_OSD_ROWS][AR8030_OSD_COLS]; /* font page, 0..3 */
 } fpvos_osd_msg;
@@ -46,6 +47,8 @@ int  fpvos_osd_link_open(fpvos_osd_link *l, const char *run_root);
 void fpvos_osd_link_screen(fpvos_osd_link *l, const ar8030_osd_screen *s);
 /* Call about once a second, with the values for DJI's own bitrate and signal display. Returns 1 while the preload listens and has had a screen: the UI is to be shown. */
 int  fpvos_osd_link_tick(fpvos_osd_link *l, int kbps, int quality);
+/* A message in DJI's own box for some seconds, during a session. Needs no screen before. Returns 1 if the preload has it. */
+int  fpvos_osd_link_say(fpvos_osd_link *l, int what, int value);
 void fpvos_osd_link_close(fpvos_osd_link *l);
 
 #endif /* FPVOS_OSD_LINK_H */

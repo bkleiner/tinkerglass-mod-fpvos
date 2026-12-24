@@ -31,6 +31,7 @@
     "records what the goggles show with their own recorder during a session, by the Record button",
     "answers DJI's repeated question for the last O4 background clip from memory during a session, which saves CPU",
     "shows the air unit's OSD, bitrate and signal in DJI's own OSD, and hides what that shows of an O4 link, and its connection messages, during a session",
+    "sets the air unit's power and its low power while disarmed as the settings say; the air unit remembers both",
     "keeps the goggles awake during a session",
     "decodes Open8030 MAC/link traffic and displays fpvOS video on the goggles' video plane",
     "adds an fpvOS page with a channel list, pairing and settings to the tinkerglass console and a live status row on Home"
@@ -137,6 +138,21 @@
       "options": ["5 MHz", "10 MHz", "20 MHz", "40 MHz"],
       "live": true,
       "help": "The link starts at 5 MHz and goes wider by itself while the signal is strong enough, up to this. Wider carries more video and reaches less far. 40 MHz takes a strong signal and Open8030 on the air unit; the picture is gone for a moment at each change to or from it."
+    },
+    "air_power": {
+      "type": "enum",
+      "label": "Air unit power",
+      "default": "Keep",
+      "options": ["Keep", "25 mW", "100 mW", "200 mW"],
+      "live": true,
+      "help": "The power the air unit sends its video with. Keep leaves it as it is. The air unit remembers it, and stays below it where its hardware or its heat ask for that."
+    },
+    "low_power": {
+      "type": "bool",
+      "label": "Low power while disarmed",
+      "default": true,
+      "live": true,
+      "help": "The air unit sends at 25 mW until the flight controller is armed, which keeps it cooler. The air unit remembers this. Disarmed and too hot it does so in any case."
     }
   },
   "menu": [

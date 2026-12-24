@@ -71,9 +71,16 @@ static void setting(void) {
         assert(ftruncate(fd, 0) == 0 && pwrite(fd, t[i].text, strlen(t[i].text), 0) == (ssize_t)strlen(t[i].text));
         assert(fpvos_setting_width() == t[i].mhz);
     }
+    static const struct { const char *text; int mw, low; } u[] = { { "", 0, 1 }, { "air_power=Keep\nlow_power=1\n", 0, 1 }, { "low_power=0\nair_power=200 mW\n", 200, 0 },
+                                                                    { "air_power=25 mW\n", 25, 1 }, { "air_power=500 mW\n", 0, 1 } };
+    for (size_t i = 0; i < sizeof u / sizeof u[0]; i++) {
+        assert(ftruncate(fd, 0) == 0 && pwrite(fd, u[i].text, strlen(u[i].text), 0) == (ssize_t)strlen(u[i].text));
+        const fpvos_air_want w = fpvos_setting_air();
+        assert(w.power == u[i].mw && w.low_power == u[i].low);
+    }
     close(fd);
     unlink(f);
-    assert(fpvos_setting_width() == 20); /* no file */
+    assert(fpvos_setting_width() == 20 && fpvos_setting_air().power == 0 && fpvos_setting_air().low_power == 1); /* no file */
 }
 
 static void radio(void) {

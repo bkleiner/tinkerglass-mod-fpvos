@@ -56,6 +56,7 @@ static void *feed_thread(void *arg) {
             heard = now;
             end = on && m.type == FPVOS_OSD_BYE;
             if (on && m.type == FPVOS_OSD_ALIVE) stock_osd_link(m.kbps, m.quality);
+            if (m.type == FPVOS_OSD_SAY) stock_osd_say(m.kbps, m.quality);
             if (screen && !on) {
                 if (!process) *(void **)&process = dlsym(RTLD_DEFAULT, "DisplayPortProcess");
                 if (!ui) ui = stock_osd_start(H) == 0;

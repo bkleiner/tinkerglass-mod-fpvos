@@ -39,6 +39,8 @@ Not tried yet:
 5. Pair from its row on the mod's page. The same pairing from the bench works and goes on into the video (2026-12-24, "Pairing" below).
 6. Record: the REC sign, a file on the card, and that it is closed when the session ends.
 7. The row next to OPENOFDM.
+8. Air unit power and Low power while disarmed: that the air unit takes them, the message, and arming, when its signal gets up to
+   9 dB stronger at once. The P1 cannot pretend to be armed: it takes its flight controller, props off.
 
 On the bench:
 

@@ -75,7 +75,7 @@ void ar8030_osd_init(ar8030_osd_parser *p) {
     if (!p) return;
     memset(p, 0, sizeof *p);
     p->air.temp_c = AR8030_NO_TEMP;
-    p->air.low_power = -1;
+    p->air.low_power = p->air.low_setting = -1;
 }
 
 int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
@@ -98,6 +98,9 @@ int ar8030_osd_push(ar8030_osd_parser *p, const uint8_t *d, size_t n) {
             }
             p->air.low_power = (len >= 30u && i + 36u <= n) ? (int8_t)(d[i + 35u] & 1u) : (int8_t)-1;
             p->air.count++;
+            i += 7u + len;
+        } else if (type == 4u && len >= 16u && i + 22u <= n) {
+            p->air.low_setting = (int8_t)(d[i + 21u] & 1u);
             i += 7u + len;
         } else if (type == 2u && i + 7u + len <= n) {
             for (size_t k = 0u; k < len; k++) fresh |= msp_feed_byte(p, d[i + 7u + k]);

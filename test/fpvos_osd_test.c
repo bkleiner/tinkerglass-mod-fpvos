@@ -122,11 +122,14 @@ static void test_link(void) {
     s.attr[2][5] = 0x42; /* blinking, page 2 */
     assert(fpvos_osd_link_open(&l, root) == 0);
     fpvos_osd_link_screen(&l, &s);           /* nobody there */
+    assert(fpvos_osd_link_say(&l, 3, 200) == 0);
     assert(fpvos_osd_link_tick(&l, 3192, 80) == 0);
 
     int in = bound(path);
     assert(fpvos_osd_link_tick(&l, 3192, 80) == 0);    /* there, but had no screen */
     assert(take(in, &m) < 0);
+    assert(fpvos_osd_link_say(&l, 3, 200) == 1);       /* a message goes without */
+    assert(take(in, &m) == (ssize_t)FPVOS_OSD_HEADER && m.type == FPVOS_OSD_SAY && m.kbps == 3 && m.quality == 200);
     fpvos_osd_link_screen(&l, &s);
     assert(take(in, &m) == (ssize_t)sizeof m && m.magic == FPVOS_OSD_MAGIC && m.type == FPVOS_OSD_SCREEN);
     assert(m.cell[2][5] == 'F' && m.page[2][5] == 2);

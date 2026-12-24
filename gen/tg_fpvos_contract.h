@@ -11,6 +11,8 @@
 #define TG_FPVOS_SETTINGS_FILE "fpvos.conf"
 #define TG_FPVOS_WIDTH_KEY "max_bandwidth"
 #define TG_FPVOS_WIDTH_DEFAULT_MHZ 20
+#define TG_FPVOS_AIR_POWER_KEY "air_power"
+#define TG_FPVOS_LOW_POWER_KEY "low_power"
 #define TG_FPVOS_ANALOG_LOCK "service.lock"
 #define TG_FPVOS_OPEN_OFDM_LOCK "open_ofdm/view.lock"
 #define TG_FPVOS_LOG_MAX_BYTES 262144
@@ -51,6 +53,7 @@
 #define TG_OSD_UI_LAYOUT_HD 2
 #define TG_OSD_UI_VMT_ANCESTOR 16
 #define TG_OSD_UI_IMAGE_OPACITY 140
+#define TG_OSD_UI_NOTE_CAPTION 88
 #define TG_OSD_UI_NOTE_KIND 128
 #define TG_OSD_UI_NOTE_CODE 132
 

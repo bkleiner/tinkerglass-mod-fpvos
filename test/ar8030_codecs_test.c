@@ -285,6 +285,17 @@ static void test_osd_and_air_commands(void) {
     assert(p.air.low_power == 1);
     assert(p.air.dbm > 20.9f && p.air.dbm < 21.1f);
 
+    /* Type 4: the version, its last byte is the low power setting; behind it another report */
+    uint8_t ver[24 + sizeof rep] = { 0xfe, 0xa5, 0, 0, 0, 1, 4, 'K', 'A' }; /* 16 << 4 */
+    memcpy(ver + 24, rep, sizeof rep);
+    assert(p.air.low_setting == -1);
+    for (int on = 1; on >= 0; on--) {
+        ver[21] = (uint8_t)on;
+        assert(ar8030_osd_push(&p, ver, sizeof ver) == 0 && p.air.low_setting == on);
+    }
+    assert(p.air.count == 3);
+    assert(ar8030_osd_push(&p, ver, 21) == 0 && p.air.low_setting == 0); /* cut short */
+
     /* Type 2 MSP v2 cmd=182 DisplayPort screen writing "FPV" at (row=2, col=5) */
     uint8_t msp[32];
     size_t mp = 0;

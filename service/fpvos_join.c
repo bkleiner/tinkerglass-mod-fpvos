@@ -21,6 +21,7 @@
 #include "fpvos_ground.h"
 #include "fpvos_latency.h"
 #include "fpvos_link.h"
+#include "fpvos_air.h"
 #include "fpvos_reply_loop.h"
 #include "fpvos_rate.h"
 #include "fpvos_reply.h"
@@ -170,6 +171,7 @@ typedef struct {
     fpvos_width      widths;        /* --width=auto:MHZ, or --width=5, 10, 20 or 40 for that one and no other */
     int              width_step;    /* the one the bridge has its order for */
     uint64_t         width_ask;     /* last request */
+    fpvos_air        air;           /* its power, as the settings want it, and what the goggles say of it */
     int              width_seek;    /* the modem finds the air unit by itself: 1 from the start, 2 since we asked */
     int              burst_req;     /* under a_mu: tell the bridge */
     uint32_t         burst_order;
@@ -618,6 +620,27 @@ static void join_width_setting(join_ctx *c) {
         return;
     }
     fpvos_width_most(&c->widths, most);
+}
+
+/* Once a second in a session: the air unit's power by the settings, and a message when it goes to low power or leaves it */
+static void join_air(join_ctx *c, int linked, uint64_t now) {
+    const fpvos_air_want want = fpvos_setting_air();
+    pthread_mutex_lock(&c->rx_mu);
+    const ar8030_air_report r = fpvos_rx_osd(c->rx)->air;
+    pthread_mutex_unlock(&c->rx_mu);
+    int say, value;
+    char text[64];
+    const int ask = fpvos_air_step(&c->air, &want, &r, linked, now, &say, &value);
+    if (ask) {
+        pthread_mutex_lock(&c->s_mu);
+        if (ask & FPVOS_AIR_ASK_POWER) fpvos_link_ask_power(&c->link, (unsigned)want.power);
+        if (ask & FPVOS_AIR_ASK_LOW) fpvos_link_ask_low(&c->link, want.low_power);
+        pthread_mutex_unlock(&c->s_mu);
+    }
+    if (ask & FPVOS_AIR_ASK_POWER) printf("join: air unit: %u mW is set, asking for %d\n", r.power, want.power);
+    if (ask & FPVOS_AIR_ASK_LOW) printf("join: air unit: asking for low power while disarmed: %s\n", want.low_power ? "on" : "off");
+    if (fpvos_air_text(say, value, text, sizeof text))
+        printf("join: \"%s\"%s\n", text, fpvos_osd_link_say(&c->osd, say, value) ? "" : " (the goggles' UI does not listen)");
 }
 
 /* Once a second. Too many of its blocks failed: have the DSP send samples again and record them, once a run. They are
@@ -1434,6 +1457,7 @@ static void *join_ctl_worker(void *arg) {
                 else join_status(c, "amber", "Linking", "Linking", -1);
                 fpvos_session_log_cap();
                 join_width_setting(c);
+                join_air(c, !login && !unpaired, now);
             }
             uint32_t shown = 0u, verr = 0u;
             if (c->vout) fpvos_video_stats(c->vout, NULL, &shown, NULL, &verr);
