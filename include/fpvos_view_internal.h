@@ -18,7 +18,7 @@ uint8_t *load_asset_file(const char *rel_name, size_t max_len, size_t *out_len);
 uint8_t *fpvos_load_ap_image(size_t *out_len, int *out_standalone);
 /* Stage our own DSP image after the tune; the ring stream starts it once the search is held. 0 = staged. */
 int fpvos_dsp_image_load(void);
-int fpvos_burst_image_load(int m); /* the other image, for 5 m MHz (m = 4 for 40 too) */
+int fpvos_burst_image_load(int m); /* its other part, for wide links: 5 m MHz (m = 4 for 40 too) */
 
 int cmd_tx_cal(int argc, char **argv);    /* service/fpvos_cmd_txcal.c */
 int cmd_join(int argc, char **argv);      /* service/fpvos_join.c */

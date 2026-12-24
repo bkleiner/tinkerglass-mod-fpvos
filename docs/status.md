@@ -209,6 +209,14 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
 | the antennas' DC offsets (found 2026-12-23) | at low gain up to ten times the noise. Weights that change within a block made them jump: they are now taken off each antenna. And our reply's end, where the receivers come back with a click, was in the mean the DSP takes off each block, one antenna or two: a step at the block's end, which spoilt a burst when it fell into its header. Those parts are left out now. What that alone wins with one antenna was not measured |
 | the ring reader slept past finished blocks (found 2026-12-23, there since the ring is used) | about one start in five lost 5 to 60 % of its bursts, in steps of 6 ms and without a gap in the block numbers. It hung on how far the radio had written when the reader woke. Since the fix none of 52 |
 
+**One image with both programs** (2026-12-25): a change between 5 MHz and a wide link no longer resets the DSP.
+In the simulator, without the DMA, 496 packets there (676 with the 40 MHz program) and 20,594 back.
+Live, before channel tracking was in the image: 5 to 20 to 40 MHz with 1,663 of 1,663 pictures and no failed block in one 28 s run; four changes there and back in another,
+each with every constant in its place. In that one the signal was gone after a step from 20 to 40 MHz, which changes no program, and did not come back; the air unit was at 74 C. Cause open.
+The code in the wide part must begin at a multiple of 32 bytes in SHARERAM: at one of 16 the chip loaded it wrongly and no wide burst was decoded. The build checks it.
+Not yet live: the image with channel tracking, the time a change takes (`dsp: ... longest change of program`; it was measured by a timer that stands still meanwhile, now by cycles),
+the 10 MHz build, repeated starts, and a run with the stock L1C, which gets the 5 MHz program only.
+
 ## Open items, in order
 
 1. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.
@@ -357,7 +365,7 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
     lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
     At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other
-    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz image has 1,104 bytes left.
+    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz program has 448 bytes left in SHARERAM.
     To do: `join --width=20 --mcs=8`, then `--width=40`, with and without `--no-follow` on the goggles, failed half bursts, passes and overruns against each other; then in flight.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 

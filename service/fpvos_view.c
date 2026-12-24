@@ -283,7 +283,7 @@ int fpvos_burst_image_load(int m) {
     ar8030_burst_tables *t = malloc(sizeof *t);
     uint8_t *b = load_asset_file("fpvos_burst_boot.bin", 0x800u, &bl), *im = load_asset_file(name, 0x20000u, &il);
     const int rc = t && b && im && ar8030_burst_tables_make(t, m) == 0 ? s2_bridge_burst_image(b, bl, im, il, &t->cells[0][0], t->thin) : -1;
-    if (rc != 0) fprintf(stderr, "fpvos_view: could not stage the image for wide links\n");
+    if (rc != 0) fprintf(stderr, "fpvos_view: could not stage the DSP image's part for wide links\n");
     free(t);
     free(b);
     free(im);

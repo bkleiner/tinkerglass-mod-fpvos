@@ -62,6 +62,8 @@ OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_
 OP_GATHER = 5                   # two antennas' 16-bit samples and COV; then WEIGHTS, and ops 2..4 with MB_COMB=1
 OP_GATHER4 = 7                  # four antennas' 4x8-bit packed samples and 4x4 COV; then WEIGHTS, and ops 2..4 with MB_COMB=2
 OP_GATHER4_P16 = 8              # four antennas' Door 2 planar 16-bit samples (a0=lane0, MB_STRIDE=lane_stride) and 4x4 COV; then MB_COMB=3
+OP_OTHER = 9                    # on to the wide links' program (build_fpvos_burst.py), if it was loaded too; the mailbox's magic says which one runs
+WIDE_PMEM = 0x20000             # where that is
 OP_SEEK = 4                     # op_bins without symbols (a3 = 0), and then the numbers for finding the air unit to a1
 
 # One block of the IQ dump ring: 11,200 samples at 11.2 MS/s, each followed by a zero word of the antenna that is off
@@ -2487,6 +2489,10 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(3)
     a.br("op_reply", cc="pr0")
     a.nop(1)
+    a.cmp_eq_imm4(1, OP_OTHER, pr=0)
+    a.nop(3)
+    a.br("wide", cc="pr0")
+    a.nop(1)
     a.br("op_bins")                     # OP_SEEK
     a.nop(2)
 
@@ -2833,8 +2839,9 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     kern.emit_sub_r4_stage0_v2(a, True, "sub_r4_stage0_v2_div2")
     kern.emit_sub_r4_stage2_v2(a, False, "sub_r4_stage2_v2_div4")     # /2: see FFT512
     words_kernel.emit_subs(a, WORDS)
+    assert a.pc <= WIDE_PMEM
+    a.labels["wide"] = WIDE_PMEM
     code, words = a.finalize(align_bytes=32)
-    assert len(code) < 0x3F000
     # PMEM in pieces of 4 KiB, as the stock loader does
     parts = [(1, PMEM_BASE + o, code[o:o + 4096]) for o in range(0, len(code), 4096)]
     return boot, dsp_container.pack_container(

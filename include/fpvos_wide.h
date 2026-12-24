@@ -1,4 +1,4 @@
-/* Follows the bursts of a link that the DSP's other image receives (fpvos_burst.h): where the next one is in the sample ring, how
+/* Follows the bursts of a link that the DSP's other program receives (fpvos_burst.h): where the next one is in the sample ring, how
  * far the carrier is off, when our reply is due. Whole numbers only: it runs on the AP bridge; the host tests run the same code.
  *
  * Time is counted in 1/16 of a sample and goes round every 1,024 ms with the radio's clock, which the samples run on: the ring holds

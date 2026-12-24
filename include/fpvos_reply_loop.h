@@ -114,7 +114,7 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
     return 1u;
 }
 
-/* A half burst at `rate`, as the DSP's first image counts them: the passes of all its pairs, and whether one failed. The air unit changes
+/* A half burst at `rate`, as the DSP's 5 MHz program counts them: the passes of all its pairs, and whether one failed. The air unit changes
  * some 60 ms after a request; until then this one is made again and again. */
 FPVOS_LOOP_FN void fpvos_loop_half(fpvos_reply_loop *l, uint32_t rate, uint32_t pairs, uint32_t cost, uint32_t failed) {
     if (rate > FPVOS_WORDS_WIDE) {      /* a base rate, whole or not: it is down already, and what the host asks for must get through */

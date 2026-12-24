@@ -685,7 +685,7 @@ static void sched_hb(void) {
 static int sched_slot_write_chk(uint32_t addr, uint32_t len, uint32_t wait_ms) {
     struct fpvos_sched *sc = SCHED;
     if ((addr & 3u) != 0u || (len & 3u) != 0u || len == 0u) return 0;
-    /* the image for wide links, which the DSP only reads as it boots: the air unit's symbol 0 */
+    /* the wide links' program, whose constants the DSP reads when it goes over to it: the air unit's symbol 0 */
     if (addr >= (uint32_t)TG_S2DSP_DSP_BURST_BASE && addr < (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE &&
         len <= (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE - addr) return 1;
     for (uint32_t k = 0u; k < 2u; k++) {
@@ -793,8 +793,8 @@ static fpvos_reply_loop g_loop;
 static uint32_t         g_say, g_make, g_make_seq, g_make_sym;
 static uint32_t         g_order_seek;
 static uint32_t         g_lite_pwr[4];
-static uint32_t         g_burst_tab[FPVOS_TAB_WORDS]; /* the first image's table meanwhile */
-static uint32_t         g_burst_mhz, g_burst_go, g_burst_shift[3]; /* the DSP's other image runs, for a link of so many MHz; the order for it;
+static uint32_t         g_burst_tab[FPVOS_TAB_WORDS]; /* the 5 MHz program's table meanwhile */
+static uint32_t         g_burst_mhz, g_burst_go, g_burst_shift[3]; /* the DSP's other program runs, for a link of so many MHz; the order for it;
                                                                     * ticks the replies follow later: 10, 20, 40 MHz */
 /* A change of width that the air unit has told us (fpvos_wide_says()), or that was seen at once by the first burst's symbol 0: the
  * reply's time that burst would have had, by the old clock */
@@ -1106,6 +1106,7 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_OP_REPLY        6u
 #define DSP_OP_GATHER4      7u
 #define DSP_OP_GATHER4_P16  8u
+#define DSP_OP_OTHER        9u          /* on to the image's other program, for 5 MHz or for wide links; the magic tells which runs */
 #define DSP_STRIDE          0x130u
 #define DSP_COMB            0x138u
 #define DSP_MEAN_OF         0x13cu
@@ -1130,7 +1131,7 @@ _Static_assert(64u + FPVOS_WORDS_END + 16u <= WIRE_WORDS_TLM && WIRE_WORDS_TLM +
 #define DSP_JOB_MAX_CYC     500000u /* ~1,200 us @ 416 MHz safety fallback */
 enum { DSP_STOCK, DSP_ARMED, DSP_RUNS, DSP_FAILED };
 static uint32_t g_dsp_state, g_dsp_boot, g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad, g_dsp_ticks, g_dsp_max,
-                g_dsp_c44b, g_dsp_at_bb, g_dsp_t0_bb, g_dsp_t0_cyc, g_dsp_tries;
+                g_dsp_c44b, g_dsp_at_bb, g_dsp_t0_bb, g_dsp_t0_cyc, g_dsp_tries, g_dsp_other_cyc;
 
 /* Convert 122.88 MHz BB ticks to 624 MHz equivalent for s2_dsp_image_report() compatibility (624 / 122.88 = 650 / 128). */
 static inline uint32_t bb_to_624(uint32_t bb_ticks) {
@@ -1163,7 +1164,7 @@ static void dsp_clk_init(void) {
     dsp_wr(PMU_UNLOCK_REG, 0u, 0u);           /* relock PMU */
 }
 
-static void dsp_boot_at(uint32_t vector, uint32_t magic) {
+static void dsp_boot(void) {
     const uint32_t ctl = (uint32_t)TG_S2DSP_DSP_CTL_BASE;
     const uint32_t crg = (uint32_t)TG_S2DSP_DSP_CRG_BASE;
     const uint32_t mb  = (uint32_t)TG_S2DSP_DSP_DMEM_AXI + DSP_MB;
@@ -1172,7 +1173,7 @@ static void dsp_boot_at(uint32_t vector, uint32_t magic) {
     dsp_wr(crg + 0x18u, 0x40u, 1u);         /* assert reset 0 */
     dsp_wr(crg + 0x1cu, 0x40u, 1u);         /* assert reset 1 */
     dsp_clk_init();                         /* guarantee 780 MHz DSP_PLL locked while in reset */
-    dsp_wr(ctl + 4u, vector, 0u);           /* boot vector */
+    dsp_wr(ctl + 4u, g_dsp_boot, 0u);       /* boot vector */
     dsp_wr(ctl + 8u, 1u, 1u);               /* hold stall */
     dsp_wr(crg + 0x90u, 3u, 1u);            /* release reset 0 */
     dsp_wr(crg + 0x94u, 3u, 1u);            /* release reset 1 */
@@ -1183,17 +1184,30 @@ static void dsp_boot_at(uint32_t vector, uint32_t magic) {
     uint32_t tk = bb_now(), c0 = cm7_cycles();
     dsp_wr(ctl + 0xcu, 0x20u, 0u);          /* kick */
     cm7_isb();
-    while (REG32(mb) != magic &&
+    while (REG32(mb) != DSP_MB_MAGIC &&
            bb_since(tk) < DSP_BOOT_TIMEOUT &&
            (uint32_t)(cm7_cycles() - c0) < 2500000u) {
         (void)s2_dwc3_poll(&g_usb);
     }
     cm7_dsb();
     g_dsp_boot_ticks = bb_since(tk);
-    g_dsp_state = REG32(mb) == magic ? DSP_RUNS : DSP_FAILED;
+    g_dsp_state = REG32(mb) == DSP_MB_MAGIC ? DSP_RUNS : DSP_FAILED;
 }
 
-static void dsp_boot(void) { dsp_boot_at(g_dsp_boot, DSP_MB_MAGIC); }
+/* The image has two programs: the 5 MHz one, with which it starts, and the one for wide links (fpvos_burst.h). Each goes on to the
+ * other as a job, without a reset. The DSP has to be done with the one before. The radio's timer stands still while its rate is changed: by cycles. */
+static void dsp_other(uint32_t magic) {
+    if (g_dsp_state != DSP_RUNS || DSP_DMEM(DSP_MB) == magic) return;
+    DSP_DMEM(DSP_MB) = 0u;
+    cm7_dsb();
+    const uint32_t c0 = cm7_cycles();
+    DSP_DMEM(DSP_MB + 4u) = DSP_OP_OTHER;
+    cm7_dsb();
+    while (DSP_DMEM(DSP_MB) != magic && (uint32_t)(cm7_cycles() - c0) < 2500000u) (void)s2_dwc3_poll(&g_usb);
+    const uint32_t took = (uint32_t)(cm7_cycles() - c0);
+    if (took > g_dsp_other_cyc) g_dsp_other_cyc = took;
+    if (DSP_DMEM(DSP_MB) != magic) g_dsp_state = DSP_FAILED;
+}
 
 static void dsp_swap(const volatile uint32_t *l1c) {
     g_dsp_c44b = l1c[6];
@@ -1694,7 +1708,7 @@ static void apply_turn_words(const volatile uint32_t *v, uint32_t nwords, uint32
         if (k >= FPVOS_ORDER_TAB) {
             const uint32_t t = FPVOS_TAB_MAPS + k - FPVOS_ORDER_TAB;
             if (!g_burst_mhz) DSP_DMEM(DSP_TAB + 4u * t) = w;
-            else if (t < FPVOS_TAB_WORDS) g_burst_tab[t] = w; /* the other image has something else there */
+            else if (t < FPVOS_TAB_WORDS) g_burst_tab[t] = w; /* the other program has something else there */
         }
         else if (k == FPVOS_ORDER_WORDS_ON) g_bins_words = w & 1u, g_order_seek = w & FPVOS_ORDER_SEEK;
         else if (k == FPVOS_ORDER_PERIOD) g_bins_period = (int32_t)w;
@@ -2031,7 +2045,7 @@ static void ring_begin(uint32_t base, uint32_t ant) {
     }
 }
 
-/* ---- Links of 10, 20 and 40 MHz: the DSP's other image (fpvos_burst.h), burst by burst (fpvos_wide.h) ---- */
+/* ---- Links of 10, 20 and 40 MHz: the DSP's other program (fpvos_burst.h), burst by burst (fpvos_wide.h) ---- */
 #define BURST_DSP(o)        DSP_DMEM(o)
 #define BURST_SLOTS         8u
 #define BURST_OUT(i)        ((uint32_t)TG_S2DSP_DSP_BURST_OUT_BASE + (i) % BURST_SLOTS * FPVOS_BURST_SLOT)
@@ -2196,7 +2210,7 @@ static int burst_send(void) {
     return 0;
 }
 
-/* Back to 5 MHz: the first image, its table, and the search, which starts the replies again */
+/* Back to 5 MHz: the first program, its table, and the search, which starts the replies again */
 static void burst_off(uint32_t base, uint32_t ant) {
     const uint32_t from = g_burst_mhz, sure = burst_sure() && (g_burst_go & FPVOS_BURST_ORDER_LEAVE);
     uint32_t frac = 0u, tx = sure ? burst_reply_first(&frac) : 0u;
@@ -2208,7 +2222,8 @@ static void burst_off(uint32_t base, uint32_t ant) {
     }
     sched_stop();
     g_make = 0u;
-    /* Reset with its DMA under way, the DSP takes the bus with it, and us (tried: 400 resets while it is idle do no harm) */
+    /* It has to be done with its job to take the next. And if it must be reset after all: with its DMA under way it takes the bus with it,
+     * and us (tried: 400 resets while it is idle do no harm) */
     while (BURST_DSP(DSP_MB + 4u) != 0u && bb_since(g_b.job_bb) <= BURST_JOB_MAX_BB) (void)s2_dwc3_poll(&g_usb);
     /* What is left of the last burst goes out by the way: nobody asks for it afterwards */
     for (const uint32_t t0 = bb_now(); g_usb.configured && g_b.sent != g_b.made && bb_since(t0) < FPVOS_SCHED_TICKS_SF;) {
@@ -2218,8 +2233,12 @@ static void burst_off(uint32_t base, uint32_t ant) {
     iq_ring_stop(base);
     if (l1c_lite_on() && g_comb_want != 2u && g_rr_fast) g_rate_seq = l1c_lite_post(FPVOS_L1C_CMD_SET_RATE, FPVOS_L1C_RATE_11M2, 0x03u, 0u); /* at the same time as: */
     g_burst_mhz = g_burst_go = g_b.gone = 0u;
-    g_dsp_tries = 0u;
-    do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 3u);
+    if (BURST_DSP(DSP_MB + 4u) != 0u) g_dsp_state = DSP_FAILED;
+    dsp_other(DSP_MB_MAGIC);
+    if (g_dsp_state != DSP_RUNS) {
+        g_dsp_tries = 1u;
+        do dsp_boot(); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 4u);
+    }
     if (g_dsp_state == DSP_RUNS) for (uint32_t i = 0u; i < FPVOS_TAB_WORDS; i++) DSP_DMEM(DSP_TAB + 4u * i) = g_burst_tab[i];
     cm7_dsb();
     SCHED->period_q8 = (uint32_t)fpvos_track_ticks(g_bins.period); /* sched_anchor() only takes one like it */
@@ -2259,9 +2278,8 @@ static void burst_on(uint32_t base, uint32_t ant) {
     for (uint32_t i = 0u; i < FPVOS_TAB_WORDS; i++) g_burst_tab[i] = DSP_DMEM(DSP_TAB + 4u * i);
     iq_ring_stop(base);
     g_burst_mhz = mhz;
-    g_dsp_tries = 0u;
     const uint32_t rate = l1c_lite_post(FPVOS_L1C_CMD_SET_RATE, burst_rate(mhz), 0x03u, 0u); /* at the same time as: */
-    do dsp_boot_at((uint32_t)TG_S2DSP_DSP_BURST_BOOT_BASE, DSP_MB_MAGIC ^ FPVOS_BURST_MAGIC); while (g_dsp_state != DSP_RUNS && ++g_dsp_tries < 2u);
+    dsp_other(DSP_MB_MAGIC ^ FPVOS_BURST_MAGIC);
     if (l1c_lite_wait(rate) != FPVOS_L1C_OK || g_dsp_state != DSP_RUNS || burst_clock(base) != 0) {
         burst_off(base, ant);
         return;
@@ -2295,7 +2313,7 @@ static uint32_t burst_leaves(void) {
     return burst_to();
 }
 
-/* From 20 to 40 MHz or back: the same image, samples at another rate */
+/* From 20 to 40 MHz or back: the same program, samples at another rate */
 static void burst_change(uint32_t base, uint32_t ant) {
     const uint32_t to = burst_leaves(), from = g_burst_mhz, sure = burst_sure();
     uint32_t frac = 0u, tx = sure ? burst_reply_first(&frac) : 0u;
@@ -2904,7 +2922,8 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         int dmem_ok = (g_dsp_state == DSP_RUNS || g_dsp_state == DSP_FAILED ||
                        (!lite && REG32(L1C_CTRL_BASE + 0x18u) != 0u));
         uint32_t w[16] = {
-            g_dsp_state | (g_dsp_tries << 8), g_dsp_boot_ticks, g_dsp_jobs, g_dsp_late, g_dsp_bad,
+            g_dsp_state | (g_dsp_tries << 8) | (g_dsp_other_cyc / (g_cyc_per_ms / 1000u)) << 16, g_dsp_boot_ticks, /* (us) */
+             g_dsp_jobs, g_dsp_late, g_dsp_bad,
             g_dsp_ticks, g_dsp_max, g_dsp_c44b, g_dsp_at_bb,
             dmem_ok ? DSP_DMEM(DSP_MB) : 0u,
             dmem_ok ? DSP_DMEM(DSP_MB + 4u) : 0u,

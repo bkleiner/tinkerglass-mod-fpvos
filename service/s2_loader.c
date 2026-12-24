@@ -1014,8 +1014,8 @@ void s2_dsp_image_report(void) {
         s2_bridge_read_shm((uint32_t)TG_S2DSP_DSP_PMU_BASE + 0x020u, &dsp_pll, 4u, 1000) == 0 &&
         s2_bridge_read_shm((uint32_t)TG_S2DSP_DSP_PMU_BASE + 0x0fcu, &dsp_sel, 4u, 1000) == 0 &&
         s2_bridge_read_shm((uint32_t)TG_S2DSP_DSP_PMU_BASE + 0x114u, &dsp_div, 4u, 1000) == 0;
-    printf("dsp: %s, failed starts %u, start %.0f us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us",
-           st[state], failed_starts, w[1] / 122.88, w[2], w[3], w[4],
+    printf("dsp: %s, failed starts %u, start %.0f us, longest change of program %u us, blocks=%u late=%u wrong=%u, avg %.1f max %.1f us",
+           st[state], failed_starts, w[1] / 122.88, w[0] >> 16, w[2], w[3], w[4],
            w[2] ? w[5] * 8.0 / w[2] / 624.0 : 0.0, w[6] / 624.0);
     if (pmu_ok) {
         printf(", pll=%08x(m=%u,lk=%u) div=%04x sel=%04x",
@@ -1049,17 +1049,21 @@ static int write_shm_all(uint32_t addr, const uint8_t *p, size_t len) {
     return 0;
 }
 
+/* Which loader the DSP is started with, when the receiver begins */
+static int dsp_arm(uint32_t loader) {
+    uint32_t w[16], got = 0u;
+    if (bridge_xfer_ex(FPVS_CMD_DSP_CTL, 0u, loader, NULL, 0u, w, sizeof w, &got, NULL, 1000) == 0 && got == sizeof w) return 0;
+    fprintf(stderr, "s2_loader: DSP image: no answer to the arm command\n");
+    return -1;
+}
+
 int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len) {
     if (!boot || !image || boot_len == 0u || boot_len > 0x1000u || image_len == 0u || image_len > (size_t)(TG_S2DSP_DSP_MAPS_BASE - TG_S2DSP_DSP_IMAGE_BASE)) return -1;
     if (write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, boot, boot_len) != 0 ||
         write_shm_all((uint32_t)TG_S2DSP_DSP_IMAGE_BASE, image, image_len) != 0) return -1;
     dsp_ref_save(&g_dsp_boot_ref, &g_dsp_boot_ref_len, boot, boot_len);
     dsp_ref_save(&g_dsp_img_ref, &g_dsp_img_ref_len, image, image_len);
-    uint32_t w[16], got = 0u;
-    if (bridge_xfer_ex(FPVS_CMD_DSP_CTL, 0u, (uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE, NULL, 0u, w, sizeof w, &got, NULL, 1000) == 0 &&
-        got == sizeof w) return 0;
-    fprintf(stderr, "s2_loader: DSP image: no answer to the arm command\n");
-    return -1;
+    return dsp_arm((uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE);
 }
 
 static uint8_t *g_burst_ref;      /* what was put there */
@@ -1079,7 +1083,7 @@ int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *i
         memcpy(g_burst_ref + image_len + cells_len, thin, thin_len);
         g_burst_image_len = image_len;
     }
-    return 0;
+    return dsp_arm((uint32_t)TG_S2DSP_DSP_BURST_BOOT_BASE);
 }
 
 uint32_t s2_bridge_burst_sym0(const uint32_t *row, size_t words) {

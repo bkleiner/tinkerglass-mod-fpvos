@@ -598,7 +598,7 @@ static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt)
     return take_data(rx, job->data[blk], n, mcs == 6 ? 2u : mcs == 10 ? 3u : 1u, job->broken[blk] == 0, blk, mac_cnt);
 }
 
-/* Half a burst of a wide link, received and corrected by the DSP's other image */
+/* Half a burst of a wide link, received and corrected by the DSP's other program */
 static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
     const uint8_t *head = slot + 64u + 4u * FPVOS_BURST_HEAD;
     const uint32_t r = rd_le32(head + 4u * FPVOS_BURST_H_RATE), half = rd_le32(head + 4u * FPVOS_BURST_H_HALF), pairs = rd_le32(head + 4u * FPVOS_BURST_H_PAIRS);

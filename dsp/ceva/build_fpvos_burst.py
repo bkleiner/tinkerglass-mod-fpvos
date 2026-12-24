@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """
-build_fpvos_burst.py: the image for the Sparrow2 radio DSP that receives the wide links (assets/fpvos_burst<m>*.bin).
+build_fpvos_burst.py: the part of the Sparrow2 radio DSP's image that receives the wide links (assets/fpvos_burst<m>*.bin).
 
-Unlike build_fpvos_dsp.py's, which works on blocks of 1 ms, it takes a burst symbol by symbol out of the sample ring, and corrects
+It lies in program memory behind build_fpvos_dsp.py's program. Its loader goes on to that one's, so a start brings in both, and the
+5 MHz one begins. The data memory is not enough for both: job OP_OTHER of either fetches the other's constants from the images, which
+stay in SHARERAM, and starts it. No reset is needed for that. Unlike build_fpvos_dsp.py's, which works on blocks of 1 ms, it takes a burst symbol by symbol out of the sample ring, and corrects
 a half burst a few pairs of code words at a time, so that our reply's symbols can go in between. m = 1 (5 MHz), 2 (10) or 4 (20 and
 40 MHz) times 432 used tones; all rates but MCS 10. service/ar8030_burst.c is the same in C, from the transformed symbols on bit for bit;
 include/fpvos_burst.h is what it shares with the AP bridge and the host.
@@ -43,7 +45,7 @@ D = {k: int(v, 0) for k, v in re.findall(r"#define FPVOS_BURST_(\w+)\s+(0x[0-9a-
 K = {k: int(str(v), 0) for k, v in json.loads((ROOT / "contract.json").read_text())["s2dsp"].items()
      if k in ("dsp_burst_boot_base", "dsp_burst_base", "dsp_burst_cells_base", "dsp_burst_thin_base", "dsp_burst_out_base", "dsp_magic", "iq_ring_base")}
 BOOT_BASE, STAGE_BASE, MAGIC = K["dsp_burst_boot_base"], K["dsp_burst_base"], K["dsp_magic"] ^ 0xB
-PMEM_BASE, ENTRY = base.PMEM_BASE, base.ENTRY
+PMEM_BASE = ENTRY = base.WIDE_PMEM
 assert D["MAGIC"] == 0xB
 
 # The mailbox is build_fpvos_dsp.py's. Jobs:
@@ -51,6 +53,7 @@ OP_MEASURE = 1      # a0 = 1,408 samples of two antennas in the ring, a2 = the r
 OP_SYMBOLS = 2      # a0 = symbol k's window in the ring, a1 = k | how many << 8 | FOLLOW, a2, a3 as before. With symbol 0 the turns and the offsets are new
 OP_PAIRS = 3        # a0 = pair p's cells (of the rate), a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0
 OP_REPLY = base.OP_REPLY    # as there
+OP_OTHER = base.OP_OTHER    # back to the 5 MHz program
 MB_MAGIC, MB_OP, MB_A0, MB_JOBS = base.MB_MAGIC, base.MB_OP, base.MB_A0, base.MB_JOBS
 FFT_ARG, FFT_OUT, FFT_SCR = base.FFT_ARG, base.FFT_OUT, 0x190
 IN, LEFT, SYM, TRY, ALONG1, ALL1, SIGNS, HALF = (0x1A0 + 4 * i for i in range(8))   # the next window, how many more, which symbol; ...
@@ -153,7 +156,23 @@ def constants(s: Shape, t: Tables) -> list[tuple[int, bytes]]:
         out += follow_tables(t)
     ends = sorted(out)
     assert all(a + len(x) <= b for (a, x), (b, _) in zip(ends, ends[1:])) and (ONE + 31 * 4 if s.m == 4 else EVERY + len(every)) <= TURN
-    return [(a, x + bytes(-len(x) % 16)) for a, x in out]
+    # In whole 32 bytes: the code behind them in the image must begin at such a place in SHARERAM (tried: from others the chip loads it wrongly)
+    out = [(a, x + bytes(-len(x) % 32)) for a, x in out]
+    ends = sorted(out)
+    assert all(a + len(x) <= b for (a, x), (b, _) in zip(ends, ends[1:])) and (ONE + 31 * 4 if s.m == 4 else EVERY + len(every)) <= TURN
+    return out
+
+
+def fetch_constants(a: ca.CevaAsm, image: bytes, at: int) -> None:
+    """The image's constants to data memory, from where it lies in SHARERAM"""
+    for sec in dsp_container.parse_container(image)[0]:
+        if sec.sec_type == 2:
+            ext = at + sec.offset + dsp_container.HDR_SIZE
+            assert ext % 16 == 0 and sec.dst_addr % 16 == 0 and sec.size % 16 == 0
+            a.mov32_d(ext, 0)
+            a.mov32_d(sec.dst_addr, 1)
+            a.mov32_d(sec.size, 2)
+            base.dma(a, "dma_in")
 
 
 def follow_tables(t: Tables) -> list[tuple[int, bytes]]:
@@ -1724,17 +1743,20 @@ D["BITS_AT"] = 4 * (D["NUM_WORDS"] + D["HEAD_WORDS"])
 MARKS = {1: 12, 2: 27, 4: 56}
 
 
-def build(m: int, lib: ctypes.CDLL) -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int], Shape, Tables]:
+def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int], Shape, Tables]:
+    """`first`: the 5 MHz program's image"""
     s, t = Shape(m), Tables()
     assert lib.ar8030_burst_tables_make(ctypes.byref(t), m) == 0 and t.symbol == s.symbol and t.marks == MARKS[m]
-    boot, boot_words = kern.build_clean_bootstrap(boot_addr=BOOT_BASE, stage_addr=STAGE_BASE, entry_pmem=ENTRY)
+    boot, boot_words = kern.build_clean_bootstrap(boot_addr=BOOT_BASE, stage_addr=STAGE_BASE, entry_pmem=base.BOOT_BASE)
+    # The constants come first: so their places in the image do not depend on the code
+    data = [(2, at, x) for at, x in constants(s, t)]
     a = ca.CevaAsm(PMEM_BASE)
-    a.pad_to(ENTRY)
     a.sp_init_dmem()
     a.vec_init(enable_stride=True, include_modg=True)
     a.vlbf(1, "vps0")
     a.vlbf(3, "vmsn0")
     a.nop(3)
+    fetch_constants(a, dsp_container.pack_container(data), STAGE_BASE)
     for cell in (MB_OP, MB_JOBS, SIGNS):
         const(a, 0, cell)
     const(a, MAGIC, MB_MAGIC)
@@ -1757,7 +1779,16 @@ def build(m: int, lib: ctypes.CDLL) -> tuple[bytes, bytes, ca.CevaAsm, list[int]
     a.nop(3)
     a.br("op_reply", cc="pr0")
     a.nop(1)
+    a.cmp_eq_imm4(1, OP_OTHER, pr=0)
+    a.nop(3)
+    a.br("op_other", cc="pr0")
+    a.nop(1)
     jump(a, "done")
+
+    a.label("op_other")
+    fetch_constants(a, first, base.STAGE_BASE)
+    a.labels["first"] = base.ENTRY
+    jump(a, "first")
 
     a.label("op_reply")
     base.emit_reply(a, s.tables)
@@ -1854,9 +1885,9 @@ def build(m: int, lib: ctypes.CDLL) -> tuple[bytes, bytes, ca.CevaAsm, list[int]
             ldpc.emit_check(a, f"{code}_check", matrix, Pairs.place)
     ldpc.emit_pass(a, "pass", Pairs.place)
     code, words = a.finalize(align_bytes=32)
-    assert len(code) < 0x3F000
+    assert PMEM_BASE + len(code) <= 0x40000
     parts = [(1, PMEM_BASE + o, code[o:o + 4096]) for o in range(0, len(code), 4096)]
-    return boot, dsp_container.pack_container(parts + [(2, at, x) for at, x in constants(s, t)]), a, words, boot_words, s, t
+    return boot, dsp_container.pack_container(data + parts), a, words, boot_words, s, t
 
 
 # ---- the check
@@ -1878,37 +1909,93 @@ RING, RING_BYTES = K["iq_ring_base"], 8 * 89600
 
 
 class Aligned(base.Sim):
-    """The DSP stores vectors at multiples of 64 bytes only; the simulator would do it anywhere. (m = 1, which nothing uses, has two others.)"""
+    """The DSP stores vectors at multiples of 64 bytes only; the simulator would do it anywhere. (m = 1, which nothing uses, has two others, and the
+    5 MHz program is not looked at.)"""
     def _exec_vstdw(self, vk: int, ptr: int, mode_bits: int, pc: int) -> None:
-        assert self.sc[ptr] % 64 == 0, f"a vector stored at {self.sc[ptr]:#x}, PC {pc:#x}"
+        assert pc < PMEM_BASE or self.sc[ptr] % 64 == 0, f"a vector stored at {self.sc[ptr]:#x}, PC {pc:#x}"
         super()._exec_vstdw(vk, ptr, mode_bits, pc)
+
+
+class Loader(ceva_sim.CevaSim):
+    """The simulator, with both DMAs of the loaders"""
+    pmem: dict[int, bytes] = {}
+
+    def _exec_packet(self, idx: int, pc: int) -> int:
+        n = super()._exec_packet(idx, pc)
+        if self.cpm[0x10]:
+            assert self.cpm[0x08] % 32 == 0, f"code at {self.cpm[0x08]:#x}: the chip loads it wrongly"
+            self.pmem[self.cpm[0x0C]] = self.dump_bytes(self.cpm[0x08], self.cpm[0x10])
+            self.cpm[0x10] = 0
+        if self.cpm[0x24]:
+            assert self.cpm[0x24] >> 24 == 0x1C
+            self.load_bytes(self.cpm[0x20], self.dump_bytes(self.cpm[0x1C], self.cpm[0x24] & 0xFFFFFF))
+            self.cpm[0x24] = 0
+        return n
+
+
+def verify_loaders(loaders, images, programs) -> None:
+    """One after the other they bring both programs to their places, and the first one's constants on top."""
+    mem, Loader.pmem = {}, {}
+    for at, words, to in loaders:
+        b = Loader(words, base_addr=at, strict_timing=True, cpm_regs={0x10: 0, 0x24: 0})
+        b.mem = mem
+        for place, x in images:
+            b.load_bytes(place, x)
+        try:
+            b.run(start_addr=at, max_packets=20000)
+            raise AssertionError("the loader does not leave")
+        except ceva_sim.SimError as e:
+            assert f"0x{to:08x}" in str(e), e
+    for at, words in programs:
+        code = ca.swizzle_128(words, pad_word=0x3CA0)
+        assert b"".join(x for o, x in sorted(Loader.pmem.items()) if at <= o < at + len(code)) == code, hex(at)
+    for sec in dsp_container.parse_container(images[0][1])[0]:
+        assert sec.sec_type != 2 or b.dump_bytes(sec.dst_addr, sec.size) == sec.payload
 
 
 def verify(case: int) -> None:
     m, mcs, which, snr, loud, share, passes = CASES[case]
     lib = c_code()
-    boot, image, a, words, boot_words, s, t = build(m, lib)
-    b = ceva_sim.CevaSim(boot_words, base_addr=BOOT_BASE, strict_timing=True, cpm_regs={0x10: 0, 0x24: 0})
-    b.load_bytes(STAGE_BASE, image)
-    try:
-        b.run(start_addr=BOOT_BASE, max_packets=5000)
-        raise AssertionError("the loader does not leave for the image")
-    except ceva_sim.SimError as e:
-        assert f"0x{ENTRY:08x}" in str(e), e
-    idle, ready = a.labels["idle"], a.labels["symbol_ready"]
-    sim = (Aligned if m > 1 else base.Sim)(words, base_addr=PMEM_BASE, strict_timing=True)
-    for sec in dsp_container.parse_container(image)[0]:
-        if sec.sec_type == 2:
-            sim.load_bytes(sec.dst_addr, sec.payload)
-    sim.run(start_addr=ENTRY, stop_at={idle}, max_packets=50000)
-    assert sim.read_u32(MB_MAGIC) == MAGIC and sim.read_u32(MB_OP) == 0
+    boot5, first, a5, words5, boot_words5 = base.build()
+    boot, image, a, words, boot_words, s, t = build(m, lib, first)
+    images = ((base.STAGE_BASE, first), (STAGE_BASE, image))
+    verify_loaders(((BOOT_BASE, boot_words, base.BOOT_BASE), (base.BOOT_BASE, boot_words5, base.ENTRY)), images, ((base.PMEM_BASE, words5), (PMEM_BASE, words)))
+    idle4, idle5, ready = a.labels["idle"], a5.labels["idle"], a.labels["symbol_ready"]
+    idle = idle4                        # of the program that runs
+    # Both programs, as they lie in program memory; the first one's constants, as the loaders leave them
+    sim = (Aligned if m > 1 else base.Sim)(words5 + [0x3CA0] * ((PMEM_BASE - base.PMEM_BASE) // 2 - len(words5)) + words, base_addr=base.PMEM_BASE, strict_timing=True)
+    for at, x in images:
+        sim.load_bytes(at, x)
+    consts = [[sec for sec in dsp_container.parse_container(x)[0] if sec.sec_type == 2] for _, x in images]
+    for sec in consts[0]:
+        sim.load_bytes(sec.dst_addr, sec.payload)
+    sim.run(start_addr=base.ENTRY, stop_at={idle5}, max_packets=50000)
+    assert sim.read_u32(MB_MAGIC) == base.MAGIC and sim.read_u32(MB_OP) == 0
+    taps = sim.dump_bytes(base.COEF, base.PHASES * base.TAPS * 64)
+
+    def other(wide: bool) -> int:
+        """The job that goes on to the wide program, or back"""
+        here, to = (idle5, idle4) if wide else (idle4, idle5)
+        sim.write_u32(MB_MAGIC, 0)
+        sim.write_u32(MB_JOBS, 77)
+        sim.write_u32(MB_OP, OP_OTHER)
+        p0, nxt = sim.pkt, sim._exec_packet((here - base.PMEM_BASE) // 2, here)
+        sim.pkt += 1
+        sim.run(start_addr=base.PMEM_BASE + 2 * nxt, stop_at={to}, max_packets=sim.pkt + 50_000)
+        assert [sim.read_u32(c) for c in (MB_MAGIC, MB_OP, MB_JOBS)] == [MAGIC if wide else base.MAGIC, 0, 0]
+        for sec in consts[wide]:
+            assert sim.dump_bytes(sec.dst_addr, sec.size) == sec.payload, f"constants at {sec.dst_addr:#x}"
+        assert wide or sim.dump_bytes(base.COEF, len(taps)) == taps
+        return sim.pkt - p0
+
+    there = other(True)
 
     def job(op: int, *args: int, at_ready=None) -> int:
         for i, v in enumerate(args):
             sim.write_u32(MB_A0 + 4 * i, v & 0xFFFFFFFF)
         sim.write_u32(MB_OP, op)
         p0, jobs = sim.pkt, sim.read_u32(MB_JOBS)
-        here = PMEM_BASE + 2 * sim._exec_packet((idle - PMEM_BASE) // 2, idle)
+        here = base.PMEM_BASE + 2 * sim._exec_packet((idle - base.PMEM_BASE) // 2, idle)
         sim.pkt += 1
         if at_ready:
             sim.run(start_addr=here, stop_at={ready}, max_packets=sim.pkt + 200_000)
@@ -2022,6 +2109,14 @@ def verify(case: int) -> None:
         print(f"MCS {mcs}, {snr} dB, half {half}: bits as in C, {wrong} words wrong after {passes - left} passes, {used} packets")
     print(f"symbols: up to {far} from the C transform; packets: header {most['header']}, data {most['data']}" + (f"; of the pilots taken over: {dict(much)}" if st.follow else ""))
 
+    # Back at 5 MHz, over what the wide program left in data memory; and there once more
+    back = other(False)
+    idle, rnd = idle5, __import__("random").Random(4)
+    base.verify_reply(sim, job, rnd, 0x73101870)
+    base.verify_soft(sim, job, 0x732F0000 + 2 * base.RING_BLOCK, 0x732D0000, *base.SOFT_CASES[case % len(base.SOFT_CASES)])
+    other(True)
+    print(f"from one program to the other: {there} packets there, {back} back, without the DMA")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
@@ -2032,12 +2127,15 @@ def main() -> int:
     if args.case is not None:
         verify(args.case)
         return 0
-    lib = c_code()
-    built = {m: build(m, lib)[:2] for m in (1, 2, 4)}
+    lib, first = c_code(), base.build()[1]
+    built = {m: build(m, lib, first)[:2] for m in (1, 2, 4)}
     assert STAGE_BASE + max(len(i) for _, i in built.values()) <= K["dsp_burst_cells_base"], "the image reaches into the code words' tables"
     if any([p.wait() for p in [subprocess.Popen([sys.executable, __file__, "--case", str(i)]) for i in range(len(CASES))]]):
         return 1
     rc = 0
+    if (ROOT / "assets" / "fpvos_dsp.bin").read_bytes() != first:
+        print("fpvos_dsp.bin: DIFFERS from what this part goes with: build_fpvos_dsp.py first")
+        return 1
     assert all(b == built[4][0] for b, _ in built.values()), "one loader for all"
     for name, data in (("fpvos_burst_boot.bin", built[4][0]), *((f"fpvos_burst{m}.bin", built[m][1]) for m in built)):
         p = ROOT / "assets" / name

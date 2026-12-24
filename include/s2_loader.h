@@ -80,8 +80,8 @@ int s2_bridge_read_shm(uint32_t addr, void *out, size_t len, int timeout_ms);
 int s2_bridge_write_shm(uint32_t addr, const void *data, size_t len, int timeout_ms);
 int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int timeout_ms);
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
-/* The DSP's other image, for links of 10, 20 and 40 MHz, and the places of its code words' cells: into memory the radio does not use.
- * The bridge starts it on an order (FPVOS_BURST_ORDER). _check: is all of it still there? 0: yes */
+/* After s2_bridge_dsp_image(): the image's other part, the program for links of 10, 20 and 40 MHz, and the places of its code words' cells: into
+ * memory our own L1C does not use (the stock one does). The DSP then starts with both. The bridge goes over to it on an order (FPVOS_BURST_ORDER). _check: is all of it still there? 0: yes */
 int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE], const uint32_t thin[FPVOS_BURST_THIN_ALL]);
 /* Its symbol 0 (ar8030_burst_sym0_row()) is to be another: returns where it has to be written, 0: nowhere. Only for the check to know it. */
 uint32_t s2_bridge_burst_sym0(const uint32_t *row, size_t words);

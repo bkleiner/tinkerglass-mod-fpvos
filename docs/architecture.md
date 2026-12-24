@@ -123,15 +123,18 @@ The replies go with the bursts. The host works out the first one's time; the bri
 from then on sets the replies' clock itself, every 128 bursts. The host still compares with its own rhythm once a second and
 would correct a difference over 0.5 us.
 
-**Wide links** (the setting "Max bandwidth"; `join --width=auto:MAX`, or `10`, `20`, `40` for just that one; our own L1C only). A second DSP image (`build_fpvos_burst.py`, one file per width) takes a burst
+**Wide links** (the setting "Max bandwidth"; `join --width=auto:MAX`, or `10`, `20`, `40` for just that one; our own L1C only). A second program in the DSP's image (`build_fpvos_burst.py`, one file per width) takes a burst
 symbol by symbol straight out of the ring as the samples arrive, not in blocks of 1 ms: at 44.8 MS/s the ring holds 2 ms, and a burst is 1.35.
 It works at the radio's rate, with a transform of 1,024 or 2,048 points, corrects two pairs of code words a job, and `ar8030_burst.c` is the same in C.
 
-- *Memory.* The images, the tables of the code words' cells and the slots for USB lie at `dsp_burst_base` to 0x73278000, which the radio does not
-  use: `join` compares the image and the tables with what it wrote at the end of every run. The ring and the first image's tables stay where they were.
+- *Two programs, one image.* Both lie in program memory from the start on: the 5 MHz one from 0x2c0, the wide one from 0x20000 (its loader runs first and
+  goes on to the other's). Data memory is not enough for both. So job 9 of either fetches the other's constants from the image, which stays in SHARERAM, and starts
+  it: no reset, no loading of code. If the DSP does not answer, the bridge starts it anew, which ends in the 5 MHz program.
+- *Memory.* The wide program's part of the image, the tables of the code words' cells and the slots for USB lie at `dsp_burst_base` to 0x73278000, which the radio does not
+  use: `join` compares the image and the tables with what it wrote at the end of every run. The ring and the 5 MHz program's part and tables stay where they were.
   Symbol 0 in the image is one air unit's (`FPVOS_BURST_ID_BUILT`): `join` writes the real one's over it ahead of its first order for a width.
 - *The change-over.* The host asks the air unit for the width and gives the bridge the order (`FPVOS_BURST_ORDER`). When two bursts in a row are
-  missing, the air unit has changed: the bridge stops the replies, boots the DSP with the other image, sets the radio's rate, and measures where the
+  missing, the air unit has changed: the bridge stops the replies, has the DSP go over to the other program, sets the radio's rate, and measures where the
   ring's pointer is against the radio's clock. Data flows again 0.1 s after the request.
 - *Bursts* (`fpvos_wide.h`). The bridge looks for the edge in power, every 4,096 samples and then closer. Symbol 0 comes 31/16 of a transform later: before it
   there is a pattern of period 512 samples (at 11.2 MS/s) that we make no use of. From then on position, period and carrier follow the DSP's numbers,
@@ -150,7 +153,7 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Order of work* (`burst_step()`): samples first, they do not wait; then the replies' symbols; then the code words, with as many passes as there is time
   for until the ring goes over the second half, or the next burst comes.
 - *Replies.* The period is the width's, 4,233.64 us at 40 MHz. They follow symbol 0 as at 5 MHz, 40 us later at 20 MHz and 1,271 us sooner at 40.
-- *From one width to another.* 20 and 40 MHz have one image. With an order for the other one, three missing bursts mean that the air unit has gone there: the
+- *From one width to another.* 20 and 40 MHz have one program. With an order for the other one, three missing bursts mean that the air unit has gone there: the
   bridge sets the radio's rate and looks for the edge. If it finds nothing for 120 ms it looks at the width before, and so on in turn.
 - *Without a gap.* The air unit never repeats the first burst at the new width, so a missed one is lost. It announces the change: in the last two bursts
   at the old width fixed tones of the header are turned round (`fpvos_wide_says()`; 6 at 5 MHz, 32 at 20 and 40; seen in 28 of 28 changes). After the second
@@ -158,12 +161,12 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   place (`fpvos_wide_carry()`, `fpvos_track_place()`) and need not search. The place is right to 5 us mostly, but up to 92 us off were seen: a
   window next to symbol 0 tells how far it is off (`fpvos_wide_aligned()`), and the ring still has the burst. Not from 10 MHz, whose announcement is not known.
 - *Back.* With the order to leave (`FPVOS_BURST_ORDER_LEAVE`) after three missing bursts, else after 0.5 s without one, or at once when the login is gone, the
-  bridge boots the first image again, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: a reset
+  bridge goes back to the 5 MHz program, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: else it would not take the next, and a reset
   with the DSP's DMA under way stops the bus, and the bridge with it. The air unit is back at 5 MHz by itself after about 1 s without replies.
 - *Which rates.* MCS -1, 0, 3, 5, 6 and 8 at every width. MCS 10 is received at 5 MHz only (`ar8030_rx_wide.c` knows it at the others too). The tables of
   the cells take 32 bits an entry for MCS 6 and 8 and 16 for the others (`dsp_burst_thin_base`), else they would not fit.
 - *Which width* (`fpvos_width.h`, run by the host). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
-  another image. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
+  another build of the program. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
   error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more; to 40
   after 1 s with enough at MCS 8. Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 or when the rate falls below that; from 20 to 5
   when not even MCS 0 has held for 0.5 s, or when most of 1 s failed and the rate stayed the same all the same (the air unit does not hear our requests). A step that did not

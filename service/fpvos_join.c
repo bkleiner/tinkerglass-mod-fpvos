@@ -172,7 +172,7 @@ typedef struct {
     int              probe_mcs;     /* FPVOS_JOIN_PROBE=MCS (bench): ask for a rate we cannot read, record samples, go back */
     int              probe;         /* PROBE_* */
     int              wide_req;      /* under a_mu: 2 = tell the bridge to take 22.4 MS/s, 3 = 44.8, 1 = back */
-    int              width;         /* the DSP's other image is there: for links of up to so many MHz; 0: 5 MHz as ever */
+    int              width;         /* the DSP's other program is there: for links of up to so many MHz; 0: 5 MHz as ever */
     fpvos_width      widths;        /* --width=auto:MHZ, or --width=5, 10, 20 or 40 for that one and no other */
     int              width_step;    /* the one the bridge has its order for */
     uint64_t         width_ask;     /* last request */
@@ -652,7 +652,7 @@ static void join_width_setting(join_ctx *c) {
     const int most = fpvos_setting_width();
     if (!c->session || c->widths.fixed || !c->widths.most || most == c->widths.most) return;
     printf("join: width: up to %d MHz from now on\n", most);
-    if (c->width && (most == 10) != (c->width == 10)) { /* another image */
+    if (c->width && (most == 10) != (c->width == 10)) { /* another program */
         c->end = FPVOS_END_SETTING;
         g_stop = 1;
         return;

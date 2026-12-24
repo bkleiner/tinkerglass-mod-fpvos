@@ -1,4 +1,4 @@
-/* The other image for the Sparrow2 radio DSP (dsp/ceva/build_fpvos_burst.py): for the wide links it takes a burst symbol by
+/* The other program in the Sparrow2 radio DSP's image (dsp/ceva/build_fpvos_burst.py): for the wide links it takes a burst symbol by
  * symbol straight out of the sample ring, as they arrive, not in blocks of 1 ms. What it, the AP bridge and the host agree on.
  * A link of 5, 10 or 20 MHz has m = 1, 2 or 4 times 432 used tones; 40 MHz is the signal of 20 MHz played twice as fast.
  * service/ar8030_burst.c is the same in C, bit for bit.
@@ -64,9 +64,10 @@
 #define FPVOS_BURST_THIN      1152   /* words, a pair's */
 #define FPVOS_BURST_THIN_ALL  (24 * FPVOS_BURST_THIN)
 
-/* Where they are in DMEM, besides the other image's mailbox: jobs 1 (a0 = 1,408 samples in the ring, a2 = its end, a3 = its size: what the
+/* Where they are in DMEM, besides the 5 MHz program's mailbox: jobs 1 (a0 = 1,408 samples in the ring, a2 = its end, a3 = its size: what the
  * antennas have together, as fpvos_comb_measure() has it), 2 (a0 = symbol k's window there, a1 = k | how many << 8 | 1 << 16: the channel follows the pilots, 20 and 40 MHz only; a2, a3), 3 (a0 = pair p's
- * cells, a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0), and 6 */
+ * cells, a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0), 6, and 9: back to the 5 MHz program, whose job 9
+ * comes here. Each fetches its own constants, which stay in the image in SHARERAM */
 #define FPVOS_BURST_AT_NUM    0x200
 #define FPVOS_BURST_AT_HEAD   0x3c0
 #define FPVOS_BURST_AT_COV    0x480
@@ -88,15 +89,15 @@ static inline uint32_t fpvos_burst_cells(uint32_t rate, uint32_t pair) {
 #define FPVOS_BURST_SLOT      8192
 #define FPVOS_BURST_SLOT_TLM  7936
 #define FPVOS_BURST_MARK      0x42000000u /* in the head's word 6, | the link's MHz */
-/* The order (DUPLEX_OP_WIDE): a0 = this | MHz, 0 = back to 5 MHz and the first image; a1 = how many ticks (122.88 MHz, signed) later than at
+/* The order (DUPLEX_OP_WIDE): a0 = this | MHz, 0 = back to 5 MHz and its program; a1 = how many ticks (122.88 MHz, signed) later than at
  * 5 MHz the replies follow the bursts. The bridge changes over once the air unit has. */
 #define FPVOS_BURST_ORDER     0x100u
 #define FPVOS_BURST_ORDER_NOW 0x200u /* bench: at once */
 #define FPVOS_BURST_ORDER_LEAVE 0x400u /* back to 5 MHz, once the air unit has gone there. An order for 20 MHz at 40, or for 40 at 20, is
-                                        * carried out in the same way: these have one image */
-#define FPVOS_BURST_ORDER_FOLLOW 0x800u /* with any of these: the channel follows the pilots, where the image can do it */
+                                        * carried out in the same way: these have one program */
+#define FPVOS_BURST_ORDER_FOLLOW 0x800u /* with any of these: the channel follows the pilots, where the program can do it */
 
-/* Job 2's a1 for `n` symbols from k on, on a link of `mhz`. The image for 10 MHz cannot do it. */
+/* Job 2's a1 for `n` symbols from k on, on a link of `mhz`. The program for 10 MHz cannot do it. */
 static inline uint32_t fpvos_burst_follows(uint32_t order, uint32_t mhz) { return (order & FPVOS_BURST_ORDER_FOLLOW) && mhz >= 20u; }
 static inline uint32_t fpvos_burst_windows(uint32_t order, uint32_t mhz, uint32_t k, uint32_t n) { return k | n << 8 | fpvos_burst_follows(order, mhz) << 16; }
 
