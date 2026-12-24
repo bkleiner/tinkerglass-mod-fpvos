@@ -6,7 +6,7 @@
  *   - Type 5: Air unit periodic report (SoC temp, TX power setting, TSSI dBm, standby)
  *
  * Commands (ground -> air, FE A5 + CRC-32C envelope):
- *   - 0x20 keyframe, 0x22 TX power, 0x23 standby, 0x24 width (4=10MHz, 5=20MHz),
+ *   - 0x08 video mode, 0x20 keyframe, 0x22 TX power, 0x23 standby, 0x24 width (4=10MHz, 5=20MHz),
  *     0x25 rate strategy, 0x28 start video
  *
  * Derived from apoorv1in/fpvDROID native/ar8030/osd.h & native/fpvos/reply_make.h
@@ -30,6 +30,7 @@ extern "C" {
 #define AR8030_MSP_MAX_SIZE  8192u
 
 /* Ground -> air FE A5 command IDs */
+#define AR8030_CMD_VIDEO_MODE 0x08u /* payload: channel (0: live view), u16 LE width, height, u8 pictures a second. It is kept there */
 #define AR8030_CMD_KEYFRAME  0x20u
 #define AR8030_CMD_POWER     0x22u
 #define AR8030_CMD_STANDBY   0x23u

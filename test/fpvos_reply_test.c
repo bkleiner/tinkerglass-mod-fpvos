@@ -348,6 +348,15 @@ static void test_link(void) {
         assert(p.payloads[0].data[6] == (i < 8 ? 0x28u : 0x20u) && p.payloads[0].data[3] == (i < 8 ? 7u : 8u));
     }
 
+    /* another video mode: eight times under one number */
+    fpvos_link_ask_mode(&l, 1280u, 720u, 90u);
+    for (int i = 0; i < 9; i++) {
+        assert(fpvos_link_commands(&l) == (i < 8));
+        const size_t n = fpvos_link_next(&l, &seq, packet, ctl);
+        assert(n && open8030_mac_parse(packet, n, &p) == 0 && p.payload_count == (i < 8));
+        if (i < 8) assert(p.payloads[0].port == 3u && p.payloads[0].data[3] == 9u && !memcmp(p.payloads[0].data + 6, "\x08\0\0\5\xd0\2\x5a", 8));
+    }
+
     fpvos_link_ask_rate(&l, 6, 3u);
     int asked = 0, held = 0;
     for (int i = 0; i < 11; i++) {

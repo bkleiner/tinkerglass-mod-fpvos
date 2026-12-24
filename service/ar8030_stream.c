@@ -159,6 +159,7 @@ static void handle_record(ar8030_video_stream *s, const uint8_t *rec) {
     s->records++;
     if (!track_picture(s, rec)) return;
     take_times(s, rec);
+    s->mode = (ar8030_picture_mode){ le16(rec + AR8030_REC_WIDTH), le16(rec + AR8030_REC_HEIGHT), rec[AR8030_REC_FPS] };
 
     const uint8_t *pay = rec + AR8030_REC_HEADER_LEN + rec[31];
     size_t len = (size_t)rec[4] | ((size_t)rec[5] << 8) | ((size_t)rec[6] << 16) | ((size_t)rec[7] << 24);

@@ -33,8 +33,9 @@ typedef struct {
     uint32_t logins, links;       /* times it said so, times it took us */
     int      foreign;             /* it does not serve our address */
     uint8_t  seq, msg_no;
-    uint32_t start_left, width_left, key_left;
-    uint8_t  start_no, key_no, width;
+    uint32_t start_left, width_left, key_left, mode_left;
+    uint8_t  start_no, key_no, mode_no, width;
+    uint8_t  mode[6];             /* the video mode asked for, as it is sent */
     int      mcs;                 /* the rate last asked for */
     uint32_t mcs_left;            /* replies that still ask */
 } fpvos_link;
@@ -51,6 +52,15 @@ static inline void fpvos_link_init(fpvos_link *l, const uint8_t ground[4], uint8
 static inline void fpvos_link_ask_keyframe(fpvos_link *l) {
     l->key_left = FPVOS_LINK_REPEAT;
     l->key_no = l->msg_no++;
+}
+
+/* The size and rate of the video. The air unit starts its camera anew for it each time, also for the one it has, and keeps it
+ * over a restart; one it does not have becomes another. */
+static inline void fpvos_link_ask_mode(fpvos_link *l, unsigned width, unsigned height, unsigned fps) {
+    const uint8_t m[6] = { 0u, (uint8_t)width, (uint8_t)(width >> 8), (uint8_t)height, (uint8_t)(height >> 8), (uint8_t)fps };
+    memcpy(l->mode, m, sizeof m);
+    l->mode_left = FPVOS_LINK_REPEAT;
+    l->mode_no = l->msg_no++;
 }
 
 /* The air unit holds its video back until told, and says nothing about a command it did not get. */
@@ -114,7 +124,7 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
     if (l->login) return 0;
     l->login = 1;
     l->logins++;
-    l->start_left = l->width_left = l->key_left = l->mcs_left = 0u;
+    l->start_left = l->width_left = l->key_left = l->mode_left = l->mcs_left = 0u;
     l->mcs = FPVOS_LINK_NO_MCS;
     return 1;
 }
@@ -142,6 +152,9 @@ static inline size_t fpvos_link_next(fpvos_link *l, uint8_t *seq, uint8_t packet
         l->width_left--;
         n = open8030_port0_encode(9u, &l->width, 1u, cmd, sizeof cmd);
         port = 0u;
+    } else if (!l->login && l->mode_left) {
+        l->mode_left--;
+        n = ar8030_build_air_cmd(l->mode_no, AR8030_CMD_VIDEO_MODE, l->mode, sizeof l->mode, cmd, sizeof cmd);
     } else if (!l->login && l->key_left) {
         l->key_left--;
         n = ar8030_build_air_cmd(l->key_no, AR8030_CMD_KEYFRAME, &on, 1u, cmd, sizeof cmd);
@@ -173,10 +186,15 @@ static inline int fpvos_link_message(fpvos_link *l, uint8_t seq, double carrier_
     return 0;
 }
 
+/* Is there a command that has not been said often enough? The modem says only what it is told to: without this it never goes out. */
+static inline int fpvos_link_commands(const fpvos_link *l) {
+    return l->start_left || l->width_left || l->mode_left || l->key_left;
+}
+
 /* The same without what is only said some times: what the modem goes on saying by itself */
 static inline fpvos_link fpvos_link_always(const fpvos_link *l) {
     fpvos_link a = *l;
-    a.start_left = a.width_left = a.key_left = a.mcs_left = 0u;
+    a.start_left = a.width_left = a.key_left = a.mode_left = a.mcs_left = 0u;
     return a;
 }
 

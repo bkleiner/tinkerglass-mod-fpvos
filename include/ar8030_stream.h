@@ -24,6 +24,9 @@ extern "C" {
 
 #define AR8030_REC_HEADER_MAGIC  0x80u
 #define AR8030_REC_HEADER_LEN    42u
+#define AR8030_REC_FPS           9u
+#define AR8030_REC_WIDTH         14u    /* u16 LE */
+#define AR8030_REC_HEIGHT        16u    /* u16 LE */
 #define AR8030_REC_SLICE         32u    /* which slice of the picture: */
 #define AR8030_SLICE_INDEX       0x1fu
 #define AR8030_SLICE_MORE        0x20u  /* others follow */
@@ -49,6 +52,10 @@ typedef struct {
 } ar8030_air_times;
 
 typedef struct {
+    unsigned width, height, fps;
+} ar8030_picture_mode;
+
+typedef struct {
     ar8030_au_cb     on_au;
     ar8030_damage_cb on_damage;
     void            *ctx;
@@ -68,6 +75,7 @@ typedef struct {
     size_t   au_cap;
 
     int32_t  pic_counter;
+    ar8030_picture_mode mode; /* as `air`; zeros: not known */
     ar8030_air_times air;  /* of the picture being put together; in on_au: of that one */
     uint8_t  started;
     uint8_t  has_slice;

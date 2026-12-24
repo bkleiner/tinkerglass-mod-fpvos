@@ -181,12 +181,16 @@ static void test_video_stream_records_and_framing(void) {
     h4[AR8030_REC_FEATURES] = AR8030_FEATURE_TIMES;
     memcpy(h4 + AR8030_REC_PTS, "\x40\x42\x0f\0\1\0\0\0", 8);
     memcpy(h4 + AR8030_REC_T_ENCODED, "\x78\x05\x2c\x01", 4); /* 14 ms, 3 ms */
+    h4[AR8030_REC_FPS] = 90u;
+    memcpy(h4 + AR8030_REC_WIDTH, "\x00\x05", 2);
+    memcpy(h4 + AR8030_REC_HEIGHT, "\xd0\x02", 2);
     unsigned sum4 = 0u;
     for (unsigned i = 2u; i < AR8030_REC_HEADER_LEN; i++) sum4 += h4[i];
     h4[1] = (uint8_t)sum4;
     assert(ar8030_stream_init(&vs, on_au, on_damage, &ctx) == 0);
     ar8030_stream_push(&vs, wire, off);
     assert(vs.records == 4 && vs.air.known && vs.air.capture_us == 0x1000f4240ull && vs.air.sent_us == 17000u);
+    assert(vs.mode.width == 1280u && vs.mode.height == 720u && vs.mode.fps == 90u);
     ar8030_stream_free(&vs);
 
     /* Flip one byte inside record 2 payload -> must be flagged as bad_record */

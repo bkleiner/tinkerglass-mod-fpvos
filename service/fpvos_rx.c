@@ -1992,6 +1992,10 @@ const ar8030_osd_parser *fpvos_rx_osd(const fpvos_rx *rx) {
     return rx ? &rx->osd : NULL;
 }
 
+ar8030_picture_mode fpvos_rx_picture_mode(const fpvos_rx *rx) {
+    return rx && rx->vstream_ok ? rx->vstream.mode : (ar8030_picture_mode){ 0 };
+}
+
 const ar8030_air_times *fpvos_rx_air_times(const fpvos_rx *rx) {
     return rx && rx->vstream_ok && rx->vstream.air.known ? &rx->vstream.air : NULL;
 }
