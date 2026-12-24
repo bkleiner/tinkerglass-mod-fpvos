@@ -222,73 +222,210 @@ next_word = lambda unit: ca.enc_ldw(6, A_WORD, post_inc=True, unit=unit)
 through = lambda s, ptr: [i for i, (k, a, _) in enumerate(s.ops) if k == "ld" and a[0] == ptr or k == "st" and a[1] == ptr]
 
 
-def kernel_in(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
-    """An edge into its row: column (r0) less what the row said (r1); value, size and sign to (r2); least, next and sign so far
-    from (r3) to (A_STATE). vc0 = -15. Sets r0 and r3 for the next edge."""
-    s = Sched(FREE)
-    s.end = end
-    s.scalar("sc", mov(A_STATE, "r5"))
-    for _ in range(VECS):
-        t = s.alu("vsub16", s.ld(0), s.ld(1))
-        g = s.shr(t, 0)
-        size = s.alu("vsub16", s.alu("vxor", t, g), g)
-        least, nxt, odd = s.ld(3), s.ld(3), s.ld(3)
-        d = s.alu("vsub16", size, least)
-        d = s.alu("vand", d, s.shr(d, 0))
-        up = s.alu("vsub16", size, d)
-        e = s.alu("vsub16", up, nxt)
-        e = s.alu("vand", e, s.shr(e, 0))
-        for v in (t, size, g):
-            s.st(v, 2)
-        for v in (s.alu("vadd16", least, d), s.alu("vadd16", nxt, e), s.alu("vxor", odd, g)):
-            s.st(v, 5)
-    s.need(through(s, 5)[0], 0, 3)
-    word = s.scalar("ls", next_word)
-    s.scalar("sc", mov(A_WORD, "r0"), [(word, 5), (through(s, 0)[-1], 1)], 3)
-    s.scalar("sc", mov(A_STATE, "r3"), [(through(s, 3)[-1], 1)], 3)
-    return s.run(a, *how)
+def round_in() -> Round:
+    """An edge into its row: column (r0) less what the row said (r1); size, value and sign to (r2); least, next and sign so far from (r3) to
+    (r5), both at A_STATE again for the next edge. vc0 = -15. A negative value's size is one less (ones' complement): an operation saved."""
+    ops = [("ld", 0), ("ld", 1), ("vsub16", 0, 1), ("vshiftw", 2, 0), ("vxor", 2, 3),       # 2 value, 3 sign, 4 size
+           ("ld", 3), ("ld", 3), ("ld", 3),                                                 # least, next, sign
+           ("vsub16", 4, 5), ("vshiftw", 8, 0), ("vand", 8, 9),                             # 10: least goes down by
+           ("vsub16", 4, 10), ("vsub16", 11, 6), ("vshiftw", 12, 0), ("vand", 12, 13),      # 14: next does
+           ("vadd16", 5, 10), ("vadd16", 6, 14), ("vxor", 7, 3),
+           ("st", 4, 2), ("st", 2, 2), ("st", 3, 2), ("st", 15, 5), ("st", 16, 5), ("st", 17, 5)]
+
+    def scalars(at, m, lead):
+        r0 = at[0][1] + 1
+        return [(mov(A_WORD, "r0"), "sc", r0, at[0][0] + m - 3), (mov(A_STATE, "r3"), "sc", at[3][1] + 1, at[3][0] + m - 3),
+                (mov(A_STATE, "r5"), "sc", at[5][1] + 1 - m, at[5][0] - 3), (next_word, "ls", lead, r0 - 5)]
+    return Round(ops, 13, scalars, spill=(2,))
 
 
 def kernel_mid(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
-    """Between: least and next times 1 - 1/2^LESS (vc1 = -LESS); (r3) to (r5): least + 1, that of least, the difference, sign. vo3 = ones."""
-    s = Sched(FREE[:-1])
+    """Between: least and next times 1 - 1/2^LESS (vc1 = -LESS): lo and hi. (r3) to (r5): least, hi with the row's sign, what makes lo of hi."""
+    s = Sched(FREE)
     s.end = end
     for _ in range(VECS):
         least, nxt, odd = s.ld(3), s.ld(3), s.ld(3)
         lo = s.alu("vsub16", least, s.shr(least, 1))
         hi = s.alu("vsub16", nxt, s.shr(nxt, 1))
-        for v in (s.alu("vadd16", "vo3", least), lo, s.alu("vsub16", hi, lo), odd):
+        for v in (least, s.alu("vxor", hi, odd), s.alu("vxor", lo, hi)):
             s.st(v, 5)
     return s.run(a, *how)
 
 
-def kernel_out(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
+def round_out() -> Round:
     """And back out: from (r2) and (r3); what the row says to (r1), the column to where A_WORD says, twice. Loads the next word,
     sets r3 for the next edge."""
-    s = Sched(FREE)
-    s.end = end
-    to = s.scalar("sc", mov(A_WORD, "r0"))
-    twice = s.scalar("m", lambda: ca.enc_add(A_WORD, A_DOWN, A_TWICE))
-    also = s.scalar("sc", mov(A_TWICE, "r4"), [(twice, 5)])
-    s.scalar("ls", next_word, [(to, 1), (twice, 1)], 5)
-    for _ in range(VECS):
-        t, size, g = s.ld(2), s.ld(2), s.ld(2)
-        over, lo, more, odd = s.ld(3), s.ld(3), s.ld(3), s.ld(3)
-        c = s.alu("vsub16", size, over)
-        m = s.alu("vadd16", lo, s.alu("vand", s.shr(c, 0), more))
-        ng = s.alu("vxor", g, odd)
-        m = s.alu("vsub16", s.alu("vxor", m, ng), ng)
-        o = s.alu("vadd16", m, t)
-        s.st(m, 1)
-        s.st(o, 0)
-        s.st(o, 4)
-    s.need(through(s, 0)[0], to, 3)
-    s.need(through(s, 4)[0], also, 3)
-    s.scalar("sc", mov(A_MID, "r3"), [(through(s, 3)[-1], 1)], 3)
-    return s.run(a, *how)
+    ops = [("ld", 2), ("ld", 2), ("ld", 2), ("ld", 3), ("ld", 3), ("ld", 3),                # size, value, sign; least, hi, more
+           ("vsub16", 3, 0), ("vshiftw", 6, 0), ("vand", 7, 5),                             # 7: all ones where it is not the least
+           ("vxor", 8, 4), ("vxor", 9, 2), ("vadd16", 10, 1),
+           ("st", 10, 1), ("st", 11, 0), ("st", 11, 4)]
+
+    def scalars(at, m, lead):
+        r0, r4 = (at[0][1] + 1 - m, at[0][0] - 3), (at[4][1] + 1 - m, at[4][0] - 3)
+        return [(lambda: ca.enc_add(A_WORD, A_DOWN, A_TWICE), "m", 0, r4[1] - 5), (mov(A_TWICE, "r4"), "sc", *r4, (0, 5)),
+                (mov(A_WORD, "r0"), "sc", *r0), (mov(A_MID, "r3"), "sc", at[3][1] + 1, at[3][0] + m - 3),
+                (next_word, "ls", lead, m - 5, (0, 1), (2, 1))]
+    return Round(ops, 6, scalars)
 
 
-HOW = {"in": (29, 4), "mid": (6, 3), "out": (249, 4)}      # search()'s
+HOW = {"in": 36971, "mid": (0, 3), "out": 17247}      # search()'s
+SPILL = 6                       # vectors
+
+
+class Round:
+    """A loop's round of VECS vectors that all go through the same steps, one vector every `every` packets, and the next round begins
+    before the last one is through: with one VB operation in every packet nothing waits. `ops`: a vector's, as Sched's:
+    ("ld", pointer), ("st", value, pointer), ("vshiftw", value, vc), (alu, value, value). The first `lead` packets of a round
+    are the last ones of the loop's body; so they stand once before the loop, and after it they have run once too often: no store may be
+    among them but through a pointer in `spill`."""
+    LAT = {"vxor": 2, "ld": 1}
+
+    def __init__(self, ops: list[tuple], every: int, scalars, spill: tuple = ()) -> None:
+        self.ops, self.every, self.size, self.scalars, self.spill = ops, every, every * VECS, scalars, spill
+
+    def vector(self, rnd: random.Random) -> list[int] | None:
+        """When each operation of a vector goes, or nothing: every one as early as it can but for some chance."""
+        ops, d = self.ops, self.every
+        vb, mem, store = [0] * d, [0] * d, [0] * d
+        idle = rnd.choice((0.0, 0.1, 0.25))
+        users = [[j for j, o in enumerate(ops) if o[0] != "ld" and i in (o[1:2] if o[0] in ("st", "vshiftw") else o[1:])] for i in range(len(ops))]
+        # Longest way to the end first
+        far = [0.0] * len(ops)
+        for i in reversed(range(len(ops))):
+            far[i] = max([far[j] + self.LAT.get(ops[i][0], 3) for j in users[i]] + [0]) + rnd.uniform(0, 4)
+        when = [None] * len(ops)
+        ptr = [o[1] if o[0] == "ld" else o[2] if o[0] == "st" else None for o in ops]
+        for t in range(6 * d + 24):
+            for i in sorted((i for i in range(len(ops)) if when[i] is None), key=lambda i: -far[i]):
+                o, s = ops[i], t % d
+                args = () if o[0] == "ld" else o[1:2] if o[0] in ("st", "vshiftw") else o[1:]
+                if any(when[x] is None or when[x] + self.LAT.get(ops[x][0], 3) > t for x in args) or rnd.random() < idle:
+                    continue
+                if ptr[i] is None:
+                    if vb[s]:
+                        continue
+                    vb[s] = 1
+                else:
+                    q = ptr[i]
+                    before = [j for j in range(i) if ptr[j] == q]
+                    if any(when[j] is None or when[j] >= t for j in before) or mem[s] >= 2 or o[0] == "st" and store[s] \
+                            or before and t - when[before[0]] >= d:
+                        continue
+                    mem[s] += 1
+                    store[s] += o[0] == "st"
+                when[i] = t
+            if None not in when:
+                return when
+        return None
+
+    def registers(self, when: list[int], busy: set, rnd: random.Random, tight: bool):
+        """A register for every value of the round, `busy`: the packets with something beside the VB operation; and which of those are full."""
+        ops, d, m = self.ops, self.every, self.size
+        users = [[j for j, o in enumerate(ops) if o[0] != "ld" and i in (o[1:2] if o[0] in ("st", "vshiftw") else o[1:])] for i in range(len(ops))]
+        taken = {r: set() for r in range(16)}
+        reg = {}
+        values = [(when[i] + v * d, i, v) for v in range(VECS) for i, o in enumerate(ops) if o[0] != "st"]
+        hard = {}
+        for i, o in enumerate(ops):
+            if o[0] not in ("ld", "st", "vshiftw"):
+                hard.setdefault(o[2], []).append((i, o[1] if o[0] != "vsub16" else None))
+                if o[0] != "vsub16":
+                    hard.setdefault(o[1], []).append((i, o[2]))
+        for t, i, v in sorted(values):
+            span = {x % m for x in range(t, max(when[j] for j in users[i]) + v * d + 1)}
+            low = any((when[j] + v * d) % m in busy and (other is None or reg.get((other, v), 0) >= 8) for j, other in hard.get(i, ()))
+            can = [r for r in range(8 if low else 12 if ops[i][0] == "ld" else 16) if not taken[r] & span]
+            if not can:
+                return None
+            stored = any(ops[j][0] == "st" for j in users[i])
+            # The one whose gap this fills best; those below 8 are for who needs them
+            gap = lambda r: next((k for k in range(m) if (t - 1 - k) % m in taken[r]), m)
+            r = min(can, key=lambda r: ((not low and r < 8, gap(r)) if tight else ((r % 4 == 0) != stored, not low and r < 8), rnd.random()))
+            taken[r] |= span
+            reg[i, v] = r
+        return reg
+
+    def plan(self, seed: int):
+        """(lead, packets of the body, packets of the lead), or nothing."""
+        rnd = random.Random(seed)
+        when = self.vector(rnd)
+        if not when:
+            return None
+        ops, d, m = self.ops, self.every, self.size
+        lead = max(max(when) + 1 - d, 0)
+        if any(o[0] == "st" and o[2] not in self.spill and w < lead for o, w in zip(ops, when)):
+            return None
+        at = lambda p: [when[i] + v * d for v in range(VECS) for i, o in enumerate(ops) if o[0] == "ld" and o[1] == p or o[0] == "st" and o[2] == p]
+        slots = [[] for _ in range(m)]          # (kind, operation, vector)
+        for v in range(VECS):
+            for i, o in enumerate(ops):
+                slots[(when[i] + v * d) % m].append((i, v))
+        extra = {}
+        done = []                               # a scalar one may have to wait for those before it
+        for enc, unit, lo, hi, *wait in self.scalars({p: (min(at(p)), max(at(p))) for p in range(8) if at(p)}, m, lead):
+            for t in range(max([lo, 0] + [done[k] + n for k, n in wait]), min(hi, m + lead - 1) + 1):
+                here = slots[t % m]
+                # A word's load beside a VB operation goes wrong in LS1 (seen on the goggles): LS0, so no store there
+                if t % m not in extra and (unit != "ls" or not any(ops[i][0] == "st" for i, _ in here) and sum(ops[i][0] == "ld" for i, _ in here) < 2):
+                    extra[t % m] = (enc, unit, t)
+                    done.append(t)
+                    break
+            else:
+                return None
+        busy = {s for s in range(m) if s in extra or any(ops[i][0] in ("ld", "st") for i, _ in slots[s])}
+        reg = next(filter(None, (self.registers(when, busy, rnd, k > 3) for k in range(16))), None)
+        if not reg:
+            return None
+
+        def packet(s: int, only_first: bool) -> list | None:
+            now = extra.get(s)
+            now = now if now and not (only_first and now[2] >= lead) else None
+            enc, unit = [], 1 if now and now[1] == "ls" else 0
+            rank = {"st": 0, "ld": 2}
+            for i, v in sorted(slots[s], key=lambda x: rank.get(ops[x[0]][0], 1)):
+                if only_first and when[i] + v * d >= lead:
+                    continue
+                o = ops[i]
+                n = lambda x: ca_name(reg[x, v])
+                if o[0] == "st":
+                    enc.append(ca.enc_vstdw(n(o[1]), o[2], mode="s0"))
+                    unit = 1
+                elif o[0] == "ld":
+                    enc.append(ca.enc_vlddw(o[1], n(i), mode="s0", unit=unit))
+                    unit += 1
+                elif o[0] == "vshiftw":
+                    enc.append(ca.enc_vb_vshiftw(n(o[1]), o[2], n(i)))
+                else:
+                    x, y = o[1], o[2]
+                    if o[0] != "vsub16" and reg[y, v] >= 8 > reg[x, v]:
+                        x, y = y, x
+                    enc.append(ca.enc_vb_alu(o[0], n(x), n(y), n(i)))
+            if now:
+                enc.append(now[0](0) if now[1] == "ls" else now[0]())
+            return enc
+        order = [(lead + k) % m for k in range(m)]
+        body, begin = [packet(s, False) for s in order], [packet(s, True) for s in range(lead)]
+        if any(sum(map(len, e)) > 8 for e in body + begin):
+            return None
+        return lead, begin, body
+
+    def emit(self, a: ca.CevaAsm, seed: int, end: str) -> None:
+        """Before it: the count in lci0, the pointers. r5 is where the stores go."""
+        lead, begin, body = self.plan(seed)
+        when = self.vector(random.Random(seed))
+        assert sum(when[i] + v * self.every < lead for v in range(VECS) for i, o in enumerate(self.ops) if o[0] == "st") <= SPILL
+        put = lambda e: a.pkt(*e) if e else a.nop(1)
+        for e in begin:
+            put(e)
+        a.bkrep(end)
+        for e in body[:-1]:
+            put(e)
+        a.label(end)
+        put(body[-1])
+        a.nop(2)
+
+
+ca_name = lambda r: f"vi{r}" if r < 12 else f"vo{r - 12}"
 
 
 class Place:
@@ -296,18 +433,15 @@ class Place:
     def __init__(self, llr: int, work: int) -> None:
         self.llr = llr                          # 24 columns, each twice
         self.said = work                        # 88 edges
-        self.vals = self.said + 88 * VECS * 64  # 15 edges: value, size, sign
-        self.first = self.vals + 15 * 3 * VECS * 64     # least, next, sign to begin with
+        self.vals = self.said + 88 * VECS * 64  # 15 edges: size, value, sign; and what a round begun too often leaves
+        self.first = self.vals + 15 * 3 * VECS * 64 + SPILL * 64     # least, next, sign to begin with
         self.state = self.first + 3 * VECS * 64
         self.mid = self.state + 3 * VECS * 64
-        self.ones = self.mid + 4 * VECS * 64
-        self.sums = self.ones + 64
+        self.sums = self.mid + 3 * VECS * 64
         self.end = self.sums + 64
 
     def consts(self) -> dict[int, int]:
-        out = {self.first + 4 * k: 0 if k // 16 % 3 == 2 else CAP * 0x10001 for k in range(3 * VECS * 16)}
-        out.update({self.ones + 4 * k: 0x10001 for k in range(16)})
-        return out
+        return {self.first + 4 * k: 0 if k // 16 % 3 == 2 else CAP * 0x10001 for k in range(3 * VECS * 16)}
 
 
 def emit_check(a: ca.CevaAsm, label: str, base: list[list[int]], p: Place) -> None:
@@ -402,26 +536,21 @@ def emit_pass(a: ca.CevaAsm, label: str, p: Place) -> None:
     a.mov32_r(p.first, 3)
     a.mov_a_to_sc(A_VALS, "r2")
     a.mov_r_r(1, 7)
-    a.nop(2)
+    a.mov_a_to_sc(A_STATE, "r5")
+    a.nop(1)
     a.mov_a_to_sc(A_WORD, "r0")
     a.nop(2)
-    a.bkrep(f"{label}_in")
-    kernel_in(a, *HOW["in"], end=f"{label}_in")
-    a.nop(2)
-    a.mov32_r(p.ones, 4)
+    round_in().emit(a, HOW["in"], f"{label}_in")
     a.mov_a_to_sc(A_STATE, "r3")
     a.mov_a_to_sc(A_MID, "r5")
     a.nop(2)
-    a.vlddw(4, "vo3", mode="s0")
     kernel_mid(a, *HOW["mid"])
     a.mov_lci0(A_EDGES)
     a.mov_a_to_sc(A_VALS, "r2")
     a.mov_r_r(1, 7)
     a.mov_a_to_sc(A_MID, "r3")
     a.nop(2)
-    a.bkrep(f"{label}_out")
-    kernel_out(a, *HOW["out"], end=f"{label}_out")
-    a.nop(2)
+    round_out().emit(a, HOW["out"], f"{label}_out")
     a.sub_imm(A_ROWS, 1, A_ROWS)
     a.mov_r_r(7, 1)
     a.nop(4)
@@ -448,6 +577,23 @@ def search(kernel, tries: int) -> tuple[int, int, int]:
     return best
 
 
+def small(job: tuple) -> tuple:
+    which, seeds = job
+    best = (1 << 30, 0, 0)
+    for seed in seeds:
+        plan = which().plan(seed)
+        if plan:
+            best = min(best, (2 * sum(sum(map(len, e)) or 1 for e in plan[1] + plan[2]) + 2 * plan[0], plan[0], seed))
+    return best
+
+
+def search_round(which, tries: int) -> tuple[int, int, int]:
+    """(bytes and 2 for a packet of the lead, lead, seed) of the smallest: all take the same packets a round."""
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(12) as pool:
+        return min(pool.map(small, [(which, range(k, tries, 48)) for k in range(48)]))
+
+
 def model(base: list[list[int]], llr: list[int], said: dict, less: int) -> list[int]:
     """A pass of the C decoder over one word, its columns not turned."""
     llr = list(llr)
@@ -456,13 +602,13 @@ def model(base: list[list[int]], llr: list[int], said: dict, less: int) -> list[
         for i in range(Z):
             at = [c * Z + (i + row[c]) % Z for c in cols]
             t = [llr[x] - said.get((r, c, i), 0) for x, c in zip(at, cols)]
-            size = sorted([min(abs(v), CAP) for v in t] + [CAP, CAP])
+            size = sorted([min(v ^ v >> 15, CAP) for v in t] + [CAP, CAP])      # ones' complement
             least, nxt = size[0], size[1]
             neg = sum(v < 0 for v in t) & 1
             for x, c, v in zip(at, cols, t):
-                m = nxt if abs(v) <= least else least
+                m = nxt if v ^ v >> 15 <= least else least
                 m -= m >> less
-                m = -m if neg ^ (v < 0) else m
+                m = ~m if neg ^ (v < 0) else m
                 said[r, c, i] = m
                 llr[x] = v + m
                 assert abs(llr[x]) < 32768
@@ -544,6 +690,7 @@ def verify() -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        for f in (kernel_in, kernel_mid, kernel_out):
-            print(f.__name__, "packets, seed, keep:", search(f, int(sys.argv[1])))
+        print("kernel_mid: packets, seed, keep:", search(kernel_mid, min(int(sys.argv[1]), 500)))
+        for f in (round_in, round_out):
+            print(f.__name__ + ": bytes, lead, seed:", search_round(f, int(sys.argv[1])))
     verify()

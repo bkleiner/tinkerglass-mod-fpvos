@@ -848,11 +848,6 @@ def emit_words(a: ca.CevaAsm, w: Where, dma_in: str) -> None:
     store(a, 3, w.pair)
     for i in (0, 3, *range(4, 16)):
         store(a, 3, w.result + 4 * i)
-    fill_const(a, 0x10001, "vi1")
-    a.mov32_r(w.place.ones, 1)
-    a.nop(3)
-    a.vstdw("vi1", 1)
-    a.nop(2)
     a.vxor("vi0", "vi0", "vi0")
     fill_const(a, ldpc.CAP * 0x10001, "vi1")
     a.mov32_r(w.place.first, 1)

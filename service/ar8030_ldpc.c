@@ -361,10 +361,10 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
                 for (int i = 0; i < AR8030_LDPC_Z; i++) {
                     /* 16 bits hold it all: |llr| <= 8000 after the first pass, |said| <= 3500 */
                     int16_t t = (int16_t)(in[j][i] - said[r][j][i]);
-                    t = t < -4000 ? (int16_t)-4000 : t;
+                    t = t < -4001 ? (int16_t)-4001 : t;
                     t = t > 4000 ? (int16_t)4000 : t;
                     in[j][i] = t;
-                    int16_t a = (int16_t)(t < 0 ? -t : t);
+                    int16_t a = (int16_t)(t ^ (t >> 15)); /* a negative one's is 1 less: saves the DSP an operation */
                     int16_t up = a > least[i] ? a : least[i];
                     next[i] = up < next[i] ? up : next[i];
                     least[i] = a < least[i] ? a : least[i];
@@ -376,11 +376,11 @@ int ar8030_ldpc_decode_word_at(ar8030_ldpc_rate rate, const int16_t llr_in[AR803
                 int16_t *restrict out = llr + col_idx[r][j];
                 for (int i = 0; i < AR8030_LDPC_Z; i++) {
                     int16_t t = in[j][i];
-                    int16_t a = (int16_t)(t < 0 ? -t : t);
+                    int16_t a = (int16_t)(t ^ (t >> 15));
                     int16_t m = (a == least[i]) ? next[i] : least[i];
                     m = (int16_t)(m - (m >> less));
                     int16_t neg = (int16_t)(odd[i] ^ (t >> 15));
-                    int16_t msg = (int16_t)((m ^ neg) - neg);
+                    int16_t msg = (int16_t)(m ^ neg);
                     said[r][j][i] = msg;
                     out[i] = (int16_t)(t + msg); /* within +/- 7500 */
                 }

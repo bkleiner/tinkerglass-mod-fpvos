@@ -24,7 +24,7 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - Job 6 makes one symbol of a reply (`include/fpvos_reply_layout.h`): 7,526 packets.
    - With the tables' address it finds the rate (from the header's marks, the base rates from the tones themselves) and goes on
      to corrected bits when a half burst is complete (`dsp/ceva/words_kernel.py`, decoder in
-     `ldpc_kernel.py`; run either to check it against the C code). Two code words at once, 14,000 packets a pass at
+     `ldpc_kernel.py`; run either to check it against the C code). Two code words at once, 10,400 packets a pass at
      rate 1/2, 14,400 at rate 2/3 and 15,600 at rate 3/4, on the goggles 21.6 us at rate 1/2 and 23.2 at 3/4; checking two words takes 1 us. A clean MCS 6 half burst
      (8 words) takes ~44,000 packets, ~70 us. At most 20 passes a job (24 at MCS 10), so that a bad signal cannot hold up the ring;
      a pair gets 6 of them, at the base rates 12. Four pairs at rate 3/4 (MCS 8) with all 20 come to ~320,000 packets, ~50 us more

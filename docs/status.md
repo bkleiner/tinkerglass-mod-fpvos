@@ -225,9 +225,21 @@ the rows' messages count 7/8 instead of 3/4 (`k_code[].less`, `LESS`). It costs 
 | 5 MHz, 20 passes a half burst | | | 0.4 dB | 0.4 | 0.5 | 0.1 |
 | 20 MHz, 57 | 0.3 | 0.4 | 0.7 | 0.4 | 0.3 | 0 |
 
-At MCS 6 and 8 a wide half burst has 16 pairs, and the time is up before the limit: passes 15 % shorter would give 0.5 and 0.3 dB at 20 MHz, 0.9 and 0.6 at 40. So a shorter
-loop in `ldpc_kernel.py` is next. At the same signal the passes change by 0.14 a pair at most, so the policies' limits stay. On recordings with noise added never more words wrong
+At MCS 6 and 8 a wide half burst has 16 pairs, and the time is up before the limit, so there the length of a pass counts (next paragraph). At the same signal the passes change by 0.14 a pair at most, so the policies' limits stay. On recordings with noise added never more words wrong
 than before, at 8 to 10 dB 12 to 34 % fewer in those at MCS 6; the 58 at 5 MHz give the same packets.
+
+**A shorter pass** (2026-12-25, not yet run on the goggles): `Round` in `ldpc_kernel.py` lets the next edge begin before the last one is through, a vector operation in every packet. With signs in
+ones' complement (a negative message is 1 lower; `ar8030_ldpc.c` does the same) an edge takes 118 packets instead of 171, two of them empty at the end of each loop:
+
+| packets a pass, in the simulator | before | now |
+|---|---|---|
+| rate 1/2 | 14,003 | 10,395 |
+| 3/4 | 15,557 | 11,103 |
+| 2/3 | 14,355 | 10,395 |
+
+The images are 32 bytes smaller (10 MHz and 40 MHz, 5 MHz) or as before. With as many passes as before the result is the same: simulated within 0.02 dB, 58 recordings at 5 MHz with the same output.
+**`BURST_PASS_US` in `ap_fpvos.c` is still 27**, so a wide half burst gets no more passes yet: a pass has fewer packets but nearly as many memory accesses, which make packets longer on the chip.
+About 20 us is expected; measure it, then set it. If so, 75 passes fit at 20 MHz and 55 at 40, and 5 % of the half bursts are lost at 0.6 dB less at MCS 6 and 0.4 at MCS 8 (20 MHz), 1.3 and 0.8 (40 MHz).
 
 ## Open items, in order
 
@@ -377,7 +389,7 @@ than before, at 8 to 10 dB 12 to 34 % fewer in those at MCS 6; the 58 at 5 MHz g
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
     lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
     At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other
-    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz program has 448 bytes left in SHARERAM.
+    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz program has 480 bytes left in SHARERAM.
     To do: `join --width=20 --mcs=8`, then `--width=40`, with and without `--no-follow` on the goggles, failed half bursts, passes and overruns against each other; then in flight.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
