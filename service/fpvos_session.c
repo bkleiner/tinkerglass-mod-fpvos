@@ -190,9 +190,12 @@ static pid_t child_start(const char *assets, int channel, int pair) {
     snprintf(a, sizeof a, "--assets=%s", assets);
     snprintf(c, sizeof c, "--channel=%d", channel);
     /* what works on the bench, see docs/status.md */
-    char *const argv[] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx",
-                           (char *)"--tx-gain=0x15", (char *)"--fem2=01:02", (char *)"--ant=1", (char *)"--ul-us=3285",
-                           pair ? (char *)"--bind" : NULL, NULL };
+    char *argv[14] = { (char *)"fpvos_view", (char *)"join", (char *)"--session", a, c, (char *)"--live-tx",
+                       (char *)"--tx-gain=0x15", (char *)"--fem2=01:02", (char *)"--ant=1", (char *)"--ul-us=3285" };
+    int n = 10;
+    const char *stock = getenv("FPVOS_L1C_STOCK"); /* =1: DJI's L1C firmware with our hooks, not our own */
+    if (!stock || !*stock || *stock == '0') argv[n++] = (char *)"--l1c-lite";
+    if (pair) argv[n++] = (char *)"--bind";
     fflush(stdout);
     const pid_t parent = getpid(), pid = fork();
     if (pid == 0) {

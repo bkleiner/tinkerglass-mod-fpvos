@@ -16,6 +16,11 @@ How it works: [architecture.md](architecture.md).
 From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and pairing. BACK or
 another aircraft ends it. It needs the assets below in `/data/tinkerglass/data/fpvos` and a paired air unit.
 
+A session runs our own L1C firmware (`join --l1c-lite`) since 2026-12-24; `FPVOS_L1C_STOCK=1` in its environment goes back to
+DJI's with our hooks. `join` by hand still takes DJI's unless told otherwise. On the bench our AP firmware linked in 14 of 14
+starts with our L1C, and in 31 of 34 with DJI's. From the menu: 2 of 2, 858 and 375 pictures, none lost. Pairing is untried
+with it.
+
 Tried on the goggles with the P1 on 2026-12-23, CH 15, next to Analog 0.7.0:
 
 - Start from the row: video 6 to 7 s after the press. 1,202 of 1,202 pictures in one session, 1,874 of 1,874 in another.
