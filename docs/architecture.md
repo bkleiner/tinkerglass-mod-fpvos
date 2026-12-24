@@ -347,4 +347,5 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   unit's temperature, power and standby state.
 - **Commands to the air unit** (`ar8030_osd.c`): `FE A5` + CRC-32C; keyframe `0x20`, power `0x22`, standby `0x23`,
   width `0x24`, rate strategy `0x25`, start video `0x28`. They go to payload port 3. After a login we send start video, then a
-  keyframe request, each in 8 replies in a row with one message number; later only keyframe requests.
+  keyframe request, each in 8 replies in a row with one message number; later only keyframe requests. If no video comes for
+  1 s on a link, both are sent again: when all 8 replies are lost the air unit sends idle packets and nothing else.

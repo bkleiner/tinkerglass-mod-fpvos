@@ -53,6 +53,13 @@ static inline void fpvos_link_ask_keyframe(fpvos_link *l) {
     l->key_no = l->msg_no++;
 }
 
+/* The air unit holds its video back until told, and says nothing about a command it did not get. */
+static inline void fpvos_link_ask_video(fpvos_link *l) {
+    l->start_left = FPVOS_LINK_REPEAT;
+    l->start_no = l->msg_no++;
+    fpvos_link_ask_keyframe(l);
+}
+
 /* The width of the air unit's signal: 2 = 5 MHz, 3 = 10 MHz, 4 = 20 MHz. Its radio takes this from ours; kestrel-air's own command
  * for it (0x24) comes to nothing there, Open8030 refuses it from its host. */
 static inline void fpvos_link_ask_width(fpvos_link *l, uint8_t width) {
@@ -92,9 +99,7 @@ static inline int fpvos_link_heard(fpvos_link *l, const open8030_mac_packet *pkt
         if (!l->login) return 0;
         l->login = 0;
         l->links++;
-        l->start_left = FPVOS_LINK_REPEAT; /* it holds its video back until told */
-        l->start_no = l->msg_no++;
-        fpvos_link_ask_keyframe(l);
+        fpvos_link_ask_video(l);
         return 2;
     }
     if (slot != 1u) return 0;

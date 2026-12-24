@@ -54,6 +54,7 @@
 #define JOIN_RX_NICE        (-15) /* before the stock services, after the USB thread (-10) */
 #define JOIN_KEY_EVERY_US   500000u  /* ... at most this often. A keyframe takes only ~2 KB */
 #define JOIN_KEY_WAIT_US    1500000u /* pictures held back for one at most this long */
+#define JOIN_VIDEO_EVERY_US 1000000u /* linked for so long without video: tell the air unit again to send it */
 #define JOIN_KEY_MIN_BYTES  1000u    /* video in that time that says the rate is one we can decode */
 #define JOIN_LOST_US        5000000u /* live TX stops after this long without an on-rhythm burst */
 #define JOIN_LOCK_FRAMES    200u
@@ -1088,6 +1089,7 @@ typedef struct {
     uint32_t           good, seen;    /* pictures at the last look: without an error, shown */
     uint64_t           peak_n, peak_sum, halves_n, passes_sum;
     uint64_t           last_vbytes, last_key, last_ask;
+    uint64_t           video_t0; /* the last time video came, or was asked for */
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
     uint64_t           last_osd, osd_bytes, osd_blocks, osd_bad; /* at the last values for DJI's OSD */
@@ -1111,7 +1113,7 @@ static void *join_ctl_worker(void *arg) {
     int faded = 0;
     join_ctx *c = k->c;
     uint64_t t_status = join_now_us(), t_anchor = t_status;
-    k->last_osd = t_status;
+    k->last_osd = k->video_t0 = t_status;
     k->falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
     {
         fpvos_rx_stats st; /* this thread starts anew every epoch, the counters go on */
@@ -1288,6 +1290,7 @@ static void *join_ctl_worker(void *arg) {
             pthread_mutex_unlock(&c->s_mu);
             printf("join: the decoder fell behind: asking for a keyframe (%u)\n", c->key_runs);
         }
+        if (login) k->video_t0 = now;
         if (!login && now - k->last_key >= JOIN_KEY_EVERY_US) {
             fpvos_rx_stats ks;
             pthread_mutex_lock(&c->rx_mu);
@@ -1302,6 +1305,14 @@ static void *join_ctl_worker(void *arg) {
             k->seen = seen;
             k->last_vbytes = ks.video_bytes;
             k->last_key = now;
+            if (vb >= JOIN_KEY_MIN_BYTES) k->video_t0 = now;
+            if (now - k->video_t0 >= JOIN_VIDEO_EVERY_US) { /* all replies with the command can get lost */
+                k->video_t0 = now;
+                pthread_mutex_lock(&c->s_mu);
+                fpvos_link_ask_video(&c->link);
+                pthread_mutex_unlock(&c->s_mu);
+                printf("join: linked but no video: asking for it again\n");
+            }
             /* a picture may have come since `now` was read */
             if (spoilt || (vb >= JOIN_KEY_MIN_BYTES &&
                 (int64_t)(now - __atomic_load_n(&c->last_video_us, __ATOMIC_RELAXED)) >= (int64_t)JOIN_KEY_EVERY_US)) {
