@@ -69,7 +69,7 @@ class Sched:
     an extension word that nothing else can stand beside. Loads and stores through one pointer keep their order."""
     LAT = {"vxor": 2, "ld": 1, "mul": 5}
     SHIFT = {"vshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d), "lshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d, logical=True),
-             "lshift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d, logical=True)}
+             "lshift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d, logical=True), "ashift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d)}
 
     def __init__(self, regs: list[str]) -> None:
         self.regs, self.ops, self.extra, self.end = regs, [], {}, None
@@ -90,8 +90,8 @@ class Sched:
     def shr(self, x: int, vc: int, how: str = "vshiftw") -> int:
         return self._op(how, x, vc)
 
-    def mul(self, x: int, by: str) -> int:
-        """x times the conjugate of a constant in vi0..vi11."""
+    def mul(self, x: int, by: str | int) -> int:
+        """x times the conjugate of a constant in vi0..vi11, or of a value."""
         return self._op("mul", x, by)
 
     def scalar(self, unit: str, enc, after=(), before_end: int = 0) -> int:
@@ -162,7 +162,7 @@ class Sched:
                     continue
                 if out:
                     # Loads must leave room for what is under way: the last registers are for the arithmetic
-                    can = [r for r, f in free.items() if f <= t and (k not in ("ld", "mul") or not r.startswith("vo"))]
+                    can = [r for r, f in free.items() if f <= t and (k not in ("ld", "mul") and not any(ops[u][0] == "mul" for u in users[i]) or not r.startswith("vo"))]
                     if len([r for r, f in free.items() if f <= t]) <= (keep if k == "ld" else 0) or not can:
                         continue
                     stored = any(ops[u][0] == "st" for u in users[i])
@@ -193,7 +193,7 @@ class Sched:
                 elif k in self.SHIFT:
                     enc.append(self.SHIFT[k](reg[args[0]], args[1], reg[i]))
                 elif k == "mul":
-                    enc.append(ca.enc_va_vmpyxp_conj(reg[args[0]], args[1], reg[i]))
+                    enc.append(ca.enc_va_vmpyxp_conj(reg[args[0]], name(args[1]), reg[i]))
                 else:
                     enc.append(ca.enc_vb_alu(k, name(args[0]), name(args[1]), reg[i]))
             packets.append(enc)

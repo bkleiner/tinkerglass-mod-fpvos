@@ -37,6 +37,7 @@
 #define FPVOS_BURST_RATE      7      /* 1 + the place in ar8030_rates_wide[]: MCS 6, 8, 3, 5, 0, -1, 10 */
 #define FPVOS_BURST_LESS      8      /* the soft values' factor and shift, by the channel */
 #define FPVOS_BURST_SHIFT     9
+#define FPVOS_BURST_DUE       10     /* what the pilots' sum / 16 m should be by the channel */
 #define FPVOS_BURST_SUMS      16     /* [24][4] */
 #define FPVOS_BURST_NUM_WORDS 112
 
@@ -64,7 +65,7 @@
 #define FPVOS_BURST_THIN_ALL  (24 * FPVOS_BURST_THIN)
 
 /* Where they are in DMEM, besides the other image's mailbox: jobs 1 (a0 = 1,408 samples in the ring, a2 = its end, a3 = its size: what the
- * antennas have together, as fpvos_comb_measure() has it), 2 (a0 = symbol k's window there, a1 = k | how many << 8, a2, a3), 3 (a0 = pair p's
+ * antennas have together, as fpvos_comb_measure() has it), 2 (a0 = symbol k's window there, a1 = k | how many << 8 | 1 << 16: the channel follows the pilots, 20 and 40 MHz only; a2, a3), 3 (a0 = pair p's
  * cells, a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0), and 6 */
 #define FPVOS_BURST_AT_NUM    0x200
 #define FPVOS_BURST_AT_HEAD   0x3c0

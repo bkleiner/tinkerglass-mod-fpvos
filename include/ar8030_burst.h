@@ -41,6 +41,7 @@ typedef struct {
     int16_t     soft[4][FPVOS_BURST_HALF][AR8030_BURST_TONES];
     int32_t     num[FPVOS_BURST_NUM_WORDS]; /* FPVOS_BURST_* */
     int         signs;                      /* symbol 0 as it was last */
+    int         follow;                     /* set by the caller: `h` and `power` follow the pilots from symbol to symbol */
 } ar8030_burst_state;
 
 /* A symbol's window (fft samples, two antennas') to a row. `dc`: the antennas' own, shifted up like the samples, from where there is no

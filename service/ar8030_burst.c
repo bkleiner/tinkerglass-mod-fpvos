@@ -205,6 +205,72 @@ static void header(const ar8030_burst_tables *t, ar8030_burst_state *st) {
     int up = -8;
     for (uint32_t high = ((uint32_t)(due * due) + (uint32_t)(due * due) / 2u) >> 8; up < 15 && high < 1u << 23; up++) high <<= 1;
     num[FPVOS_BURST_SHIFT] = up;
+    num[FPVOS_BURST_DUE] = due;
+}
+
+/* What a symbol's pilots say about the channel now. Reflections that move turn against the direct path, up to twice in a
+ * burst, and other tones by other angles: what the header told is then no longer true at the end (test/ar8030_burst_fade.c).
+ *
+ * Each pilot, turned back and sized by the pilots' sum so that all together are what the channel makes them, tells how far h is off at
+ * its tone. That is smoothed over 7 pilots, and taken over in part: in a straight line between two places 16 tones apart, a vector.
+ * Only the shape follows: how loud and how turned a symbol is as a whole the sum goes on telling, as the borders of the points and the
+ * weight of a symbol hang on it.
+ *
+ * How much is taken over: of noise alone the smoothing leaves 3/16 of the power, 0.43 of the size, of a channel that has moved nearly
+ * all. The less is left, the less there is to follow, and the more following would only bring noise into h.
+ *
+ * All in 16 bits, as on the DSP. */
+#ifndef FOLLOW_LITTLE
+#define FOLLOW_LITTLE 31 /* 1/64 of the size left: a 16th is taken over */
+#define FOLLOW_SOME   36 /* a quarter, above that half */
+#endif
+static ar8030_ci16 add16(ar8030_ci16 a, ar8030_ci16 b) { return (ar8030_ci16){ (int16_t)(a.i + b.i), (int16_t)(a.q + b.q) }; }
+static ar8030_ci16 sub16(ar8030_ci16 a, ar8030_ci16 b) { return (ar8030_ci16){ (int16_t)(a.i - b.i), (int16_t)(a.q - b.q) }; }
+static int32_t doubled(int32_t *re, int32_t *im) { /* up to 14 bits; how often */
+    int32_t seen = (*re ^ (*re >> 31)) | (*im ^ (*im >> 31)), n = 0;
+    for (; n < 6 && seen < 8192; n++) seen *= 2, *re *= 2, *im *= 2;
+    return n;
+}
+static void follow(const ar8030_burst_tables *t, ar8030_burst_state *st, int d, const ar8030_ci16 *row) {
+    static const int16_t w[4] = { 8192, 6992, 4096, 1200 }; /* a raised cosine, sum 1 */
+    const int np = t->m * FPVOS_BURST_PILOTS, due = st->num[FPVOS_BURST_DUE];
+    ar8030_ci16 x[AR8030_BURST_PILOTS], was[AR8030_BURST_PILOTS], off[AR8030_BURST_PILOTS], even[AR8030_BURST_PILOTS], node[MOST / 16 + 1];
+    int32_t raw = 0, left = 0, re = 0, im = 0;
+    for (int j = 0; j < np; j++) {
+        x[j] = row[t->pilots[d][j]], was[j] = st->h[t->pilots[d][j]];
+        const ar8030_ci16 v = mulc16(x[j], was[j]);
+        re += v.i * t->signs[d][j], im += v.q * t->signs[d][j];
+    }
+    re >>= 4 + t->m / 2, im >>= 4 + t->m / 2; /* / 16 m */
+    const int32_t half = due << doubled(&re, &im) >> 1, size = (int32_t)(((uint32_t)(re * re) + (uint32_t)(im * im)) >> 13);
+    if (half > 32767 || size < 4096 || size < half * half >> 13) return; /* below half of what it should be a symbol tells nothing */
+    const int32_t r = half * 22528 / size; /* 15 bits */
+    const ar8030_ci16 g = { (int16_t)(re * r >> 13), (int16_t)(im * r >> 13) };
+    for (int j = 0; j < np; j++) { /* in units of 4 */
+        const ar8030_ci16 z = mulc16(x[j], g);
+        const int s = t->signs[d][j];
+        off[j].i = (int16_t)(2 * s * z.i - (was[j].i >> 2));
+        off[j].q = (int16_t)(2 * s * z.q - (was[j].q >> 2));
+        raw += abs(off[j].i) + abs(off[j].q);
+    }
+    for (int j = 0; j < np; j++) {
+        even[j] = mulc16(off[j], (ar8030_ci16){ w[0], 0 });
+        for (int k = 1; k < 4; k++) /* mirrored at the ends */
+            even[j] = add16(even[j], mulc16(add16(off[j - k < 0 ? k - j : j - k], off[j + k >= np ? 2 * np - 2 - j - k : j + k]), (ar8030_ci16){ w[k], 0 }));
+        left += abs(even[j].i) + abs(even[j].q);
+    }
+    /* Every 16th tone, between the pilots around it; they are 18 apart, the missing one in the middle counted */
+    const int first = t->pilots[d][0];
+    for (int v = 0; v <= t->tones / 16; v++) {
+        const int at = 16 * v + (16 * v >= t->tones / 2) - first, j = at < 0 ? 0 : at / 18 < np - 1 ? at / 18 : np - 1, k = j + 1 < np ? j + 1 : j;
+        node[v] = add16(even[j], mulc16(sub16(even[k], even[j]), (ar8030_ci16){ (int16_t)(at < 0 ? 0 : (at - 18 * j) * 1820 & 32767), 0 }));
+    }
+    const int up = 64 * left < FOLLOW_LITTLE * raw ? -2 : 64 * left < FOLLOW_SOME * raw ? 0 : 1;
+    for (int i = 0; i < t->tones; i++) {
+        const ar8030_ci16 a = node[i / 16], c = add16(a, mulc16(sub16(node[i / 16 + 1], a), (ar8030_ci16){ (int16_t)(i % 16 * 2048), 0 }));
+        st->h[i] = add16(st->h[i], (ar8030_ci16){ (int16_t)(up < 0 ? c.i >> 2 : c.i * (1 << up)), (int16_t)(up < 0 ? c.q >> 2 : c.q * (1 << up)) });
+        st->power[i] = mulc16(st->h[i], st->h[i]).i;
+    }
 }
 
 void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, const uint32_t turns[FPVOS_BURST_TURN_WORDS], int k, ar8030_ci16 *x) {
@@ -228,15 +294,16 @@ void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, c
         return;
     }
     const int d = k - 3, s = d % S, np = t->m * FPVOS_BURST_PILOTS, by_m = t->m / 2;
-    int32_t c[2] = { 0, 0 }, twice = 0;
+    int32_t c[2] = { 0, 0 };
+    if (st->follow) follow(t, st, d, x);
     for (int i = 0; i < n; i++) x[i] = mulc16(x[i], st->h[i]);
     for (int j = 0; j < np; j++) {
         c[0] += x[t->pilots[d][j]].i * t->signs[d][j];
         c[1] += x[t->pilots[d][j]].q * t->signs[d][j];
     }
-    int32_t re = c[0] >> (4 + by_m), im = c[1] >> (4 + by_m), seen = (re ^ (re >> 31)) | (im ^ (im >> 31));
+    int32_t re = c[0] >> (4 + by_m), im = c[1] >> (4 + by_m);
     const uint32_t size = (uint32_t)(re * re + im * im);
-    for (; twice < 6 && seen < 8192; twice++) seen *= 2, re *= 2, im *= 2;
+    const int32_t twice = doubled(&re, &im);
     const ar8030_ci16 by = { (int16_t)re, (int16_t)im };
     int32_t *out = num + FPVOS_BURST_SUMS + 4 * d;
     out[0] = c[0];

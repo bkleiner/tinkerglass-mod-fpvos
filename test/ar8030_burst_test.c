@@ -60,13 +60,11 @@ static int rate_of(int mcs) {
 }
 static ar8030_ldpc_rate code_of(int mcs) { return mcs == 5 || mcs == 8 ? AR8030_LDPC_R34 : AR8030_LDPC_R12; }
 
-/* A burst from sample LEAD on, 12-bit samples, `loud` in the mean on antenna 0 (0.7 times that on 1), the noise `snr_db` below it on
- * each. `sent`: its code words' data bits, a byte a bit, half by half. `which`: symbol 0. Returns the samples. */
-int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
-                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]);
-int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
-                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]) {
-    static ar8030_cf bins[2048], air[LEN];
+/* A burst as it is sent, from sample LEAD on; `echo`: through a channel with an echo of 6 samples. `sent`: its code words' data bits, a
+ * byte a bit, half by half. `which`: symbol 0. Returns the samples. */
+int burst_test_air(const ar8030_burst_tables *t, int mcs, int which, int echo, uint32_t seed, ar8030_cf *air, uint8_t (*sent)[L]);
+int burst_test_air(const ar8030_burst_tables *t, int mcs, int which, int echo, uint32_t seed, ar8030_cf *air, uint8_t (*sent)[L]) {
+    static ar8030_cf bins[2048];
     static float point[24][AR8030_BURST_TONES][2];
     static uint8_t is_data[24][AR8030_BURST_TONES];
     const int n = t->tones, fft = t->fft, cp = fft / 16, rate_no = rate_of(mcs), pairs = (int)fpvos_burst_pairs((uint32_t)rate_no, (uint32_t)t->m), r = rate_no - 1, len = LEAD + 27 * t->symbol + 512;
@@ -95,7 +93,7 @@ int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr
             }
         }
     }
-    memset(air, 0, sizeof air);
+    memset(air, 0, (size_t)len * sizeof *air);
     for (int s = 0; s < 27; s++) {
         memset(bins, 0, sizeof bins);
         for (int i = 0; i < n; i++) {
@@ -115,7 +113,7 @@ int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr
             const int i = t->mark[m].at % n;
             if (s == 1 + t->mark[m].at / n) bins[i < n / 2 ? fft - n / 2 + i : i - n / 2 + 1].re = t->mark[m].positive >> r & 1 ? 1.0f : -1.0f;
         }
-        for (int k = 0; k < fft; k++) { /* a channel with an echo of 6 samples */
+        for (int k = 0; echo && k < fft; k++) {
             const double a = 2.0 * PI_D * (k < fft / 2 ? k : k - fft) / (double)fft;
             const ar8030_cf h = { (float)(1.0 + 0.4 * cos(6.0 * a + 1.0)), (float)(-0.4 * sin(6.0 * a + 1.0)) }, v = bins[k];
             bins[k] = (ar8030_cf){ v.re * h.re - v.im * h.im, v.re * h.im + v.im * h.re };
@@ -123,6 +121,16 @@ int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr
         ar8030_ifft(bins, fft);
         for (int i = 0; i < t->symbol; i++) air[LEAD + s * t->symbol + i] = bins[(i + fft - cp) % fft];
     }
+    return len;
+}
+
+/* The same as 12-bit samples, `loud` in the mean on antenna 0 (0.7 times that on 1), the noise `snr_db` below it on each */
+int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
+                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]);
+int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
+                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]) {
+    static ar8030_cf air[LEN];
+    const int n = t->tones, fft = t->fft, len = burst_test_air(t, mcs, which, 1, seed, air, sent);
     double power = 0.0;
     for (int i = LEAD; i < LEAD + 27 * t->symbol; i++) power += air[i].re * air[i].re + air[i].im * air[i].im;
     const double size = loud / sqrt(power / (27.0 * t->symbol)), hiss = loud * pow(10.0, -snr_db / 20.0) * sqrt((double)fft / n / 2.0);
@@ -144,6 +152,24 @@ void burst_test_turns(double carrier, double loud, const int32_t w[2][2], int sy
     fpvos_burst_turns((int32_t)llround(carrier * 4294967296.0), w, (uint32_t)symbol, fpvos_burst_times((uint32_t)(loud * loud)), turns);
     dc[0] = (ar8030_ci16){ (int16_t)(-7 * one), (int16_t)(3 * one) };
     dc[1] = (ar8030_ci16){ (int16_t)(11 * one), (int16_t)(-5 * one) };
+}
+
+/* A burst with a reflection of `size`, 6 samples late, that turns once in it against the direct path: the header's channel does not last.
+ * 0: none. In data symbol `gone` (< 0: none) there is hardly a signal. On antenna 0 alone; the carrier is right, its size is 300. */
+int burst_test_moving(const ar8030_burst_tables *t, int mcs, double size, double snr_db, int gone, uint32_t seed, ar8030_ci16 (*x)[2], uint8_t (*sent)[L]) {
+    static ar8030_cf air[LEN];
+    const int len = burst_test_air(t, mcs, 0, 0, seed, air, sent);
+    double power = 0.0;
+    for (int i = LEAD; i < LEAD + 27 * t->symbol; i++) power += air[i].re * air[i].re + air[i].im * air[i].im;
+    const double loud = 300.0, by = loud / sqrt(power / (27.0 * t->symbol)), hiss = loud * pow(10.0, -snr_db / 20.0) * sqrt((double)t->fft / t->tones / 2.0);
+    for (int i = 0; i < len; i++) {
+        const double a = 2.0 * PI_D * i / (27.0 * t->symbol), c = size * cos(a), d = size * sin(a), z = i >= LEAD && (i - LEAD) / t->symbol == 3 + gone ? by / 20.0 : by;
+        const ar8030_cf e = i >= 6 ? air[i - 6] : (ar8030_cf){ 0.0f, 0.0f };
+        x[i][0].i = (int16_t)lround((air[i].re + e.re * c - e.im * d) * z + hiss * noise() - 7.0);
+        x[i][0].q = (int16_t)lround((air[i].im + e.re * d + e.im * c) * z + hiss * noise() + 3.0);
+        x[i][1] = (ar8030_ci16){ 11, -5 };
+    }
+    return len;
 }
 
 #ifndef FPVOS_BURST_LIB
@@ -244,6 +270,40 @@ static void test_reference(int m, int mcs) {
     }
 }
 
+/* Returns the words left wrong */
+static int moving(int m, int mcs, double size, double snr_db, int follow) {
+    static ar8030_ci16 x[LEN][2], row[AR8030_BURST_TONES];
+    static uint8_t sent[2 * WORDS][L], packed[FPVOS_BURST_BYTES - FPVOS_BURST_BITS];
+    static ar8030_burst_state st;
+    uint32_t turns[FPVOS_BURST_TURN_WORDS], head[FPVOS_BURST_HEAD_WORDS];
+    if (g_tab.m != m) assert(ar8030_burst_tables_make(&g_tab, m) == 0);
+    burst_test_moving(&g_tab, mcs, size, snr_db, -9, 11u, x, sent);
+    const int32_t w[2][2] = { { 16384, 0 }, { 0, 0 } };
+    ar8030_ci16 dc[2];
+    int left = 0;
+    burst_test_turns(0.0, 300.0, w, g_tab.symbol, turns, dc);
+    memset(&st, 0, sizeof st);
+    st.follow = follow;
+    for (int k = 0; k < 27; k++) {
+        ar8030_burst_row(&g_tab, turns, dc, (const ar8030_ci16 (*)[2])x + LEAD + 8 + g_tab.fft / 32 + k * g_tab.symbol, row);
+        ar8030_burst_symbol(&g_tab, &st, turns, k, row);
+        if (k == 14 || k == 26) left += ar8030_burst_decode(&g_tab, &st, k == 26, 24 * m, head, packed);
+    }
+    return left;
+}
+
+static void test_follow(void) {
+    static const struct { int m, mcs; double size, snr_db; int lost; } k[] = {
+        { 1, 8, 0.5, 30.0, 0 }, { 2, 8, 0.5, 30.0, 1 }, { 4, 6, 0.5, 30.0, 1 }, { 4, 8, 0.5, 30.0, 1 }, /* `lost`: without following */
+        { 1, 8, 0.0, 13.0, 0 }, { 4, 6, 0.0, 10.5, 0 }, { 4, 8, 0.0, 13.0, 0 },                        /* near the least there must be */
+    };
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
+        const int a = moving(k[i].m, k[i].mcs, k[i].size, k[i].snr_db, 0), b = moving(k[i].m, k[i].mcs, k[i].size, k[i].snr_db, 1);
+        printf("m %d, MCS %d, a moving reflection of %.1f, %.1f dB: %d words wrong, following the pilots %d\n", k[i].m, k[i].mcs, k[i].size, k[i].snr_db, a, b);
+        assert(b == 0 && (!k[i].lost || a > 0));
+    }
+}
+
 int main(void) {
     test_tables();
     test_sym0();
@@ -270,6 +330,7 @@ int main(void) {
     test_burst(4, 3, 0, 25.0, -44.4, 60.0, 5);
     static const int k_slow[4] = { -1, 0, 3, 5 };
     for (int m = 2; m <= 4; m += 2) for (int i = 0; i < 4; i++) test_reference(m, k_slow[i]);
+    test_follow();
     test_reference(2, 6);
     test_reference(4, 8);
     puts("ar8030_burst_test: ok");
