@@ -38,7 +38,7 @@ Not tried yet:
 4. Another aircraft than the one DJI's UI has: DJI asks and switches after the session ended.
 5. Pair from its row on the mod's page. The same pairing from the bench works and goes on into the video (2026-12-24, "Pairing" below).
 6. Record: the REC sign, a file on the card, and that it is closed when the session ends.
-7. Open at power-on: once after switching on, not after a restart of the UI. The row next to OPENOFDM.
+7. The row next to OPENOFDM.
 
 On the bench:
 

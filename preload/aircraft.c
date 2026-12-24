@@ -83,8 +83,6 @@ static int launch(const char *line)
     return tg_request_put(g_launch, "fpvos", line, strlen(line), path, sizeof path);
 }
 
-int aircraft_open_last(void) { return launch("fpvos --last\n"); }
-
 /* The session looks for this file (service/fpvos_session.c) */
 static void leave(void)
 {

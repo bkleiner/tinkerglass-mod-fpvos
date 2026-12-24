@@ -33,9 +33,8 @@ void record_step(int on);
 /* clip_poll.c: DJI's question for the last background clip, answered from memory during a session */
 void clip_poll_start(const tg_host *host);
 
-/* aircraft.c: the FPVOS row in Select Aircraft. open_last(): asks for a session on the last channel, 0 or -1 */
+/* aircraft.c: the FPVOS row in Select Aircraft */
 void aircraft_start(const tg_host *host);
-int  aircraft_open_last(void);
 
 /* guard.c */
 void guard_start(const tg_host *host);
