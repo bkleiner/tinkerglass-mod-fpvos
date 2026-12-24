@@ -14,7 +14,7 @@ How it works: [architecture.md](architecture.md).
 ## Running it
 
 From the goggles: FPVOS in Select Aircraft starts the last channel; Mods > fpvOS has the channel list and, next to it, Pair. Another
-aircraft, or "Stop fpvOS" in the list, ends it; BACK does not. It needs the assets below in `/data/tinkerglass/data/fpvos`
+aircraft in Select Aircraft ends it; BACK does not. It needs the assets below in `/data/tinkerglass/data/fpvos`
 and a paired air unit.
 
 A session runs our own L1C firmware (`join --l1c-lite`) since 2026-12-24; `FPVOS_L1C_STOCK=1` in its environment goes back to
@@ -33,7 +33,7 @@ Tried on the goggles with the P1 on 2026-12-23, CH 15, next to Analog 0.7.0:
 Not tried yet:
 
 1. Air unit off and on again while the picture shows: how long until the next one (the radio is loaded anew).
-2. "Stop fpvOS" in the list while it waits for the air unit. (From Select Aircraft, by the ANALOG row, it works. BACK did not end it.)
+2. While it waits for the air unit, ending it by the row of the aircraft DJI's UI has. (By the ANALOG row it works, and BACK does not end it.)
 3. With an armed O4 aircraft, and with Analog on: it is refused, and Home says why.
 4. Another aircraft than the one DJI's UI has: DJI asks and switches after the session ended.
 5. Pair from its row on the mod's page. The same pairing from the bench works and goes on into the video (2026-12-24, "Pairing" below).

@@ -27,7 +27,7 @@
     "restarts the goggles' O4 radio with an fpvOS/Open8030 program in its RAM while a session runs, and with DJI's firmware afterwards, also after a crash",
     "transmits on 5.8 GHz while a session runs: the replies the air unit needs to send its video",
     "does not start while an O4 aircraft is armed, or while Analog or OpenOFDM has the radio",
-    "adds an FPVOS row to the stock Select Aircraft menu; choosing another aircraft there, or Stop fpvOS in the channel list, ends the session",
+    "adds an FPVOS row to the stock Select Aircraft menu; choosing another aircraft there ends the session",
     "records what the goggles show with their own recorder during a session, by the Record button",
     "answers DJI's repeated question for the last O4 background clip from memory during a session, which saves CPU",
     "shows the air unit's OSD, bitrate and signal in DJI's own OSD, and hides what that shows of an O4 link, and its connection messages, during a session",

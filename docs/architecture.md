@@ -56,7 +56,7 @@ be closed within one, and a crash of the receiver must not leave our firmware on
   to stay behind Channels (`priority`): the Select Aircraft row opens the first one. We pair with an address made from the
   goggles' chip serial (`fpvos_ground.h`), so it is the same after our files are gone; a `pair` file from before keeps its own.
 - **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). All
-  buttons are DJI's, BACK too, as with Analog: a session ends from Select Aircraft or the channel list only.
+  buttons are DJI's, BACK too, as with Analog: a session ends from Select Aircraft only.
 - **Recording.** The Record button leads to the goggles' own recorder (`record.c`), which ends with the session.
 - **Recovery.** `run/fpvos/radio` holds the boot id from before the radio is loaded until DJI's firmware is back. The
   supervisor restores the radio after a child that crashed. If the supervisor is killed, the child gets SIGTERM; if both

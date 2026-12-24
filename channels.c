@@ -24,7 +24,7 @@
 
 #define STOP_WAIT_S 60
 
-enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR, DO_STOP };
+enum { DO_NOTHING = 0, DO_WATCH, DO_PAIR };
 
 static char g_data[256], g_lock[320], g_leave[320];
 
@@ -36,7 +36,7 @@ static int list(tg_ui *ui, int *ch) {
     for (;;) {
         const int on = runs();
         char label[FPVOS_NCH][32];
-        tg_ui_item it[FPVOS_NCH + 5];
+        tg_ui_item it[FPVOS_NCH + 1];
         int n = 0;
         memset(it, 0, sizeof it);
         it[n++] = (tg_ui_item){ .label = "Channel of the air unit", .kind = TG_ITEM_HEADER };
@@ -46,9 +46,6 @@ static int list(tg_ui *ui, int *ch) {
             it[n++] = (tg_ui_item){ .label = label[i], .kind = TG_ITEM_ACTION,
                                     .tag = !last ? NULL : on ? "on" : "last" };
         }
-        const int stop = on ? n : -1;
-        if (on) it[n++] = (tg_ui_item){ .label = "Stop fpvOS", .detail = "Back to O4", .kind = TG_ITEM_ACTION };
-        if (sel >= n) sel = n - 1;
 
         const tg_ui_tab tab = { .label = "Channels", .dot = on ? TG_UI_DOT_GREEN : TG_UI_DOT_GREY };
         const tg_ui_screen s = { .tabs = &tab, .ntabs = 1, .focus = 1, .head = { .title = "fpvOS" }, .items = it, .n = n,
@@ -61,7 +58,6 @@ static int list(tg_ui *ui, int *ch) {
         if (k == TG_UI_UP) sel = tg_ui_move(it, n, sel, -1);
         if (k == TG_UI_DOWN) sel = tg_ui_move(it, n, sel, 1);
         if (k != TG_UI_OK) continue;
-        if (sel == stop) return DO_STOP;
         if (sel >= 1 && sel <= FPVOS_NCH) {
             *ch = FPVOS_CH[sel - 1].index;
             return DO_WATCH;
@@ -104,7 +100,7 @@ int main(int argc, char **argv) {
         else what = list(ui, &ch);
         if (what != DO_NOTHING && stop_session(ui) != 0) what = DO_NOTHING;
         tg_ui_close(ui);
-        if (what == DO_NOTHING || what == DO_STOP) return 0;
+        if (what == DO_NOTHING) return 0;
         char path[320], text[32];
         snprintf(path, sizeof path, "%s/" TG_FPVOS_CONF_FILE, g_data);
         snprintf(text, sizeof text, "channel=%d\n", ch);
