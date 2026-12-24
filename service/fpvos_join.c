@@ -1694,9 +1694,9 @@ int cmd_join(int argc, char **argv) {
     if (comb_ants == 4 && l1c_lite) fe.rx_off = 1u; /* RFIC1 hosts ANT2/3 RX + 5.8 GHz TX: mute ANT2/3 during TX */
     if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
     else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
-    if (c->width && !c->widths.fixed && !c->seek) c->width = 0; /* pairing: at 5 MHz */
+    if (c->width && !c->widths.fixed && c->probe) c->width = 0;
     if (c->width && c->widths.fixed && c->rate.max > fpvos_rate_index(8)) c->rate.max = fpvos_rate_index(8); /* a wide link's highest */
-    if (c->width && (!l1c_lite || !stream_f || ant > 1u || comb_ants != 2 || !c->seek || c->probe_width)) {
+    if (c->width && (!l1c_lite || !stream_f || ant > 1u || comb_ants != 2 || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
         fprintf(stderr, "join: --width needs --l1c-lite, --ant=0 or 1, both antennas and the modem's search\n");
         ok = 0;
     }

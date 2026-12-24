@@ -156,7 +156,7 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   if that is the most allowed, because it needs another image. The measure is how many passes the error correction takes, which tells the reserve
   long before a block fails: up after 1 s with enough for the next step, down after 0.2 s with too little for this one. A step that did not hold is left alone
   for 5 s, then twice as long each time, up to 80 s. While the link is wide the rates' own policy (`fpvos_rate.h`) and the modem's quick step down rest.
-  Pairing sessions stay at 5 MHz.
+  Pairing takes 5 MHz and the host's search; once the air unit has taken us the modem searches by itself and the width goes up as in any session.
 - *The setting* is read once a second. A change to or from 10 MHz ends the receiver, and the session starts it again; any other is made while linked.
 
 **Blocks finished unseen.** `ring_next()` dates a block by the subframe in which the write pointer is seen inside it. A poll

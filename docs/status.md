@@ -281,8 +281,10 @@ pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is 
       in reserve than the real limits ask for. Those come from the simulator (`fpvos_width.h`) and the host test.
     - The modem hung once at the end of a run at 40 MHz: the DSP was reset in the middle of a job. Done 400 times on purpose it hung it again; 400 resets with the DSP
       idle did not. It waits for the job now.
+    - A session that begins with pairing stayed at 5 MHz to its end (3 Mbit/s). It goes up now once the air unit has taken us. Tried without pairing: `join --no-seek
+      --width=auto:40` begins the same way and was at 40 MHz, MCS 8 in a run of 25 s.
     Bench: `FPVOS_WIDTH_SHIFT=US` moves the replies at the width asked for.
-    Not tried: weak signals over the air, the setting on tinkerglass's own page, a session that begins with pairing, other air units. MCS 10 is not received at 20 and 40 MHz.
+    Not tried: weak signals over the air, the setting on tinkerglass's own page, the way up after a real pairing, other air units. MCS 10 is not received at 20 and 40 MHz.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 
 ## Bench rules
