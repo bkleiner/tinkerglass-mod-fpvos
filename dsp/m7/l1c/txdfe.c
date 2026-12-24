@@ -113,8 +113,10 @@ static uint32_t txdfe2_init(void)
     /* Pulse TXDFE2 lane reset (bit 0 = common, bit 3 = lane 2) and clear TXDFETOP latches. */
     S2_REG32(MDM_RST_BASE + 0x00d8u) = (1u << 3) | 1u;
     cm7_dsb();
+    for (volatile uint32_t d = 0u; d < 128u; d++) cm7_nop();
     S2_REG32(MDM_RST_BASE + 0x00dcu) = (1u << 3) | 1u;
     cm7_dsb();
+    for (volatile uint32_t d = 0u; d < 128u; d++) cm7_nop();
     S2_REG32(TXDFETOP_MMIO + 0x14u) = 0x0fffffffu;
     S2_REG32(TXDFETOP_MMIO + 0x28u) = 0x0fffffffu;
     S2_REG32(TXDFETOP_MMIO + 0x3cu) = 0x0fffffffu;
@@ -154,11 +156,8 @@ static uint32_t txdfe2_init(void)
     return S2_REG32(TXDFE2_MMIO + 0x00u);
 }
 
-static uint32_t txdfe2_submit(const volatile uint32_t *src)
+static uint32_t txdfe2_submit_ring(const volatile uint32_t *src)
 {
-    if (!g_tx_inited) (void)txdfe2_init();
-    afe_tx2_power(1u);
-
     uint32_t s0 = g_txdfe_widx & (TXDFE_RING_SLOTS - 1u);
     uint32_t s1 = (g_txdfe_widx + 1u) & (TXDFE_RING_SLOTS - 1u);
     volatile uint32_t *d0 = g_txdfe_cfg_ring[s0];
@@ -173,6 +172,13 @@ static uint32_t txdfe2_submit(const volatile uint32_t *src)
     S2_REG32(TXDFE2_DOORBELL) = 2u;
     cm7_dsb();
     return s0;
+}
+
+static uint32_t txdfe2_submit(const volatile uint32_t *src)
+{
+    if (!g_tx_inited) (void)txdfe2_init();
+    afe_tx2_power(1u);
+    return txdfe2_submit_ring(src);
 }
 
 static void tx_force_safe_off(void)
@@ -425,10 +431,12 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
     }
 
     if (live) {
-        cmd->txdfe_widx = txdfe2_submit(sc->txdfe[k]);
+        if (!g_tx_inited) (void)txdfe2_init();
+        afe_tx2_power(1u);
     }
 
-    /* Sample live BB_TIMER_0 right after AFE pre-warm & TXDFE submit for exact wait computation. */
+    /* Sample live BB_TIMER_0 right after AFE pre-warm, and only ring TXDFE2 doorbell
+     * once wait is verified in-bounds so we never leave orphan descriptors in TXDFE2. */
     uint32_t fire_bb  = bb_timer_read();
     uint32_t fire_lin = fpvos_sched_lin(fire_bb);
     uint32_t w = fpvos_sched_sub(tx, fire_lin + pipe_lead);
@@ -440,6 +448,10 @@ static void tx_poll_sched(volatile struct fpvos_l1c_mbox *mb)
         sc->next_frac = frac;
         cm7_dsb();
         return;
+    }
+
+    if (live) {
+        cmd->txdfe_widx = txdfe2_submit_ring(sc->txdfe[k]);
     }
 
     int patch_w = (sc->flags & FPVOS_SCHED_F_WAIT) ? 1 : 0;

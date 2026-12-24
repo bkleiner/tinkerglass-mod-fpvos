@@ -159,6 +159,11 @@
     "l1c_rst_clr": 1342255416,
     "l1c_rst_set": 1342255420,
     "l1c_rst_stat": 1342255424,
-    "l1c_lite_rfc_latency_ticks": 40
+    "l1c_lite_rfc_latency_ticks": 40,
+    "rxdfe_door2_base": 1376845824,
+    "rxdfe_door2_wr_cnt": 1376846052,
+    "rxdfe_door2_lane_stride": 179200,
+    "rxdfe_door2_ring_words": 44800,
+    "rxdfe_door2_blocks": 4
   }
 }

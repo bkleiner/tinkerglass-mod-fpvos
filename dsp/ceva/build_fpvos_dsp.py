@@ -48,7 +48,8 @@ MB_SOFT, MB_K = 0x124, 0x128    # op_bins: 64 to go on to the data bits, else 0;
 OP_REPLY = 6
 REPLY_IN, REPLY_SYM, REPLY_TURNS, REPLY_MSG = 0x20000, 0x20800, 0x21200, 0x21C00     # in RAW
 REPLY_CP, REPLY_TONES, REPLY_WORDS = 32, 216, 12
-MB_COMB = 0x138                 # not 0: take what op 5 gathered. The same in C, bit for bit: include/fpvos_combine.h
+MB_COMB = 0x138                 # 1: 2-ant 16b, 2: 4-ant 8b, 3: 4-ant Door 2 planar 16b (include/fpvos_combine.h)
+MB_STRIDE = 0x130               # Door 2 planar 16b byte stride between adjacent antenna rings (179,200 B)
 MB_MEAN_OF, MB_MEAN_BY = 0x13C, 0x140    # a bit for each tenth of the block the mean is made of, and 2^26 / their samples
 MEAN_BY = (1 << 26) // 560
 COV, WEIGHTS = 0x3C0, 0x5C0     # 2-ant: 4x9 words, 4-ant: 4x29 words; WEIGHTS: 4x5 words (less, w0..w3)
@@ -59,6 +60,7 @@ OP_RING_BLOCK, OP_RESAMPLE, OP_BINS = 1, 2, 3
 OPS = {OP_RING_BLOCK: "op_ring_block", OP_RESAMPLE: "op_resample", OP_BINS: "op_bins"}
 OP_GATHER = 5                   # two antennas' 16-bit samples and COV; then WEIGHTS, and ops 2..4 with MB_COMB=1
 OP_GATHER4 = 7                  # four antennas' 4x8-bit packed samples and 4x4 COV; then WEIGHTS, and ops 2..4 with MB_COMB=2
+OP_GATHER4_P16 = 8              # four antennas' Door 2 planar 16-bit samples (a0=lane0, MB_STRIDE=lane_stride) and 4x4 COV; then MB_COMB=3
 OP_SEEK = 4                     # op_bins without symbols (a3 = 0), and then the numbers for finding the air unit to a1
 
 # One block of the IQ dump ring: 11,200 samples at 11.2 MS/s, each followed by a zero word of the antenna that is off
@@ -763,6 +765,29 @@ def emit_measure(a: ca.CevaAsm) -> None:
         lanes(5)
 
 
+def emit_sub_copy_hist(a: ca.CevaAsm, label: str = "sub_copy_hist") -> None:
+    """Leaf helper: copy HIST (64) complex samples (256 B = 4 vectors) from (r0) to (r1)."""
+    a.label(label)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    repeat(a, HIST * 4 // 64, f"{label}_end")
+    a.vlddw(0, "vi0", mode="s0")
+    a.nop(1)
+    a.label(f"{label}_end")
+    a.vstdw("vi0", 1, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_copy_hist(a: ca.CevaAsm, src: int, dst: int) -> None:
+    a.mov32_r(src, 0)
+    a.mov32_r(dst, 1)
+    a.nop(3)
+    a.call_label("sub_copy_hist")
+    a.nop(2)
+
+
 def emit_combine(a: ca.CevaAsm) -> None:
     """The weighted sum of IQ and RAW to X8, behind the end of the block before: fpvos_comb_add()."""
     copy = lambda src, dst, name: rows(a, name, [src], dst, lambda: (a.vadd16("vi0", "vi3", "vi2"), a.nop(2)), HIST * 4 // 64)
@@ -771,50 +796,85 @@ def emit_combine(a: ca.CevaAsm) -> None:
     copy(IQ - HIST * 4, X8 - HIST * 4, "comb_before")
     size, at_once = RING_BLOCK // 2 // PARTS, 5
     assert size % (64 * at_once) == 0
-    for p in range(PARTS):
-        for i in range(2):
-            load(a, WEIGHTS + WEIGHTS_BYTES * p + 4 + 4 * i, 0)
-            fill(a, 0, f"vi{10 + i}")
-        load(a, WEIGHTS + WEIGHTS_BYTES * p, 0)         # the offset waits in memory: all twelve vectors are taken
-        fill(a, 0, "vi0")
-        a.mov32_r(SUMS, 3)
-        a.nop(3)
-        a.vstdw("vi0", 3)
-        a.nop(2)
-        a.vmovi(4, 0)
-        for r, at in enumerate((IQ, RAW, X8)):
-            a.mov32_r(at + p * size, r)
-        a.mov32_r(64, "s0")
-        repeat(a, size // (64 * at_once), f"comb_sum{p}")
-        for k in range(at_once):
-            a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{5 + k}", mode="s0", unit=1))
-        a.nop(1)
-        for k in range(2 * at_once):
-            a.vshiftw(f"vi{k}", 0, f"vi{k}", logical=True)
-        a.nop(3)
-        for k in range(at_once):
-            a.vmpyxp(f"vi{k}", "vi10", f"vi{k}", conj=False)
-            a.vmpyxp(f"vi{5 + k}", "vi11", f"vi{5 + k}", conj=False)
-        a.nop(4)
-        for k in range(at_once):
-            a.vadd16(f"vi{k}", f"vi{5 + k}", f"vi{k}")
-        a.vlddw(3, "vi5")
-        a.nop(2)
-        for k in range(at_once):
-            a.vsub16(f"vi{k}", "vi5", f"vi{k}")
-        a.nop(2)
-        for k in range(at_once):
-            if k == at_once - 1:
-                a.label(f"comb_sum{p}")
-            a.vstdw(f"vi{k}", 2, mode="s0")
-        a.nop(2)
+    for cell, val in ((FFT_IN, IQ), (FFT_OUT, RAW), (FFT_ARG, X8), (NUM_AT, WEIGHTS), (FFT_LEFT, PARTS)):
+        a.mov32_d(val, 0)
+        store(a, 0, cell)
+    a.label("comb_q")
+    load(a, NUM_AT, 4)
+    a.nop(5)
+    a.mov_d_to_r(4, 4)
+    a.nop(3)
+    a.ldw(4, 0, post_inc=True)         # less
+    a.ldw(4, 2, post_inc=True)         # w0
+    a.ldw(4, 3, post_inc=True)         # w1
+    a.nop(4)
+    fill(a, 0, "vi0")
+    fill(a, 2, "vi10")
+    fill(a, 3, "vi11")
+    a.mov32_r(SUMS, 3)
+    a.nop(3)
+    a.vstdw("vi0", 3)
+    a.nop(2)
+    a.vmovi(4, 0)
+    load(a, FFT_IN, 0)
+    load(a, FFT_OUT, 1)
+    load(a, FFT_ARG, 2)
+    a.nop(5)
+    a.mov_d_to_r(0, 0)
+    a.mov_d_to_r(1, 1)
+    a.mov_d_to_r(2, 2)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    repeat(a, size // (64 * at_once), "comb_sum")
+    for k in range(at_once):
+        a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{5 + k}", mode="s0", unit=1))
+    a.nop(1)
+    for k in range(2 * at_once):
+        a.vshiftw(f"vi{k}", 0, f"vi{k}", logical=True)
+    a.nop(3)
+    for k in range(at_once):
+        a.vmpyxp(f"vi{k}", "vi10", f"vi{k}", conj=False)
+        a.vmpyxp(f"vi{5 + k}", "vi11", f"vi{5 + k}", conj=False)
+    a.nop(4)
+    for k in range(at_once):
+        a.vadd16(f"vi{k}", f"vi{5 + k}", f"vi{k}")
+    a.vlddw(3, "vi5")
+    a.nop(2)
+    for k in range(at_once):
+        a.vsub16(f"vi{k}", "vi5", f"vi{k}")
+    a.nop(2)
+    for k in range(at_once):
+        if k == at_once - 1:
+            a.label("comb_sum")
+        a.vstdw(f"vi{k}", 2, mode="s0")
+    a.nop(2)
+    for cell, step in ((FFT_IN, size), (FFT_OUT, size), (FFT_ARG, size), (NUM_AT, WEIGHTS_BYTES)):
+        load(a, cell, 2)
+        a.mov32_d(step, 3)
+        a.nop(5)
+        a.add(2, 3, 2)
+        a.nop(5)
+        store(a, 2, cell)
+    load(a, FFT_LEFT, 2)
+    a.nop(1)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, FFT_LEFT)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("comb_done", cc="pr0")
+    a.nop(2)
+    jump(a, "comb_q")
+    a.label("comb_done")
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
     copy(X8 + RING_BLOCK // 2 - HIST * 4, IQ + RING_BLOCK // 2 - HIST * 4, "comb_after")    # X8 does not outlive the block
 
 
 Q4_VECS = 88                    # 1,408 measured samples per quarter = 88 x 16-sample vectors
-Q4_BYTES = Q4_VECS * 64         # 5,632 B per antenna in X8 scratch during OP_GATHER4
+Q4_BYTES = Q4_VECS * 64         # 5,632 B per antenna in X8 scratch during OP_GATHER4 / OP_GATHER4_P16
+Q_P16_VECS = RING_BLOCK // 2 // PARTS // 64   # 175 vectors = 2,800 complex 16-bit samples per quarter per antenna
+Q_P16_BYTES = Q_P16_VECS * 64                 # 11,200 B per antenna per quarter
 COMB4_PAIRS = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 
 
@@ -1047,20 +1107,307 @@ def emit_sub_cross1(a: ca.CevaAsm, label: str = "sub_cross1") -> None:
     a.nop(2)
 
 
+def emit_sub_decim4_p16_q(a: ca.CevaAsm, label: str = "sub_decim4_p16_q") -> None:
+    """Copy every 2nd 16-sample vector (88 vectors = 1,408 samples) per antenna from
+    planar 16-bit RAW + a * Q_P16_BYTES to X8 + a * Q4_BYTES for 4x4 covariance measurement."""
+    a.label(label)
+    a.mov32_r(64, "s0")
+    a.mov32_r(128, "s1")
+    a.mov32_d(RAW, 0)
+    a.mov32_d(X8, 5)                    # a1 is clobbered by repeat()
+    a.mov32_d(4, 2)
+    a.nop(2)
+    a.label(f"{label}_ant")
+    a.mov_d_to_r(0, 0)
+    a.mov_d_to_r(1, 5)
+    a.nop(3)
+    repeat(a, Q4_VECS, f"{label}_vec")
+    a.vlddw(0, "vi0", mode="s1")
+    a.nop(1)
+    a.label(f"{label}_vec")
+    a.vstdw("vi0", 1, mode="s0")
+    a.nop(2)
+    a.mov32_d(Q_P16_BYTES, 3)
+    a.mov32_d(Q4_BYTES, 4)
+    a.nop(4)
+    a.add(0, 3, 0)
+    a.add(5, 4, 5)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br(f"{label}_done", cc="pr0")
+    a.nop(2)
+    jump(a, f"{label}_ant")
+    a.label(f"{label}_done")
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_comb4_p16_q(a: ca.CevaAsm, label: str = "sub_comb4_p16_q") -> None:
+    """Leaf helper: weighted sum of 4 planar 16-bit antenna quarters at RAW + a * Q_P16_BYTES
+    to (r2), using WEIGHTS entry at (r4). Computes ((sum_a ((x_a << 2) * w_a >> 15)) << 2) - less
+    so full 14-bit Door 2 samples ([-8191..+8191]) never wrap on left-shift."""
+    a.label(label)
+    a.ldw(4, 0, post_inc=True)          # less
+    a.ldw(4, 2, post_inc=True)          # w0
+    a.ldw(4, 3, post_inc=True)          # w1
+    a.ldw(4, 4, post_inc=True)          # w2
+    a.ldw(4, 5, post_inc=True)          # w3
+    a.nop(4)
+    fill(a, 0, "vi8")
+    fill(a, 2, "vi6")
+    fill(a, 3, "vi7")
+    fill(a, 4, "vi10")
+    fill(a, 5, "vi11")
+    a.vmovi(2, 0)                       # vc0 = +2 (<< 2 pre- and post-vmpyxp)
+    a.mov32_r(RAW, 0)
+    a.mov32_r(RAW + Q_P16_BYTES, 1)
+    a.mov32_r(RAW + 2 * Q_P16_BYTES, 5)
+    a.mov32_r(RAW + 3 * Q_P16_BYTES, 6)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    repeat(a, Q_P16_VECS, f"{label}_end")
+    a.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(1, "vi1", mode="s0", unit=1))
+    a.pkt(ca.enc_vlddw(5, "vi2", mode="s0", unit=0), ca.enc_vlddw(6, "vi3", mode="s0", unit=1))
+    a.nop(1)
+    a.vshiftw("vi0", 0, "vi0", logical=True)
+    a.vshiftw("vi1", 0, "vi1", logical=True)
+    a.vshiftw("vi2", 0, "vi2", logical=True)
+    a.vshiftw("vi3", 0, "vi3", logical=True)
+    a.nop(1)
+    a.vmpyxp("vi0", "vi6", "vi0", conj=False)
+    a.vmpyxp("vi1", "vi7", "vi1", conj=False)
+    a.vmpyxp("vi2", "vi10", "vi2", conj=False)
+    a.vmpyxp("vi3", "vi11", "vi3", conj=False)
+    a.nop(3)
+    a.vadd16("vi0", "vi1", "vi0")
+    a.vadd16("vi2", "vi3", "vi2")
+    a.nop(2)
+    a.vadd16("vi0", "vi2", "vi0")
+    a.nop(2)
+    a.vshiftw("vi0", 0, "vi0", logical=True)
+    a.nop(2)
+    a.vsub16("vi0", "vi8", "vi0")
+    a.nop(2)
+    a.label(f"{label}_end")
+    a.vstdw("vi0", 2, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_dma4_p16_q(a: ca.CevaAsm, tag: str) -> None:
+    """Inline depth-0 loop: DMA 4 planar 16-bit antenna quarters from FFT_IN + a * MB_STRIDE
+    into RAW + a * Q_P16_BYTES (uses FFT_ARG as src cursor, UP as dst cursor, SIGNS_TMP=NUM_AT? no: UP+SUMS)."""
+    # Use SUMS+192..204 as tiny 3-word scratch (unused during DMA; SUMS is 256 B)
+    s_src, s_dst, s_cnt = SUMS + 192, SUMS + 196, SUMS + 200
+    load(a, FFT_IN, 0)
+    a.mov32_d(RAW, 1)
+    a.mov32_d(4, 2)
+    a.nop(5)
+    store(a, 0, s_src)
+    store(a, 1, s_dst)
+    store(a, 2, s_cnt)
+    a.label(f"{tag}_dma_loop")
+    load(a, s_src, 0)
+    load(a, s_dst, 1)
+    a.mov32_d(Q_P16_BYTES, 2)
+    dma(a, "dma_in")
+    load(a, s_cnt, 2)
+    a.nop(5)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, s_cnt)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br(f"{tag}_dma_done", cc="pr0")
+    a.nop(2)
+    load(a, s_src, 0)
+    load(a, MB_STRIDE, 3)
+    load(a, s_dst, 1)
+    a.mov32_d(Q_P16_BYTES, 4)
+    a.nop(5)
+    a.add(0, 3, 0)
+    a.add(1, 4, 1)
+    a.nop(5)
+    store(a, 0, s_src)
+    store(a, 1, s_dst)
+    jump(a, f"{tag}_dma_loop")
+    a.label(f"{tag}_dma_done")
+
+
+def emit_sub_decim4_p16_q(a: ca.CevaAsm, label: str = "sub_decim4_p16_q") -> None:
+    """Copy every 2nd 16-sample vector (88 vectors = 1,408 samples) per antenna from
+    planar 16-bit RAW + a * Q_P16_BYTES to X8 + a * Q4_BYTES for 4x4 covariance measurement."""
+    a.label(label)
+    a.mov32_r(64, "s0")
+    a.mov32_r(128, "s1")
+    a.mov32_d(RAW, 0)
+    a.mov32_d(X8, 5)                    # a1 is clobbered by repeat()
+    a.mov32_d(4, 2)
+    a.nop(2)
+    a.label(f"{label}_ant")
+    a.mov_d_to_r(0, 0)
+    a.mov_d_to_r(1, 5)
+    a.nop(3)
+    repeat(a, Q4_VECS, f"{label}_vec")
+    a.vlddw(0, "vi0", mode="s1")
+    a.nop(1)
+    a.label(f"{label}_vec")
+    a.vstdw("vi0", 1, mode="s0")
+    a.nop(2)
+    a.mov32_d(Q_P16_BYTES, 3)
+    a.mov32_d(Q4_BYTES, 4)
+    a.nop(4)
+    a.add(0, 3, 0)
+    a.add(5, 4, 5)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br(f"{label}_done", cc="pr0")
+    a.nop(2)
+    jump(a, f"{label}_ant")
+    a.label(f"{label}_done")
+    a.ret()
+    a.nop(2)
+
+
+def emit_sub_comb4_p16_q(a: ca.CevaAsm, label: str = "sub_comb4_p16_q") -> None:
+    """Leaf helper: weighted sum of 4 planar 16-bit antenna quarters at RAW + a * Q_P16_BYTES
+    to (r2), using WEIGHTS entry at (r4). Computes ((sum_a ((x_a << 2) * w_a >> 15)) << 2) - less
+    so full 14-bit Door 2 samples ([-8191..+8191]) never wrap on left-shift."""
+    a.label(label)
+    a.ldw(4, 0, post_inc=True)          # less
+    a.ldw(4, 2, post_inc=True)          # w0
+    a.ldw(4, 3, post_inc=True)          # w1
+    a.ldw(4, 4, post_inc=True)          # w2
+    a.ldw(4, 5, post_inc=True)          # w3
+    a.nop(4)
+    fill(a, 0, "vi8")
+    fill(a, 2, "vi6")
+    fill(a, 3, "vi7")
+    fill(a, 4, "vi10")
+    fill(a, 5, "vi11")
+    a.vmovi(2, 0)                       # vc0 = +2 (<< 2 pre- and post-vmpyxp)
+    a.mov32_r(RAW, 0)
+    a.mov32_r(RAW + Q_P16_BYTES, 1)
+    a.mov32_r(RAW + 2 * Q_P16_BYTES, 5)
+    a.mov32_r(RAW + 3 * Q_P16_BYTES, 6)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    repeat(a, Q_P16_VECS, f"{label}_end")
+    a.pkt(ca.enc_vlddw(0, "vi0", mode="s0", unit=0), ca.enc_vlddw(1, "vi1", mode="s0", unit=1))
+    a.pkt(ca.enc_vlddw(5, "vi2", mode="s0", unit=0), ca.enc_vlddw(6, "vi3", mode="s0", unit=1))
+    a.nop(1)
+    a.vshiftw("vi0", 0, "vi0", logical=True)
+    a.vshiftw("vi1", 0, "vi1", logical=True)
+    a.vshiftw("vi2", 0, "vi2", logical=True)
+    a.vshiftw("vi3", 0, "vi3", logical=True)
+    a.nop(1)
+    a.vmpyxp("vi0", "vi6", "vi0", conj=False)
+    a.vmpyxp("vi1", "vi7", "vi1", conj=False)
+    a.vmpyxp("vi2", "vi10", "vi2", conj=False)
+    a.vmpyxp("vi3", "vi11", "vi3", conj=False)
+    a.nop(3)
+    a.vadd16("vi0", "vi1", "vi0")
+    a.vadd16("vi2", "vi3", "vi2")
+    a.nop(2)
+    a.vadd16("vi0", "vi2", "vi0")
+    a.nop(2)
+    a.vshiftw("vi0", 0, "vi0", logical=True)
+    a.nop(2)
+    a.vsub16("vi0", "vi8", "vi0")
+    a.nop(2)
+    a.label(f"{label}_end")
+    a.vstdw("vi0", 2, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_dma4_p16_q(a: ca.CevaAsm, tag: str) -> None:
+    """Inline depth-0 loop: DMA 4 planar 16-bit antenna quarters from FFT_IN + a * MB_STRIDE
+    into RAW + a * Q_P16_BYTES (uses FFT_ARG as src cursor, UP as dst cursor, SIGNS_TMP=NUM_AT? no: UP+SUMS)."""
+    # Use SUMS+192..204 as tiny 3-word scratch (unused during DMA; SUMS is 256 B)
+    s_src, s_dst, s_cnt = SUMS + 192, SUMS + 196, SUMS + 200
+    load(a, FFT_IN, 0)
+    a.mov32_d(RAW, 1)
+    a.mov32_d(4, 2)
+    a.nop(5)
+    store(a, 0, s_src)
+    store(a, 1, s_dst)
+    store(a, 2, s_cnt)
+    a.label(f"{tag}_dma_loop")
+    load(a, s_src, 0)
+    load(a, s_dst, 1)
+    a.mov32_d(Q_P16_BYTES, 2)
+    dma(a, "dma_in")
+    load(a, s_cnt, 2)
+    a.nop(5)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, s_cnt)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br(f"{tag}_dma_done", cc="pr0")
+    a.nop(2)
+    load(a, s_src, 0)
+    load(a, MB_STRIDE, 3)
+    load(a, s_dst, 1)
+    a.mov32_d(Q_P16_BYTES, 4)
+    a.nop(5)
+    a.add(0, 3, 0)
+    a.add(1, 4, 1)
+    a.nop(5)
+    store(a, 0, s_src)
+    store(a, 1, s_dst)
+    jump(a, f"{tag}_dma_loop")
+    a.label(f"{tag}_dma_done")
+
+
 def emit_measure4(a: ca.CevaAsm) -> None:
-    """4-antenna 8-bit covariance, DC sums, and clip counts to COV (4 x 29 words): fpvos_comb_measure4().
-    Runs inline inside op_gather4 (depth 0) and calls only leaf subroutines (depth 1 -> hardware lr safe)."""
+    """4-antenna covariance, DC sums, and clip counts to COV (4 x 29 words): fpvos_comb_measure4().
+    Shared by OP_GATHER4 (4x8-bit packed in RAW) and OP_GATHER4_P16 (Door 2 planar 16-bit via DMA).
+    Runs inline at depth 0 and calls only leaf subroutines (depth 1 -> hardware lr safe)."""
     q_raw = RING_BLOCK // PARTS
-    for cell, val in ((FFT_IN, RAW), (FFT_OUT, COV), (FFT_LEFT, PARTS)):
+    load(a, MB_OP, 1)
+    a.nop(5)
+    a.cmp_eq_imm4(1, OP_GATHER4_P16, pr=0)
+    a.nop(3)
+    a.br("gather4_init_p16", cc="pr0")
+    a.nop(2)
+    a.mov32_d(RAW, 0)
+    jump(a, "gather4_init_go")
+    a.label("gather4_init_p16")
+    load_arg(a, 0, 0)
+    a.nop(5)
+    a.label("gather4_init_go")
+    store(a, 0, FFT_IN)
+    for cell, val in ((FFT_OUT, COV), (FFT_LEFT, PARTS)):
         a.mov32_d(val, 0)
         store(a, 0, cell)
     a.label("gather4_q")
+    load(a, MB_OP, 1)
+    a.nop(5)
+    a.cmp_eq_imm4(1, OP_GATHER4_P16, pr=0)
+    a.nop(3)
+    a.br("gather4_p16_fetch", cc="pr0")
+    a.nop(2)
     load(a, FFT_IN, 0)
     a.nop(1)
     a.mov_d_to_r(0, 0)
     a.nop(3)
     a.call_label("sub_unpack4_q")
     a.nop(2)
+    jump(a, "gather4_cov")
+    a.label("gather4_p16_fetch")
+    jump(a, "dma4_p16_shared")
+    a.label("gather4_p16_after_dma")
+    a.call_label("sub_decim4_p16_q")
+    a.nop(2)
+    a.label("gather4_cov")
     a.vxor("vo0", "vo0", "vo0")
     a.nop(2)
     for ant in range(4):
@@ -1111,7 +1458,66 @@ def emit_measure4(a: ca.CevaAsm) -> None:
         a.nop(3)
         a.call_label("sub_cross1")
         a.nop(2)
-    for cell, step in ((FFT_IN, q_raw), (FFT_OUT, COV4_BYTES)):
+    load(a, MB_OP, 1)
+    a.nop(5)
+    a.cmp_eq_imm4(1, OP_GATHER4_P16, pr=0)
+    a.nop(3)
+    a.br("gather4_step_p16", cc="pr0")
+    a.nop(2)
+    a.mov32_d(q_raw, 3)
+    jump(a, "gather4_step_go")
+    a.label("gather4_step_p16")
+    a.mov32_d(Q_P16_BYTES, 3)
+    a.label("gather4_step_go")
+    load(a, FFT_IN, 2)
+    a.nop(5)
+    a.add(2, 3, 2)
+    a.nop(5)
+    store(a, 2, FFT_IN)
+    load(a, FFT_OUT, 2)
+    a.mov32_d(COV4_BYTES, 3)
+    a.nop(5)
+    a.add(2, 3, 2)
+    a.nop(5)
+    store(a, 2, FFT_OUT)
+    load(a, FFT_LEFT, 2)
+    a.nop(1)
+    a.sub_imm(2, 1, 2)
+    a.nop(5)
+    store(a, 2, FFT_LEFT)
+    a.cmp_eq_zero(2, pr=0)
+    a.nop(3)
+    a.br("gather4_done", cc="pr0")
+    a.nop(2)
+    jump(a, "gather4_q")
+    a.label("gather4_done")
+    a.nop(2)
+
+
+def emit_combine4_p16(a: ca.CevaAsm, name: str) -> None:
+    """Inline depth-0 Door 2 planar 16-bit 4-antenna combiner (MB_COMB=3).
+    Fetches 4 planar antenna quarters via shared dma4_p16_shared and calls leaf sub_comb4_p16_q."""
+    emit_copy_hist(a, IQ - HIST * 4, X8 - HIST * 4)
+    load_arg(a, 0, 0)
+    a.nop(5)
+    store(a, 0, FFT_IN)
+    for cell, val in ((FFT_OUT, X8), (FFT_LEFT, PARTS)):
+        a.mov32_d(val, 0)
+        store(a, 0, cell)
+    a.mov32_d(WEIGHTS, 0)
+    store(a, 0, NUM_AT)                 # borrow NUM_AT for current WEIGHTS pointer
+    a.label(f"{name}_p16_q")
+    jump(a, "dma4_p16_shared")
+    a.label("comb4_p16_after_dma")
+    load(a, FFT_OUT, 2)
+    load(a, NUM_AT, 3)
+    a.nop(5)
+    a.mov_d_to_r(2, 2)
+    a.mov_d_to_r(4, 3)
+    a.nop(3)
+    a.call_label("sub_comb4_p16_q")
+    a.nop(2)
+    for cell, step in ((FFT_IN, Q_P16_BYTES), (FFT_OUT, Q_P16_BYTES), (NUM_AT, WEIGHTS_BYTES)):
         load(a, cell, 2)
         a.mov32_d(step, 3)
         a.nop(5)
@@ -1125,11 +1531,11 @@ def emit_measure4(a: ca.CevaAsm) -> None:
     store(a, 2, FFT_LEFT)
     a.cmp_eq_zero(2, pr=0)
     a.nop(3)
-    a.br("gather4_done", cc="pr0")
+    a.br(f"{name}_p16_done", cc="pr0")
     a.nop(2)
-    jump(a, "gather4_q")
-    a.label("gather4_done")
-    a.nop(2)
+    jump(a, f"{name}_p16_q")
+    a.label(f"{name}_p16_done")
+    emit_copy_hist(a, X8 + RING_BLOCK // 2 - HIST * 4, IQ + RING_BLOCK // 2 - HIST * 4)
 
 
 def emit_combine4(a: ca.CevaAsm) -> None:
@@ -2071,6 +2477,10 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(3)
     a.br("op_gather4", cc="pr0")
     a.nop(1)
+    a.cmp_eq_imm4(1, OP_GATHER4_P16, pr=0)
+    a.nop(3)
+    a.br("op_gather4_p16", cc="pr0")
+    a.nop(1)
     a.cmp_eq_imm4(1, OP_REPLY, pr=0)
     a.nop(3)
     a.br("op_reply", cc="pr0")
@@ -2084,15 +2494,7 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.nop(2)
 
     def fetch() -> None:                # a0 = the block in the ring
-        a.mov32_r(IQ + RING_BLOCK // 2 - HIST * 4, 0)
-        a.mov32_r(IQ - HIST * 4, 1)
-        a.mov32_r(64, "s0")
-        a.nop(3)
-        for _ in range(HIST * 4 // 64):
-            a.vlddw(0, "vi0", mode="s0")
-            a.nop(1)
-            a.vstdw("vi0", 1, mode="s0")
-        a.nop(2)
+        emit_copy_hist(a, IQ + RING_BLOCK // 2 - HIST * 4, IQ - HIST * 4)
         load_arg(a, 0, 0)
         a.mov32_d(RAW, 1)
         a.mov32_d(RING_BLOCK, 2)
@@ -2123,24 +2525,44 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.br("done")
     a.nop(2)
 
-    # a0 = the block in the ring, 4 antennas packed 4x8-bit (89,600 B)
+    # a0 = the block in the ring (4x8-bit packed) or lane 0 block (Door 2 planar 16-bit)
     a.label("op_gather4")
-    a.mov32_r(IQ + RING_BLOCK // 2 - HIST * 4, 0)
-    a.mov32_r(IQ - HIST * 4, 1)
-    a.mov32_r(64, "s0")
+    a.label("op_gather4_p16")
+    emit_copy_hist(a, IQ + RING_BLOCK // 2 - HIST * 4, IQ - HIST * 4)
+    load(a, MB_OP, 1)
+    a.nop(5)
+    a.cmp_eq_imm4(1, OP_GATHER4_P16, pr=0)
     a.nop(3)
-    for _ in range(HIST * 4 // 64):
-        a.vlddw(0, "vi0", mode="s0")
-        a.nop(1)
-        a.vstdw("vi0", 1, mode="s0")
+    a.br("op_gather4_measure", cc="pr0")
     a.nop(2)
     load_arg(a, 0, 0)
     a.mov32_d(RAW, 1)
     a.mov32_d(RING_BLOCK, 2)
     dma(a, "dma_in")
+    a.label("op_gather4_measure")
     emit_measure4(a)
     a.br("done")
     a.nop(2)
+
+    a.label("dma4_p16_shared")
+    emit_dma4_p16_q(a, "sh")
+    load(a, MB_OP, 1)
+    a.nop(5)
+    a.cmp_eq_imm4(1, OP_GATHER4_P16, pr=0)
+    a.nop(3)
+    a.br("gather4_p16_after_dma", cc="pr0")
+    a.nop(2)
+    jump(a, "comb4_p16_after_dma")
+
+    a.label("combine4_p16_shared")
+    emit_combine4_p16(a, "sh")
+    load(a, MB_OP, 1)
+    a.nop(5)
+    a.cmp_eq_imm4(1, OP_RESAMPLE, pr=0)
+    a.nop(3)
+    a.br("resample_x8", cc="pr0")
+    a.nop(2)
+    jump(a, "bins_x8")
 
     def resample(name: str) -> None:    # a0 = the block in the ring; 350 vectors to OUT
         load(a, MB_COMB, 1)
@@ -2148,6 +2570,10 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
         a.cmp_eq_imm4(1, 2, pr=0)
         a.nop(3)
         a.br(f"{name}_four", cc="pr0")
+        a.nop(1)
+        a.cmp_eq_imm4(1, 3, pr=0)
+        a.nop(3)
+        a.br(f"{name}_four_p16", cc="pr0")
         a.nop(2)
         a.call_label("combine")
         a.nop(2)
@@ -2156,6 +2582,8 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
         a.call_label("combine4")
         a.nop(2)
         jump(a, f"{name}_x8")
+        a.label(f"{name}_four_p16")
+        jump(a, "combine4_p16_shared")
         a.label(f"{name}_one")
         fetch()
         a.call_label("times8")
@@ -2383,6 +2811,9 @@ def build() -> tuple[bytes, bytes, ca.CevaAsm, list[int], list[int]]:
     a.ret()
     a.nop(2)
     emit_sub_unpack4_q(a)
+    emit_sub_copy_hist(a)
+    emit_sub_decim4_p16_q(a)
+    emit_sub_comb4_p16_q(a)
     emit_sub_seen_clip_mean1(a)
     emit_sub_shift_all4(a)
     emit_sub_pow1(a)
@@ -2509,6 +2940,7 @@ def verify(a: ca.CevaAsm, words: list[int], boot_words: list[int], image: bytes,
     print(f"resample: {n} packets without the DMA")
     verify_combine(s, job, rnd, src, d1)
     verify_combine4(s, job, rnd, src, d1)
+    verify_combine4_p16(s, job, rnd, src, d1)
     before = block()
     job(OP_RESAMPLE, src, d1)
     iq2 = before
@@ -2656,6 +3088,168 @@ def verify_combine4(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None
                 assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined4: sample {o} differs"
         before = y
     print(f"four antennas: {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
+
+
+def verify_combine4_p16(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
+    """Three blocks of Door 2 planar 16-bit 4-antenna IQ (including >12-bit 14-bit peaks):
+    verifies OP_GATHER4_P16 covariance and MB_COMB=3 planar 16-bit combine+resample bit-exact."""
+    s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
+    n = RING_BLOCK // 8
+    stride = 179200
+    p16_src = 0x732F0000
+    s.write_u32(MB_STRIDE, stride)
+    before = None
+    for tops in ((2047, 1500, 20, 0), (600, 2047, 150, 8), (12, 2047, 500, 1800)):
+        x = []
+        for k in range(n):
+            top = tops[k * PARTS // n]
+            row = [rnd.randint(-top, top) for _ in range(8)]
+            if top >= 2047 and k % 7 == 0:
+                row[0], row[1] = -2048, 2047   # trigger clip counter on ANT0
+            x.append(tuple(row))
+            for ant in range(4):
+                w = (row[2 * ant] & 0xFFFF) | ((row[2 * ant + 1] & 0xFFFF) << 16)
+                s.write_u32(p16_src + ant * stride + 4 * k, w)
+        packets = job(OP_GATHER4_P16, p16_src)
+        for p in range(PARTS):
+            part = [v for k, v in enumerate(x[p * n // PARTS:(p + 1) * n // PARTS]) if k % 32 < 16]
+            seen, up = 0, 3
+            for v in part:
+                for c in v:
+                    seen |= c ^ (c >> 31)
+            while up < 9 and seen < 1024:
+                up, seen = up + 1, seen * 2
+            want = [up] + [0] * 28
+            for v in part:
+                xx = [s16(c << up) for c in v]
+                for i in range(8):
+                    want[17 + i] += v[i]
+                    if (v[i] ^ (v[i] >> 31)) >= 0x07C0:
+                        want[25 + (i >> 1)] += 1
+                for i in range(4):
+                    want[1 + i] += (xx[2 * i] * xx[2 * i] + xx[2 * i + 1] * xx[2 * i + 1]) >> 15
+                for m, (i, j) in enumerate(COMB4_PAIRS):
+                    want[5 + 2 * m] += (xx[2 * i] * xx[2 * j] + xx[2 * i + 1] * xx[2 * j + 1]) >> 15
+                    want[5 + 2 * m + 1] += (xx[2 * i + 1] * xx[2 * j] - xx[2 * i] * xx[2 * j + 1]) >> 15
+            got = [s.read_u32(COV + COV4_BYTES * p + 4 * m) for m in range(29)]
+            assert got == [w & 0xFFFFFFFF for w in want], (p, [(m, got[m], want[m] & 0xFFFFFFFF) for m in range(29) if got[m] != (want[m] & 0xFFFFFFFF)])
+        w = []
+        for p in range(PARTS):
+            r = [rnd.uniform(-1, 1) for _ in range(8)]
+            size = 16000 / sum(abs(v) for v in r)
+            wp = [int(v * size) for v in r] + [rnd.randint(-700, 700) for _ in range(2)]
+            w.append(wp)
+            s.write_u32(WEIGHTS + WEIGHTS_BYTES * p, (wp[8] & 0xFFFF) | ((wp[9] & 0xFFFF) << 16))
+            for m in range(4):
+                s.write_u32(WEIGHTS + WEIGHTS_BYTES * p + 4 + 4 * m, (wp[2 * m] & 0xFFFF) | ((wp[2 * m + 1] & 0xFFFF) << 16))
+        s.write_u32(MB_COMB, 3)
+        more = job(OP_RESAMPLE, p16_src, dst)
+        s.write_u32(MB_COMB, 0)
+        y = []
+        for k, v in enumerate(x):
+            wp = w[k * PARTS // n]
+            re = im = 0
+            for i in range(4):
+                a0, b0 = s16(v[2 * i] << 2), s16(v[2 * i + 1] << 2)
+                re = s16(re + ((a0 * wp[2 * i] - b0 * wp[2 * i + 1]) >> 15))
+                im = s16(im + ((a0 * wp[2 * i + 1] + b0 * wp[2 * i]) >> 15))
+            re = s16(s16(re << 2) - wp[8])
+            im = s16(s16(im << 2) - wp[9])
+            y.append((re, im))
+        if before:
+            z = before[-HIST:] + y
+            for o in range(5600):
+                at = HIST + o // PHASES * STEP + FIRST[o % PHASES]
+                sr = si = 0
+                for (i, q), (cr, ci) in zip(z[at:at + TAPS], TAPS_Q15[o % PHASES]):
+                    sr += (i * cr + q * ci) >> 15
+                    si += (q * cr - i * ci) >> 15
+                lane = o // PHASES % LANES
+                got = s.read_u32(dst + 4 * (o // (PHASES * LANES) * PHASES * LANES + o % PHASES * LANES + lane))
+                assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined4_p16: sample {o} differs"
+        before = y
+    print(f"four antennas (Door 2 planar 16b): {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
+
+
+def verify_combine4_p16(s: Sim, job, rnd: random.Random, src: int, dst: int) -> None:
+    """Three blocks of Door 2 planar 16-bit 4-antenna IQ (including >12-bit 14-bit peaks):
+    verifies OP_GATHER4_P16 covariance and MB_COMB=3 planar 16-bit combine+resample bit-exact."""
+    s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
+    n = RING_BLOCK // 8
+    stride = 179200
+    p16_src = 0x732F0000
+    s.write_u32(MB_STRIDE, stride)
+    before = None
+    for tops in ((2047, 1500, 20, 0), (600, 2047, 150, 8), (12, 2047, 500, 1800)):
+        x = []
+        for k in range(n):
+            top = tops[k * PARTS // n]
+            row = [rnd.randint(-top, top) for _ in range(8)]
+            if top >= 2047 and k % 7 == 0:
+                row[0], row[1] = -2048, 2047   # trigger clip counter on ANT0
+            x.append(tuple(row))
+            for ant in range(4):
+                w = (row[2 * ant] & 0xFFFF) | ((row[2 * ant + 1] & 0xFFFF) << 16)
+                s.write_u32(p16_src + ant * stride + 4 * k, w)
+        packets = job(OP_GATHER4_P16, p16_src)
+        for p in range(PARTS):
+            part = [v for k, v in enumerate(x[p * n // PARTS:(p + 1) * n // PARTS]) if k % 32 < 16]
+            seen, up = 0, 3
+            for v in part:
+                for c in v:
+                    seen |= c ^ (c >> 31)
+            while up < 9 and seen < 1024:
+                up, seen = up + 1, seen * 2
+            want = [up] + [0] * 28
+            for v in part:
+                xx = [s16(c << up) for c in v]
+                for i in range(8):
+                    want[17 + i] += v[i]
+                    if (v[i] ^ (v[i] >> 31)) >= 0x07C0:
+                        want[25 + (i >> 1)] += 1
+                for i in range(4):
+                    want[1 + i] += (xx[2 * i] * xx[2 * i] + xx[2 * i + 1] * xx[2 * i + 1]) >> 15
+                for m, (i, j) in enumerate(COMB4_PAIRS):
+                    want[5 + 2 * m] += (xx[2 * i] * xx[2 * j] + xx[2 * i + 1] * xx[2 * j + 1]) >> 15
+                    want[5 + 2 * m + 1] += (xx[2 * i + 1] * xx[2 * j] - xx[2 * i] * xx[2 * j + 1]) >> 15
+            got = [s.read_u32(COV + COV4_BYTES * p + 4 * m) for m in range(29)]
+            assert got == [w & 0xFFFFFFFF for w in want], (p, [(m, got[m], want[m] & 0xFFFFFFFF) for m in range(29) if got[m] != (want[m] & 0xFFFFFFFF)])
+        w = []
+        for p in range(PARTS):
+            r = [rnd.uniform(-1, 1) for _ in range(8)]
+            size = 16000 / sum(abs(v) for v in r)
+            wp = [int(v * size) for v in r] + [rnd.randint(-700, 700) for _ in range(2)]
+            w.append(wp)
+            s.write_u32(WEIGHTS + WEIGHTS_BYTES * p, (wp[8] & 0xFFFF) | ((wp[9] & 0xFFFF) << 16))
+            for m in range(4):
+                s.write_u32(WEIGHTS + WEIGHTS_BYTES * p + 4 + 4 * m, (wp[2 * m] & 0xFFFF) | ((wp[2 * m + 1] & 0xFFFF) << 16))
+        s.write_u32(MB_COMB, 3)
+        more = job(OP_RESAMPLE, p16_src, dst)
+        s.write_u32(MB_COMB, 0)
+        y = []
+        for k, v in enumerate(x):
+            wp = w[k * PARTS // n]
+            re = im = 0
+            for i in range(4):
+                a0, b0 = s16(v[2 * i] << 2), s16(v[2 * i + 1] << 2)
+                re = s16(re + ((a0 * wp[2 * i] - b0 * wp[2 * i + 1]) >> 15))
+                im = s16(im + ((a0 * wp[2 * i + 1] + b0 * wp[2 * i]) >> 15))
+            re = s16(s16(re << 2) - wp[8])
+            im = s16(s16(im << 2) - wp[9])
+            y.append((re, im))
+        if before:
+            z = before[-HIST:] + y
+            for o in range(5600):
+                at = HIST + o // PHASES * STEP + FIRST[o % PHASES]
+                sr = si = 0
+                for (i, q), (cr, ci) in zip(z[at:at + TAPS], TAPS_Q15[o % PHASES]):
+                    sr += (i * cr + q * ci) >> 15
+                    si += (q * cr - i * ci) >> 15
+                lane = o // PHASES % LANES
+                got = s.read_u32(dst + 4 * (o // (PHASES * LANES) * PHASES * LANES + o % PHASES * LANES + lane))
+                assert (s16(got), s16(got >> 16)) == (s16(sr), s16(si)), f"combined4_p16: sample {o} differs"
+        before = y
+    print(f"four antennas (Door 2 planar 16b): {packets} packets to gather, {more} to combine and resample, without the DMA, bit-exact")
 
 
 def verify_reply(s: Sim, job, rnd: random.Random, dst: int) -> None:

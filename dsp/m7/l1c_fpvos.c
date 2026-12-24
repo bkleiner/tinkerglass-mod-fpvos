@@ -16,6 +16,7 @@
 #define S2_CUSTOM_HARDFAULT 1
 #include "l1c/s2_crt0.h"
 #include "l1c/s2_cm7.h"
+#include "../../gen/tg_fpvos_contract.h"
 #include "../../include/fpvos_l1c_lite.h"
 #include "../../include/fpvos_rx_gain.h"
 
@@ -118,7 +119,8 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
 
     uint32_t ant_mask  = mode_arg & 0x0fu;
     if (ant_mask == 0u) ant_mask = 0x03u; /* default ANT0+ANT1 16-bit */
-    uint32_t rate_mode = (mode_arg >> 8) & 0x0fu;
+    uint32_t rate_mode  = (mode_arg >> 8) & 0x0fu;
+    uint32_t want_door2 = (mode_arg & FPVOS_L1C_FLAG_DOOR2) ? 1u : 0u;
     struct fpvos_l1c_rxdfe_cfg rcfg;
     if (fpvos_l1c_rate_params(rate_mode, &rcfg) != 0) return FPVOS_L1C_BAD_ARG;
 
@@ -149,9 +151,11 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     /* Wait for any active TX burst to finish cleanly before retuning RFIC. */
     if (g_tx_active) tx_force_safe_off();
 
+    uint32_t expect_d2 = (want_door2 && ant_mask == 0x0fu && rate_mode == FPVOS_L1C_RATE_11M2) ? 1u : 0u;
     int fast_retune = (g_mbox.state == FPVOS_L1C_STATE_RUNNING &&
                        ant_mask == g_mbox.ant_mask &&
                        rate_mode == g_mbox.rate_mode &&
+                       expect_d2 == g_mbox.door2_en &&
                        rcfg.lpf_mult == g_cur_lpf_mult);
 
     /* Run live per-port MEASURE_RC once on first tune (after AP has booted, keeping cold boot <30 ms). */
@@ -173,8 +177,9 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     if (st != FPVOS_L1C_OK) return st;
 
     if (!fast_retune) {
+        rxdfe_start_modem_timer();
         if (!g_tx_inited) g_mbox.txdfe2_id = txdfe2_init();
-        st = rxdfe_start(ant_mask, rate_mode, g_mbox.nco_step, 0u);
+        st = rxdfe_start(ant_mask, rate_mode, g_mbox.nco_step, 0u, want_door2);
         if (st != FPVOS_L1C_OK) {
             rfic_stop_all(ant_mask);
             return st;
@@ -189,10 +194,14 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     g_mbox.center_khz     = lo_khz;
     g_mbox.ant_mask       = ant_mask;
     g_mbox.rate_mode      = rate_mode;
-    g_mbox.resampler_step = g_rx_resamp_step;
-    g_mbox.ring_base      = g_rx_ring_base;
-    g_mbox.ring_len       = g_rx_ring_len;
-    g_mbox.state          = FPVOS_L1C_STATE_RUNNING;
+    g_mbox.resampler_step    = g_rx_resamp_step;
+    g_mbox.ring_base         = g_rx_ring_base;
+    g_mbox.ring_len          = g_rx_ring_len;
+    g_mbox.door2_en          = g_rx_door2_en;
+    g_mbox.door2_lane_stride = g_rx_door2_en ? DOOR2_LANE_STRIDE : 0u;
+    g_mbox.door2_ring_words  = g_rx_door2_en ? DOOR2_RING_WORDS : 0u;
+    g_mbox.door2_wr0         = g_rx_door2_en ? g_rx_door2_wr0 : 0u;
+    g_mbox.state             = FPVOS_L1C_STATE_RUNNING;
     agc_reset(auto_gain);
     sync_gain_mbox();
 
@@ -252,20 +261,27 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         if (g_mbox.state != FPVOS_L1C_STATE_RUNNING) return FPVOS_L1C_NOT_RUNNING;
         struct fpvos_l1c_rxdfe_cfg rcfg;
         if (fpvos_l1c_rate_params(a0, &rcfg) != 0) return FPVOS_L1C_BAD_ARG;
-        uint32_t new_mask = a1 ? (a1 & 0x0fu) : g_mbox.ant_mask;
+        uint32_t new_mask   = (a1 & 0x0fu) ? (a1 & 0x0fu) : g_mbox.ant_mask;
+        uint32_t want_door2 = (a1 & FPVOS_L1C_FLAG_DOOR2) ? 1u : 0u;
         if (new_mask != g_mbox.ant_mask) {
-            return handle_tune(g_mbox.center_khz, new_mask | (a0 << 8), FPVOS_L1C_GAIN_KEEP);
+            return handle_tune(g_mbox.center_khz,
+                               new_mask | (a0 << 8) | (want_door2 ? FPVOS_L1C_FLAG_DOOR2 : 0u),
+                               FPVOS_L1C_GAIN_KEEP);
         }
         if (rcfg.lpf_mult != g_cur_lpf_mult) {
             enum fpvos_l1c_status st = rfic_set_lpf(rcfg.lpf_mult, g_mbox.lpf_check);
             if (st != FPVOS_L1C_OK) return st;
             g_cur_lpf_mult = rcfg.lpf_mult;
         }
-        rxdfe_switch_rate_live(a0, a2);
+        rxdfe_switch_rate_live(a0, a2, want_door2);
         if (g_agc_auto) agc_reset(1);
-        g_mbox.rate_mode      = a0;
-        g_mbox.resampler_step = g_rx_resamp_step;
-        g_mbox.ring_len       = g_rx_ring_len;
+        g_mbox.rate_mode         = a0;
+        g_mbox.resampler_step    = g_rx_resamp_step;
+        g_mbox.ring_len          = g_rx_ring_len;
+        g_mbox.door2_en          = g_rx_door2_en;
+        g_mbox.door2_lane_stride = g_rx_door2_en ? DOOR2_LANE_STRIDE : 0u;
+        g_mbox.door2_ring_words  = g_rx_door2_en ? DOOR2_RING_WORDS : 0u;
+        g_mbox.door2_wr0         = g_rx_door2_en ? g_rx_door2_wr0 : 0u;
         volatile uint32_t *shm = (volatile uint32_t *)(uintptr_t)L1C_CTRL_SHM_ADDR;
         shm[30]++;
         shm[32] = rcfg.d7;
@@ -387,6 +403,9 @@ int main(void)
                     g_tx_seen_in_ms = g_tx_active ? 1u : 0u;
                 }
                 tx_on_1khz_tick(&g_mbox);
+                if (g_mbox.state == FPVOS_L1C_STATE_RUNNING && !tx_touched) {
+                    rxdfe_read_hw_telemetry(g_mbox.hw_power, g_mbox.hw_clip);
+                }
                 /* Only read IQ_RING on L1C every 8 ms during initial pre-lock AGC (g_agc_auto != 0).
                  * Once AP takes gain control (g_agc_auto == 0), L1C makes zero IQ_RING reads so
                  * DUMP_DMA has zero SHARERAM arbiter contention. */
@@ -409,17 +428,25 @@ int main(void)
             /* Watch AP bridge's rx_rate2 (0x733f8190): FIQ1 -> 11.2 MS/s once our DSP runs! */
             uint32_t want_fast = (shm[36] == FIQ_MAGIC_WORD) ? 1u : 0u;
             if (want_fast && g_mbox.rate_mode == FPVOS_L1C_RATE_15M36) {
-                rxdfe_switch_rate_live(FPVOS_L1C_RATE_11M2, 0u);
+                rxdfe_switch_rate_live(FPVOS_L1C_RATE_11M2, 0u, g_rx_door2_en);
                 if (g_agc_auto) agc_reset(1);
-                g_mbox.rate_mode      = FPVOS_L1C_RATE_11M2;
-                g_mbox.resampler_step = g_rx_resamp_step;
-                g_mbox.ring_len       = g_rx_ring_len;
+                g_mbox.rate_mode         = FPVOS_L1C_RATE_11M2;
+                g_mbox.resampler_step    = g_rx_resamp_step;
+                g_mbox.ring_len          = g_rx_ring_len;
+                g_mbox.door2_en          = g_rx_door2_en;
+                g_mbox.door2_lane_stride = g_rx_door2_en ? DOOR2_LANE_STRIDE : 0u;
+                g_mbox.door2_ring_words  = g_rx_door2_en ? DOOR2_RING_WORDS : 0u;
+                g_mbox.door2_wr0         = g_rx_door2_en ? g_rx_door2_wr0 : 0u;
             } else if (!want_fast && g_mbox.rate_mode == FPVOS_L1C_RATE_11M2) {
-                rxdfe_switch_rate_live(FPVOS_L1C_RATE_15M36, 0u);
+                rxdfe_switch_rate_live(FPVOS_L1C_RATE_15M36, 0u, 0u);
                 if (g_agc_auto) agc_reset(1);
-                g_mbox.rate_mode      = FPVOS_L1C_RATE_15M36;
-                g_mbox.resampler_step = g_rx_resamp_step;
-                g_mbox.ring_len       = g_rx_ring_len;
+                g_mbox.rate_mode         = FPVOS_L1C_RATE_15M36;
+                g_mbox.resampler_step    = g_rx_resamp_step;
+                g_mbox.ring_len          = g_rx_ring_len;
+                g_mbox.door2_en          = g_rx_door2_en;
+                g_mbox.door2_lane_stride = g_rx_door2_en ? DOOR2_LANE_STRIDE : 0u;
+                g_mbox.door2_ring_words  = g_rx_door2_en ? DOOR2_RING_WORDS : 0u;
+                g_mbox.door2_wr0         = g_rx_door2_en ? g_rx_door2_wr0 : 0u;
             }
 
             /* Optional FIQ1 ring publisher for non-ring bench commands (`tx-cal`). */

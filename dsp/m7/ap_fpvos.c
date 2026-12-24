@@ -958,7 +958,15 @@ static void rxgain_keep(void) {
 #define RING_INSIDE         12288u
 #define RING_WRITTEN_TICKS  36864u
 #define RING_STAMP_TICKS    5560u
+#define DOOR2_WR_CNT        ((uint32_t)TG_S2DSP_RXDFE_DOOR2_WR_CNT)
+#define DOOR2_LANE_STRIDE   ((uint32_t)TG_S2DSP_RXDFE_DOOR2_LANE_STRIDE)
+#define DOOR2_RING_WORDS    ((uint32_t)TG_S2DSP_RXDFE_DOOR2_RING_WORDS)
+#define DOOR2_BLOCKS        ((uint32_t)TG_S2DSP_RXDFE_DOOR2_BLOCKS)
+#define DOOR2_BLK_SAMPS     11200u
+#define DOOR2_BLK_BYTES     44800u
+#define DOOR2_INSIDE_SAMPS  1536u
 static uint32_t g_rr_rd, g_rr_seq, g_rr_sf[RING_BLOCKS_MAX], g_rr_ptr, g_rr_bb, g_rr_behind, g_rr_unsure;
+static uint32_t g_d2_on, g_d2_wr0, g_d2_rd_samps, g_d2_wr_samps, g_d2_end_lin, g_d2_have_lin;
 
 static void search_hold_poll(const volatile uint32_t *l1c) {
     if (l1c[6] >= HOLD_MIN_C44B && (l1c[31] & 0xffffu) == 0x0404u &&
@@ -966,6 +974,18 @@ static void search_hold_poll(const volatile uint32_t *l1c) {
 }
 
 static uint32_t ring_watch(uint32_t base) {
+    if (g_d2_on) {
+        uint32_t w1, w2, bb, tries = 0u;
+        do {
+            w1 = REG32(DOOR2_WR_CNT) - g_d2_wr0;
+            bb = REG32(BB_TIMER_0);
+            w2 = REG32(DOOR2_WR_CNT) - g_d2_wr0;
+        } while (w2 - w1 > 16u && ++tries < 8u);
+        g_d2_wr_samps = w1;
+        g_rr_ptr = (w1 % DOOR2_RING_WORDS) * 4u;
+        g_rr_bb = bb;
+        return (w1 - g_d2_rd_samps) / DOOR2_BLK_SAMPS;
+    }
     uint32_t c1, c2, bb, tries = 0u;
     do {
         c1 = REG32(base + 0x5cu);
@@ -984,6 +1004,43 @@ static uint32_t ring_watch(uint32_t base) {
 }
 
 static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
+    if (g_d2_on) {
+        uint32_t avail = ring_watch(base);
+        g_rr_unsure = 0u;
+        if (avail == 0u) return 0u;
+        uint32_t skip = 0u;
+        if (avail > DOOR2_BLOCKS - 2u) {
+            skip = avail - 1u;
+            g_d2_rd_samps += skip * DOOR2_BLK_SAMPS;
+            g_rr_seq += skip;
+            g_rr_rd = (g_rr_rd + skip) % DOOR2_BLOCKS;
+            avail = 1u;
+        }
+        uint32_t end_s = g_d2_rd_samps + DOOR2_BLK_SAMPS;
+        uint32_t dt_samps = g_d2_wr_samps - end_s;
+        uint32_t dt_ticks = (dt_samps * 384u) / 35u;
+        uint32_t meas_lin = fpvos_sched_sub(fpvos_sched_lin(g_rr_bb), dt_ticks);
+        if (!g_d2_have_lin) {
+            g_d2_end_lin = meas_lin;
+            g_d2_have_lin = 1u;
+        } else {
+            /* RXDFE and BB_TIMER_0 share the 247 MHz AFE PLL: advance by exact 122,880 ticks/ms
+             * and ignore transient BB_TIMER_0 latch stalls (e.g. 10 us AFE_TX2 pre-warm on L1C). */
+            g_d2_end_lin = (g_d2_end_lin + (skip + 1u) * FPVOS_SCHED_TICKS_SF) % FPVOS_SCHED_WRAP;
+            int32_t err = (int32_t)fpvos_sched_sub(meas_lin, g_d2_end_lin);
+            if (err >= (int32_t)(FPVOS_SCHED_WRAP / 2u)) err -= (int32_t)FPVOS_SCHED_WRAP;
+            if (err > 64 && err < 512) g_d2_end_lin = (g_d2_end_lin + 1u) % FPVOS_SCHED_WRAP;
+            else if (err < -64 && err > -512) g_d2_end_lin = fpvos_sched_sub(g_d2_end_lin, 1u);
+        }
+        *end_bb28 = ((g_d2_end_lin / FPVOS_SCHED_TICKS_SF) << 20) | (g_d2_end_lin % FPVOS_SCHED_TICKS_SF);
+        g_rr_behind = avail - 1u;
+        uint32_t src = IQ_RING_BASE + g_rr_rd * DOOR2_BLK_BYTES;
+        g_rr_rd = (g_rr_rd + 1u) % DOOR2_BLOCKS;
+        g_d2_rd_samps = end_s;
+        g_rr_seq++;
+        if (g_rr_seq == 0u) g_rr_seq = 1u;
+        return src;
+    }
     uint32_t blk = ring_watch(base);
     g_rr_unsure = 0u;
     if (blk >= RING_BLOCKS || blk == g_rr_rd) return 0u;
@@ -1033,6 +1090,8 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_OP_GATHER       5u
 #define DSP_OP_REPLY        6u
 #define DSP_OP_GATHER4      7u
+#define DSP_OP_GATHER4_P16  8u
+#define DSP_STRIDE          0x130u
 #define DSP_COMB            0x138u
 #define DSP_MEAN_OF         0x13cu
 #define DSP_MEAN_BY         0x140u
@@ -1178,9 +1237,10 @@ static uint32_t comb_block(uint32_t src) {
     const uint32_t stride = n == 4u ? FPVOS_COMB_RAW4_WORDS : FPVOS_COMB_RAW_WORDS;
     const uint32_t t0_bb = bb_now();
     const uint32_t t0_cyc = cm7_cycles();
+    if (g_d2_on) DSP_DMEM(DSP_STRIDE) = DOOR2_LANE_STRIDE;
     DSP_DMEM(DSP_MB + 0x08u) = src;
     cm7_dsb();
-    DSP_DMEM(DSP_MB + 0x04u) = n == 4u ? DSP_OP_GATHER4 : DSP_OP_GATHER;
+    DSP_DMEM(DSP_MB + 0x04u) = g_d2_on ? DSP_OP_GATHER4_P16 : (n == 4u ? DSP_OP_GATHER4 : DSP_OP_GATHER);
     cm7_dsb();
     while (DSP_DMEM(DSP_MB + 4u) != 0u) {
         (void)s2_dwc3_poll(&g_usb);
@@ -1235,7 +1295,8 @@ static uint32_t dsp_start(uint32_t src, uint32_t dst0, uint32_t dst1, uint32_t d
     if (len) REG32(dst0) = REG32(dst0 + len - 4u) = DSP_UNTOUCHED;
     g_dsp_t0_bb = fpvos_sched_sub(bb_now(), g_comb_took_bb);
     g_dsp_t0_cyc = cm7_cycles();
-    DSP_DMEM(DSP_COMB) = g_comb_took_bb != 0u ? g_comb_on : 0u;
+    if (g_d2_on) DSP_DMEM(DSP_STRIDE) = DOOR2_LANE_STRIDE;
+    DSP_DMEM(DSP_COMB) = g_comb_took_bb != 0u ? (g_d2_on ? 3u : g_comb_on) : 0u;
     uint32_t of = 0u, n = 0u;
     for (uint32_t k = 0u; k < 10u; k++) if (!block_has_reply(k * 12288u, 12288u)) of |= 1u << k, n++;
     if (n < 4u) of = 0x3ffu, n = 10u;
@@ -1856,12 +1917,24 @@ static void ring_begin(uint32_t base, uint32_t ant) {
     g_comb_tlm = g_comb_tlm2 = 0u;
     fpvos_comb_init_n(&g_comb, g_comb_on == 2u ? 4u : 2u, ant);
     if (!lite) {
+        g_d2_on = 0u;
         REG32(L1C_RXDFE_DUMP_CTL) = IQ_RING_GO(g_comb_on == 2u ? 0x0fu : g_comb_on ? 3u : (1u << ant));
         cm7_dsb();
     } else {
         uint32_t want_mask = g_comb_on == 2u ? 0x0fu : 0x03u;
         uint32_t want_rate = g_rr_fast ? FPVOS_L1C_RATE_11M2 : FPVOS_L1C_RATE_15M36;
-        (void)l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, want_rate, want_mask, 0u);
+        uint32_t want_flags = (want_mask == 0x0fu && want_rate == FPVOS_L1C_RATE_11M2)
+                            ? FPVOS_L1C_FLAG_DOOR2 : 0u;
+        (void)l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, want_rate, want_mask | want_flags, 0u);
+        volatile struct fpvos_l1c_mbox *mb = (volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+        g_d2_on = mb->door2_en ? 1u : 0u;
+        g_d2_have_lin = 0u;
+        if (g_d2_on) {
+            g_d2_wr0 = mb->door2_wr0;
+            uint32_t el = REG32(DOOR2_WR_CNT) - g_d2_wr0;
+            g_d2_rd_samps = (el / DOOR2_BLK_SAMPS) * DOOR2_BLK_SAMPS;
+            g_rr_rd = (el / DOOR2_BLK_SAMPS) % DOOR2_BLOCKS;
+        }
     }
 }
 
@@ -2306,6 +2379,8 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         int in_l1c  = (addr >= L1C_DTCM_RO_MIN && addr <= L1C_DTCM_RO_MAX - len);
         int in_cp   = (addr >= 0x70200000u && addr <= 0x70270000u - len);
         int in_rf   = (addr >= 0x52000000u && addr <= 0x52090000u - len);
+        int in_d2   = (addr >= (uint32_t)TG_S2DSP_RXDFE_DOOR2_BASE &&
+                       addr <= (uint32_t)TG_S2DSP_RXDFE_DOOR2_BASE + 0x200u - len);
         int in_afe  = (addr >= 0x48058000u && addr <= 0x4805a000u - len);
         int in_pmu  = (addr >= PMU_BASE && addr <= PMU_BASE + 0x200u - len);
         int in_asrt = (addr >= 0x61000000u && addr <= 0x61002000u - len);
@@ -2313,7 +2388,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         int in_dmem = dmem_ok && (addr >= (uint32_t)TG_S2DSP_DSP_DMEM_AXI &&
                                   addr <= (uint32_t)TG_S2DSP_DSP_DMEM_AXI + 0x80000u - len);
         if (len == 0u || len > MAX_SHM_XFER ||
-            (!in_shm && !in_itcm && !in_l1c && !in_cp && !in_rf && !in_afe && !in_pmu && !in_asrt && !in_pool && !in_dmem)) {
+            (!in_shm && !in_itcm && !in_l1c && !in_cp && !in_rf && !in_d2 && !in_afe && !in_pmu && !in_asrt && !in_pool && !in_dmem)) {
             send_rsp(CMD_READ_SHM, 0xe0000001u, NULL, 0u);
             break;
         }
