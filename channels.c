@@ -2,7 +2,8 @@
  * channels.c — the channel list: what the menu and the FPVOS row in Select Aircraft open.
  *
  * A channel starts a session on it (fpvos_view session), in place of the one that runs. `channels --last` starts the
- * last channel without the list. There is no scan: it would take the radio, and an air unit is heard only on its own channel.
+ * last channel without the list, `channels --pair` pairs: a row of its own on the mod's page. There is no scan: it would
+ * take the radio, and an air unit is heard only on its own channel.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -34,7 +35,7 @@ static int list(tg_ui *ui, int *ch) {
     int sel = 1 + fpvos_ch_row(*ch);
     for (;;) {
         const int on = runs();
-        char label[FPVOS_NCH][32], pair_on[80];
+        char label[FPVOS_NCH][32];
         tg_ui_item it[FPVOS_NCH + 5];
         int n = 0;
         memset(it, 0, sizeof it);
@@ -45,13 +46,9 @@ static int list(tg_ui *ui, int *ch) {
             it[n++] = (tg_ui_item){ .label = label[i], .kind = TG_ITEM_ACTION,
                                     .tag = !last ? NULL : on ? "on" : "last" };
         }
-        it[n++] = (tg_ui_item){ .label = "Air unit", .kind = TG_ITEM_HEADER };
-        const int pair = n;
-        snprintf(pair_on, sizeof pair_on, "On CH %d. Choose this, then press the air unit's pairing button", TG_FPVOS_PAIRING_CHANNEL);
-        it[n++] = (tg_ui_item){ .label = "Pair", .detail = pair_on, .kind = TG_ITEM_ACTION };
         const int stop = on ? n : -1;
         if (on) it[n++] = (tg_ui_item){ .label = "Stop fpvOS", .detail = "Back to O4", .kind = TG_ITEM_ACTION };
-        if (sel >= n) sel = pair;
+        if (sel >= n) sel = n - 1;
 
         const tg_ui_tab tab = { .label = "Channels", .dot = on ? TG_UI_DOT_GREEN : TG_UI_DOT_GREY };
         const tg_ui_screen s = { .tabs = &tab, .ntabs = 1, .focus = 1, .head = { .title = "fpvOS" }, .items = it, .n = n,
@@ -65,10 +62,6 @@ static int list(tg_ui *ui, int *ch) {
         if (k == TG_UI_DOWN) sel = tg_ui_move(it, n, sel, 1);
         if (k != TG_UI_OK) continue;
         if (sel == stop) return DO_STOP;
-        if (sel == pair) {
-            *ch = TG_FPVOS_PAIRING_CHANNEL; /* air units pair on this one only */
-            return DO_PAIR;
-        }
         if (sel >= 1 && sel <= FPVOS_NCH) {
             *ch = FPVOS_CH[sel - 1].index;
             return DO_WATCH;
@@ -103,10 +96,12 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--last")) {
         if (runs()) return 0;
     } else {
+        const int pair = argc > 1 && !strcmp(argv[1], "--pair");
         tg_ui *ui = tg_ui_open_popup("fpvos_channels");
         if (!ui) return 1;
         tg_ui_key_sounds(ui);
-        what = list(ui, &ch);
+        if (pair) ch = TG_FPVOS_PAIRING_CHANNEL, what = DO_PAIR; /* air units pair on this one only */
+        else what = list(ui, &ch);
         if (what != DO_NOTHING && stop_session(ui) != 0) what = DO_NOTHING;
         tg_ui_close(ui);
         if (what == DO_NOTHING || what == DO_STOP) return 0;

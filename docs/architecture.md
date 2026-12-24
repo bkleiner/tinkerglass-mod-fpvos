@@ -52,7 +52,8 @@ be closed within one, and a crash of the receiver must not leave our firmware on
   it starts another channel. Another mod's row is held back then, because that mod would take the radio before it is
   back: it has to be chosen again. The channel is kept in `fpvos.conf` in the data directory.
 - **Pairing.** `session --pair` answers any air unit in pairing mode, with the pairing flag set, until that one took us and left
-  pairing mode; from then on as with any paired one. Air units pair on CH 15 only. We pair with an address made from the
+  pairing mode; from then on as with any paired one. Air units pair on CH 15 only. Its row on the mod's page has
+  to stay behind Channels (`priority`): the Select Aircraft row opens the first one. We pair with an address made from the
   goggles' chip serial (`fpvos_ground.h`), so it is the same after our files are gone; a `pair` file from before keeps its own.
 - **Screen.** DJI's UI stays, without what it shows of an O4 link, and the goggles stay awake (`stock_osd.c`). All
   buttons are DJI's, BACK too, as with Analog: a session ends from Select Aircraft or the channel list only.

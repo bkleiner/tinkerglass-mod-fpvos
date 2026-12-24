@@ -149,10 +149,18 @@
   "menu": [
     {
       "label": "fpvOS",
-      "subtitle": "Channel list, pairing",
+      "subtitle": "Channel of the air unit",
       "run": "channels",
       "page_label": "Channels",
       "priority": 210
+    },
+    {
+      "label": "Pair fpvOS",
+      "subtitle": "On CH 15. Choose this, then press the air unit's pairing button",
+      "run": "channels",
+      "args": ["--pair"],
+      "page_label": "Pair",
+      "priority": 211
     }
   ],
   "home": {
