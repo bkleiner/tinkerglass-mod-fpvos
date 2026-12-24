@@ -61,6 +61,12 @@ jobs:
           /tmp/fpvos_wide_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rate_test.c -o /tmp/fpvos_rate_test
           /tmp/fpvos_rate_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_latency_test.c -o /tmp/fpvos_latency_test
+          /tmp/fpvos_latency_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -rdynamic -Iinclude service/fpvos_enlarge.c test/fpvos_enlarge_test.c -ldl -o /tmp/fpvos_enlarge_test
+          /tmp/fpvos_enlarge_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_panel_test.c -lm -o /tmp/fpvos_panel_test
+          /tmp/fpvos_panel_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_width_test.c -o /tmp/fpvos_width_test
           /tmp/fpvos_width_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude test/fpvos_combine_test.c -o /tmp/fpvos_combine_test -lm

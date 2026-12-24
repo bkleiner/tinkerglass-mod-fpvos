@@ -92,6 +92,9 @@ typedef struct {
     fpvos_latency    lat;           /* under au_mu */
     uint32_t         auq_most;      /* under au_mu: pictures waiting for the decoder at most, since the last status line */
     uint32_t         rxq_most;      /* under q_mu: the same of slots (1 ms each) waiting for the receiver */
+    int free_panel;                 /* --free-panel: with --video, do not lock the panel to the camera */
+    ar8030_picture_mode mode;       /* --video: the one to ask for; width 0: take what comes, as 1920x1080 */
+    ar8030_picture_mode mode_seen;  /* under au_mu: of the last picture */
     int              gain_req;   /* under a_mu: send gain_down */
     fpvos_rx_order   orders[JOIN_ORDERS], order_out; /* under a_mu: what the DSP is to be told */
     unsigned         order_head, order_tail;
@@ -238,7 +241,13 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
     __atomic_fetch_add(&c->video_aus, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&c->last_video_us, now, __ATOMIC_RELAXED);
     if (!c->vout) return;
+    const ar8030_picture_mode mode = fpvos_rx_picture_mode(c->rx);
     pthread_mutex_lock(&c->au_mu);
+    if (mode.width) c->mode_seen = mode;
+    if (c->mode.width && (mode.width != c->mode.width || mode.height != c->mode.height)) { /* the decoder is set up for the other */
+        pthread_mutex_unlock(&c->au_mu);
+        return;
+    }
     if (c->auq_head - c->auq_tail >= JOIN_AUQ) {
         c->au_drops += c->auq_head - c->auq_tail - 1u;
         c->auq_head = c->auq_tail + 1u; /* the decoder has that one */
@@ -263,7 +272,10 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
             c->auq_head++;
             if (c->auq_head - c->auq_tail > c->auq_most) c->auq_most = c->auq_head - c->auq_tail;
             const ar8030_air_times *t = fpvos_rx_air_times(c->rx);
-            if (t) fpvos_lat_arrived(&c->lat, now, t->capture_us, t->sent_us, now);
+            if (t) {
+                fpvos_lat_arrived(&c->lat, now, t->capture_us, t->sent_us, now);
+                fpvos_video_captured(c->vout, now, t->capture_us);
+            }
             pthread_cond_signal(&c->au_cv);
         }
     }
@@ -717,12 +729,12 @@ static int join_say_next(join_ctx *c, uint64_t now) {
     if (c->say_step == SAY_NEWS) {
         if (c->say_login && !l->login) {
             c->say_step = SAY_ALWAYS_GOES_ON;
-        } else if (l->start_left || l->width_left || l->key_left || l->mcs_left) {
+        } else if (fpvos_link_commands(l) || l->mcs_left) {
             uint32_t next[FPVOS_LOOP_WORDS], count = 0u;
-            const uint32_t kind = l->start_left || l->width_left || l->key_left ? FPVOS_SAY_COMMAND : FPVOS_SAY_TIMES;
+            const uint32_t kind = fpvos_link_commands(l) ? FPVOS_SAY_COMMAND : FPVOS_SAY_TIMES;
             for (;;) { /* the same message in a row is one order */
                 fpvos_link was = *l;
-                const int ok = (l->start_left || l->width_left || l->key_left || l->mcs_left) &&
+                const int ok = (fpvos_link_commands(l) || l->mcs_left) &&
                                fpvos_link_message(l, 0u, c->carrier_hz, c->tx_rms, next) == 0;
                 if (!ok || (count && memcmp(next, c->say_msg, sizeof next) != 0) || count == 255u) {
                     if (count) *l = was;
@@ -1065,7 +1077,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
             fe->fem_bank1_rx = 0x4bu;
         }
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) ||
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
                  !strcmp(a, "--both") || !strcmp(a, "--four") || !strcmp(a, "--quad") ||
                  !strncmp(a, "--ants=", 7) || !strcmp(a, "--l1c-lite")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--rxdfe-report")) g_join_rxdfe_report = 1;
@@ -1107,7 +1119,30 @@ typedef struct {
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
     uint64_t           last_osd, osd_bytes, osd_blocks, osd_bad; /* at the last values for DJI's OSD */
+    ar8030_picture_mode mode_told;    /* what the log says last */
+    uint64_t           mode_t;        /* last request for another, and how many */
+    uint32_t           mode_asks;
 } join_ctl;
+
+#define MODE_EVERY_US 4000000u        /* the camera starts anew */
+#define MODE_ASKS     3u              /* then it does not have it */
+
+/* --video: ask for that size as long as pictures of another come */
+static void join_mode(join_ctx *c, join_ctl *k, uint64_t now) {
+    pthread_mutex_lock(&c->au_mu);
+    const ar8030_picture_mode is = c->mode_seen;
+    pthread_mutex_unlock(&c->au_mu);
+    if (!is.width) return;
+    if (memcmp(&is, &k->mode_told, sizeof is) != 0) printf("join: video: %ux%u at %u\n", is.width, is.height, is.fps);
+    k->mode_told = is;
+    if ((is.width == c->mode.width && is.height == c->mode.height) || k->mode_asks >= MODE_ASKS || (k->mode_asks && now - k->mode_t < MODE_EVERY_US)) return;
+    k->mode_t = now;
+    k->mode_asks++;
+    pthread_mutex_lock(&c->s_mu);
+    fpvos_link_ask_mode(&c->link, c->mode.width, c->mode.height, c->mode.fps);
+    pthread_mutex_unlock(&c->s_mu);
+    printf("join: video: asking for %ux%u at %u (%u)\n", c->mode.width, c->mode.height, c->mode.fps, k->mode_asks);
+}
 
 static void join_status(join_ctx *c, const char *tone, const char *detail, const char *shortv, int level) {
     char name[48];
@@ -1304,6 +1339,7 @@ static void *join_ctl_worker(void *arg) {
             pthread_mutex_unlock(&c->s_mu);
             printf("join: the decoder fell behind: asking for a keyframe (%u)\n", c->key_runs);
         }
+        if (c->mode.width && !login) join_mode(c, k, now);
         if (login) k->video_t0 = now;
         if (!login && now - k->last_key >= JOIN_KEY_EVERY_US) {
             fpvos_rx_stats ks;
@@ -1679,6 +1715,12 @@ int cmd_join(int argc, char **argv) {
             c->width = most == 5 && automatic ? 20 : most; /* the setting can change */
             if (!most) ok = 0;
         }
+        else if (!strncmp(argv[i], "--video=", 8)) {
+            ar8030_picture_mode *m = &c->mode;
+            if (sscanf(argv[i] + 8, "%ux%u@%u", &m->width, &m->height, &m->fps) != 3 || m->width < 320u || m->width > 1920u || m->width % 2u ||
+                m->height < 240u || m->height > 1080u || m->height % 2u || m->fps < 1u || m->fps > 255u) ok = 0;
+        }
+        else if (!strcmp(argv[i], "--free-panel")) c->free_panel = 1;
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
         else if (!strcmp(argv[i], "--both")) comb_ants = 2;
         else if (!strcmp(argv[i], "--four") || !strcmp(argv[i], "--quad")) comb_ants = 4;
@@ -1749,7 +1791,7 @@ int cmd_join(int argc, char **argv) {
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--bind] [--channel=N] [--tx-gain=0x80] [--live-tx]\n"
                         "         [--ant=auto|N] [--dl-hz=HZ] [--ul-rel=HZ] [--chan-off=HZ] [--conj] [--latency=TICKS]\n"
-                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--no-rx-mute] [--no-seek] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
+                        "         [--ul-us=US] [--slots=A,B] [--seconds=N] [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]] [--no-rx-mute] [--no-seek] [--no-both|--both|--quad|--ants=1|2|4] [--rxdfe-report] [--amt-trim] [--fem-lna-bypass[=MASK]]\n");
         free(c);
         return 2;
     }
@@ -1844,9 +1886,10 @@ int cmd_join(int argc, char **argv) {
         rcfg.on_mac = join_on_mac;
         rcfg.on_osd = join_on_osd;
         rcfg.cb_ctx = c;
-        c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, 1920, 1080, c->session ? FPVOS_GUI_HIDE_BACK : FPVOS_GUI_HIDE);
+        c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, c->mode.width ? (int)c->mode.width : 1920, c->mode.width ? (int)c->mode.height : 1080, c->session ? FPVOS_GUI_HIDE_BACK : FPVOS_GUI_HIDE);
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");
         else au_thr_ok = pthread_create(&au_thr, NULL, join_au_worker, c) == 0;
+        if (c->vout && c->mode.width && !c->free_panel && fpvos_video_follow(c->vout, c->mode.fps) != 0) printf("join: the panel cannot be locked to %u pictures a second\n", c->mode.fps);
         if (c->session && !c->vout) c->end = FPVOS_END_SCREEN;
         c->rx = c->end == FPVOS_END_STOPPED ? fpvos_rx_create(&rcfg) : NULL;
         static uint32_t maps[FPVOS_MAPS_WORDS];
@@ -2147,8 +2190,8 @@ int cmd_join(int argc, char **argv) {
     if (c->vout) {
         uint32_t dec = 0u, push = 0u, back = 0u, err = 0u;
         fpvos_video_stats(c->vout, &dec, &push, &back, &err);
-        printf("join: pictures received=%u dropped=%u refused=%u decoded=%u shown=%u errors=%u\n",
-               c->video_aus, c->au_drops, c->au_errs, dec, push, err);
+        printf("join: pictures received=%u dropped=%u refused=%u decoded=%u shown=%u skipped=%u errors=%u\n",
+               c->video_aus, c->au_drops, c->au_errs, dec, push - back, back, err);
         join_latency_take(c);
         if (c->lat.run.n) {
             join_print_latency("of the run", &c->lat.run, 99u);

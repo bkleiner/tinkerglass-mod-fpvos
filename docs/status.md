@@ -104,7 +104,38 @@ As the signal gets low, DJI's warning glows at the bottom edge, orange and then 
 the last slice is given to the air unit's radio, by its own account), `radio` (until the picture is complete here),
 `decoder` and `panel` (until the display takes it; its rows follow from top to bottom). `radio` counts from the fastest
 picture of the last 5..10 s, which is taken to have needed just its burst, so it and the sum are lower bounds
-(`fpvos_latency.h`). At the start `video_out` prints the panel's refresh rate. **Not run on the goggles yet.**
+(`fpvos_latency.h`). At the start `video_out` prints the panel's refresh rate. `shown` at the end counts the pictures that were
+really on the panel, `skipped` those for which a newer one was ready before the next refresh, by the kernel's count.
+
+Measured on 2026-12-24 (P1, CH 15, 20 MHz, MCS 8), median of the run in ms, runs of 22 s:
+
+| | air | radio | decoder | panel | sum | skipped |
+|---|---|---|---|---|---|---|
+| 1080p60, panel at 100 Hz | 23.6 | 8.9 | 2.9 | 6.1 | 41.9 | 1 to 2 % |
+| 720p90 enlarged, 100 Hz | 14.9 | 6.6 | 3.6 | 4.1 | 30.6 | 12 % |
+| 720p90 enlarged, DJI's 90 Hz mode (89.63 Hz) | 14.9 | 6.4 | 3.6 | 4.9 | 31.1 | 14 % |
+| 720p90 enlarged, 89.997 Hz, two runs | 14.9 | 6.8 | 3.6 | 4.5 | 30.2 | 11 % and 16 % |
+| 720p90 enlarged, locked to the camera, two starts, once settled | 15.5 | 6.4 | 3.7 | 5.4 | 31.8 and 32.1 | 3 % |
+
+**Panel locked to the camera** (`fpvos_panel.h`, `panel_out.c`), on with `--video=1280x720@90`; `--free-panel` leaves it at 100 Hz,
+as does any rate outside of 85 to 99. The panel gets the camera's rate, and each picture the refresh that belongs to the time
+it was captured at, so every picture is on the panel the same time after its capture: the slowest of
+nine in ten is within 0.2 ms of the median, against 4 to 5 ms without the lock. The refresh is chosen such that 95 % of the pictures are in time. At 90 % it is 30.1 ms
+and 15 % skipped, at 80 % 28.9 ms and 19 % (`FPVOS_PANEL_PART`, `FPVOS_PANEL_LEAD` for tests).
+
+- It locks some 5 s after the first picture (100 ms dark) and, as pictures come sooner once the link is at its full width,
+  again 10 s later (20 ms dark): some 37 ms until then. After that only when the clocks have drifted apart, and never
+  more often than every 30 s. The panel keeps to its timing within 3 ppm. Not tried for longer than 26 s.
+- A timing must be set right after a refresh. Else the panel stays at 100 Hz now and then (7 of 16 times, 0 of 32 with the
+  wait), while DJI's library and `/proc/display/timing` both report the new one. So the lock goes by the refreshes it sees.
+- A timing of ours must not stay behind: DJI's player then stops the panel, and in the end the goggles restart. A guard process
+  gives the panel its own back if `fpvos_view` is killed (tried with `kill -9`); by hand: `fpvos_view panel-guard < /dev/null`.
+- DJI's own 90 Hz mode, 1903, is 89.63 Hz and drifts through all phases every 2.7 s.
+
+**Video mode.** `join --video=1280x720@90` asks the air unit for that mode, up to three times, and shows nothing until it comes.
+The air unit keeps the mode: `--video=1920x1080@60` brings the other one back. 1280x720 is enlarged to the whole panel by the
+goggles' 2D engine (`fpvos_enlarge.h`), 2.4 ms a picture. Should that fail, the picture goes on in its own size in the middle
+(for tests: `FPVOS_ENLARGE=900` fails after 900 pictures, `0` does not enlarge). There is no setting for the mode.
 
 Recording samples: `FPVOS_JOIN_RING=FILE` keeps the last `FPVOS_JOIN_RING_N` slots (64 KB each) and writes them at the end.
 With `FPVOS_JOIN_RING_BAD=10` it waits for a second in which 10 % of the blocks fail, has the DSP send samples again and

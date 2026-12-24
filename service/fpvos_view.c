@@ -38,6 +38,7 @@
 #include "tg_contract.h"
 #include "tg_fpvos_contract.h"
 #include "video_out.h"
+#include "panel_out.h"
 
 volatile sig_atomic_t g_stop = 0;
 
@@ -327,6 +328,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "self-test")) return cmd_self_test();
     if (!strcmp(cmd, "session")) return cmd_session(argc, argv);
     if (!strcmp(cmd, "replay")) return cmd_replay(argc, argv);
+    if (!strcmp(cmd, "panel-guard")) return panel_out_guard_main(fpvos_video_panel_reset);
     if (!strcmp(cmd, "osd-test")) return cmd_osd_test(argc, argv);
 
     const int join = !strcmp(cmd, "join"), cal = !strcmp(cmd, "tx-cal"), stock = !strcmp(cmd, "stock");

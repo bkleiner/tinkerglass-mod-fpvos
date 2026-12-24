@@ -23,7 +23,7 @@
 #define FPVOS_LAT_BURST_US 2840     /* one 5 MHz burst */
 #define FPVOS_LAT_BASE_US  5000000u /* the fastest is looked for in this one and the one before: clocks drift apart */
 #define FPVOS_LAT_JUMP_US  1000000  /* off by more: the air unit's clock started anew */
-#define FPVOS_LAT_OPEN     64u      /* pictures on their way to the panel; dropped ones stay until overwritten */
+#define FPVOS_LAT_OPEN     256u     /* pictures on their way, and those shown since the last look, a second ago */
 #define FPVOS_LAT_STEP_US  250u
 #define FPVOS_LAT_STEPS    1000u    /* up to 250 ms; longer ones count as that, but `worst` is right */
 
