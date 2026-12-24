@@ -2,7 +2,7 @@
  * fpvos_view.c — Goggles 3 host service & bench CLI for fpvOS on Sparrow2 DSP.
  *
  * Subcommands:
- *   session     What the menu starts: link to the air unit until BACK is pressed (fpvos_session.c)
+ *   session     What the menu starts: link to the air unit until the list or Select Aircraft ends it (fpvos_session.c)
  *   replay FILE Bench-test VC8000D H.265 decode + VIDEO0 scanout with an Annex-B .h265 or
  *               fpvOS 0x80-framed record file (--width=W --height=H --fps=N --raw-hevc)
  *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)

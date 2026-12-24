@@ -1,7 +1,7 @@
 /*
  * fpvos_session.h — who has the radio, and the session the menu starts.
  *
- * `fpvos_view session` is a supervisor: it holds run/fpvos/view.lock, reads the BACK button and runs
+ * `fpvos_view session` is a supervisor: it holds run/fpvos/view.lock and runs
  * `fpvos_view join --session` as a child, again and again while the air unit is away. It is a process of its own because
  * the hardware decoder cannot be closed within one. The child has the lock too (inherited), so it is free only
  * when nothing of ours can be transmitting any more.

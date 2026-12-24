@@ -9,7 +9,6 @@
 #include "fpvos_session.h"
 
 #include <errno.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +17,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #ifdef __linux__
-#include <linux/input.h>
 #include <sys/prctl.h>
 #endif
 
@@ -141,43 +139,6 @@ static void log_open(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
 }
 
-/* ---- the BACK button ---- */
-
-#ifdef __linux__
-static int run_path_exists(const char *name) {
-    char p[320];
-    snprintf(p, sizeof p, "%s/%s", fpvos_run_root(), name);
-    return access(p, F_OK) == 0;
-}
-
-/* BACK is ours only over our picture, and not while DJI's menus or a tinkerglass page are open. */
-static int back_is_ours(void) {
-    char p[320];
-    snprintf(p, sizeof p, "%s/%s", fpvos_run_root(), TG_FILE_POPUP_LOCK);
-    return run_path_exists(TG_FILE_GUI_HIDDEN) && !run_path_exists(TG_FILE_UI_BUSY) && !fpvos_lock_held(p);
-}
-
-#endif
-
-static int back_pressed(int fd, int wait_ms) {
-#ifdef __linux__
-    struct pollfd p = { .fd = fd, .events = POLLIN };
-    if (fd >= 0) {
-        if (poll(&p, 1, wait_ms) <= 0) return 0;
-        struct input_event ev[16];
-        const ssize_t n = read(fd, ev, sizeof ev);
-        if (n > 0) {
-            for (size_t i = 0; i < (size_t)n / sizeof ev[0]; i++)
-                if (ev[i].type == EV_KEY && ev[i].value == 1 && ev[i].code == TG_KEY_BACK_CODE && back_is_ours()) return 1;
-            return 0;
-        }
-    }
-#endif
-    (void)fd;
-    usleep((useconds_t)wait_ms * 1000u);
-    return 0;
-}
-
 /* ---- settings (mod.json "config") ---- */
 
 int fpvos_setting_width(void) {
@@ -225,8 +186,8 @@ static pid_t child_start(const char *assets, int channel, int pair) {
     return pid;
 }
 
-/* Its exit code, or minus the signal. Ends it when *stop is set or BACK is pressed. */
-static int child_wait(pid_t pid, int keys) {
+/* Its exit code, or minus the signal. Ends it on SIGTERM to us, or when left() says so. */
+static int child_wait(pid_t pid) {
     int64_t asked = 0;
     int killed = 0;
     for (;;) {
@@ -234,10 +195,7 @@ static int child_wait(pid_t pid, int keys) {
         const pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
         if (w < 0 && errno != EINTR) return -1;
-        if (back_pressed(keys, POLL_MS)) {
-            printf("session: BACK\n");
-            g_stop = 1;
-        }
+        usleep(POLL_MS * 1000u);
         if (left()) {
             printf("session: another aircraft or channel was chosen\n");
             g_stop = 1;
@@ -286,8 +244,6 @@ int cmd_session(int argc, char **argv) {
     const int ch = fpvos_ch_load(assets);
     char name[48];
     snprintf(name, sizeof name, "%sCH %d", pair ? "Pairing on " : "", ch);
-    const int keys = open("/dev/input/" TG_KEY_BACK_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (keys < 0) printf("session: no BACK button: %s\n", strerror(errno));
 
     fpvos_session_policy policy = { 0 };
     const char *detail = name;
@@ -301,7 +257,7 @@ int cmd_session(int argc, char **argv) {
             code = -1;
             break;
         }
-        code = child_wait(pid, keys);
+        code = child_wait(pid);
         if (g_stop) break;
         again = fpvos_session_again(&policy, code, mono_ms() - t0);
         detail = end_text(code);
@@ -309,7 +265,6 @@ int cmd_session(int argc, char **argv) {
         printf("session: the receiver ended with %d: %s%s\n", code, code ? detail : "stopped", again ? ", again" : "");
         fpvos_session_log_cap();
     }
-    if (keys >= 0) close(keys);
 
     /* A child that crashed or was killed left our firmware on the radio */
     int stuck = radio_taken() && fpvos_radio_stock() != 0;
