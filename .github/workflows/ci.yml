@@ -61,6 +61,8 @@ jobs:
           /tmp/fpvos_wide_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_again_test.c -o /tmp/fpvos_again_test
           /tmp/fpvos_again_test
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_order_test.c -o /tmp/fpvos_order_test
+          /tmp/fpvos_order_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_rate_test.c -o /tmp/fpvos_rate_test
           /tmp/fpvos_rate_test
           cc -std=c11 -Wall -Wextra -Werror -Iinclude test/fpvos_latency_test.c -o /tmp/fpvos_latency_test

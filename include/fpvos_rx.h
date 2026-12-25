@@ -88,7 +88,8 @@ typedef struct {
     uint64_t beacons_ok;
     uint64_t mac_pkts;
     uint64_t mac_missing, mac_late, mac_resent; /* by sequence number: skipped (also with every burst received and no
-                                                   video missing), came after a newer one, came again */
+                                                   video missing), came after a newer one was used, came again for nothing */
+    uint64_t mac_mended;        /* sent again after a damaged or lost one, and used in its place */
     uint64_t video_bytes;
     uint64_t video_frames;
     uint64_t osd_screens;

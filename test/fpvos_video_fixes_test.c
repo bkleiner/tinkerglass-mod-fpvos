@@ -481,6 +481,12 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     const packet m6 = make_packet(6, 1, body, sizeof body);
     feed_burst(rx, 3, &m6, NULL, 0, 1.0f, 0, &seq, &slot_idx);
 
+    /* 4. That was a picture's packet. It comes again behind the next one, and both pictures come out in order. */
+    uint8_t rec4[256], rec5[256];
+    size_t l4 = build_h265_record(rec4, 4, p_nal, sizeof p_nal), l5 = build_h265_record(rec5, 5, p_nal2, sizeof p_nal2);
+    const packet v7 = make_packet(7, PORT_VIDEO, rec4, l4), v8 = make_packet(8, PORT_VIDEO, rec5, l5);
+    feed_burst(rx, 3, &v8, &v7, 0, 1.0f, 0, &seq, &slot_idx);
+
     fpvos_rx_flush(rx);
 
     fpvos_rx_stats st;
@@ -492,9 +498,9 @@ static void test_video_osd_mac_routing_and_dedup(void) {
            (unsigned long long)osd->air.count, (unsigned long long)osd->screen.count,
            (unsigned long long)st.video_bytes);
 
-    assert(cap.au_count == 2);
+    assert(cap.au_count == 4);
     assert(cap.au_keys == 1);
-    assert(st.video_frames == 2u);
+    assert(st.video_frames == 4u);
     assert(st.video_bytes > 0u);
     assert(osd->air.count == 1u);
     assert(osd->air.temp_c == 54);
@@ -503,9 +509,9 @@ static void test_video_osd_mac_routing_and_dedup(void) {
     assert(osd->screen.count == 1u);
     assert(osd->screen.cell[1][3] == 'O' && osd->screen.cell[1][4] == 'K');
     assert(st.osd_screens == 1u);
-    assert(cap.mac_count == 9 && st.mac_pkts == 9u);
-    assert(st.mac_resent == 3u && st.mac_missing == 0u);
-    assert(st.coded_blocks[0] == 10u && st.coded_bad[0] == 1u);
+    assert(cap.mac_count == 11 && st.mac_pkts == 11u);
+    assert(st.mac_resent == 3u && st.mac_missing == 0u && st.mac_late == 0u && st.mac_mended == 1u);
+    assert(st.coded_blocks[0] == 12u && st.coded_bad[0] == 1u);
 
     fpvos_rx_destroy(rx);
 }

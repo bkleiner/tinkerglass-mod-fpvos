@@ -396,6 +396,17 @@ About 20 us is expected; measure it, then set it. If so, 75 passes fit at 20 MHz
     - A burst that cannot be read is to come again (`fpvos_again.h`). A safety net, it covers what is known 3.5 ms after the burst's begin, about half in the simulator.
     - On the goggles first: a still link, no worse than before; `FPVOS_GAP=blind3:20` with and without `FPVOS_NO_AGAIN=1` (does the air unit send again?); `FPVOS_NO_SWAY=1` for one carrier a burst;
       `longest=` and `over=` for the bridge's own time. Then a flight: `join: gap:` and `join: pictures whole again` lines.
+    **Its third flight: broken blocks, mostly after landing** (2026-12-25, 92e9c24 on the goggles; the change below is not on the goggles yet):
+    - No burst was lost and no gap came; a damaged picture was whole again after 67 to 186 ms. The 100 of them in 104 s were single blocks that failed.
+    - *In the air* 23 of 12,132 blocks failed (0.19 %, 0.12 % in the flight before). *On the ground* 332 of 22,358: the signal was some 25 dB weaker than in earlier sessions, and the link went up a rate and
+      back down again and again, 51 of 78 steps up taken back within 3 s, most with a broken picture. The passes at the lower rate said "plenty", which skipped the wait after a failure.
+      Now a rate that fails within 0.8 s of the step up has to wait 1, 2, 4, then 8 s. With that session's losses in a closed loop: 212 broken pictures in 100 s before, 116 now.
+    - *Resent blocks were thrown away: our mistake.* The air unit does send again when the reply is spoilt: 161 spoilt replies, some 240 packets that came twice, next to none in seconds
+      without a failed block. But a damaged packet counted as received, so its good copy was dropped, and one with an unreadable header came after the stream had gone on (`late=`, 22).
+      Now what follows waits for it (`fpvos_order.h`). On the goggles look at `mended=` against `bad=`: how many it saves is not known. Replies are spoilt only for what is known 3.5 ms after
+      the burst's begin, so mostly for first halves; whether a later reply can ask for an earlier block (Open8030 speaks of request ids) is open.
+    - Not the carrier tracking: recordings with noise added fail alike with the build before it (1,286 and 1,324 of 7,488 code words at 14 dB, 0 and 2 at 18).
+    - Open: in the air the passes are at what time allows (17 to 21 a half burst). `BURST_PASS_US` is still 27 with the shorter pass; measured and lowered, there is time for more.
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
     lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
     At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other

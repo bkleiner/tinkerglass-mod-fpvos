@@ -335,6 +335,8 @@ symbol at 44.8 MS/s, a burst of 1.35 ms, the same tones, signs, bit order, parts
 The second part repeats bytes 0..4 and goes on where the first ended. Payload port 3 is telemetry (`FE A5`), port 4
 video. An idle packet has no payload, only the full control message. A packet sent again keeps its sequence number and
 is the same byte for byte. The air unit also skips numbers now and then without any video missing; why is not known.
+After a damaged or lost block the packets behind it wait for the good copy, at most 5 blocks (14 ms at 20 MHz), and it goes in its place (`fpvos_order.h`); a
+damaged one is used only if none comes. A gap in the numbers alone holds nothing up. `mended=` in join's status line counts the copies used.
 
 ### Uplink (5 MHz mode, slot 0)
 
@@ -367,7 +369,7 @@ is the same byte for byte. The air unit also skips numbers now and then without 
   quicker, from MCS 3 to 10 on the modem (`fpvos_loop_heard()`): the host gives it the finished request for the next lower rate in advance
   (`FPVOS_SAY_FALL`). The AP averages the correction passes of about 8 half bursts, from the DSP's report. At 3 a pair (2.5 at MCS 10), or
   after two or three failed half bursts in a row, it sends that request in the next three replies and counts it in its telemetry; the
-  host then takes the lower rate as its own and leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
+  host then takes the lower rate as its own and leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. Unless it failed within 0.8 s of the step up: then it waits 1, 2, 4, at most 8 s whatever the passes say, because short disturbances break blocks at the higher rate and hardly show in the passes of the lower one. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
   the modem cannot see stay with the host.
 - **Two phases:** a login (report state 1, slot 8), then connected replies (state 2, slot 0). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link. So we log in only while it broadcasts that it

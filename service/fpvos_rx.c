@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE
 #include "fpvos_rx.h"
 #include "ar8030_fastmath.h"
+#include "fpvos_order.h"
 #include "open8030_dev.h"
 
 #include <math.h>
@@ -184,9 +185,8 @@ struct fpvos_rx {
     uint8_t               signs[2][2 * FPVOS_BASE_CODED]; /* ar8030_tone_signs() of the data tones: in phase, quadrature */
 
     /* MAC sequence numbers: the newest taken, and which of the 32 up to it (bit 0: itself) */
-    int                   have_mac_seq;
-    uint8_t               mac_seq;
-    uint32_t              mac_seen;
+    fpvos_order           order;
+    uint32_t              wide_missed; /* a wide link's bursts missed in a row, as last told */
 
     /* Protocol & stream state */
     ar8030_rhythm_tracker rhythm;
@@ -533,29 +533,27 @@ static int l1_differ(const fpvos_rx *rx, const burst_job *job, int n_sym, int *t
     return differ;
 }
 
-/* Is this packet wanted? The air unit sends one again, unchanged and under the same number, when it misses our answer. */
-static int mac_seq_take(fpvos_rx *rx, uint8_t seq) {
-    const int ahead = (int8_t)(uint8_t)(seq - rx->mac_seq);
-    if (!rx->have_mac_seq || ahead < -31) { /* first one, or the air unit has started anew */
-        rx->have_mac_seq = 1;
-        rx->mac_seen = 1u;
-    } else if (ahead > 0) {
-        rx->mac_seen = (ahead < 32 ? rx->mac_seen << ahead : 0u) | 1u;
-        rx->stats.mac_missing += (uint64_t)(ahead - 1);
-    } else {
-        const uint32_t bit = 1u << -ahead;
-        if (rx->mac_seen & bit) rx->stats.mac_resent++;
-        else rx->stats.mac_late++; /* the stream has gone on without it */
-        rx->mac_seen |= bit;
-        return 0;
+/* What is ready, in order: a packet's contents to the video and the OSD */
+static void hand_out(fpvos_rx *rx) {
+    const fpvos_order_packet *p;
+    while ((p = fpvos_order_next(&rx->order))) {
+        open8030_mac_packet pkt;
+        if (open8030_mac_parse(p->data, p->len, &pkt) != 0) continue;
+        for (uint8_t i = 0u; i < pkt.payload_count; i++) {
+            const open8030_payload *pl = &pkt.payloads[i];
+            if (pl->port == AR8030_PORT_VIDEO) push_video_bytes(rx, pl->data, pl->length);
+            else if (pl->port == AR8030_PORT_OSD && p->whole) push_osd_bytes(rx, pl->data, pl->length);
+        }
     }
-    rx->mac_seq = seq;
-    return 1;
+    rx->stats.mac_missing = rx->order.missing;
+    rx->stats.mac_late = rx->order.late;
+    rx->stats.mac_resent = rx->order.again;
+    rx->stats.mac_mended = rx->order.mended;
 }
 
 /* A block whose code words are done: unscramble, check, and hand out the MAC packet in it. Returns 0 if it is damaged.
- * Of a damaged one the video is still used if the packet's header is whole: its slices have checksums of their own. */
-static int take_data(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts, int whole, int blk, int *mac_cnt) {
+ * Of a damaged one the video is still used if the packet's header is whole and no good copy comes: its slices have checksums of their own. */
+static int take_packet(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts, int whole, int blk, int *mac_cnt, int *known) {
     const size_t part = n / parts;
     uint8_t raw[FPVOS_WIDE_DATA_MAX / 8];
     for (size_t i = 0u; i < n; i++) {
@@ -583,13 +581,19 @@ static int take_data(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts, 
         }
         return 1;
     }
-    if (!mac_seq_take(rx, pkt.seq)) return whole;
-    for (uint8_t i = 0u; i < pkt.payload_count; i++) {
-        const open8030_payload *pl = &pkt.payloads[i];
-        if (pl->port == AR8030_PORT_VIDEO) push_video_bytes(rx, pl->data, pl->length);
-        else if (pl->port == AR8030_PORT_OSD && whole) push_osd_bytes(rx, pl->data, pl->length);
-    }
+    fpvos_order_put(&rx->order, pkt.seq, whole, raw, (uint32_t)len);
+    *known = 1;
     return whole;
+}
+
+_Static_assert(FPVOS_ORDER_BYTES >= FPVOS_WIDE_DATA_MAX / 8, "room for every block");
+static int take_data(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts, int whole, int blk, int *mac_cnt) {
+    int known = 0;
+    fpvos_order_block(&rx->order);
+    const int ok = take_packet(rx, data, n, parts, whole, blk, mac_cnt, &known);
+    if (!ok && !known) fpvos_order_lost(&rx->order);
+    hand_out(rx);
+    return ok;
 }
 
 static int take_block(fpvos_rx *rx, const burst_job *job, int blk, int *mac_cnt) {
@@ -603,6 +607,12 @@ static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
     const uint8_t *head = slot + 64u + 4u * FPVOS_BURST_HEAD;
     const uint32_t r = rd_le32(head + 4u * FPVOS_BURST_H_RATE), half = rd_le32(head + 4u * FPVOS_BURST_H_HALF), pairs = rd_le32(head + 4u * FPVOS_BURST_H_PAIRS);
     rx->stats.slots_wide++;
+    const uint32_t missed = rd_le32(slot + 36u) & 0xffffu;
+    if (r == 0u && missed && missed != rx->wide_missed) { /* a whole burst that could not be read */
+        for (int i = 0; i < 2; i++) fpvos_order_block(&rx->order), fpvos_order_lost(&rx->order);
+        hand_out(rx);
+    }
+    rx->wide_missed = missed;
     if (r < 1u || r > FPVOS_BURST_RATES || half > 1u || (pairs != fpvos_burst_pairs(r, 4u) && pairs != fpvos_burst_pairs(r, 2u) && pairs != fpvos_burst_pairs(r, 1u)) || !pairs) return;
     static const uint8_t k_rate[FPVOS_BURST_RATES] = { 2, 3, 0, 1, FPVOS_LDPC_BASE, FPVOS_LDPC_SLOW }; /* to k_ldpc_mcs[] */
     const size_t rate = k_rate[r - 1u], parts = pairs / (k_ldpc_code[rate] == AR8030_LDPC_R34 ? 4u : 2u);
@@ -1598,6 +1608,7 @@ fpvos_rx *fpvos_rx_create(const fpvos_rx_config *cfg) {
     if (!cfg) return NULL;
     fpvos_rx *rx = calloc(1u, sizeof(*rx));
     if (!rx) return NULL;
+    fpvos_order_init(&rx->order);
     pthread_mutex_init(&rx->job_mu, NULL);
     pthread_cond_init(&rx->job_cv, NULL);
     pthread_cond_init(&rx->done_cv, NULL);
@@ -1949,6 +1960,8 @@ void fpvos_rx_flush(fpvos_rx *rx) {
     if (rx->gate_open) gate_close(rx);
     jobs_reap(rx, 0u);
     reset_burst_accum(rx);
+    for (uint32_t i = 0u; i < FPVOS_ORDER_WAIT; i++) fpvos_order_block(&rx->order);
+    hand_out(rx);
 }
 
 void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out) {
