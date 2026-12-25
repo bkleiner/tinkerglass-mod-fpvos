@@ -320,17 +320,18 @@ static void follow(const ar8030_burst_tables *t, ar8030_burst_state *st, int d, 
 }
 
 static int16_t low16(int32_t v) { return (int16_t)(uint16_t)(uint32_t)v; }
-void ar8030_burst_still(int n, int near, const int16_t *power, int32_t f, ar8030_ci16 *x) {
+void ar8030_burst_still(int n, int near, int six, const int16_t *power, int32_t f, ar8030_ci16 *x) {
     static ar8030_ci16 row[MOST + 32], off[MOST], sum[MOST]; /* `row` has nothing at both its ends; that a tone is missing in the middle is left out */
     ar8030_ci16 *const p = row + 16, c[2 * 8 + 1];
     int16_t lane[16] = { 0 }, all = 0;
     memset(row, 0, sizeof row), memset(sum, 0, sizeof sum);
-    for (int i = 0; i < n; i++) { /* the points, at one and three times half the border, and what is off, times 32. Pilots count as points: they are few */
+    for (int i = 0; i < n; i++) { /* the points, at one and three times half the border (`six`: 1, 3, 5, 7 times a quarter), and what is off, times 32. Pilots count as points: they are few */
         const int border = power[i] * f >> 15, v[2] = { x[i].i, x[i].q };
         int16_t o[2], e[2];
         for (int a = 0; a < 2; a++) {
-            const int s = v[a] < 0 ? -1 : 0, big = border - (v[a] ^ s) < 0 ? border : 0;
-            o[a] = (int16_t)(low16(((border >> 1) + big) * 32) ^ s), e[a] = low16(v[a] * 32 - o[a]);
+            const int s = v[a] < 0 ? -1 : 0, over = (v[a] ^ s) - border, up = over < 0 ? -1 : 0, half = border >> 1, far = half - (over ^ up) < 0 ? half : 0;
+            const int at = six ? border + (((border >> 2) + far) ^ up) : half + (border - (v[a] ^ s) < 0 ? border : 0);
+            o[a] = (int16_t)(low16(at * 32) ^ s), e[a] = low16(v[a] * 32 - o[a]);
         }
         p[i] = (ar8030_ci16){ o[0], o[1] }, off[i] = (ar8030_ci16){ e[0], e[1] };
     }
@@ -400,7 +401,7 @@ void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, c
         x[i].i = left < 0 ? (int16_t)(z.i >> -left) : low16((int32_t)((uint32_t)z.i << left));
         x[i].q = left < 0 ? (int16_t)(z.q >> -left) : low16((int32_t)((uint32_t)z.q << left));
     }
-    if (st->near && (num[FPVOS_BURST_RATE] == 1 || num[FPVOS_BURST_RATE] == 2)) ar8030_burst_still(n, st->near, st->power, f, x);
+    if (st->near && fpvos_burst_high((uint32_t)num[FPVOS_BURST_RATE])) ar8030_burst_still(n, st->near, num[FPVOS_BURST_RATE] == 7, st->power, f, x);
     for (int i = 0; i < n; i++) {
         const int m = -(int)t->turned[d][i], border = st->power[i] * f >> 15;
         const int v[2] = { x[i].i, x[i].q };

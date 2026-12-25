@@ -63,7 +63,7 @@ static const struct { uint8_t pairs2, up; } k_fpvos_reserve[FPVOS_RATES] = { { 1
 /* MCS 10 on a wide link. Recordings with noise added: its passes, 0.3 a pair at 25.8 dB, 1.0 from 24 to 22.5, 1.3 at 21, 1.9 at 19.6, 2.2 at 18.6. At
  * 20 MHz there is time for that, at 40 for 1 to 1.5 a pair. A signal so good leaves MCS 8 next to none, so they do not tell whether it is good
  * enough: going up is a trial, and one that failed is not made again soon, whatever the passes say. In flight MCS 8 took 0.1 to 0.25 a pair, and
- * MCS 10 would not have held (2026-12-25: 17 to 18 dB left at full power without the correction of ar8030_burst_still(), which is for 16-QAM only).
+ * MCS 10 would not have held (2026-12-25: 17 to 18 dB left at full power without the correction of ar8030_burst_still(), which MCS 10 did not have yet; some 20 to 22 with it).
  * First 40 MHz, which carry as much more for the same 3 dB and come sooner: hence the wait. */
 #define FPVOS_RATE_TEN_UP      5u          /* 1/100 passes a pair at MCS 8, at 20 and 40 MHz */
 #define FPVOS_RATE_TEN_AFTER   3000000u    /* at MCS 8 for so long */

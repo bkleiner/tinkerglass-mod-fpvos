@@ -1109,6 +1109,10 @@ def emit_still(a: ca.CevaAsm, s: Shape) -> None:
     load(a, BEND + 4 * W["NEAR"], 2)
     a.nop(1)
     if_zero(a, 2, "still_done")
+    load(a, num("RATE"), 2)             # 7: MCS 10
+    a.sub_imm(2, SIX, 2)
+    a.nop(5)
+    if_zero(a, 2, "still")
     load(a, num("RATE"), 2)             # 1 and 2: MCS 6 and 8
     a.sub_imm(2, 1, 2)
     a.nop(5)
@@ -1130,7 +1134,7 @@ def emit_still(a: ca.CevaAsm, s: Shape) -> None:
     jump(a, "still_points")
     a.label("still_up")
     piped(a, "still_up_end", n, lambda k: k.st(k.shr(k.ld(0), 0, "lshiftw"), 2))
-    # ---- the points, at one and three times half the border, and what is off, both times 32
+    # ---- the points, at one and three times half the border (at MCS 10 one, three, five and seven times a quarter), and what is off, both times 32
     a.label("still_points")
     const(a, 0, SHIFT_BY)
     load(a, BORDER, 0)
@@ -1138,7 +1142,7 @@ def emit_still(a: ca.CevaAsm, s: Shape) -> None:
     a.vmovi(5, 0)
     a.vmovi(-15, 1)
     a.vmovi(-1, 2)
-    ends([(0, TONES), (1, POWER), (2, POINTS), (3, OFFS)])
+    a.vmovi(-2, 3)
 
     def points(k: ldpc.Sched) -> None:
         v = k.ld(0)
@@ -1148,7 +1152,28 @@ def emit_still(a: ca.CevaAsm, s: Shape) -> None:
         k.st(p, 2)
         k.st(k.alu("vsub16", k.shr(v, 0, "lshiftw"), p), 3)
 
+    def points_six(k: ldpc.Sched) -> None:
+        v = k.ld(0)
+        sign, border = k.shr(v, 1), k.mul(k.ld(1), "vi11")
+        over, half = k.alu("vsub16", k.alu("vxor", v, sign), border), k.shr(border, 2)
+        up = k.shr(over, 1)
+        far = k.alu("vand", half, k.shr(k.alu("vsub16", half, k.alu("vxor", over, up)), 1))
+        at = k.alu("vadd16", border, k.alu("vxor", k.alu("vadd16", k.shr(border, 3), far), up))
+        p = k.alu("vxor", k.shr(at, 0, "lshiftw"), sign)
+        k.st(p, 2)
+        k.st(k.alu("vsub16", k.shr(v, 0, "lshiftw"), p), 3)
+
+    load(a, num("RATE"), 2)
+    a.sub_imm(2, SIX, 2)
+    a.nop(5)
+    if_zero(a, 2, "still_six")
+    ends([(0, TONES), (1, POWER), (2, POINTS), (3, OFFS)])
     piped(a, "still_points_end", n, points, wk.free("vi11"), 3)
+    jump(a, "still_known")
+    a.label("still_six")
+    ends([(0, TONES), (1, POWER), (2, POINTS), (3, OFFS)])
+    piped(a, "still_six_end", n, points_six, wk.free("vi11"), 2)
+    a.label("still_known")
     # ---- nothing at both ends, and no parts yet
     a.vxor("vi0", "vi0", "vi0")
     ends([(0, POINTS - 64), (1, POINTS + row), (2, PARTS)])
@@ -3049,7 +3074,7 @@ QUAD_SIZE, QUAD_PHASE, QUAD_LATE = (1.0, 0.7, 0.9, 0.5), (0.7, 2.1, -1.3, 2.9), 
 FOLLOWING = {16: (0.5, 5), 17: (0.25, -9)}
 # For emit_bend(): how squashed it is told a burst is, 2^12 is 1; for emit_still(): FPVOS_BEND_NEAR, if not as at 20 MHz
 BENDING = {1: 1400, 16: 500, 18: 500, 22: 500, KEPT: 1100}
-NEAR = {11: 0, 12: W["NEAR_40"], 17: W["NEAR_40"], KEPT: W["NEAR_40"]}
+NEAR = {11: 0, 12: W["NEAR_40"], 17: W["NEAR_40"], 21: W["NEAR_40"], KEPT: W["NEAR_40"]}
 RING, RING_BYTES = K["iq_ring_base"], 8 * 89600
 
 

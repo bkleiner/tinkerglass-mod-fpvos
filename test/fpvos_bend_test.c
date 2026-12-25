@@ -72,9 +72,9 @@ static void run(fpvos_bend *b, int mhz, int bursts, double top, double size, res
     printf("%d MHz: error %.1f dB, corrected %.1f; squashed %.3f, on %u\n", mhz, r->before, r->after, b->squashed / 4096.0, b->on);
 }
 
-/* 16-QAM on 1,728 tones whose phase moves within the symbol as `wave` says (radians, 0 .. 2,048 samples at `mhz`), with noise: the points' error
+/* 16-QAM, or 64-QAM (`six`), on 1,728 tones whose phase moves within the symbol as `wave` says (radians, 0 .. 2,048 samples at `mhz`), with noise: the points' error
  * before and after ar8030_burst_still(), dB. No tone in the middle, the size 0.6 to 1.4 along the tones. */
-static void still(int near, const double *phase, double snr, double out[2]) {
+static void still(int near, int six, const double *phase, double snr, double out[2]) {
     enum { N = 1728, F = 2048 };
     static ar8030_cf z[F];
     static double sent[N][2];
@@ -85,7 +85,7 @@ static void still(int near, const double *phase, double snr, double out[2]) {
     for (int symbol = 0; symbol < 6; symbol++) {
         memset(z, 0, sizeof z);
         for (int i = 0; i < N; i++) {
-            for (int a = 0; a < 2; a++) sent[i][a] = ((int)(rnd() * 4.0) * 2 - 3) / sqrt(10.0);
+            for (int a = 0; a < 2; a++) sent[i][a] = six ? ((int)(rnd() * 8.0) * 2 - 7) / sqrt(42.0) : ((int)(rnd() * 4.0) * 2 - 3) / sqrt(10.0);
             z[i < N / 2 ? F - N / 2 + i : i - N / 2 + 1] = (ar8030_cf){ (float)sent[i][0], (float)-sent[i][1] }; /* back to samples: the transform of the conjugates */
         }
         ar8030_fft(z, F);
@@ -106,16 +106,16 @@ static void still(int near, const double *phase, double snr, double out[2]) {
             double n[2];
             gauss(n);
             power[i] = (int16_t)(230.0 * (1.0 + 0.4 * sin(i / 90.0)));
-            const double border = power[i] * f / 32768.0, one = border / 2.0 * sqrt(10.0), noise = pow(10.0, -snr / 20.0);
+            const double border = power[i] * f / 32768.0, one = six ? border / 4.0 * sqrt(42.0) : border / 2.0 * sqrt(10.0), noise = pow(10.0, -snr / 20.0);
             x[i] = (ar8030_ci16){ (int16_t)lround(one * ((y.re * mean[0] + y.im * mean[1]) / size + noise * n[0])), (int16_t)lround(one * ((y.im * mean[0] - y.re * mean[1]) / size + noise * n[1])) };
         }
         for (int part = 0; part < 2; part++) {
             for (int i = 0; i < N; i++) {
-                const double one = power[i] * f / 65536.0 * sqrt(10.0);
+                const double one = power[i] * f / 65536.0 * (six ? sqrt(42.0) / 2.0 : sqrt(10.0));
                 off[part] += pow(x[i].i / one - sent[i][0], 2) + pow(x[i].q / one - sent[i][1], 2);
             }
             sum[part] += off[part] / all;
-            if (!part) ar8030_burst_still(N, near, power, f, x);
+            if (!part) ar8030_burst_still(N, near, six, power, f, x);
         }
     }
     for (int part = 0; part < 2; part++) out[part] = 10.0 * log10(sum[part] / 6.0);
@@ -152,9 +152,12 @@ int main(void) {
                 phase[k] = 0;
                 for (int m = 0; m < (same ? 1 : 3); m++) phase[k] += k_moves[j].degrees * PI_D / 180.0 * cos(2.0 * PI_D * k_moves[j].khz[m] * k / (1120.0 * mhz) + 1.0 + m);
             }
-            still(near, phase, k_moves[j].snr, e);
+            still(near, 0, phase, k_moves[j].snr, e);
             printf("%d MHz: %3.0f %3.0f %3.0f kHz, %.0f degrees, noise at -%2.0f dB: error %.1f dB, then %.1f\n", mhz, k_moves[j].khz[0], k_moves[j].khz[1], k_moves[j].khz[2], k_moves[j].degrees, k_moves[j].snr, e[0], e[1]);
             assert(e[0] < k_moves[j].before && e[1] < e[0] - k_moves[j].gain);
+            still(near, 1, phase, k_moves[j].snr, e);
+            printf("%d MHz, 64-QAM: %3.0f %3.0f %3.0f kHz, %.0f degrees, noise at -%2.0f dB: error %.1f dB, then %.1f\n", mhz, k_moves[j].khz[0], k_moves[j].khz[1], k_moves[j].khz[2], k_moves[j].degrees, k_moves[j].snr, e[0], e[1]);
+            assert(e[0] < k_moves[j].before && e[1] < e[0] - (k_moves[j].snr < 20.0 ? -0.2 : k_moves[j].gain)); /* its points are closer: at 14 dB most decisions are wrong */
         }
     }
     /* Two antennas' sum as fpvos_bend_power() has it from what they have together */

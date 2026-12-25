@@ -152,7 +152,7 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   - At full power its amplifier squashes the peaks. The DSP undoes it sample by sample on the antennas' sum, before the transform. It also sums up |x|^2
     and |x|^4 of two data symbols, and out of these the AP makes the curve for the next burst; below a threshold nothing is touched.
   - Its phase moves within a symbol, by whatever gets into its oscillator (a camera's lines, motor controllers). That puts a part of each tone on the
-    tones beside it, the same part everywhere. At MCS 6 and 8 the DSP decides a symbol's points, finds the parts in what is off (12 tones to each side at
+    tones beside it, the same part everywhere. At MCS 6, 8 and 10 the DSP decides a symbol's points, finds the parts in what is off (12 tones to each side at
     20 MHz, 8 at 40, so up to 131 and 175 kHz) and takes them off, before the soft values are made (`emit_still()`, in C `ar8030_burst_still()`). No frequency
     is looked for and nothing is carried from symbol to symbol. Without such a movement, or with little signal, it changes next to nothing.
 - *The carrier within a burst* (`fpvos_sway`). Shaken in flight, it can move by 1 kHz and more within a burst. A symbol's pilots put its turn right, but

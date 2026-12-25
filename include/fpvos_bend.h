@@ -5,7 +5,7 @@
  *   burst is: mean(|x|^4) / mean(|x|^2)^2 is 1.95 for the signal as it was made, and less.
  * - Its phase moves within a symbol, by whatever gets into its oscillator: a camera's lines, the motors' controllers. No frequency is looked for.
  *   Such a movement puts a part of each tone on those beside it, the same everywhere, and a symbol's own points tell which:
- *   ar8030_burst_still(), at MCS 6 and 8. Here is only how many tones away it looks.
+ *   ar8030_burst_still(), at MCS 6, 8 and 10. Here is only how many tones away it looks.
  *
  * The first works on the antennas' sum, a sample v at a time: v + v (a u + b u^2), u = |v|^2 / mean. The DSP also makes the sums. The bridge
  * makes the factors out of these, in whole numbers; the host tests run the same code. service/ar8030_burst.c has the DSP's part in C.

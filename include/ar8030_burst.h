@@ -43,7 +43,7 @@ typedef struct {
     int32_t     num[FPVOS_BURST_NUM_WORDS]; /* FPVOS_BURST_* */
     int         signs;                      /* symbol 0 as it was last */
     int         follow;                     /* set by the caller: `h` and `power` follow the pilots from symbol to symbol */
-    int         near;                       /* set by the caller: FPVOS_BEND_NEAR, ar8030_burst_still() at MCS 6 and 8 */
+    int         near;                       /* set by the caller: FPVOS_BEND_NEAR, ar8030_burst_still() at MCS 6, 8 and 10 */
 } ar8030_burst_state;
 
 /* A symbol's window (fft samples, two antennas') to a row. `dc`: the antennas' own, shifted up like the samples, from where there is no
@@ -57,9 +57,9 @@ void ar8030_burst_bend(ar8030_ci16 v[2048], int k, uint32_t bend[FPVOS_BEND_WORD
 /* ar8030_burst_row_n() with that before the transform, if there is a `bend` and the transform is that long */
 void ar8030_burst_row_bent(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, int k,
                            uint32_t *bend, ar8030_ci16 *row);
-/* fpvos_bend.h: the phase's movement within a data symbol taken out of its `n` tones, by 16-QAM's points: the parts of the tones up to 2 * `near`
+/* fpvos_bend.h: the phase's movement within a data symbol taken out of its `n` tones, by 16-QAM's points, or 64-QAM's (`six`): the parts of the tones up to 2 * `near`
  * (at most 8) away. `x` is scaled like the soft values, f * power / 2^15 is the border between the points. */
-void ar8030_burst_still(int n, int near, const int16_t *power, int32_t f, ar8030_ci16 *x);
+void ar8030_burst_still(int n, int near, int six, const int16_t *power, int32_t f, ar8030_ci16 *x);
 /* Symbol k's row (it is changed). After 14 and 26 a half burst's soft values are complete. */
 void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, const uint32_t turns[FPVOS_BURST_TURN_WORDS], int k, ar8030_ci16 *row);
 /* A pair's soft bits, as the decoder begins: [word][bit], > 0: a 0 */

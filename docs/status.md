@@ -293,7 +293,8 @@ A half burst's pairs in the simulator with the DMA: MCS 6 with 30 passes 367 us 
 at MCS 6 were lost at 5 MHz, none at MCS 3. The wide images had it as well, but lost nothing at 20 and 40 MHz: with a signal that strong hardly a pass is needed. So a new pass is to be tried with a signal that fades (`FPVOS_GAIN_RAMP=150`), too.
 A new instruction in a kernel is right only once the kernel itself ran on the goggles.
 
-`BURST_PASS_US` is still 20, from the 17.6 measured on a link with the pass of before. With the check some 11.5 should be left; measure it on a weak signal (`FPVOS_GAIN_RAMP=300`) before lowering it. Until then the time saved is not used for more passes.
+**On the bench** (2026-12-25 18:46, the bench unit, four antennas, 25 mW, 70 C): 5 MHz 0 of 1,424 half bursts failed at MCS 8 and 6 after the link's first second (in it 5 of 306, with the decoder of before 2 of 304), 40 MHz MCS 8 0 of 950. With the signal fading to nothing, against the decoder of before: 40 MHz MCS 8 265 of 5,230
+(337 of 5,178), 5 MHz 1 of 3,562 (9), 20 MHz 5 of 3,932. A pass with its check takes 11.6 us at MCS 8 (some 18 to 20), and about as much at MCS 10. `BURST_PASS_US` is still 20: until it is lowered the time saved is not used for more passes.
 
 ## Open items, in order
 
@@ -492,17 +493,31 @@ A new instruction in a kernel is right only once the kernel itself ran on the go
       against 24 to 35 before the host asked for a keyframe as soon as a gap is over (`fpvos_gap_over()`). The first wide burst comes 3.5 s into the link (before: 7).
     - The tables at `dsp_burst_thin_base` were unchanged at the end of all runs.
     - The limits come from the simulator. A signal weak through distance, and a flight, are still to come.
-    - **MCS 10 at 10, 20 and 40 MHz** (2026-12-25, not yet run on the goggles): the DSP program decodes it, bit for bit as `ar8030_burst.c`
+    - **MCS 10 at 10, 20 and 40 MHz** (2026-12-25; live so far only at 40 MHz on the bench, further below): the DSP program decodes it, bit for bit as `ar8030_burst.c`
       (`build_fpvos_burst.py`, 25 cases, 4 of them MCS 10). That C code on recordings of P1 (`~/fpvos-bench/mcsall`), one antenna: 20 MHz 1,968 of 1,968 checksums, 10.4 passes a half
       burst; 40 MHz 648 of 648, 8.0 passes. With noise added and no more passes than there is time for (70 and 50): 20 MHz all right at 18.6 dB, 40 MHz all right at
       19.6 dB, 526 of 648 at 18.0. It costs 7,500 packets a pair besides the passes, MCS 8 5,800. For the room the tables of MCS 6 and 8 went from 32 to 16 bits (800 packets a pair
-      more, half as much to fetch: `BURST_PAIR_US` is to be measured again), and the image may have 151,552 bytes; `fpvos_burst4.bin` has 144,256.
+      more, half as much to fetch: `BURST_PAIR_US` is to be measured again), and the image may have 151,552 bytes; `fpvos_burst4.bin` had 144,256, 145,248 with the correction below.
       A slot on USB has 10,240 bytes now (8,192 before; still 8 of them), so bridge and host take MCS 10. The recordings as such slots through the host's receiver, with the
       compiler's memory checks: 164 and 54 of 164 and 54 half bursts right, their video comes out. A slot's size is the same at every rate, so 40 MHz takes about 3.9 MB/s
       on USB, not 3.1 (calculated). In the rate policy since the same day (`FPVOS_RATE_TEN_*`): at 40 MHz
       there is time for 1 to 1.5 passes a pair, enough from about 23.5 dB on, at 20 MHz from about 19. In the model a trial that fails costs some 50 half bursts (about 0.1 s), three times in 5 minutes
-      if it never holds. The correction of phase movement within a symbol is for 16-QAM only, and by the last flights' samples it would not
-      hold at full power: 16 to 17 dB left at both widths, 20 to 22 with the phase taken out. So it is tried only where MCS 8 takes at most 0.05 passes a pair (0.1 to 0.25 in those flights). Not run live.
+      if it never holds. By the last flights' samples it would not have held at full power: 16 to 17 dB left at both widths, 20 to 22 with the phase taken out.
+      So it is tried only where MCS 8 takes at most 0.05 passes a pair (0.1 to 0.25 in those flights).
+      **The phase's movement within a symbol is taken out at MCS 10 too** (`ar8030_burst_still()`, `emit_still()`; before only at MCS 6 and 8), with the 64 points decided by themselves.
+      In the simulator bit for bit as in C (25 cases), on the bench below. The C model on the recordings above, with four lines at 41 to 118 kHz put on, 0.117 rad rms together,
+      and noise at -25 dB; passes a half burst, at most 60 at 20 MHz and 30 at 40:
+
+      | recording | without | with |
+      |---|---|---|
+      | 20 MHz, as it is | 10.4 | 9.2 |
+      | 20 MHz, lines | 52.7 | 32.3 |
+      | 20 MHz, lines and noise | 59.7, 1,739 of 1,968 checksums | 47.0, all |
+      | 40 MHz, as it is | 8.0 | 5.7 |
+      | 40 MHz, lines | 30, 323 of 648 | 29.9, 536 |
+      | 40 MHz, lines and noise | 30, 243 of 648 | 30, 345 |
+
+      So it makes up the difference at 20 MHz, at 40 MHz not within 30 passes: lines of 0.1 rad with noise at -24 dB take 42 there, up to 49. A second round on each symbol would save 10 to 14 passes at 20 MHz, but takes as long as 25.
     - A second air unit (2026-12-24) lost the link at every step to 20 MHz until its symbol 0 came from its address; since then up to 40 MHz and back with one login.
       In flight the signal then fell by 30 to 40 dB and the link stayed at 20 MHz for 40 s with every block wrong: the step down looked only at bursts of the rate asked for.
       Changed (`fpvos_width.h`); in the next session it was back at 5 MHz within 1 s. But the air unit had not always gone there too: 1 to 2 s without a picture and a new login, or
@@ -671,6 +686,8 @@ A new instruction in a kernel is right only once the kernel itself ran on the go
     (8: as the channel says) and its angle (1/16 turn). Sizes that fall in a few symbols only: something was on the air. Angles that run away, a fit or a place that differs from the neighbours': misread.
 
     **On the bench** (2026-12-25 18:30, the bench unit, four antennas, 25 mW): MCS 10 at 40 MHz live for the first time, 0 of 1,916 half bursts failed, 0.7 passes a half burst, up to 20 Mbit/s of video.
+    The correction of the phase at MCS 10 (18:55, fixed rate, the same with and without it): passes a half burst with a clean signal 0.2 (0.4 to 0.5) at 20 MHz, 0.3 to 0.4 (0.8 to 1.2) at 40 MHz. With the signal fading both begin to fail within
+    the same gain step or the next, at 20 MHz as at 40. At full power with the motors running, which it is for, it has not been tried.
     `--width=5` (bench only) crashed the video output: the table for MCS 10 went 5 KB past its buffer.
 
     **The probe** (`FPVOS_JOIN_PROBE`) did not begin on 4e137c9 (the link stayed at MCS 0), likely since the AP makes the requests (c28af87). 293b44b has the host ask by itself again; not tried since.

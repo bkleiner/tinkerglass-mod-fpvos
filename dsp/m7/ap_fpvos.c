@@ -1694,7 +1694,7 @@ static void ring_begin(uint32_t ant) {
 #define BURST_SWAY          7670        /* 40 Hz: less is not worth new turns */
 #define BURST_HALF_US       500         /* the second half's symbols */
 #define BURST_FOLLOW_US     110         /* so much more if the channel follows the pilots */
-#define BURST_NEAR_US       55          /* and for each FPVOS_BEND_NEAR at MCS 6 and 8: 12,100 packets a symbol with 4, 16,000 with 6 */
+#define BURST_NEAR_US       55          /* and for each FPVOS_BEND_NEAR at MCS 6, 8 and 10: 12,100 packets a symbol with 4, 16,000 with 6 */
 enum { BURST_FIND, BURST_TOP, BURST_EDGE, BURST_QUIET, BURST_HEAD, BURST_SYMBOLS, BURST_PAIRS };
 enum { BURST_NOTHING, BURST_MEASURE, BURST_WINDOWS, BURST_CORRECT };
 static struct {
@@ -2260,7 +2260,7 @@ static void burst_pairs(void) {
     int32_t left = next - 150;
     if (g_b.half == 0u) {
         const int32_t over = g_b.keep ? left : burst_us_to(16u * fpvos_wide_window(t, 15u)) + ring - 350;
-        const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_mhz) ? BURST_FOLLOW_US : 0) + (rate < 3u ? (int32_t)g_b.bend.near * BURST_NEAR_US : 0);
+        const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_mhz) ? BURST_FOLLOW_US : 0) + (fpvos_burst_high(rate) ? (int32_t)g_b.bend.near * BURST_NEAR_US : 0);
         left = fpvos_wide_first(left, half, pairs, BURST_PAIR_US, BURST_PASS_US);
         if (over < left) left = over;
     }
