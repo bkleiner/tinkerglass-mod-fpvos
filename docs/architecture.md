@@ -44,8 +44,9 @@ Goggles Linux SoC, fpvos_view
 be closed within one, and a crash of the receiver must not leave our firmware on the radio.
 
 - **Lock.** `run/fpvos/view.lock` is held by the supervisor and, inherited, by the child. So it is free only when neither
-  runs. The bench commands that use the radio take it too. None of them starts while Analog or OpenOFDM holds its own
-  lock, or while `run/fpvos/flying` says that an O4 aircraft is armed. Analog and OpenOFDM do not look at our lock.
+  runs. The bench commands that use the radio take it too. None of them starts while Analog, OpenOFDM or
+  Raven (the mod, or the standalone one) holds its own lock, or while `run/fpvos/flying` says that an O4 aircraft is armed.
+  None of the three looks at our lock.
 - **Air unit away.** `join` ends after 5 s without a burst, or 30 s without a first one, and is started again, which
   loads the radio anew. After 4 failures of the radio in a row, or crashes, the session gives up.
 - **Start and stop.** The FPVOS row (`aircraft.c`) starts the last channel, or opens the channel list while a session runs;

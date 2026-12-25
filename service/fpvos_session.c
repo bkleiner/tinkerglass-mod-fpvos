@@ -49,6 +49,8 @@ int fpvos_radio_claim(const char **why) {
     snprintf(path, sizeof path, "%s/%s", fpvos_run_root(), TG_FPVOS_OPEN_OFDM_LOCK);
     if (fpvos_lock_held(TG_PATH_ANALOG_DIR "/" TG_FPVOS_ANALOG_LOCK)) { *why = "Analog has the radio"; return -1; }
     if (fpvos_lock_held(path)) { *why = "OpenOFDM has the radio"; return -1; }
+    snprintf(path, sizeof path, "%s/%s", fpvos_run_root(), TG_FPVOS_RAVEN_LOCK);
+    if (fpvos_lock_held(path) || fpvos_lock_held(TG_FPVOS_RAVEN_STANDALONE_LOCK)) { *why = "Raven has the radio"; return -1; }
     if (fpvos_run_file(path, sizeof path, TG_FPVOS_FLYING_FILE) != 0) return -1;
     if (access(path, F_OK) == 0) { *why = "An O4 aircraft is armed"; return -1; }
 
@@ -64,6 +66,11 @@ int fpvos_radio_claim(const char **why) {
     close(fd);
     *why = "fpvOS already runs";
     return -1;
+}
+
+int fpvos_radio_claimed(void) {
+    char path[320];
+    return fpvos_run_file(path, sizeof path, TG_FPVOS_LOCK_FILE) == 0 && fpvos_lock_held(path);
 }
 
 static int boot_id(char *out, size_t cap) {

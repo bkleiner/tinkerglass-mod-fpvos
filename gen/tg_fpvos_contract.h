@@ -15,6 +15,8 @@
 #define TG_FPVOS_LOW_POWER_KEY "low_power"
 #define TG_FPVOS_ANALOG_LOCK "service.lock"
 #define TG_FPVOS_OPEN_OFDM_LOCK "open_ofdm/view.lock"
+#define TG_FPVOS_RAVEN_LOCK "twotoz_analog/view.lock"
+#define TG_FPVOS_RAVEN_STANDALONE_LOCK "/data/raven/run/session.lock"
 #define TG_FPVOS_LOG_MAX_BYTES 262144
 #define TG_FPVOS_OPEN8030_MAC_MAGIC 88
 #define TG_FPVOS_OPEN8030_CMD_MAGIC 74

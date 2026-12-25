@@ -14,6 +14,8 @@
     "low_power_key": "low_power",
     "analog_lock": "service.lock",
     "open_ofdm_lock": "open_ofdm/view.lock",
+    "raven_lock": "twotoz_analog/view.lock",
+    "raven_standalone_lock": "/data/raven/run/session.lock",
     "log_max_bytes": 262144,
     "open8030_mac_magic": 88,
     "open8030_cmd_magic": 74,

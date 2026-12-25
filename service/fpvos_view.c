@@ -333,6 +333,10 @@ int main(int argc, char **argv) {
     if (join || cal || stock) {
         const char *why = NULL;
         const int child = join && argc > 2 && !strcmp(argv[2], "--session"); /* has the session's lock */
+        if (child && !fpvos_radio_claimed()) {
+            fprintf(stderr, "fpvos_view: --session is for the session to start, which has the radio\n");
+            return 1;
+        }
         if (!child && fpvos_radio_claim(&why) != 0) {
             fprintf(stderr, "fpvos_view: %s\n", why);
             return 1;

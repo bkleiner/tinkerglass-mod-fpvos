@@ -9,6 +9,7 @@
 #define _DEFAULT_SOURCE
 #include "s2_loader.h"
 #include "fpvos_bins_sched.h"
+#include "fpvos_bridge_cmd.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -110,12 +111,14 @@ static int s2_fail(const char *fmt, ...) {
     return -1;
 }
 
+/* The one USB device with these ids. With two of them there is no telling which is the radio: none is taken. */
 static int usb_find(int vid, int pid, char path[64]) {
     DIR *d = opendir(TG_PATH_USB_SYSFS);
+    int found = 0;
     path[0] = 0;
     if (!d) return 0;
     struct dirent *e;
-    while (!path[0] && (e = readdir(d))) {
+    while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;
         static const char *const k_files[4] = { "idVendor", "idProduct", "busnum", "devnum" };
         long vals[4] = { -1, -1, -1, -1 };
@@ -127,11 +130,15 @@ static int usb_find(int vid, int pid, char path[64]) {
             if (fd >= 0) close(fd);
             if (n > 0) vals[i] = strtol(b, NULL, i < 2 ? 16 : 10);
         }
-        if (vals[0] == vid && vals[1] == pid) {
+        if (vals[0] == vid && vals[1] == pid && found++ == 0) {
             snprintf(path, 64, TG_PATH_USB_NODES "/%03ld/%03ld", vals[2], vals[3]);
         }
     }
     closedir(d);
+    if (found > 1) {
+        fprintf(stderr, "s2_loader: %d USB devices are %04x:%04x, none taken\n", found, (unsigned)vid, (unsigned)pid);
+        path[0] = 0;
+    }
     return path[0] != 0;
 }
 
@@ -486,27 +493,6 @@ done:
     return 0;
 }
 
-#define FPVS_MAGIC          0x53565046u
-#define FPVS_CMD_RDSHM      2u
-#define FPVS_CMD_TUNE_5G    4u
-#define FPVS_CMD_WRSHM         8u
-#define FPVS_CMD_TX_INFO       11u
-#define FPVS_CMD_TX_STAGE      12u
-#define FPVS_CMD_L1C_STAT      15u
-#define FPVS_CMD_STREAM_FIQ    16u
-#define FPVS_CMD_RFC_SPLICE    17u
-#define FPVS_CMD_TX_STAGE_AT   18u
-#define FPVS_CMD_SCHED_CTL     19u
-#define FPVS_CMD_STREAM_DUPLEX 20u
-#define FPVS_CMD_DSP_CTL       21u
-#define FPVS_SCHED_OP_CONFIG   1u
-#define FPVS_SCHED_OP_START    2u
-#define FPVS_SCHED_OP_ANCHOR   3u
-#define FPVS_SCHED_OP_STOP     4u
-#define FPVS_SCHED_OP_STATUS   5u
-#define FPVS_SCHED_OP_READY    6u
-#define FPVS_DUPLEX_MAGIC      0x57505646u
-
 struct __attribute__((packed)) fpvs_req { uint32_t magic, cmd, a0, a1; };
 struct __attribute__((packed)) fpvs_rsp { uint32_t magic, cmd, status, len; };
 
@@ -526,6 +512,20 @@ static int bridge_open(int *out_ep_in, int *out_ep_out) {
     return fd;
 }
 
+/* Answers that nobody read: of a command whose answer was damaged, or that we gave up on. The next command would take one for its own. */
+static int g_bridge_stale_ms;
+
+/* Waits up to wait_ms for the first of them, then reads until none comes for 20 ms. */
+static void bridge_drain(int fd, int ep_in, int wait_ms) {
+    static uint8_t junk[16384];
+    const uint64_t end = mono_us() + (uint64_t)wait_ms * 1000u;
+    int any = 0;
+    for (;;) {
+        if (usb_bulk(fd, ep_in, junk, (unsigned)sizeof junk, 20) >= 0) any = 1;
+        else if (any || mono_us() >= end) break;
+    }
+}
+
 static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
                           const void *tx_data, size_t tx_len,
                           void *rx_data, size_t rx_cap, uint32_t *out_len,
@@ -537,19 +537,25 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
         if (fd >= 0) {
             struct fpvs_req req = { FPVS_MAGIC, cmd, a0, a1 };
             struct fpvs_rsp rsp;
+            int fail = FPVS_FAIL_UNSENT;
             memset(&rsp, 0, sizeof rsp);
+            if (g_bridge_stale_ms) {
+                bridge_drain(fd, ep_in, g_bridge_stale_ms);
+                g_bridge_stale_ms = 0;
+            }
             int ok = usb_bulk(fd, ep_out, &req, (unsigned)sizeof req, 1500) == (int)sizeof req;
             if (ok && tx_data && tx_len > 0u) {
                 size_t sent = 0u;
                 while (sent < tx_len) {
                     unsigned chunk = (tx_len - sent > 4096u) ? 4096u : (unsigned)(tx_len - sent);
                     int k = usb_bulk(fd, ep_out, (const uint8_t *)tx_data + sent, chunk, 1500);
-                    if (k <= 0) { ok = 0; break; }
+                    if (k <= 0) { ok = 0; fail = FPVS_FAIL_DATA; break; }
                     sent += (size_t)k;
                 }
             }
             if (ok) {
                 int rn = 0;
+                fail = FPVS_FAIL_ANSWER;
                 for (int z = 0; z < 4; z++) {
                     rn = usb_bulk(fd, ep_in, &rsp, (unsigned)sizeof rsp, 4000);
                     if (rn != 0) break; /* skip trailing 0-byte ZLP after 512B-aligned IN transfers */
@@ -573,9 +579,13 @@ static int bridge_xfer_ex(uint32_t cmd, uint32_t a0, uint32_t a1,
                 if (out_len) *out_len = rsp.len;
                 if (out_status) *out_status = rsp.status;
                 if (rsp.status == 0u || out_status != NULL) return 0;
+                if (!fpvs_cmd_repeats(cmd, a0)) return -1;
             } else {
-                fprintf(stderr, "s2_loader: bridge_xfer cmd=%u a0=0x%x a1=0x%x fail (rsp magic=0x%x cmd=%u st=0x%x len=%u)\n",
-                        cmd, a0, a1, rsp.magic, rsp.cmd, rsp.status, rsp.len);
+                fprintf(stderr, "s2_loader: bridge_xfer cmd=%u a0=0x%x a1=0x%x fail %d (rsp magic=0x%x cmd=%u st=0x%x len=%u)\n",
+                        cmd, a0, a1, fail, rsp.magic, rsp.cmd, rsp.status, rsp.len);
+                if (fail == FPVS_FAIL_DATA) g_bridge_stale_ms = FPVS_DATA_GIVE_UP_MS;
+                else if (fail == FPVS_FAIL_ANSWER) g_bridge_stale_ms = 1;
+                if (!fpvs_cmd_again(cmd, a0, fail)) return -1;
             }
         }
         usleep(100000);

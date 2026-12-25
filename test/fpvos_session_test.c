@@ -104,6 +104,15 @@ static void radio(void) {
     assert(!strcmp(claim(), "OpenOFDM has the radio"));
     close(b);
 
+    path_of(f, sizeof f, "twotoz_analog");
+    assert(mkdir(f, 0755) == 0);
+    path_of(f, sizeof f, TG_FPVOS_RAVEN_LOCK);
+    const int r = open(f, O_RDWR | O_CREAT, 0644);
+    assert(r >= 0 && !claim());
+    assert(flock(r, LOCK_EX | LOCK_NB) == 0);
+    assert(!strcmp(claim(), "Raven has the radio"));
+    close(r);
+
     path_of(f, sizeof f, "fpvos/" TG_FPVOS_FLYING_FILE);
     const int c = open(f, O_RDWR | O_CREAT, 0644);
     assert(c >= 0);
@@ -133,9 +142,10 @@ static void radio(void) {
     close(down[0]);
     assert(read(up[0], &x, 1) == 1 && waitpid(pid, &st, 0) == pid && WEXITSTATUS(st) == 0);
     assert(!strcmp(claim(), "fpvOS already runs"));
+    assert(fpvos_radio_claimed()); /* what `join --session` asks before it goes on without a claim of its own */
     close(down[1]);
     for (int i = 0; i < 100 && claim(); i++) usleep(10000);
-    assert(!claim());
+    assert(!claim());    assert(!fpvos_radio_claimed());
 }
 
 int main(void) {

@@ -72,6 +72,8 @@ int fpvos_run_file(char *out, size_t cap, const char *name);
 
 /* Take the radio for this process and its children, until they have all ended. -1: *why says who has it. */
 int fpvos_radio_claim(const char **why);
+/* Whether a process has taken the radio with fpvos_radio_claim(): this one, by the lock it got from the session, or another. */
+int fpvos_radio_claimed(void);
 /* s2_radio_load_volatile() and s2_radio_stock(), with the note for the preload. */
 int fpvos_radio_load(const s2_load_plan *plan, const volatile int *stop);
 int fpvos_radio_stock(void);
