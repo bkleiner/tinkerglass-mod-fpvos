@@ -326,6 +326,43 @@ def emit_gather(a: ca.CevaAsm, label: str, w: Where, n: int, to: int) -> None:
     a.nop(2)
 
 
+GATHER_ROUNDS = 5               # of eight words, a pass of emit_sub_gather()'s loop
+
+
+def emit_sub_gather(a: ca.CevaAsm, label: str, planes: int) -> None:
+    """emit_gather() to call, with fewer and longer passes: r4 = the addresses, r5 = where the words go less 4 * GATHER_LAG,
+    a1 = gather_passes(n) - 1. `planes`: any place that can be read."""
+    a.label(label)
+    for k in range(4):
+        a.mov32_r(planes, k)
+    for k in range(16):
+        if k != 1:
+            a.mov32_d(planes, k)
+    a.mov_lci0(1)
+    a.nop(1)
+    a.mov32_d(planes, 1)
+    a.nop(5)
+    a.bkrep(f"{label}_end")
+    for t in range(8 * GATHER_ROUNDS):
+        ops = [ca.enc_ld2dw(4, t % 8, mode="inc", unit=0) if t % 2 == 0 else
+               ca.enc_st2dw(8 + (t - 15) % 8, 5, mode="inc", unit=0)]
+        ops.append(ca.enc_ldw((t - 9) % 4, 8 + (t - 9) % 8, unit=1))
+        ops.append(ca.enc_mov_a_to_sc((t - 6) % 8, f"r{(t - 6) % 4}"))
+        if t == 8 * GATHER_ROUNDS - 1:
+            a.label(f"{label}_end")
+        a.pkt(*ops)
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def gather_passes(n: int) -> int:
+    """For n words; as many as emit_gather() takes, so nothing more is read or written than there"""
+    rounds = n // 8 + (GATHER_LAG + 7) // 8
+    assert n % 8 == 0 and rounds % GATHER_ROUNDS == 0
+    return rounds // GATHER_ROUNDS
+
+
 def emit_fetch(a: ca.CevaAsm, label: str, w: Where, to: int) -> None:
     """The 2304 cells named by the table at r0 to `to`."""
     fill_const(a, 0x3FFFC, "vi6")

@@ -142,9 +142,9 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *The channel within a burst.* The header gives it once; at 20 MHz that is 2.4 ms before the last symbol. From there on it follows the pilots (`follow()` in
   `ar8030_burst.c`, `emit_follow()` on the DSP): each data symbol's pilots, over the sum of all, say how far the channel is off; that is smoothed over 7
   pilots and a 16th, a quarter or half of it taken over before the symbol is used, by how much the smoothing leaves (noise leaves little). A symbol with too
-  little signal changes nothing. The host asks for it with the order (`FPVOS_BURST_ORDER_FOLLOW`), the bridge does it at 20 and 40 MHz
-  (`fpvos_burst_follows()`). By the simulator a symbol then takes the DSP 40 to 52 us with fetching it at 40 MHz instead of 33 to 42, and one comes every 48.6: it may fall
-  behind, the ring holds 2 ms. That costs about 5 of 115 passes a burst at 20 MHz and 3 to 8 of 80 to 90 at 40.
+  little signal changes nothing. The program for 20 and 40 MHz always does it (`fpvos_burst_follows()`), that for 10 MHz cannot. By the simulator it is about 5,100 of a data
+  symbol's 22,150 packets, some 120,000 a burst, which is what 7 or 8 correction passes take at 40 MHz. A symbol should take the DSP 33 to 42 us with fetching it at
+  40 MHz (from the packets; not measured on the goggles), and one comes every 48.6. If it falls behind, the ring holds 2 ms.
 - *The carrier within a burst* (`fpvos_sway`). Shaken in flight, it can move by 1 kHz and more within a burst. A symbol's pilots put its turn right, but
   not the tones that then run into each other. So the bridge measures it from symbol to symbol and gives the DSP a new table of turns for each job; the DSP's
   program is the same. The header's two BPSK symbols, squared, show it up to 2.5 kHz either way; if it is more than 400 Hz off there, the header is read once more.
@@ -369,7 +369,7 @@ damaged one is used only if none comes. A gap in the numbers alone holds nothing
   quicker, from MCS 3 to 10 on the modem (`fpvos_loop_heard()`): the host gives it the finished request for the next lower rate in advance
   (`FPVOS_SAY_FALL`). The AP averages the correction passes of about 8 half bursts, from the DSP's report. At 3 a pair (2.5 at MCS 10), or
   after two or three failed half bursts in a row, it sends that request in the next three replies and counts it in its telemetry; the
-  host then takes the lower rate as its own and leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. Unless it failed within 0.8 s of the step up: then it waits 1, 2, 4, at most 8 s whatever the passes say, because short disturbances break blocks at the higher rate and hardly show in the passes of the lower one. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
+  host then takes the lower rate as its own and leaves the higher one alone for 1 s, twice as long each time it fails again, up to 32; not so when the passes show plenty in reserve, because then it was a gap in the signal and not the rate. Unless it failed within 0.8 s of the step up: then it waits 1, 2, 4, at most 8 s whatever the passes say, because short disturbances break blocks at the higher rate and hardly show in the passes of the lower one. **On a wide link** it is more careful, because every lost half burst there is a broken picture: MCS 5 is left out both ways; three single failures, each within 1.5 s of the one before, count as well; the first wait is 4 s; a rate has to hold for 12 s before that is forgotten; and "plenty" is a quarter of the passes, not half. A half burst at a base rate never counts, failed or not: the air unit is down already. Up, the base rates and what
   the modem cannot see stay with the host.
 - **Two phases:** a login (report state 1, slot 8), then connected replies (state 2, slot 0). An idle air unit ignores
   connected replies, and a state-1 reply on a live link makes it drop the link. So we log in only while it broadcasts that it
@@ -384,7 +384,9 @@ damaged one is used only if none comes. A gap in the numbers alone holds nothing
   ~1,100 recorded replies, one in the login and one afterwards. So it is a flag that says "fine" in every recording, or a
   reply that arrives counts as an answer. A run in which every other reply was spoilt fits both: the air unit then sent about
   one packet per cycle twice. The bridge makes use of that on a wide link (`fpvos_again.h`): the reply to a burst that could not be read has been ordered already,
-  so its header is blanked while it is on the air, at most 8 times in a row. The P1's radio is set to repeat a packet up to 100 times. Not tried on the air yet.
+  so its header is blanked while it is on the air, at most 8 times in a row. The P1's radio is set to repeat a packet up to 100 times.
+  **What it repeats** (in flight, 2026-12-25): the second half of the burst before the one whose reply is missing, and that one's first half, in the next burst. So for a lost first half
+  the reply to its own burst is spoilt, for a second half the reply to the next burst.
 
 ### Higher layers
 

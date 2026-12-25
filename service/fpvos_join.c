@@ -181,7 +181,6 @@ typedef struct {
     int              width_seek;    /* the modem finds the air unit by itself: 1 from the start, 2 since we asked */
     int              burst_req;     /* under a_mu: tell the bridge */
     uint32_t         burst_order;
-    int              no_follow; /* bench: the channel stays as the header had it */
     uint32_t         burst_head[16]; /* of the last slot from a wide link, and when it came; __atomic */
     uint64_t         burst_us;
     struct {                    /* bursts of a wide link that stay away: USB thread; `over`, `told`: __atomic */
@@ -887,7 +886,7 @@ static int join_say_next(join_ctx *c, uint64_t now) {
             return 1;
         } else if (c->fall_want != c->say_fall) {
             const int w = c->fall_want;
-            if (w > 0) fpvos_link_ask_rate(&a, k_fpvos_rate[w - 1].mcs, 1u);
+            if (w > 0) fpvos_link_ask_rate(&a, k_fpvos_rate[fpvos_rate_lower(&c->rate, w)].mcs, 1u);
             if (fpvos_link_message(&a, 0u, c->carrier_hz, c->tx_rms, c->say_msg) != 0) return 0;
             c->say_fall = w;
             const uint32_t limit = c->fall_limit ? c->fall_limit : w > 0 && k_fpvos_rate[w].mcs == 10 ? FPVOS_FALL_LIMIT6 : FPVOS_FALL_LIMIT;
@@ -1027,7 +1026,7 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     if (c->burst_req) {
         c->burst_req = 0;
         pk->op = S2_DUPLEX_OP_WIDE;
-        pk->a0 = c->burst_order | (c->burst_order && !c->no_follow ? FPVOS_BURST_ORDER_FOLLOW : 0u);
+        pk->a0 = c->burst_order;
         const char *shift = getenv("FPVOS_WIDTH_SHIFT"); /* bench, us */
         pk->a1 = (uint32_t)(int32_t)lround((shift ? atoi(shift) : fpvos_width_shift((int)(c->burst_order & 0xffu))) * JOIN_TICKS_PER_US);
         pthread_mutex_unlock(&c->a_mu);
@@ -1140,7 +1139,7 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
         else if (!strcmp(a, "--rx-off")) fe->rx_off = 1u;   /* ant 2/3 */
         else if (!strcmp(a, "--no-rx-mute")) fe->rx_mute = 0u; /* ant 0/1 */
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
-        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strcmp(a, "--no-follow") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
+        else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
                  !strcmp(a, "--quad")) { /* handled by cmd_join */ }
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
@@ -1158,6 +1157,7 @@ typedef struct {
     uint32_t           ramp_ms, ramp_from; /* FPVOS_GAIN_RAMP; where it began, 0: not yet */
     uint64_t           ramp_t0, halves, passes;
     uint8_t            falls;         /* c->falls at the last look */
+    uint32_t           notes;         /* of fpvos_rx_order_notes(), told so far */
     fpvos_gap          gap;
     int                fell_from;     /* the modem left it at fell_at, and it still comes; 0: none */
     uint64_t           fell_at;
@@ -1339,7 +1339,7 @@ static void *join_ctl_worker(void *arg) {
             if (falls != k->falls) {
                 pthread_mutex_lock(&c->s_mu);
                 const int from = c->say_fall, fell = fpvos_rate_fell(&c->rate, from, now);
-                if (fell) fpvos_link_ask_rate(&c->link, k_fpvos_rate[from - 1].mcs, 0u); /* what it says from now on */
+                if (fell) fpvos_link_ask_rate(&c->link, k_fpvos_rate[c->rate.target].mcs, 0u); /* what it says from now on */
                 pthread_mutex_unlock(&c->s_mu);
                 if (fell) {
                     printf("join: rate: the modem has left MCS %d\n", k_fpvos_rate[from].mcs);
@@ -1486,7 +1486,10 @@ static void *join_ctl_worker(void *arg) {
             fpvos_rx_stats st;
             pthread_mutex_lock(&c->rx_mu);
             fpvos_rx_get_stats(c->rx, &st);
+            char notes[1200];
+            const size_t noted = fpvos_rx_order_notes(c->rx, &k->notes, notes, sizeof notes);
             pthread_mutex_unlock(&c->rx_mu);
+            if (noted) printf("join: blocks (number/half):%s\n", notes);
             join_ring_when_bad(c, &st, k->last_coded);
             /* Never keep transmitting blind: stop once no bursts arrive on the air unit's rhythm.
              * Decoded blocks are not required (the air unit may send something we cannot read). Our
@@ -1706,7 +1709,6 @@ int cmd_join(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--free-panel")) c->free_panel = 1;
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
-        else if (!strcmp(argv[i], "--no-follow")) c->no_follow = 1;
         else if (!strcmp(argv[i], "--quad")) comb_ants = 4;
     }
     c->comb_ants = comb_ants;
@@ -1767,7 +1769,7 @@ int cmd_join(int argc, char **argv) {
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--live-tx] [--bind] [--channel=N] [--seconds=N]\n"
                         "         [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]]\n"
-                        "         [--ant=0..3|auto] [--no-both|--quad] [--no-seek] [--no-follow] [--no-rx-mute] [--rx-off]\n"
+                        "         [--ant=0..3|auto] [--no-both|--quad] [--no-seek] [--no-rx-mute] [--rx-off]\n"
                         "         [--tx-gain=0x00..0x15] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
                         "         [--free-run]\n");
         free(c);

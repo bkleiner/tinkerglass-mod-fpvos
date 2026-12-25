@@ -95,11 +95,11 @@ static inline uint32_t fpvos_burst_cells(uint32_t rate, uint32_t pair) {
 #define FPVOS_BURST_ORDER_NOW 0x200u /* bench: at once */
 #define FPVOS_BURST_ORDER_LEAVE 0x400u /* back to 5 MHz, once the air unit has gone there. An order for 20 MHz at 40, or for 40 at 20, is
                                         * carried out in the same way: these have one program */
-#define FPVOS_BURST_ORDER_FOLLOW 0x800u /* with any of these: the channel follows the pilots, where the program can do it */
 
-/* Job 2's a1 for `n` symbols from k on, on a link of `mhz`. The program for 10 MHz cannot do it. */
-static inline uint32_t fpvos_burst_follows(uint32_t order, uint32_t mhz) { return (order & FPVOS_BURST_ORDER_FOLLOW) && mhz >= 20u; }
-static inline uint32_t fpvos_burst_windows(uint32_t order, uint32_t mhz, uint32_t k, uint32_t n) { return k | n << 8 | fpvos_burst_follows(order, mhz) << 16; }
+/* The channel follows the pilots within a burst on a link of `mhz`: the program for 20 and 40 MHz does it, that for 10 MHz cannot. */
+static inline uint32_t fpvos_burst_follows(uint32_t mhz) { return mhz >= 20u; }
+/* Job 2's a1 for `n` symbols from k on */
+static inline uint32_t fpvos_burst_windows(uint32_t k, uint32_t n) { return k | n << 8; }
 
 /* Symbol 0 has the even tones only. Its signs are two shift registers' sum, whose distance is the air unit's: `id` is the XOR of its
  * 4 address bytes, 0 while it has no link. Its value is turned by 33.6 degrees against the pilots. Row place t (0 .. 432 m - 1);

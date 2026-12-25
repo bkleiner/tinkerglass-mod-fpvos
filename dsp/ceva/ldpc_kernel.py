@@ -73,7 +73,7 @@ class Sched:
              "lshift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d, logical=True), "ashift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d)}
 
     def __init__(self, regs: list[str]) -> None:
-        self.regs, self.ops, self.extra, self.end = regs, [], {}, None
+        self.regs, self.ops, self.extra, self.end, self.plain = regs, [], {}, None, set()
 
     def _op(self, kind: str, *args, out: bool = True) -> int:
         self.ops.append((kind, args, out))
@@ -91,9 +91,12 @@ class Sched:
     def shr(self, x: int, vc: int, how: str = "vshiftw") -> int:
         return self._op(how, x, vc)
 
-    def mul(self, x: int, by: str | int) -> int:
-        """x times the conjugate of a constant in vi0..vi11, or of a value."""
-        return self._op("mul", x, by)
+    def mul(self, x: int, by: str | int, conj: bool = True) -> int:
+        """x times the conjugate of a constant in vi0..vi11, or of a value; or times that itself."""
+        i = self._op("mul", x, by)
+        if not conj:
+            self.plain.add(i)
+        return i
 
     def scalar(self, unit: str, enc, after=(), before_end: int = 0) -> int:
         """An encoder (given the LS unit, if it is a load) for "ls", "sc" or "m"; `after`: (operation, packets between)."""
@@ -194,7 +197,7 @@ class Sched:
                 elif k in self.SHIFT:
                     enc.append(self.SHIFT[k](reg[args[0]], args[1], reg[i]))
                 elif k == "mul":
-                    enc.append(ca.enc_va_vmpyxp_conj(reg[args[0]], name(args[1]), reg[i]))
+                    enc.append(ca.enc_va_vmpyxp(reg[args[0]], name(args[1]), reg[i], conj=i not in self.plain))
                 else:
                     enc.append(ca.enc_vb_alu(k, name(args[0]), name(args[1]), reg[i]))
             packets.append(enc)

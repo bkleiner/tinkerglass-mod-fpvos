@@ -50,7 +50,7 @@ assert D["MAGIC"] == 0xB
 
 # The mailbox is build_fpvos_dsp.py's. Jobs:
 OP_MEASURE = 1      # a0 = 1,408 samples of two antennas in the ring, a2 = the ring's end, a3 = its size: COV as fpvos_comb_measure() has it
-OP_SYMBOLS = 2      # a0 = symbol k's window in the ring, a1 = k | how many << 8 | FOLLOW, a2, a3 as before. With symbol 0 the turns and the offsets are new
+OP_SYMBOLS = 2      # a0 = symbol k's window in the ring, a1 = k | how many << 8, a2, a3 as before. With symbol 0 the turns and the offsets are new
 OP_PAIRS = 3        # a0 = pair p's cells (of the rate), a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0
 OP_REPLY = base.OP_REPLY    # as there
 OP_OTHER = base.OP_OTHER    # back to the 5 MHz program
@@ -58,7 +58,7 @@ MB_MAGIC, MB_OP, MB_A0, MB_JOBS = base.MB_MAGIC, base.MB_OP, base.MB_A0, base.MB
 FFT_ARG, FFT_OUT, FFT_SCR = base.FFT_ARG, base.FFT_OUT, 0x190
 IN, LEFT, SYM, TRY, ALONG1, ALL1, SIGNS, HALF = (0x1A0 + 4 * i for i in range(8))   # the next window, how many more, which symbol; ...
 PAIR, TRIES, FAILS, HOPELESS, BUDGET, OUT, MOST, CODE, COUNT, THIN = (0x1C0 + 4 * i for i in range(10))   # ...; the rate's: passes, code, pairs, tables of a pair or 0
-FOLLOW, G = 0x1E8, 0x1EC           # emit_follow() is wanted; how far to shift what it found
+G = 0x1EC                          # emit_follow(): how far to shift what it found
 NUM = 0x200
 HEAD = NUM + 4 * D["NUM_WORDS"]
 COV = 0x480
@@ -85,7 +85,7 @@ PAIRS_OF = lambda rate, m: (4 * m, 4 * m, 2 * m, 2 * m, m, m // 2)[rate - 1]
 assert len(RATES) == D["RATES"]
 LIMIT = wk.LIMIT
 # How the new kernels are put in order: search()'s
-HOW = {"split_i": (0, 3), "split_q": (0, 3), "join_i": (0, 3), "join_q": (0, 3), "chan": (0, 3)}
+HOW = {"chan": (0, 3)}
 
 
 class Pairs:
@@ -188,37 +188,23 @@ def follow_tables(t: Tables) -> list[tuple[int, bytes]]:
 
 
 # ---- kernels
-def kernel_split(a: ca.CevaAsm, *how: int, end: str | None = None, q: bool = False) -> int:
+def split(q: bool):
     """r0: values, I and Q; r1: cells of this symbol, r2: of the one six on: one of the halves in the low half, in the high one.
     vc1 = 16, vc2 = -16; vi6 = low halves, vi7 = high ones."""
-    s = ldpc.Sched(wk.free("vi6", "vi7"))
-    s.end = end
-    for _ in range(3):
+    def body(s: ldpc.Sched) -> None:
         x = s.ld(0)
         s.st(s.shr(x, 2, "lshift") if q else s.alu("vand", x, "vi6"), 1)
         s.st(s.alu("vand", x, "vi7") if q else s.shr(x, 1, "lshift"), 2)
-    return s.run(a, *how)
+    return body
 
 
-def kernel_join(a: ca.CevaAsm, *how: int, end: str | None = None, q: bool = False) -> int:
+def join(q: bool):
     """The same into cells whose other halves are there: r3, r4: where r1 and r2 are read."""
-    s = ldpc.Sched(wk.free("vi6", "vi7"))
-    s.end = end
-    for _ in range(3):
+    def body(s: ldpc.Sched) -> None:
         x = s.ld(0)
         s.st(s.alu("vxor", s.ld(3), s.shr(x, 2, "lshift") if q else s.alu("vand", x, "vi6")), 1)
         s.st(s.alu("vxor", s.ld(4), s.alu("vand", x, "vi7") if q else s.shr(x, 1, "lshift")), 2)
-    return s.run(a, *how)
-
-
-KERNELS = {"split_i": (kernel_split, {}), "split_q": (kernel_split, dict(q=True)), "join_i": (kernel_join, {}), "join_q": (kernel_join, dict(q=True))}
-
-
-def kernel(a: ca.CevaAsm, name: str, n: int, label: str) -> None:
-    f, opt = KERNELS[name]
-    repeat(a, n, label)
-    f(a, *HOW[name], end=label, **opt)
-    a.nop(2)
+    return body
 
 
 def num(name: str, i: int = 0) -> int:
@@ -246,6 +232,73 @@ def halves(a: ca.CevaAsm, w0: int, w1: int, v: str) -> None:
         a.nop(3)
     a.vxor("vi5", "vi6", v)
     a.nop(3)
+
+
+def piped(a: ca.CevaAsm, label: str, n: int, body, regs: list[str] | None = None, most: int = 8) -> None:
+    """n vectors through body(Sched), as many a pass of a loop as divide n, up to `most`; one behind the other in the units, so that
+    a vector takes little more than its operations. The pointers are set."""
+    per = max(d for d in range(1, most + 1) if n % d == 0)
+    assert per > 1 and n // per > 1
+    k = ldpc.Sched(regs or wk.REGS)
+    k.end = label
+    for _ in range(per):
+        body(k)
+    a.mov32_r(64, "s0")
+    repeat(a, n // per, label)
+    scheduled(a, k, 2)
+
+
+def emit_sub_rows(a: ca.CevaAsm, s: Shape) -> None:
+    """What is done to whole rows in many places. From r0 to r2: copy_side, xor_side (with vi3) half a row; times_row (by the conjugates
+    of the row at r1), times_vi9 (of vi9 in every place) a row. split_i .. join_q: a row of values into the planes' cells."""
+    side = (s.tones // 2 + 15) // 16
+    cells = wk.free("vi6", "vi7")
+    for label, n, body, regs in (("copy_side", side, lambda k: k.st(k.ld(0), 2), None),
+                                 ("xor_side", side, lambda k: k.st(k.alu("vxor", k.ld(0), "vi3"), 2), wk.free("vi3")),
+                                 ("times_row", s.vecs, lambda k: k.st(k.mul(k.ld(0), k.ld(1)), 2), None),
+                                 ("times_vi9", s.vecs, lambda k: k.st(k.mul(k.ld(0), "vi9"), 2), wk.free("vi9")),
+                                 ("split_i", s.vecs, split(False), cells), ("split_q", s.vecs, split(True), cells),
+                                 ("join_i", s.vecs, join(False), cells), ("join_q", s.vecs, join(True), cells)):
+        a.label(label)
+        piped(a, f"{label}_end", n, body, regs)
+        a.ret()
+        a.nop(2)
+
+
+def emit_sub_smooth(a: ca.CevaAsm, s: Shape) -> None:
+    """CHAN = the row at SUM, which has room for 5 words on both sides, over 11 tones, mirrored at the ends: base.emit_smooth() in two
+    passes over the row instead of six, the sums in the same order."""
+    n = s.vecs * 16
+    weights = ("vi9", "vi10", "vi11")
+    a.label("smooth")
+    for i in range(1, 6):
+        for to, of in ((-i, i), (n - 1 + i, n - 1 - i)):
+            load(a, SUM + 4 * of, 2)
+            store(a, 2, SUM + 4 * to)
+
+    def near(k: ldpc.Sched) -> None:
+        x = k.mul(k.ld(0), weights[0])
+        for j in (1, 2):
+            x = k.alu("vadd16", x, k.mul(k.alu("vadd16", k.ld(2 * j - 1), k.ld(2 * j)), weights[j]))
+        k.st(x, 7)
+
+    def far(k: ldpc.Sched) -> None:
+        x = k.ld(6)
+        for j in range(3):
+            x = k.alu("vadd16", x, k.mul(k.alu("vadd16", k.ld(2 * j), k.ld(2 * j + 1)), weights[j]))
+        k.st(x, 7)
+
+    for part, (body, at) in enumerate(((near, (0, -1, 1, -2, 2)), (far, (-3, 3, -4, 4, -5, 5)))):
+        for w, v in zip(base.SMOOTH[3 * part:], weights):
+            fill_const(a, w, v)
+        for r, i in enumerate(at):
+            a.mov32_r(SUM + 4 * i, r)
+            a.nop(1)
+        a.mov32_r(CHAN, 6)
+        a.mov32_r(CHAN, 7)
+        piped(a, f"smooth{part}", s.vecs, body, wk.free(*weights), 3)
+    a.ret()
+    a.nop(2)
 
 
 def emit_fetch(a: ca.CevaAsm, label: str, nbytes: int, at: int) -> None:
@@ -408,46 +461,18 @@ def emit_turns(a: ca.CevaAsm, s: Shape) -> None:
 
 def emit_samples(a: ca.CevaAsm, s: Shape) -> None:
     """The window's samples shifted up, less the offsets, turned and weighted, both antennas' added up: SAMPLES, then its bins to BINS."""
-    halves(a, DC, DC + 4, "vi11")
+    halves(a, DC, DC + 4, "vi7")
     load(a, TURNS + 4 * D["TIMES"], 0)
     a.nop(1)
     a.vmova_a0_vc0()
     for r, at in enumerate((WINDOW, TURN, WINDOW)):
         a.mov32_r(at, r)
-    a.mov32_r(64, "s0")
-    a.nop(3)
-    repeat(a, s.window // 256, "samples_turn")
-    for k in range(4):
-        a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{4 + k}", mode="s0", unit=1))
-    for k in range(4):
-        a.vshiftw(f"vi{k}", 0, f"vi{k}", logical=True)
-    a.nop(1)
-    for k in range(4):
-        a.vsub16(f"vi{k}", "vi11", f"vi{k}")
-    a.nop(1)
-    for k in range(4):
-        a.vmpyxp(f"vi{k}", f"vi{4 + k}", f"vi{k}", conj=False)
-    a.nop(2)
-    for k in range(4):
-        if k == 3:
-            a.label("samples_turn")
-        a.vstdw(f"vi{k}", 2, mode="s0")
-    a.nop(3)
+    piped(a, "samples_turn", s.window // 64, lambda k: k.st(k.mul(k.alu("vsub16", k.shr(k.ld(0), 0, "lshiftw"), "vi7"), k.ld(1), conj=False), 2),
+          wk.free("vi7"))
+    # A sample's sum is read before its place is written, and the word behind a vector before the next vector's sum goes there
     for r, at in enumerate((WINDOW, WINDOW + 4, WINDOW)):
         a.mov32_r(at, r)
-    a.nop(3)
-    repeat(a, s.window // 256, "samples_add")
-    for k in range(4):
-        a.pkt(ca.enc_vlddw(0, f"vi{k}", mode="s0", unit=0), ca.enc_vlddw(1, f"vi{4 + k}", mode="s0", unit=1))
-    a.nop(1)
-    for k in range(4):
-        a.vadd16(f"vi{k}", f"vi{4 + k}", f"vi{k}")
-    a.nop(1)
-    for k in range(4):
-        if k == 3:
-            a.label("samples_add")
-        a.vstdw(f"vi{k}", 2, mode="s0")
-    a.nop(3)
+    piped(a, "samples_add", s.window // 64, lambda k: k.st(k.alu("vadd16", k.ld(0), k.ld(1)), 2))
     a.call_label("pick")
     a.nop(2)
     # The transform begins at the symbol, in the middle of the window's part of the prefix: what is before that is as the symbol's end
@@ -479,28 +504,34 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     """The symbol in BINS to its row, and that into the channel or into the planes."""
     vecs, row = s.vecs, s.row
 
-    def shifted(logical: bool):
-        def body() -> None:
-            a.vshiftw("vi0", 0, "vi2", logical=logical)
-            a.nop(3)
-        return body
+    def shifted(logical: bool) -> None:
+        a.mov32_r(TONES, 0)
+        a.mov32_r(TONES, 2)
+        piped(a, "up" if logical else "down", vecs, lambda k: k.st(k.shr(k.ld(0), 0, "lshiftw" if logical else "vshiftw"), 2))
 
     def copy() -> None:
         a.vxor("vi3", "vi0", "vi2")
         a.nop(2)
 
-    def product(label: str, src: int, by: int | None, dst: int) -> None:
+    def times(by: int | None) -> None:
+        """The row at r0 times the conjugates of the row at `by` (0: r1 is set), or of vi9 in every place, to r2"""
+        if by:
+            a.mov32_r(by, 1)
+        a.call_label("times_vi9" if by is None else "times_row")
+        a.nop(2)
+
+    def product(src: int, by: int | None, dst: int) -> None:
         a.mov32_r(src, 0)
         a.mov32_r(dst, 2)
-        base.times_rows(a, label, by, vecs)
+        times(by)
 
     a.label("symbol_ready")
     # ---- the used tones side by side; symbol 0's highest bit to bit 12, the others alike
-    a.vxor("vi3", "vi3", "vi3")
-    a.nop(2)
-    side = (s.tones // 2 + 15) // 16
-    base.rows(a, "tones0", [BINS + 4 * (s.fft - s.tones // 2)], TONES, copy, side)
-    base.rows(a, "tones1", [BINS + 4], TONES + 2 * s.tones, copy, side)
+    for src, dst in ((BINS + 4 * (s.fft - s.tones // 2), TONES), (BINS + 4, TONES + 2 * s.tones)):
+        a.mov32_r(src, 0)
+        a.mov32_r(dst, 2)
+        a.call_label("copy_side")
+        a.nop(2)
     load(a, SYM, 2)
     a.nop(1)
     if_zero(a, 2, "peak")
@@ -515,10 +546,10 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     a.shift(0, -31, 3)
     a.nop(5)
     if_zero(a, 3, "shift_up")
-    base.rows(a, "down", [TONES], TONES, shifted(False), vecs)
+    shifted(False)
     jump(a, "shifted")
     a.label("shift_up")
-    base.rows(a, "up", [TONES], TONES, shifted(True), vecs)
+    shifted(True)
     a.label("shifted")
     load(a, SYM, 2)
     a.sub_imm(2, 3, 3)
@@ -536,7 +567,7 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     a.nop(1)
     pointer(a, 2, HEADS, 2, HEAD_STEP)
     a.mov32_r(TONES, 0)
-    base.times_rows(a, "lead", None, vecs)
+    times(None)
     load(a, SYM, 2)
     a.sub_imm(2, 2, 2)
     a.nop(5)
@@ -553,11 +584,17 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     pointer(a, 1, SYM0, 5, row)
     a.mov32_r(HEADS, 0)
     a.mov32_r(SIGNED, 2)
-    base.times_rows(a, "signs", 0, vecs)
+    times(0)
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
     base.rows(a, "sum0", [SIGNED], SUM, copy, vecs)
-    base.emit_smooth(a, "chan0", CHAN0, SUM, vecs)
+    a.call_label("smooth")
+    a.nop(2)
+    for at in (0, 2 * s.tones):         # (with m = 1 half a vector more, which nothing is behind)
+        a.mov32_r(CHAN + at, 0)
+        a.mov32_r(CHAN0 + at, 2)
+        a.call_label("copy_side")
+        a.nop(2)
     a.vmovi(16, 0)
     a.vmovi(-31, 1)
     a.nop(3)
@@ -580,9 +617,10 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     for sym in (1, 2):
         a.mov32_r(SUM, 3)
         base.rows(a, f"sum{sym}", [HEADS + sym * HEAD_STEP, CHAN0], SUM, add_signed, vecs)
-    base.emit_smooth(a, "chan", CHAN, SUM, vecs)
+    a.call_label("smooth")
+    a.nop(2)
     for sym in range(3):
-        product(f"said{sym}", HEADS + sym * HEAD_STEP if sym else SIGNED, CHAN, SAID + sym * row)
+        product(HEADS + sym * HEAD_STEP if sym else SIGNED, CHAN, SAID + sym * row)
 
     def slope() -> None:
         a.vmpyxp_conj("vi1", "vi0", "vi2")
@@ -689,12 +727,9 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     # ---- data: times the channel's conjugate, then times that of the pilots' sum
     a.label("data")
     if s.m == 4:
-        load(a, FOLLOW, 2)
-        a.nop(1)
-        if_zero(a, 2, "followed")
         emit_follow(a, s)
         a.label("followed")
-    product("by_chan", TONES, CHAN, TONES)
+    product(TONES, CHAN, TONES)
     emit_pilots(a, s)
     # a12, a13 = the sum as it was, a14 = how often it was doubled, a4 = both halves of that
     load(a, SYM, 2)
@@ -711,7 +746,7 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     fill(a, 4, "vi9")
     a.mov32_r(TONES, 0)
     a.mov32_r(TONES, 2)
-    base.times_rows(a, "by_sum", None, vecs)
+    times(None)
     # a7 = its power, scaled by the header's shift, as a factor up to 1
     a.mpy(12, False, 12, False, 7)
     a.nop(6)
@@ -780,8 +815,8 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     for part, (skip, at) in enumerate(((0, 0), (s.tones // 2 + 1, s.tones // 2))):     # no tone in the middle
         pointer(a, 0, SEQ + 4 * skip, 6, 4)
         a.mov32_r(SIGN_ROW + 4 * at, 2)
-        a.nop(3)
-        base.rows_at(a, f"signs{part}", 1, copy, side)
+        a.call_label("xor_side")
+        a.nop(2)
 
     # Values, and how far their sizes are over the border, to the cells of this symbol and of the one six symbols away
     load(a, SUMS + 64, 0)
@@ -852,9 +887,8 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
                     pointer(a, 3, plane, 5, row)
                     pointer(a, 4, other, 5, row)
                 a.mov32_r(src, 0)
-                a.mov32_r(64, "s0")
-                a.nop(3)
-                kernel(a, f"{name}_{'iq'[q]}", vecs // 3, f"{name}{part}{q}_end")
+                a.call_label(f"{name}_{'iq'[q]}")
+                a.nop(2)
         if not first:
             jump(a, "symbol_done")
     a.label("symbol_done")
@@ -1204,19 +1238,21 @@ def emit_follow(a: ca.CevaAsm, s: Shape) -> None:
     scheduled(a, k)
 
     # ---- a vector of each, and from one to the next in a straight line; the channel, and each tone's power in both halves
+    # Eight of them into both halves of a register; four times the same row, turned, is two of them in every place (as "pick" does it)
     a.mov32_r(NODES, 0)
-    a.mov32_r(BROAD - 64, 1)
-    a.nop(3)
-    repeat(a, s.vecs + 1, "follow_broad")
-    a.ldw(0, 0, post_inc=True)          # the next one, while that before goes out: the first pass stores nothing of use
-    a.vfill(0, "vi0")
-    a.vstdw("vi0", 1, mode="s0")
-    a.nop(2)
-    a.label("follow_broad")
-    a.vmova_a0_vc0()
-    a.nop(2)
-    a.vfill(0, "vi0")
-    a.vstdw("vi0", 1, mode="s0")
+    a.mov32_r(NODES, 1)
+    a.mov32_r(BROAD, 2)
+    a.mov32_r(32, "s1")
+    a.mov32_r(64, "s0")
+    repeat(a, (s.vecs + 8) // 8, "follow_broad")
+    a.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0, vu=0), ca.enc_vlddw(1, "vi0", mode="s1", unit=1, vu=1))
+    for col in range(0, 8, 2):
+        for off in (0, 1):
+            a.vtransdw("vi0", "vi0", "vi0", "vi0", col, f"vi{4 + col}", f"vi{5 + col}", off)
+    for i in range(8):
+        if i == 7:
+            a.label("follow_broad")
+        a.vstdw(f"vi{4 + i}", 2, mode="s0")
     a.nop(3)
     a.mov32_r(RAMP, 0)
     a.nop(3)
@@ -1235,7 +1271,7 @@ def emit_follow(a: ca.CevaAsm, s: Shape) -> None:
     a.nop(2)
 
 
-def scheduled(a: ca.CevaAsm, k: ldpc.Sched) -> None:
+def scheduled(a: ca.CevaAsm, k: ldpc.Sched, after: int = 4) -> None:
     """A piece of straight-line code, by the shortest of a few tries"""
     best = None
     for keep in range(3, 9):
@@ -1247,7 +1283,7 @@ def scheduled(a: ca.CevaAsm, k: ldpc.Sched) -> None:
             if best is None or n < best[0]:
                 best = (n, seed, keep)
     k_run(k, a, *best[1:])
-    a.nop(4)
+    a.nop(after)
 
 
 def k_run(k: ldpc.Sched, a: ca.CevaAsm | None, seed: int, keep: int) -> int:
@@ -1462,6 +1498,15 @@ def emit_scale(a: ca.CevaAsm, s: Shape) -> None:
     store(a, 6, num("LESS"))
 
 
+def gather(a: ca.CevaAsm, to: int) -> None:
+    """The 2304 words at the addresses in Pairs.addr to `to`"""
+    a.mov32_r(Pairs.addr, 4)
+    a.mov32_r(to - 4 * wk.GATHER_LAG, 5)
+    a.mov32_d(wk.gather_passes(2304) - 1, 1)
+    a.call_label("gather")
+    a.nop(8)
+
+
 def emit_thin(a: ca.CevaAsm, label: str, to: int) -> None:
     """The values of the cells that the thin table at IN names, to `to`"""
     w = Pairs
@@ -1486,8 +1531,7 @@ def emit_thin(a: ca.CevaAsm, label: str, to: int) -> None:
     a.mov32_r(64, "s0")
     a.nop(5)
     wk.kernel(a, "unpack", D["THIN"] // 16 // 4, f"{label}_unpack")
-    wk.emit_gather(a, f"{label}_gather", w, 2304, to)
-    a.nop(6)
+    gather(a, to)
 
 
 def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
@@ -1598,15 +1642,12 @@ def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
     a.add(0, 2, 0)
     a.nop(5)
     store(a, 0, IN)
-    wk.emit_gather(a, "pair_gather", w, 2304, w.raw)
-    a.nop(6)
+    gather(a, w.raw)
     a.label("gathered")
     a.mov32_r(64, "s0")
     a.vxor("vi7", "vi7", "vi7")
     a.mov32_r(w.raw, 0)
     a.mov32_r(w.place.llr, 1)
-    a.mov32_r(w.place.llr + ldpc.COL // 2, 2)
-    a.mov32_r(ldpc.COL // 2, "s1")
     load(a, CODE, 3)
     a.nop(1)
     if_zero(a, 3, "r12")
@@ -1616,20 +1657,17 @@ def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
         matrix, cols, vecs = bases[code], wk.DATA_COLS[code], wk.OUT_VECS[code]
         at = lambda x: f"{code}_{x}"
         a.label(code)
-        # The two copies of a column are 384 bytes apart, so are its end and the next one's beginning: r1 and r2 skip a copy
-        for name, n in (("data", cols), ("parity", 24 - cols)):
-            a.mov32_d(n, 13)
-            a.nop(5)
-            a.label(at(name))
-            wk.KERNELS[name][0](a, *wk.HOW[name], **wk.KERNELS[name][1])
-            a.nop(2)
-            for r in (1, 2):            # (for the step)
-                a.vlddw(r, "vi0", mode="s1")
-            a.sub_imm(13, 1, 13)
-            a.nop(5)
-            if_zero(a, 13, at(f"{name}_done"))
-            jump(a, at(name))
-            a.label(at(f"{name}_done"))
+        # A column lies there twice, one copy behind the other
+        for name, n in (("data", cols), ("parity", 24 - cols)):     # a data column's bits are inverted (vi7 = 0)
+            k = ldpc.Sched(wk.free("vi7"))
+            k.end = at(name)
+            column = [k.ld(0) for _ in range(ldpc.VECS)]
+            if name == "data":
+                column = [k.alu("vsub16", "vi7", v) for v in column]
+            for v in 2 * column:
+                k.st(v, 1)
+            repeat(a, n, at(name))
+            scheduled(a, k, 2)
         const(a, 0, TRIES)
 
         a.label(at("again"))
@@ -1664,8 +1702,8 @@ def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
         a.mov32_r(w.place.said, 1)
         a.mov32_r(64, "s0")
         a.nop(3)
-        repeat(a, 88, at("silent"))
-        for _ in range(ldpc.VECS - 1):
+        repeat(a, 88 // 4, at("silent"))
+        for _ in range(4 * ldpc.VECS - 1):
             a.vstdw("vi0", 1, mode="s0")
         a.label(at("silent"))
         a.vstdw("vi0", 1, mode="s0")
@@ -1802,13 +1840,11 @@ def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.Ceva
     a.mov32_d(0xFF, 3)
     a.nop(5)
     a.mov_a_to_a(5, 2)
-    a.shift(2, -16, 6, logical=True)
     a.shift(2, -8, 4)
     a.nop(5)
     a.band(3, 4)
     a.band(2, 3)
     a.nop(5)
-    store(a, 6, FOLLOW)
     store(a, 0, IN)
     store(a, 3, SYM)
     store(a, 4, LEFT)
@@ -1859,6 +1895,9 @@ def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.Ceva
 
     if m == 4:
         emit_fold(a)
+    emit_sub_rows(a, s)
+    emit_sub_smooth(a, s)
+    wk.emit_sub_gather(a, "gather", PLANES)
     kern.emit_sub_ddma(a, is_out=False, label="dma_in")
     kern.emit_sub_ddma(a, is_out=True, label="dma_out")
     base.emit_sub_pick_even(a, "pick", WINDOW, SAMPLES, s.window)
@@ -1899,8 +1938,8 @@ CASES = ((4, 3, 1, 7.0, 300.0, 0.5, 48), (4, 5, 0, 11.0, 60.0, 0.4, 48), (4, 0, 
          (4, 6, 0, 13.0, 300.0, 0.5, 96), (4, 8, 1, 16.5, 60.0, 0.4, 96), (4, 8, 0, 13.5, 700.0, 0.0, 40), (1, 6, 1, 12.0, 6.0, 0.5, 24), (1, 8, 0, 25.0, 900.0, 0.0, 24),
          (2, 8, 0, 17.0, 200.0, 0.4, 48),
          (4, 8, 0, 25.0, 300.0, 0.0, 96), (4, 6, 0, 14.0, 300.0, 0.0, 96))
-# With emit_follow(): a reflection that moves, its size and the symbol without a signal, or the burst as in the others
-FOLLOWING = {1: None, 3: None, 10: None, 11: None, 16: (0.5, 5), 17: (0.25, -9)}
+# For emit_follow(): a reflection that moves, its size and the symbol without a signal
+FOLLOWING = {16: (0.5, 5), 17: (0.25, -9)}
 RING, RING_BYTES = K["iq_ring_base"], 8 * 89600
 
 
@@ -2044,7 +2083,7 @@ def verify(case: int) -> None:
         sim.write_u32(DC + 4 * i, struct.unpack("<I", bytes(dc)[4 * i:4 * i + 4])[0])
     sim.write_u32(SIGNS, 1 - which if snr > 14 else which)
     st = State()
-    st.follow = int(case in FOLLOWING)
+    st.follow = int(m == 4)             # that program always does, the others cannot
     st.signs = 1 - which if snr > 14 else which
     most, far, much = {"header": 0, "data": 0}, 0, collections.Counter()
     rate = 1 + (6, 8, 3, 5, 0, -1).index(mcs)
@@ -2072,7 +2111,7 @@ def verify(case: int) -> None:
             row = (ctypes.c_uint32 * 1728)(*got)
 
         sim.write_u32(G, 99)
-        packets = job(OP_SYMBOLS, ring(lead + 8 + s.fft // 32 + k * s.symbol), k | 1 << 8 | st.follow << 16, RING + RING_BYTES, RING_BYTES, at_ready=exact)
+        packets = job(OP_SYMBOLS, ring(lead + 8 + s.fft // 32 + k * s.symbol), k | 1 << 8, RING + RING_BYTES, RING_BYTES, at_ready=exact)
         most["header" if k < 3 else "data"] = max(packets, most["header" if k < 3 else "data"])
         lib.ar8030_burst_symbol(ctypes.byref(t), ctypes.byref(st), turns, k, row)
         if k == 2:

@@ -590,6 +590,7 @@ _Static_assert(FPVOS_ORDER_BYTES >= FPVOS_WIDE_DATA_MAX / 8, "room for every blo
 static int take_data(fpvos_rx *rx, const uint8_t *data, size_t n, size_t parts, int whole, int blk, int *mac_cnt) {
     int known = 0;
     fpvos_order_block(&rx->order);
+    rx->order.half = (uint8_t)(blk & 1);
     const int ok = take_packet(rx, data, n, parts, whole, blk, mac_cnt, &known);
     if (!ok && !known) fpvos_order_lost(&rx->order);
     hand_out(rx);
@@ -609,7 +610,7 @@ static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
     rx->stats.slots_wide++;
     const uint32_t missed = rd_le32(slot + 36u) & 0xffffu;
     if (r == 0u && missed && missed != rx->wide_missed) { /* a whole burst that could not be read */
-        for (int i = 0; i < 2; i++) fpvos_order_block(&rx->order), fpvos_order_lost(&rx->order);
+        for (int i = 0; i < 2; i++) fpvos_order_block(&rx->order), rx->order.half = (uint8_t)i, fpvos_order_lost(&rx->order);
         hand_out(rx);
     }
     rx->wide_missed = missed;
@@ -1962,6 +1963,26 @@ void fpvos_rx_flush(fpvos_rx *rx) {
     reset_burst_accum(rx);
     for (uint32_t i = 0u; i < FPVOS_ORDER_WAIT; i++) fpvos_order_block(&rx->order);
     hand_out(rx);
+}
+
+size_t fpvos_rx_order_notes(const fpvos_rx *rx, uint32_t *said, char *out, size_t size) {
+    const fpvos_order *o = &rx->order;
+    size_t len = 0u;
+    if (o->notes < *said) *said = 0u;
+    if (o->notes - *said > FPVOS_ORDER_NOTES) *said = o->notes - FPVOS_ORDER_NOTES;
+    for (; *said != o->notes; ++*said) {
+        const fpvos_order_note *e = &o->note[*said % FPVOS_ORDER_NOTES];
+        char one[64];
+        int n;
+        if (e->what == FPVOS_ORDER_LOST) n = snprintf(one, sizeof one, " %u/%u lost", e->now, e->half);
+        else if (e->what == FPVOS_ORDER_HURT) n = snprintf(one, sizeof one, " %u/%u #%u hurt", e->now, e->half, e->seq);
+        else n = snprintf(one, sizeof one, " %u/%u #%u %scopy%s +%u", e->now, e->half, e->seq, e->what == FPVOS_ORDER_COPY_HURT ? "hurt " : "",
+                          e->was_hurt ? " of hurt" : "", e->after);
+        if (n <= 0 || len + (size_t)n >= size) break;
+        memcpy(out + len, one, (size_t)n + 1u);
+        len += (size_t)n;
+    }
+    return len;
 }
 
 void fpvos_rx_get_stats(const fpvos_rx *rx, fpvos_rx_stats *out) {

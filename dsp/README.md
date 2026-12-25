@@ -35,8 +35,11 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - **Its other part, the program for links of 10, 20 and 40 MHz** (`dsp/ceva/build_fpvos_burst.py` -> `assets/fpvos_burst_boot.bin`, `fpvos_burst1.bin` (5 MHz,
      for the bench), `fpvos_burst2.bin` (10 MHz), `fpvos_burst4.bin` (20 and 40)). It is built against the first part: run
      `build_fpvos_dsp.py` first. Job 9 goes from one program to the other. Jobs: 1 measures 1,408 samples of two antennas,
-     2 takes up to four symbols out of the ring, 3 corrects two pairs of code words, 6 is the reply's symbol as above. At 40 MHz a symbol takes ~21,400
-     packets (34 us), a pass over a pair ~16,000 (26 us). The build runs six cases against `ar8030_burst.c` in the simulator, bit for bit after the transform.
+     2 takes up to four symbols out of the ring, 3 corrects two pairs of code words, 6 is the reply's symbol as above. At 20 and 40 MHz a data
+     symbol takes ~22,150 packets, ~5,100 of them for the channel that follows the pilots (27,200 before its rows went through the
+     units one vector behind the other; times on the goggles are not measured yet), at 10 MHz ~9,100. The header's last symbol
+     takes 42,600 (62,700), 95,300 when it needs three tries (145,800). A pass over a pair is ~10,400 packets at rate 1/2; beside
+     its passes a pair costs about 1,000 packets less than before. The build runs six cases against `ar8030_burst.c` in the simulator, bit for bit after the transform.
 2. **Cortex-M7 AP firmware, "the bridge" (`dsp/m7/ap_fpvos.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap.bin`, at most 160 KiB, AP ITCM `0x00000400`). Runs in place of
      DJI's ap.img; there is no cp.img.

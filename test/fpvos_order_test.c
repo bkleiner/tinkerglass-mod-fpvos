@@ -51,6 +51,11 @@ int main(void) {
     assert(!O.mended && O.again == 1u);
     /* also when nothing else comes */
     start(); hurt(10); for (int i = 0; i < 4; i++) idle(); is(""); idle(); is("10! ");
+    /* the notes: it came damaged, then the copy of the good one, then its own, 6 blocks later and too late */
+    start(); O.half = 1u; hurt(10); O.half = 0u; good(11); good(12); good(13); good(14); good(11); good(10);
+    assert(O.notes == 3u && O.note[0].what == FPVOS_ORDER_HURT && O.note[0].half == 1u && O.note[0].seq == 10u);
+    assert(O.note[1].what == FPVOS_ORDER_COPY && !O.note[1].was_hurt && O.note[1].seq == 11u && O.note[1].after == 4u);
+    assert(O.note[2].what == FPVOS_ORDER_COPY && O.note[2].was_hurt && O.note[2].after == 6u);
     /* two in a row */
     start(); hurt(10); hurt(11); good(10); is("10 "); good(11); is("11 "); good(12); is("12 ");
     assert(O.mended == 2u);
