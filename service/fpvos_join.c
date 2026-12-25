@@ -568,7 +568,9 @@ enum { PROBE_OFF = 0, PROBE_WAIT, PROBE_UP, PROBE_BACK, PROBE_DONE };
  * requests are in the messages we give it. */
 static int join_probe(join_ctx *c, uint64_t now, const fpvos_rx_stats *st) {
     const int top = fpvos_rate_index(6), stat = k_fpvos_rate[top].stat;
-    if (c->probe == PROBE_WAIT && (c->rate.target != top || c->rate.received != top)) c->probe_top = now;
+    /* With a width the samples come as they are and the DSP reads no bursts: the modem's policy has nothing to go by, so we ask from the start */
+    const int own = c->probe_width != 0;
+    if (c->probe == PROBE_WAIT && (own ? c->probe_rate.received != top : c->rate.target != top || c->rate.received != top)) c->probe_top = now;
     if (c->probe == PROBE_WAIT && now - c->probe_top >= PROBE_HOLD_US) {
         c->probe = PROBE_UP;
         c->probe_t0 = now;
@@ -576,8 +578,8 @@ static int join_probe(join_ctx *c, uint64_t now, const fpvos_rx_stats *st) {
         printf("join: probe: recording, asking for %d MHz and MCS %d\n", c->probe_width ? c->probe_width : 5, c->probe_mcs);
         join_ring_begin(c);
     }
-    if (c->probe != PROBE_UP && c->probe != PROBE_BACK) return 0;
-    join_ring_end(c);
+    if (c->probe == PROBE_DONE || (c->probe == PROBE_WAIT && !own)) return 0;
+    if (c->probe != PROBE_WAIT) join_ring_end(c);
     if (c->probe == PROBE_UP && now - c->probe_t0 >= (c->probe_width ? PROBE_WIDE_US : PROBE_UP_US)) {
         c->probe = PROBE_BACK;
         c->probe_back = now;
@@ -1055,6 +1057,7 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
     if (c->wide_req) {
         pk->op = S2_DUPLEX_OP_WIDE;
         pk->a0 = (uint32_t)c->wide_req - 1u;
+        if (pk->a0 && c->comb_ants == 4) pk->a0 |= getenv("FPVOS_JOIN_PROBE_PACKED") ? S2_WIDE_PACKED : S2_WIDE_QUAD;
         const char *lpf = getenv("FPVOS_JOIN_LPF");
         pk->a1 = lpf ? (uint32_t)strtoul(lpf, NULL, 0) : 0u;
         c->wide_req = 0;
@@ -1757,8 +1760,8 @@ int cmd_join(int argc, char **argv) {
         const char *rb = getenv("FPVOS_JOIN_RING_BAD"), *pr = getenv("FPVOS_JOIN_PROBE");
         const char *pw = getenv("FPVOS_JOIN_PROBE_WIDTH");
         const int up = pr ? atoi(pr) : 0, wide = pw && (atoi(pw) == 10 || atoi(pw) == 20 || atoi(pw) == 40) ? atoi(pw) : 0;
-        if (wide && (!stream_f || ant > 1u)) {
-            fprintf(stderr, "join: FPVOS_JOIN_PROBE_WIDTH needs --ant=0 or 1\n");
+        if (wide && (!stream_f || ant > 1u || (comb_ants == 4 && wide < 20))) {
+            fprintf(stderr, "join: FPVOS_JOIN_PROBE_WIDTH needs --ant=0 or 1, and 20 or 40 with --quad\n");
             ok = 0;
         }
         if (pr && c->iqring && up > (wide ? -2 : 6) && up <= 11) {
@@ -1791,8 +1794,8 @@ int cmd_join(int argc, char **argv) {
     else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
     if (c->width && !c->widths.fixed && c->probe) c->width = 0;
     if (c->width && c->widths.fixed && c->rate.max > fpvos_rate_index(8)) c->rate.max = fpvos_rate_index(8); /* a wide link's highest */
-    if (c->width && (!stream_f || ant > 1u || comb_ants != 2 || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
-        fprintf(stderr, "join: --width needs --ant=0 or 1, both antennas and the modem's search\n");
+    if (c->width && (!stream_f || ant > 1u || comb_ants == 1 || !fe.rx_mute || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
+        fprintf(stderr, "join: --width needs --ant=0 or 1, two or four antennas and the modem's search\n");
         ok = 0;
     }
     if (!ok || !assets || lat < -100000 || lat > 4 * 122880 || c->ul_us < 0.0 || c->ul_us > 20000.0) {

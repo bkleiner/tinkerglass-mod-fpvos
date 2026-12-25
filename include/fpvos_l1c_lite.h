@@ -416,6 +416,12 @@ static inline uint32_t fpvos_l1c_rxdfe_d34(uint32_t shift_6db) {
 #define FPVOS_L1C_DOOR2_LANE_STRIDE    179200u /* 4 x 11,200 x 4 B = 0x2bc00 B per antenna */
 #define FPVOS_L1C_DOOR2_RING_WORDS     44800u  /* 4 x 11,200 32-bit complex samples per antenna */
 
+/* The rates it runs at. An antenna's ring holds 4 ms at 11.2 MS/s, 2 at 22.4 and 1 at 44.8; the latter two are for the bench's
+ * recorder only so far (S2_WIDE_QUAD), and were not run before 2026-12-25. */
+static inline int fpvos_l1c_door2_rate(uint32_t rate_mode) {
+    return rate_mode == FPVOS_L1C_RATE_11M2 || rate_mode == FPVOS_L1C_RATE_22M4 || rate_mode == FPVOS_L1C_RATE_44M8;
+}
+
 static inline uint32_t fpvos_l1c_door2_ctl(uint32_t ant_mask, uint32_t burst_code) {
     return ((burst_code & 0xffffu) << 16) | ((ant_mask & 0x0fu) << 4);
 }

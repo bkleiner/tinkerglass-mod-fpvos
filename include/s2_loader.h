@@ -254,8 +254,17 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_RXGAIN_AUTO       0xffffffffu
 #define S2_DUPLEX_OP_WIDE    10u /* bench, our own L1C only: a0 = 1: one antenna at 22.4 MS/s, 4 ms at a time, 2: at 44.8, 2 ms at a
                                   * time, in 6 slots (S2_FIQ_WIDE in word 6); 0: back. a1: the analog filter's setting (FPVOS_L1C_LPF_MULT_*), 0: the rate's own */
+#define S2_WIDE_QUAD         4u          /* | into a0: all four antennas at 16 bit, a ring each (the 0x52110000 capture): 2 ms at 22.4 MS/s, 1 ms at 44.8 */
+#define S2_WIDE_PACKED       8u          /* | into a0: all four at 8 bit, {I0, Q0 .. I3, Q3} a sample, through the ring as it is: 4 ms or 2 ms */
 #define S2_FIQ_WIDE          0x57000000u /* | part (0..5) << 8 | antenna; word 7 = bytes, 8 = the clock at the end, 9 = the next
-                                          * reply, 10 = kS/s, 11, 12 = the filter (lpf_check), 13 = the gain steps of ant 0, 1 */
+                                          * reply, 10 = kS/s, 11, 12 = the filter (lpf_check), 13 = the gain steps of ant 0, 1.
+                                          * With four antennas: 12 parts, the whole memory from its start on (S2_WIDE_QUAD: antenna after
+                                          * antenna, 179,200 bytes each), in place of the antenna S2_FIQ_WIDE_QUAD or _PACKED; word 13 has
+                                          * all four gain steps; 14 = S2_WIDE_QUAD: samples an antenna since the capture began, when it was
+                                          * stopped (the oldest is at that place, modulo 44,800), S2_WIDE_PACKED: where the ring's pointer
+                                          * was then; 15 = the same a little later: has it stopped? */
+#define S2_FIQ_WIDE_QUAD     0x10u
+#define S2_FIQ_WIDE_PACKED   0x20u
 #define S2_DUPLEX_OP_TURN    7u /* a1 = len: what the DSP is to do and its table (FPVOS_ORDER_*) */
 #define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (samples / 4096, signed); a0 = 0: samples */
 #define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */

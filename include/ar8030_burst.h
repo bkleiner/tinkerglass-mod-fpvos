@@ -47,6 +47,9 @@ typedef struct {
 /* A symbol's window (fft samples, two antennas') to a row. `dc`: the antennas' own, shifted up like the samples, from where there is no
  * signal: the window's mean has a good part of the tones beside it. The DSP's transform rounds otherwise, by a unit or two. */
 void ar8030_burst_row(const ar8030_burst_tables *t, const uint32_t turns[FPVOS_BURST_TURN_WORDS], const ar8030_ci16 dc[2], const ar8030_ci16 (*x)[2], ar8030_ci16 *row);
+/* The same of `ants` antennas (up to FPVOS_BURST_ANTS_MOST; more than two: `turns` has FPVOS_BURST_TURN_WORDS4 words): antenna a's sample k is
+ * x[a][k * stride]. With four each has a ring of its own, stride 1. */
+void ar8030_burst_row_n(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, ar8030_ci16 *row);
 /* Symbol k's row (it is changed). After 14 and 26 a half burst's soft values are complete. */
 void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, const uint32_t turns[FPVOS_BURST_TURN_WORDS], int k, ar8030_ci16 *row);
 /* A pair's soft bits, as the decoder begins: [word][bit], > 0: a 0 */

@@ -138,9 +138,12 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
 
     int auto_gain = (gain_arg == FPVOS_L1C_GAIN_KEEP || gain_arg == FPVOS_L1C_GAIN_DB_MAX);
     uint8_t steps[4];
+    /* An antenna that was off has no step of its own: it takes the least gain of those that were on, not the most there is */
+    uint8_t was_on = 0u;
+    for (unsigned a = 0u; a < 4u; a++) if ((g_mbox.ant_mask >> a & 1u) && g_gain_idx[a] > was_on) was_on = g_gain_idx[a];
     for (unsigned a = 0u; a < 4u; a++) {
         if (gain_arg == FPVOS_L1C_GAIN_KEEP && g_has_tuned) {
-            steps[a] = g_gain_idx[a];
+            steps[a] = (g_mbox.ant_mask >> a & 1u) ? g_gain_idx[a] : was_on;
         } else {
             /* Start mid-range (+25 dB) under pre-lock AGC so near-field never clips on ms 0. */
             int32_t db = auto_gain ? 25 : gain_arg;
@@ -151,7 +154,7 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     /* Wait for any active TX burst to finish cleanly before retuning RFIC. */
     if (g_tx_active) tx_force_safe_off();
 
-    uint32_t expect_d2 = (want_door2 && ant_mask == 0x0fu && rate_mode == FPVOS_L1C_RATE_11M2) ? 1u : 0u;
+    uint32_t expect_d2 = (want_door2 && ant_mask == 0x0fu && fpvos_l1c_door2_rate(rate_mode)) ? 1u : 0u;
     int fast_retune = (g_mbox.state == FPVOS_L1C_STATE_RUNNING &&
                        ant_mask == g_mbox.ant_mask &&
                        rate_mode == g_mbox.rate_mode &&

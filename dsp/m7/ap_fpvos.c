@@ -116,7 +116,7 @@
 #define DUPLEX_OP_TURN      7u
 #define DUPLEX_OP_BINS      8u
 #define DUPLEX_OP_SAY       9u
-#define DUPLEX_OP_WIDE      10u /* FPVOS_BURST_ORDER_SHIFT; bench: a0 = 1: 22.4 MS/s, 2: 44.8, in pieces of one ring; 0: back */
+#define DUPLEX_OP_WIDE      10u /* FPVOS_BURST_ORDER_SHIFT; bench: a0 = 1: 22.4 MS/s, 2: 44.8, in pieces of one ring; 0: back; | WIDE_QUAD, WIDE_PACKED */
 #define DUPLEX_MAX_CHUNK    16384u
 #define DUPLEX_CONTINUOUS   0xffffffffu
 #define DUPLEX_RX_ARM       17408u /* 17 x 1024 B >= 16 B hdr + 16384 B payload */
@@ -1264,16 +1264,43 @@ static uint32_t ring_fill_slot(uint32_t b0, uint32_t b1, uint32_t src, uint32_t 
 #define WIDE_PARTS          6u          /* 61,440 bytes of one antenna each, the last 51,200 */
 #define WIDE_MARK           0x57000000u /* in the header's word 6, with the part << 8 and the antenna */
 _Static_assert(WIDE_RING <= IQ_RING_LEN && WIDE_RING / 2u == (WIDE_PARTS - 1u) * 61440u + 51200u, "wide ring");
-static uint32_t g_wide, g_wide_want, g_wide_part, g_wide_bb, g_wide_lpf;
+/* All four antennas, for the bench as well: the same memory whole, in WIDE_PARTS4 slots. WIDE_QUAD: 16 bit, a ring an antenna (the
+ * 0x52110000 capture; 2 ms at 22.4 MS/s, 1 ms at 44.8). WIDE_PACKED: 8 bit, {I0, Q0 .. I3, Q3} a sample, through the ring as it is. */
+#define WIDE_QUAD           4u
+#define WIDE_PACKED         8u
+#define WIDE_PARTS4         12u         /* 61,440 bytes each, the last 40,960 */
+#define WIDE_DOOR2          ((uint32_t)TG_S2DSP_RXDFE_DOOR2_BASE)
+_Static_assert(WIDE_RING == (WIDE_PARTS4 - 1u) * 61440u + 40960u && WIDE_RING == 4u * DOOR2_LANE_STRIDE, "wide ring, four antennas");
+static uint32_t g_wide, g_wide_want, g_wide_part, g_wide_bb, g_wide_lpf, g_wide_four, g_wide_four_want, g_wide_at[2];
+
+static uint32_t wide_parts(void) { return g_wide_four ? WIDE_PARTS4 : WIDE_PARTS; }
 
 static uint32_t wide_next(uint32_t base, uint32_t *end_bb28) {
-    if (g_wide_part == WIDE_PARTS) {
+    const volatile struct fpvos_l1c_mbox *mb =
+        (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    const uint32_t parts = wide_parts();
+    if (g_wide_part == parts) {
         const uint32_t rate = g_wide == 2u ? FPVOS_L1C_RATE_44M8 : FPVOS_L1C_RATE_22M4;
-        if (l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, rate, 0x03u, 0u) != FPVOS_L1C_OK) return 0u;
+        const uint32_t ants = !g_wide_four ? 0x03u : g_wide_four == WIDE_QUAD ? 0x0fu | FPVOS_L1C_FLAG_DOOR2 : 0x0fu;
+        if (l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, rate, ants, 0u) != FPVOS_L1C_OK) return 0u;
         if (g_wide_lpf && l1c_lite_rpc(FPVOS_L1C_CMD_SET_LPF, g_wide_lpf, 0u, 0u) != FPVOS_L1C_OK) return 0u;
+        if ((g_wide_four == WIDE_QUAD) != (mb->door2_en != 0u)) return 0u; /* not the capture that was asked for */
         g_wide_part++;
     }
-    if (g_wide_part > WIDE_PARTS) {
+    if (g_wide_part > parts && g_wide_four == WIDE_QUAD) {
+        /* twice round, so that nothing of the start is left in it */
+        if (REG32(DOOR2_WR_CNT) - mb->door2_wr0 < 2u * DOOR2_RING_WORDS) return 0u;
+        REG32(WIDE_DOOR2 + 0xd0u) = 0u; /* as the L1C stops it: +0xd0 alone leaves it running */
+        REG32(WIDE_DOOR2 + 0x24u) = 0u;
+        REG32(WIDE_DOOR2 + 0xd8u) = 1u;
+        REG32(WIDE_DOOR2 + 0xdcu) = 1u;
+        g_wide_at[0] = REG32(DOOR2_WR_CNT) - mb->door2_wr0;
+        g_wide_bb = REG32(BB_TIMER_0);
+        cm7_dsb();
+        cm7_isb();
+        g_wide_at[1] = REG32(DOOR2_WR_CNT) - mb->door2_wr0;
+        g_wide_part = 0u;
+    } else if (g_wide_part > parts) {
         const uint32_t c0 = cm7_cycles();
         if ((REG32(base + 0x5cu) - IQ_RING_BASE) / (WIDE_RING / 4u) != 3u) return 0u;
         /* it goes on at its start, over the oldest samples: stop it at once */
@@ -1282,22 +1309,25 @@ static uint32_t wide_next(uint32_t base, uint32_t *end_bb28) {
         }
         g_wide_bb = REG32(BB_TIMER_0);
         iq_ring_stop(base);
+        g_wide_at[0] = REG32(base + 0x5cu) - IQ_RING_BASE;
+        cm7_dsb();
+        g_wide_at[1] = REG32(base + 0x5cu) - IQ_RING_BASE;
         g_wide_part = 0u;
     }
     *end_bb28 = (g_wide_bb & 0x3ff00000u) | RING_STAMP_TICKS;
     g_rr_behind = 0u;
     if (++g_rr_seq == 0u) g_rr_seq = 1u;
-    return IQ_RING_BASE + g_wide_part * 122880u;
+    return IQ_RING_BASE + g_wide_part * (g_wide_four ? 61440u : 122880u);
 }
 
 static uint32_t wide_fill(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, uint32_t end_bb28) {
     volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)b0;
-    const uint32_t n0 = FIQ_CHUNK_BYTES - 64u, len = g_wide_part + 1u < WIDE_PARTS ? 61440u : 51200u;
+    const uint32_t n0 = FIQ_CHUNK_BYTES - 64u, len = g_wide_part + 1u < wide_parts() ? 61440u : g_wide_four ? 40960u : 51200u;
     for (uint32_t i = 0u; i < 16u; i++) h[i] = 0u;
     h[0] = h[2] = g_rr_seq;
     h[1] = FIQ_MAGIC;
     h[3] = end_bb28;
-    h[6] = WIDE_MARK | g_wide_part++ << 8 | ant;
+    h[6] = WIDE_MARK | g_wide_part++ << 8 | (g_wide_four ? g_wide_four << 2 : ant);
     h[7] = len;
     h[8] = g_wide_bb;
     h[9] = SCHED->next_tx;
@@ -1306,10 +1336,17 @@ static uint32_t wide_fill(uint32_t b0, uint32_t b1, uint32_t src, uint32_t ant, 
         (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
     h[11] = mb->lpf_check[0];
     h[12] = mb->lpf_check[1];
-    h[13] = mb->gain_idx[0] | (uint32_t)mb->gain_idx[1] << 8;
-    src += 4u * (ant & 1u);
-    ring_copy(b0 + 64u, src, n0);
-    ring_copy(b1, src + 2u * n0, len - n0);
+    h[13] = mb->gain_idx[0] | (uint32_t)mb->gain_idx[1] << 8 | (uint32_t)mb->gain_idx[2] << 16 | (uint32_t)mb->gain_idx[3] << 24;
+    h[14] = g_wide_at[0];
+    h[15] = g_wide_at[1];
+    if (g_wide_four) { /* as it is; a copy ends up to 64 bytes late, which the next one or the slot's end writes over */
+        fast_copy32(b0 + 64u, src, n0);
+        fast_copy32(b1, src + n0, len - n0);
+    } else {
+        src += 4u * (ant & 1u);
+        ring_copy(b0 + 64u, src, n0);
+        ring_copy(b1, src + 2u * n0, len - n0);
+    }
     REG32(b1 + (FIQ_CHUNK_BYTES - 4u)) = g_rr_seq;
     cm7_dmb();
     return 2u * FIQ_CHUNK_BYTES;
@@ -1569,7 +1606,8 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
             if (h.a0 & FPVOS_BURST_ORDER_SHIFT) {
                 BURST_SHIFT(h.a0 & 0xffu) = h.a1;
             } else {
-                g_wide_want = h.a0 <= 2u ? h.a0 : 0u;
+                g_wide_want = (h.a0 & 3u) <= 2u ? h.a0 & 3u : 0u;
+                g_wide_four_want = h.a0 & WIDE_QUAD ? WIDE_QUAD : h.a0 & WIDE_PACKED ? WIDE_PACKED : 0u;
                 g_wide_lpf = h.a1;
             }
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
@@ -1660,10 +1698,12 @@ static struct {
     fpvos_wide_track t;
     uint32_t state, job, job_bb, k, count, half, pair, made, sent;
     uint32_t place, lag;                /* of sample 0 in the ring; how many samples a sample may be late there */
+    uint32_t keep, kk;                  /* burst_keeps(). 1: the second half's samples are being kept, kk is the next symbol; 2: they are */
+    uint32_t ants, ring;                /* 2: one ring of FPVOS_WIDE_RING samples of both; 4: a ring of DOOR2_RING_WORDS for each (16 bits all) */
     uint32_t after;                     /* reply after burst, ticks */
     uint32_t x, low, high;              /* samples: measured last; the edge is between these two */
     uint32_t quiet_p, high_p, burst_p;  /* power there, and in the last burst */
-    int32_t  quiet_sum[4];
+    int32_t  quiet_sum[2u * FPVOS_BURST_ANTS_MOST];
     uint32_t gain_seq;                  /* the L1C has new gains to set: the command's number */
     fpvos_comb_cov cov, quiet;
     uint32_t heard_bb, told_bb, silent; /* the last burst of the air unit's; the last slot; ms / 1024 since the first of these, counted on */
@@ -1677,7 +1717,7 @@ static struct {
     int32_t  good;                      /* the carrier while bursts came: a search begins with it */
     uint32_t tries;                     /* searches since */
     uint32_t gap, gap_bb, only5;        /* 0: none, else which part of it, since when; bursts of 5 MHz in it */
-    uint32_t gap_down[2];               /* the gain before it */
+    uint32_t gap_down[FPVOS_BURST_ANTS_MOST]; /* the gain before it */
     fpvos_again again;                  /* a burst that is to come again */
     uint32_t unread;                    /* a half of this one was wrong */
     fpvos_sway sway;                    /* the carrier within the burst */
@@ -1704,10 +1744,19 @@ static void burst_job(uint32_t kind, uint32_t op, uint32_t a0, uint32_t a1, uint
     g_b.job = kind;
     g_b.job_bb = bb_now();
 }
-static uint32_t burst_ring(uint32_t x) { return IQ_RING_BASE + (x + g_b.place) % FPVOS_WIDE_RING * 8u; }
+/* With four antennas the addresses are antenna 0's: FPVOS_BURST_AT_QUAD */
+static uint32_t burst_bytes(void) { return g_b.ring * (g_b.ants == 4u ? 4u : 8u); }
+static uint32_t burst_ring(uint32_t x) { return IQ_RING_BASE + (x + g_b.place) % g_b.ring * (g_b.ants == 4u ? 4u : 8u); }
+static uint32_t burst_mask(void) { return g_b.ants == 4u ? 0x0fu : 0x03u; }
+/* The ring is shorter than a burst (four antennas: 2 ms against 2.6 at 20 MHz, 1 ms against 1.3 at 40 MHz). The first half's code words
+ * had to be done before it went over symbol 15: at 40 MHz that left them a third of the passes (tried with two antennas and that
+ * little: 1 word in 100 wrong at MCS 10 in place of 1 in 5,000), and at 20 MHz a weak signal's long jobs let it go over (14 bursts
+ * lost in 2 minutes). So the DSP only keeps the second half's samples, turned and added up, as they come, corrects the first half
+ * and goes on from what it kept. */
+static uint32_t burst_keeps(void) { return g_b.ants == 4u && g_b.ring < FPVOS_WIDE_SYMS * g_b.t.s.symbol; }
 static void burst_measure(uint32_t x) {
     g_b.x = x & ~7u;
-    burst_job(BURST_MEASURE, 1u, burst_ring(g_b.x), 0u, IQ_RING_BASE + 8u * FPVOS_WIDE_RING, 8u * FPVOS_WIDE_RING);
+    burst_job(BURST_MEASURE, 1u, burst_ring(g_b.x), 0u, IQ_RING_BASE + burst_bytes(), burst_bytes());
 }
 
 /* Where the ring is against the radio's clock. The DMA writes in pieces: the least late look counts. */
@@ -1716,19 +1765,22 @@ static int burst_clock(uint32_t base) {
     int32_t least = 0, most = 0;
     for (const uint32_t t0 = bb_now(); bb_since(t0) < BURST_FILLS_BB;) (void)s2_dwc3_poll(&g_usb);
     const uint32_t looks = bb_now();
+    const volatile struct fpvos_l1c_mbox *mb = (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    const uint32_t four = g_b.ants == 4u, ring = g_b.ring, wr0 = mb->door2_wr0;
     for (uint32_t n = 0u; n < 64u || bb_since(looks) < BURST_LOOKS_BB; n++) {
-        const uint32_t c0 = REG32(base + 0x5cu), now = burst_now(), off = (c0 - IQ_RING_BASE) / 8u;
-        if (off >= FPVOS_WIDE_RING) return -1;
-        const uint32_t p = (off + FPVOS_WIDE_RING - now % FPVOS_WIDE_RING) % FPVOS_WIDE_RING;
+        /* (four: the capture counts its samples since it began, 16 at a time, and writes from its rings' starts on) */
+        const uint32_t c0 = four ? REG32(DOOR2_WR_CNT) - wr0 : REG32(base + 0x5cu), now = burst_now(), off = four ? c0 % ring : (c0 - IQ_RING_BASE) / 8u;
+        if (off >= ring) return -1;
+        const uint32_t p = (off + ring - now % ring) % ring;
         if (n == 0u) first = p;
-        int32_t d = (int32_t)((p + FPVOS_WIDE_RING - first) % FPVOS_WIDE_RING);
-        if (d >= (int32_t)FPVOS_WIDE_RING / 2) d -= (int32_t)FPVOS_WIDE_RING;
+        int32_t d = (int32_t)((p + ring - first) % ring);
+        if (d >= (int32_t)ring / 2) d -= (int32_t)ring;
         if (d > most) most = d;
         if (d < least) least = d;
         if (n % 32u == 31u) (void)s2_dwc3_poll(&g_usb);
     }
-    g_b.place = (first + FPVOS_WIDE_RING + (uint32_t)(most + 1)) % FPVOS_WIDE_RING & ~7u;
-    g_b.lag = (uint32_t)(most - least) + 64u;
+    g_b.place = (first + ring + (uint32_t)(most + 1)) % ring & ~7u;
+    g_b.lag = (uint32_t)(most - least) + (four ? 128u : 64u);
     return g_b.lag < 4096u ? 0 : -1;
 }
 
@@ -1755,7 +1807,7 @@ static void burst_gap(void) {
     if (g_b.gap == 0u) {
         burst_track_copy(&g_b.old, &g_b.t);
         g_b.only5 = 0u;
-        for (uint32_t a = 0u; a < 2u; a++) g_b.gap_down[a] = g_rxg[a].down;
+        for (uint32_t a = 0u; a < g_b.ants; a++) g_b.gap_down[a] = g_rxg[a].down;
     }
     g_b.gap++;
     g_b.gap_bb = bb_now();
@@ -1863,6 +1915,22 @@ static uint32_t burst_rate(uint32_t mhz) { return mhz == 40u ? FPVOS_L1C_RATE_44
 /* (its window begins 16 samples of 5.6 MS/s after the burst) */
 static uint32_t burst_after(uint32_t mhz) { return (uint32_t)((g_ul_after >> 8) + 351 + (int32_t)BURST_SHIFT(mhz)); }
 
+/* Two antennas in the ring as it is, or four in the capture that has a ring for each */
+static void burst_ants(uint32_t ants) {
+    g_b.ants = ants;
+    g_b.ring = ants == 4u ? DOOR2_RING_WORDS : FPVOS_WIDE_RING;
+}
+static uint32_t burst_capture(void) { return g_b.ants == 4u ? 0x0fu | FPVOS_L1C_FLAG_DOOR2 : 0x03u; }
+/* No antenna's samples lie further on than the others' on a link (tried live at 20 and 40 MHz: any offset takes the antenna's weight
+ * away. The bench's recorder saw antenna 0 a sample late at 22.4 MS/s: its own doing.) */
+static void burst_lanes(void) {
+    for (uint32_t a = 0u; a < FPVOS_BURST_ANTS_MOST; a++) BURST_DSP(FPVOS_BURST_AT_LANES + 4u * a) = 0u;
+}
+static uint32_t burst_captures(void) {
+    const volatile struct fpvos_l1c_mbox *mb = (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    return (g_b.ants == 4u) == (mb->door2_en != 0u);
+}
+
 static void burst_on(uint32_t base, uint32_t ant) {
     const uint32_t mhz = g_burst_go & 0xffu, seen = g_carry == CARRY_SEEN;
     g_carry = CARRY_NOT;
@@ -1875,14 +1943,17 @@ static void burst_on(uint32_t base, uint32_t ant) {
     for (uint32_t i = 0u; i < FPVOS_TAB_WORDS; i++) g_burst_tab[i] = DSP_DMEM(DSP_TAB + 4u * i);
     iq_ring_stop(base);
     g_burst_mhz = mhz;
-    const uint32_t rate = l1c_lite_post(FPVOS_L1C_CMD_SET_RATE, burst_rate(mhz), 0x03u, 0u); /* at the same time as: */
+    burst_ants(g_comb_want == 2u ? 4u : 2u);
+    const uint32_t rate = l1c_lite_post(FPVOS_L1C_CMD_SET_RATE, burst_rate(mhz), burst_capture(), 0u); /* at the same time as: */
     dsp_other(DSP_MB_MAGIC ^ FPVOS_BURST_MAGIC);
-    if (l1c_lite_wait(rate) != FPVOS_L1C_OK || g_dsp_state != DSP_RUNS || burst_clock(base) != 0) {
+    if (l1c_lite_wait(rate) != FPVOS_L1C_OK || g_dsp_state != DSP_RUNS || !burst_captures() || burst_clock(base) != 0) {
         burst_off(base, ant);
         return;
     }
-    g_comb_on = 1u;
-    fpvos_comb_init_n(&g_comb, 2u, ant);
+    g_comb_on = g_b.ants == 4u ? 2u : 1u;
+    fpvos_comb_init_n(&g_comb, g_b.ants, ant);
+    BURST_DSP(FPVOS_BURST_AT_QUAD) = g_b.ants == 4u;
+    burst_lanes();
     BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_SIGNS) = 0u;
     g_b.good = g_b.t.step = fpvos_wide_step(&g_b.t.s, g_track.step);
     g_b.tries = 0u;
@@ -1929,11 +2000,12 @@ static void burst_change(uint32_t base, uint32_t ant) {
     iq_ring_stop(base);
     g_burst_mhz = to;
     g_b.after = burst_after(to);
-    if (l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, burst_rate(to), 0x03u, 0u) != FPVOS_L1C_OK || burst_clock(base) != 0) {
+    if (l1c_lite_rpc(FPVOS_L1C_CMD_SET_RATE, burst_rate(to), burst_capture(), 0u) != FPVOS_L1C_OK || !burst_captures() || burst_clock(base) != 0) {
         g_b.t.taken = g_b.gone = 0u; /* (its place says nothing any more) */
         burst_off(base, ant);
         return;
     }
+    burst_lanes();
     g_b.good = g_b.t.step = fpvos_wide_step(&g_b.t.s, narrow);
     g_b.tries = 0u;
     g_b.t.taken = g_b.t.missed = g_b.gap = 0u;
@@ -1999,7 +2071,7 @@ static void burst_next(int looked) {
     if (g_b.aside_by) t->at = fpvos_wide_add(&t->s, t->at, -g_b.aside_by); /* found nowhere: the next one is due at the place again */
     g_b.aside_by = 0;
     g_b.aside = 0u;
-    for (uint32_t i = g_b.k >= 15u; !looked && i < 2u; i++) { /* from symbol 15 on the first has been read */
+    for (uint32_t i = g_b.k >= 15u && g_b.keep != 1u; !looked && i < 2u; i++) { /* from symbol 15 on the first has been read */
         (void)fpvos_loop_block(&g_loop, 0, 0u, 0);
         burst_unread(i);
     }
@@ -2040,20 +2112,24 @@ static void burst_next(int looked) {
 
 /* What it measured at x: power, the antennas' offsets and noise, or the weights */
 static uint32_t burst_power(void) {
-    const uint64_t p = (uint64_t)(uint32_t)g_b.cov.p[0] + (uint32_t)g_b.cov.p[1];
+    uint64_t p = 0u;
+    for (uint32_t a = 0u; a < g_b.ants; a++) p += (uint32_t)g_b.cov.p[a];
     return p > 0x3fffffffu ? 0x3fffffffu : (uint32_t)p;
 }
+/* What the DSP measured: fpvos_comb_read_n()'s words */
+static uint32_t burst_raw(void) { return g_b.ants == 4u ? FPVOS_BURST_AT_COV4 : FPVOS_BURST_AT_COV; }
 static void burst_quiet(uint32_t p, uint32_t noise) {
     if (noise) {
         g_b.quiet_p = p + 1u;
         fpvos_comb_cov_copy(&g_b.quiet, &g_b.cov);
     }
-    for (uint32_t i = 0u; i < 4u; i++) g_b.quiet_sum[i] = (int32_t)BURST_DSP(FPVOS_BURST_AT_COV + 20u + 4u * i);
+    const uint32_t sums = burst_raw() + 4u * (1u + g_b.ants * g_b.ants);
+    for (uint32_t i = 0u; i < 2u * g_b.ants; i++) g_b.quiet_sum[i] = (int32_t)BURST_DSP(sums + 4u * i);
 }
 /* The carrier for the symbols from now on */
 static void burst_turns(int32_t step) {
     g_b.turned = step;
-    fpvos_burst_turns(step, (const int32_t (*)[2])g_comb.w, g_b.t.s.symbol, g_b.times, &BURST_DSP(FPVOS_BURST_AT_TURNS));
+    fpvos_burst_turns_n(step, (const int32_t (*)[2])g_comb.w, g_b.ants, g_b.t.s.symbol, g_b.times, &BURST_DSP(FPVOS_BURST_AT_TURNS));
 }
 /* The header is through. 1: it was so far off that it has to be read once more */
 static uint32_t burst_head_sways(void) {
@@ -2070,17 +2146,18 @@ static uint32_t burst_head_sways(void) {
 }
 static void burst_begin(void) {
     g_b.burst_p = burst_power();
-    const uint32_t loud = (uint32_t)(g_b.cov.p[0] > g_b.cov.p[1] ? g_b.cov.p[0] : g_b.cov.p[1]) / 88u;
+    uint32_t loud = 0u;
+    for (uint32_t a = 0u; a < g_b.ants; a++) if ((uint32_t)g_b.cov.p[a] / 88u > loud) loud = (uint32_t)g_b.cov.p[a] / 88u;
     fpvos_comb_forget(&g_comb);
     g_comb.least[0] = g_b.quiet_p;
     fpvos_comb_cov_copy(&g_comb.quiet[0], &g_b.quiet);
     fpvos_comb_weigh(&g_comb, &g_b.cov, 3);
     uint32_t times = fpvos_burst_times(loud);
-    for (uint32_t i = 0u; i < 4u; i++) {
+    for (uint32_t i = 0u; i < 2u * g_b.ants; i++) {
         const int32_t v = g_b.quiet_sum[i] < 0 ? -g_b.quiet_sum[i] : g_b.quiet_sum[i];
         while (times && (v / (int32_t)FPVOS_WIDE_TAKEN) << times > 8000) times--;
     }
-    for (uint32_t a = 0u; a < 2u; a++) {
+    for (uint32_t a = 0u; a < g_b.ants; a++) {
         const int32_t re = g_b.quiet_sum[2u * a] * (1 << times) / (int32_t)FPVOS_WIDE_TAKEN, im = g_b.quiet_sum[2u * a + 1u] * (1 << times) / (int32_t)FPVOS_WIDE_TAKEN;
         BURST_DSP(FPVOS_BURST_AT_DC + 4u * a) = ((uint32_t)re & 0xffffu) | (uint32_t)im << 16;
         g_lite_pwr[a] = fpvos_l1c_comb_cov_power(g_b.cov.p[a]);
@@ -2089,11 +2166,12 @@ static void burst_begin(void) {
     burst_turns(g_b.t.step);
     fpvos_sway_begin(&g_b.sway, g_b.t.step);
     g_comb_tlm = (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[0], 1u) | (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[1], 1u) << 16;
-    g_b.k = g_b.unread = g_b.swayed = g_b.again_head = 0u;
+    g_comb_tlm2 = g_b.ants < 4u ? 0u : (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[2], 1u) | (uint32_t)fpvos_comb_size_n((const int32_t (*)[2])&g_comb.w[3], 1u) << 16;
+    g_b.k = g_b.unread = g_b.swayed = g_b.again_head = g_b.keep = 0u;
     g_b.state = BURST_SYMBOLS;
 }
 static void burst_measured(void) {
-    fpvos_comb_read_n((const volatile int32_t *)(uintptr_t)&BURST_DSP(FPVOS_BURST_AT_COV), 2u, &g_b.cov);
+    fpvos_comb_read_n((const volatile int32_t *)(uintptr_t)&BURST_DSP(burst_raw()), g_b.ants, &g_b.cov);
     const uint32_t p = burst_power();
     switch (g_b.state) {
     case BURST_FIND:
@@ -2158,10 +2236,10 @@ static void burst_pairs(void) {
     const uint32_t most = (rate >= 5u ? FPVOS_BURST_MOST_BASE : FPVOS_BURST_MOST) * pairs, now = pairs - p < 2u ? 1u : 2u;
     const uint32_t to = BURST_OUT(g_b.made) + 64u;
     /* Until when: the first half before the ring goes over symbol 15, with time for the second; that before the next burst */
-    const int32_t next = burst_us_to(fpvos_wide_add(&t->s, t->at, (int32_t)t->period)), ring = (int32_t)(FPVOS_WIDE_RING * 25u / (t->s.per_ms / 40u));
+    const int32_t next = burst_us_to(fpvos_wide_add(&t->s, t->at, (int32_t)t->period)), ring = (int32_t)(g_b.ring * 25u / (t->s.per_ms / 40u));
     int32_t left = next - 150;
     if (g_b.half == 0u) {
-        const int32_t over = burst_us_to(16u * fpvos_wide_window(t, 15u)) + ring - 350;
+        const int32_t over = g_b.keep ? left : burst_us_to(16u * fpvos_wide_window(t, 15u)) + ring - 350;
         const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_mhz) ? BURST_FOLLOW_US : 0);
         left = left > 400 + half ? (left - half) / 2 : left / 2;
         if (over < left) left = over;
@@ -2176,13 +2254,13 @@ static void burst_pairs(void) {
 /* Between two bursts, off our reply's own writes */
 static void burst_gain(void) {
     for (uint32_t n = 0u; n < 4u && g_b.t.missed == 0u; n++) {
-        for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
+        for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < g_b.ants; a++) if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
     }
 }
 /* Nothing was at the old place */
 static void burst_gain_gone(void) {
     if (g_b.t.taken < 8u || g_b.t.missed == 0u) return;
-    for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < 2u; a++) {
+    for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < g_b.ants; a++) {
         const uint32_t from = g_b.gap ? g_b.gap_down[a] : g_rxg[a].down;
         if (fpvos_rx_gain_gone(&g_rxg[a], g_lite_pwr[a], from < FPVOS_GAIN_GONE_UP ? 0u : from - FPVOS_GAIN_GONE_UP)) g_rxg_due = 1u;
     }
@@ -2195,7 +2273,7 @@ static void burst_gain_set(void) {
     if (g_b.gain_seq) {
         if (mb->rsp_seq != g_b.gain_seq) return;
         cm7_dmb();
-        rxgain_lite_done(2u, mb->rsp_status != FPVOS_L1C_OK);
+        rxgain_lite_done(g_b.ants, mb->rsp_status != FPVOS_L1C_OK);
         g_b.gain_seq = 0u;
         g_b.quiet_p = 0u; /* another noise */
     }
@@ -2207,7 +2285,7 @@ static void burst_gain_set(void) {
     }
     if (burst_us_to(next) < 600) return;
     g_rxg_due = 0u;
-    g_b.gain_seq = l1c_lite_post(FPVOS_L1C_CMD_SET_GAIN_STEPS, 0x03u, rxgain_lite_steps(2u), 0u);
+    g_b.gain_seq = l1c_lite_post(FPVOS_L1C_CMD_SET_GAIN_STEPS, burst_mask(), rxgain_lite_steps(g_b.ants), 0u);
 }
 
 /* The next step, if there is one. Never waits. 1: the DSP is gone, or the air unit; 2: burst_change() is due */
@@ -2232,6 +2310,13 @@ static uint32_t burst_step(void) {
     }
     if (was == BURST_MEASURE) {
         burst_measured();
+    } else if (was == BURST_WINDOWS && g_b.keep == 1u) {
+        g_b.kk += g_b.count;
+        if (g_b.kk == FPVOS_WIDE_SYMS) {
+            g_b.keep = 2u;
+            g_b.half = g_b.pair = 0u;
+            g_b.state = BURST_PAIRS;
+        }
     } else if (was == BURST_WINDOWS) {
         if (g_b.swayed && g_b.k >= 3u) fpvos_sway_heard(&g_b.sway, &t->s, &BURST_DSP(FPVOS_BURST_AT_NUM), g_b.k, g_b.count);
         g_b.k += g_b.count;
@@ -2282,6 +2367,9 @@ static uint32_t burst_step(void) {
                 g_b.anchored = 1u;
                 g_b.aside = 0u;
             }
+        } else if (g_b.k == 15u && !g_b.keep && burst_keeps()) {
+            g_b.keep = 1u;
+            g_b.kk = 15u;
         } else if (g_b.k == 15u || g_b.k == FPVOS_WIDE_SYMS) {
             g_b.half = g_b.k == FPVOS_WIDE_SYMS;
             g_b.pair = 0u;
@@ -2341,7 +2429,7 @@ static uint32_t burst_step(void) {
     switch (g_b.state) {
     case BURST_FIND: {
         const uint32_t x = burst_add(g_b.x, (int32_t)BURST_HOP);
-        if (burst_from(burst_now(), x) > (int32_t)FPVOS_WIDE_RING / 2) g_b.x = g_b.low = burst_add(burst_now(), -(int32_t)(g_b.lag + 2u * FPVOS_WIDE_TAKEN));
+        if (burst_from(burst_now(), x) > (int32_t)g_b.ring / 2) g_b.x = g_b.low = burst_add(burst_now(), -(int32_t)(g_b.lag + 2u * FPVOS_WIDE_TAKEN));
         else if (burst_there(burst_add(x, (int32_t)FPVOS_WIDE_TAKEN))) burst_measure(x);
         return 0u;
     }
@@ -2359,9 +2447,15 @@ static uint32_t burst_step(void) {
         return 0u;
     }
     case BURST_SYMBOLS: {
-        const uint32_t first = fpvos_wide_window(t, g_b.k);
-        const uint32_t most = g_b.k < 3u ? 3u - g_b.k : g_b.k < 15u ? 15u - g_b.k : FPVOS_WIDE_SYMS - g_b.k;
-        if (burst_from(burst_now(), first) > (int32_t)(FPVOS_WIDE_RING - 1024u - 4u * t->s.symbol)) { /* the ring has gone over them */
+        if (g_b.keep == 2u) { /* they are out of the ring */
+            g_b.count = FPVOS_WIDE_SYMS - g_b.k < 4u ? FPVOS_WIDE_SYMS - g_b.k : 4u;
+            burst_job(BURST_WINDOWS, 2u, 0u, fpvos_burst_windows(g_b.k, g_b.count) | FPVOS_BURST_KEPT, IQ_RING_BASE + burst_bytes(), burst_bytes());
+            return 0u;
+        }
+        const uint32_t k = g_b.keep ? g_b.kk : g_b.k;
+        const uint32_t first = fpvos_wide_window(t, k);
+        const uint32_t most = k < 3u ? 3u - k : k < 15u ? 15u - k : FPVOS_WIDE_SYMS - k;
+        if (burst_from(burst_now(), first) > (int32_t)(g_b.ring - 1024u - 4u * t->s.symbol)) { /* the ring has gone over them */
             g_b.overruns++;
             burst_next(0);
             break;
@@ -2370,12 +2464,12 @@ static uint32_t burst_step(void) {
         while (n < most && n < 4u && burst_there(burst_add(first, (int32_t)(n * t->s.symbol + t->s.fft)))) n++;
         if (n) {
             g_b.count = n;
-            if (g_b.swayed && g_b.k >= 3u) {
-                const int32_t step = fpvos_sway_due(&g_b.sway, g_b.k, n), off = step - g_b.turned;
+            if (g_b.swayed && k >= 3u) {
+                const int32_t step = fpvos_sway_due(&g_b.sway, k, n), off = step - g_b.turned;
                 if (off > BURST_SWAY || off < -BURST_SWAY) burst_turns(step);
             }
-            for (uint32_t i = g_b.k; i < g_b.k + n; i++) g_b.sway.step[i] = g_b.turned;
-            burst_job(BURST_WINDOWS, 2u, burst_ring(first), fpvos_burst_windows(g_b.k, n), IQ_RING_BASE + 8u * FPVOS_WIDE_RING, 8u * FPVOS_WIDE_RING);
+            for (uint32_t i = k; i < k + n; i++) g_b.sway.step[i] = g_b.turned;
+            burst_job(BURST_WINDOWS, 2u, burst_ring(first), fpvos_burst_windows(k, n) | (g_b.keep ? FPVOS_BURST_KEEP : 0u), IQ_RING_BASE + burst_bytes(), burst_bytes());
             return 0u;
         }
         break;
@@ -2762,7 +2856,8 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
             if (ring && g_rr_fast && g_wide != g_wide_want) {
                 iq_ring_stop(dump);
                 g_wide = g_wide_want;
-                g_wide_part = WIDE_PARTS;
+                g_wide_four = g_wide ? g_wide_four_want : 0u;
+                g_wide_part = wide_parts();
                 if (!g_wide) ring_begin(ant_sel);
                 g_rr_seq += 16u;
                 continue;

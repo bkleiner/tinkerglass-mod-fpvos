@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import ctypes
 import dataclasses
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -43,7 +45,8 @@ from words_kernel import fill, fill_const, if_negative, if_zero, jump, load, poi
 
 D = {k: int(v, 0) for k, v in re.findall(r"#define FPVOS_BURST_(\w+)\s+(0x[0-9a-fA-F]+|\d+)\b", (ROOT / "include" / "fpvos_burst.h").read_text())}
 K = {k: int(str(v), 0) for k, v in json.loads((ROOT / "contract.json").read_text())["s2dsp"].items()
-     if k in ("dsp_burst_boot_base", "dsp_burst_base", "dsp_burst_cells_base", "dsp_burst_thin_base", "dsp_burst_out_base", "dsp_magic", "iq_ring_base")}
+     if k in ("dsp_burst_boot_base", "dsp_burst_base", "dsp_burst_cells_base", "dsp_burst_thin_base", "dsp_burst_out_base", "dsp_burst_stash_base", "dsp_magic", "iq_ring_base",
+              "rxdfe_door2_lane_stride")}
 BOOT_BASE, STAGE_BASE, MAGIC = K["dsp_burst_boot_base"], K["dsp_burst_base"], K["dsp_magic"] ^ 0xB
 PMEM_BASE = ENTRY = base.WIDE_PMEM
 assert D["MAGIC"] == 0xB
@@ -51,6 +54,8 @@ assert D["MAGIC"] == 0xB
 # The mailbox is build_fpvos_dsp.py's. Jobs:
 OP_MEASURE = 1      # a0 = 1,408 samples of two antennas in the ring, a2 = the ring's end, a3 = its size: COV as fpvos_comb_measure() has it
 OP_SYMBOLS = 2      # a0 = symbol k's window in the ring, a1 = k | how many << 8, a2, a3 as before. With symbol 0 the turns and the offsets are new
+                    # Four antennas, symbols 15 on: a1 | 1 << 16 only keeps their samples, turned and added up, in STASH; | 2 << 16 goes on
+                    # from there. So the ring may be shorter than a burst: the first half's code words are corrected in between.
 OP_PAIRS = 3        # a0 = pair p's cells (of the rate), a1 = p | how many << 8, a2 = where the bits go, a3 = passes there are left for it, a4 = where the numbers and the head go, or 0
 OP_REPLY = base.OP_REPLY    # as there
 OP_OTHER = base.OP_OTHER    # back to the 5 MHz program
@@ -58,7 +63,15 @@ MB_MAGIC, MB_OP, MB_A0, MB_JOBS = base.MB_MAGIC, base.MB_OP, base.MB_A0, base.MB
 FFT_ARG, FFT_OUT, FFT_SCR = base.FFT_ARG, base.FFT_OUT, 0x190
 IN, LEFT, SYM, TRY, ALONG1, ALL1, SIGNS, HALF = (0x1A0 + 4 * i for i in range(8))   # the next window, how many more, which symbol; ...
 PAIR, TRIES, FAILS, HOPELESS, BUDGET, OUT, MOST, CODE, COUNT, THIN = (0x1C0 + 4 * i for i in range(10))   # ...; the rate's: passes, code, pairs, tables of a pair or 0
+KEEP = 0x1E8                       # OP_SYMBOLS' a1 >> 16
 G = 0x1EC                          # emit_follow(): how far to shift what it found
+STEP, LANE_END, LANE, TO = 0x1F0, 0x1F4, 0x1F8, 0x1FC   # bytes from a window to the next; with four antennas: the end of the ring that is being
+                                                        # fetched from, which antenna's it is, where its samples go
+# Four antennas, a ring each (fpvos_burst.h): not 0; how many bytes later each one's samples are; what job 1 leaves then
+QUAD, LANES, COV4, STRIDE = D["AT_QUAD"], D["AT_LANES"], D["AT_COV4"], D["STRIDE"]
+STASH, STASH_STEP = K["dsp_burst_stash_base"], 8192     # symbol 15's samples, 16's, ...
+assert K["dsp_burst_out_base"] + 8 * D["SLOT"] <= STASH and STASH + 12 * STASH_STEP <= 0x73290000 and D["STASH_FROM"] == 15
+assert STRIDE == K["rxdfe_door2_lane_stride"] and STRIDE % 1024 == 0 and STRIDE >> 10 < 32768 and D["COARSE2"] == D["TURN_WORDS"] + 4 and D["TURN_WORDS4"] == D["COARSE2"] + 64
 NUM = 0x200
 HEAD = NUM + 4 * D["NUM_WORDS"]
 COV = 0x480
@@ -76,8 +89,12 @@ PILOT_X, PILOT_H, OFF, EVEN, NODE_A, NODE_B, NODES, BROAD, FOLD, NODE_AT = 0x25C
 NODE_ROW = 7 * 64
 assert (NUM, HEAD, COV, TURNS, DC) == tuple(D[f"AT_{n}"] for n in ("NUM", "HEAD", "COV", "TURNS", "DC"))
 assert (SAID, SYM0) == (D["AT_SAID"], D["AT_SYM0"])     # the bridge looks there
-assert HEAD + 4 * D["HEAD_WORDS"] <= COV and COV + 36 <= TURNS and DC + 8 <= CHAN and PLANES + 4 * 12 * 6912 <= 0x7D000
+assert HEAD + 4 * D["HEAD_WORDS"] <= COV and COV + 36 <= TURNS and TURNS + 4 * D["TURN_WORDS4"] <= CHAN and PLANES + 4 * 12 * 6912 <= 0x7D000
+assert CHAN + 4 * 1728 <= COV4 and COV4 + 4 * 29 <= POWER and LANES + 16 <= FFT_OUT
 TAKEN = 1408
+QUARTER = TAKEN * 4                 # an antenna's samples of a measurement, with four
+LATE = 16                           # so many bytes more are fetched of an antenna's ring: its samples can be up to 12 bytes on (LANES)
+QSTEP = QUARTER + 64
 CODES = ("r12", "r34")
 RATES = {1: (0, 440, D["MOST"], 0), 2: (1, 260, D["MOST"], 0), 3: (0, 440, D["MOST"], 1), 4: (1, 260, D["MOST"], 1), 5: (0, 500, D["MOST_BASE"], 1),
          6: (0, 500, D["MOST_BASE"], 2)}    # code, so many checks fail at first: noise or another rate, passes for a pair, thin tables
@@ -301,10 +318,23 @@ def emit_sub_smooth(a: ca.CevaAsm, s: Shape) -> None:
     a.nop(2)
 
 
-def emit_fetch(a: ca.CevaAsm, label: str, nbytes: int, at: int) -> None:
-    """nbytes of the ring from the address in `at` on to WINDOW."""
+def emit_fetch(a: ca.CevaAsm, label: str, nbytes: int, at: int, lane: bool = False, to: int | None = WINDOW) -> None:
+    """nbytes of the ring from the address in `at` on to WINDOW (`to`; None: to where the cell TO says). `lane`: of antenna LANE's own ring,
+    where the address is antenna 0's. The DMA takes whole 16 bytes from such places only."""
     load(a, at, 0)
     load(a, MB_A0 + 8, 3)
+    if lane:
+        load(a, LANE, 6)
+        a.mov32_d(STRIDE >> 10, 14)     # (16 bits are multiplied)
+        a.nop(5)
+        a.mpy(6, False, 14, False, 15)
+        a.nop(6)
+        a.shift(15, 10, 15)
+        a.nop(5)
+        a.add(0, 15, 0)
+        a.add(3, 15, 3)
+        a.nop(5)
+        store(a, 3, LANE_END)
     a.mov32_d(nbytes, 2)
     a.nop(5)
     a.sub(3, 0, 5)                      # what there is before the ring's end
@@ -312,8 +342,11 @@ def emit_fetch(a: ca.CevaAsm, label: str, nbytes: int, at: int) -> None:
     store(a, 5, OUT)
     a.sub(5, 2, 6)
     a.nop(5)
-    a.mov32_d(WINDOW, 1)
-    a.nop(5)
+    if to is None:
+        load(a, TO, 1)
+    else:
+        a.mov32_d(to, 1)
+        a.nop(5)
     if_negative(a, 6, f"{label}_twice", 7)
     a.call_label("dma_in")
     a.nop(2)
@@ -324,10 +357,13 @@ def emit_fetch(a: ca.CevaAsm, label: str, nbytes: int, at: int) -> None:
     a.call_label("dma_in")
     a.nop(2)
     load(a, OUT, 5)
-    load(a, MB_A0 + 8, 0)
+    load(a, LANE_END if lane else MB_A0 + 8, 0)
     load(a, MB_A0 + 12, 3)
+    if to is None:
+        load(a, TO, 1)
     a.mov32_d(nbytes, 2)
-    a.mov32_d(WINDOW, 1)
+    if to is not None:
+        a.mov32_d(to, 1)
     a.nop(5)
     a.sub(0, 3, 0)
     a.sub(2, 5, 2)
@@ -359,30 +395,16 @@ def emit_measure(a: ca.CevaAsm) -> None:
 
     def by_antenna(cells: list[int]) -> None:
         """The two sums in vo0, vo1 (low, high halves) of the even and the odd words, to four cells: low 0, high 0, low 1, high 1"""
-        a.mov32_r(SUMS, 3)
-        a.mov32_r(64, "s0")
-        a.nop(3)
-        a.vstdw("vo0", 3, mode="s0")
-        a.vstdw("vo1", 3, mode="s0")
+        a.call_label("sub_by_antenna")
         a.nop(2)
-        a.mov32_r(SUMS, 3)
-        for d in range(4, 8):
-            a.mov32_d(0, d)
-        a.nop(5)
-        for i in range(32):
-            d = 4 + i // 16 + i % 2 * 2
-            a.ldw(3, 2, post_inc=True)
-            a.nop(4)
-            a.add(d, 2, d)
-            a.nop(4)
-        a.nop(1)
         for i, cell in enumerate(cells):
             if cell:
                 store(a, 4 + i, cell)
 
-    base.emit_sums(a, "measure_sums", [WINDOW], add, n, SUMS)
+    sums(a, "measure_sums", [WINDOW], add, n)
     by_antenna([COV + 4 * i for i in (5, 6, 7, 8)])
-    base.emit_highest(a, "measure_top", WINDOW, n, 1024, 0, SUMS)
+    with highest_called():
+        base.emit_highest(a, "measure_top", WINDOW, n, 1024, 0, SUMS)
     a.add_imm(7, 3, 7)
     a.nop(5)
     store(a, 7, COV)
@@ -405,10 +427,293 @@ def emit_measure(a: ca.CevaAsm) -> None:
         a.vmpyxp_conj("vi0", "vi1", "vi2")
         a.nop(4)
 
-    base.emit_sums(a, "measure_power", [WINDOW], power, n, SUMS)
+    sums(a, "measure_power", [WINDOW], power, n)
     by_antenna([COV + 4, 0, COV + 8, 0])
-    base.emit_sums(a, "measure_cross", [WINDOW, WINDOW + 4], cross, n, SUMS)
+    sums(a, "measure_cross", [WINDOW, WINDOW + 4], cross, n)
     by_antenna([COV + 12, COV + 16, 0, 0])
+
+
+def sums(a: ca.CevaAsm, label: str, src: list[int], body, n: int) -> None:
+    """base.emit_sums(), with what comes after the rows as a call: it is the same in seven places."""
+    a.vmovi(16, 0)
+    a.vmovi(-16, 1)
+    a.vxor("vo0", "vo0", "vo0")
+    a.vxor("vo1", "vo1", "vo1")
+    a.nop(2)
+
+    def add() -> None:
+        body()
+        a.vshift("vi2", 0, "vi6")
+        a.vshift("vi2", 1, "vi7")
+        a.nop(2)
+        a.vshift("vi6", 1, "vi6")
+        a.vadd32("vo1", "vi7", "vo1")
+        a.nop(2)
+        a.vadd32("vo0", "vi6", "vo0")
+        a.nop(2)
+
+    for i, at in enumerate(src):
+        a.mov32_r(at, i)
+    a.nop(2)
+    base.rows_at(a, label, len(src), add, n, store=False)
+    a.call_label("sub_sums_of")
+    a.nop(2)
+
+
+@contextlib.contextmanager
+def highest_called():
+    """base.emit_highest_of() as a call of the one there is here"""
+    keep = base.emit_highest_of
+
+    def call(a: ca.CevaAsm, top: int, downs: int, tmp: int = SUMS) -> None:
+        assert (top, downs, tmp) == (1024, 0, SUMS)
+        a.call_label("sub_highest_of")
+        a.nop(2)
+
+    base.emit_highest_of = call
+    try:
+        yield
+    finally:
+        base.emit_highest_of = keep
+
+
+def emit_subs_measure(a: ca.CevaAsm) -> None:
+    """sub_by_antenna: the two sums in vo0, vo1 (low, high halves) of the even and the odd words, to a4 .. a7: low 0, high 0, low 1,
+    high 1. sub_highest_of: base.emit_highest_of()."""
+    a.label("sub_highest_of")
+    base.emit_highest_of(a, 1024, 0, SUMS)
+    a.ret()
+    a.nop(2)
+    a.label("sub_sums_of")              # a4, a5: the sums of the low and of the high halves in vo0, vo1
+    a.mov32_r(SUMS, 3)
+    a.nop(3)
+    a.vstdw("vo0", 3, mode="s0")
+    a.vstdw("vo1", 3, mode="s0")
+    a.nop(2)
+    a.mov32_r(SUMS, 3)
+    a.mov32_d(0, 4)
+    a.mov32_d(0, 5)
+    a.nop(5)
+    for i in range(32):
+        a.ldw(3, 2, post_inc=True)
+        a.nop(4)
+        a.add(4 + i // 16, 2, 4 + i // 16)
+        a.nop(4)
+    a.nop(1)
+    a.ret()
+    a.nop(2)
+    a.label("sub_by_antenna")
+    if True:
+        a.mov32_r(SUMS, 3)
+        a.mov32_r(64, "s0")
+        a.nop(3)
+        a.vstdw("vo0", 3, mode="s0")
+        a.vstdw("vo1", 3, mode="s0")
+        a.nop(2)
+        a.mov32_r(SUMS, 3)
+        for d in range(4, 8):
+            a.mov32_d(0, d)
+        a.nop(5)
+        for i in range(32):
+            d = 4 + i // 16 + i % 2 * 2
+            a.ldw(3, 2, post_inc=True)
+            a.nop(4)
+            a.add(d, 2, d)
+            a.nop(4)
+        a.nop(1)
+    a.ret()
+    a.nop(2)
+
+
+def emit_measure4(a: ca.CevaAsm) -> None:
+    """The same of four antennas, each in its own ring: what fpvos_comb_read_n(, 4,) reads, to COV4. The 5 MHz program's parts
+    (emit_subs_measure4()), on TAKEN samples one after the other."""
+    const(a, 0, LANE)
+    a.label("measure4_lane")
+    load(a, LANE, 6)
+    a.mov32_d(QSTEP, 14)
+    a.nop(5)
+    a.mpy(6, False, 14, False, 15)
+    a.mov32_d(WINDOW, 14)
+    a.nop(6)
+    a.add(15, 14, 15)
+    a.nop(5)
+    store(a, 15, TO)
+    emit_fetch(a, "measure4", QUARTER + LATE, MB_A0, True, None)
+    next_lane(a, "measure4_lane")
+    a.vxor("vo0", "vo0", "vo0")
+    a.nop(2)
+    for ant in range(4):
+        lane_pointer(a, 0, WINDOW + ant * QSTEP, ant)
+        a.mov32_r(COV4 + 4 * (17 + 2 * ant), 5)
+        a.mov32_r(COV4 + 4 * (25 + ant), 6)
+        a.nop(3)
+        a.call_label("sub_seen_clip_mean1")
+        a.nop(2)
+    a.vxor("vi5", "vi5", "vi5")
+    a.nop(2)
+    a.vxor("vo0", "vi5", "vi4")
+    a.nop(2)
+    a.call_label("sub_highest_of")
+    a.nop(2)
+    a.add_imm(7, 3, 7)
+    a.mov32_r(COV4, 5)
+    a.nop(5)
+    a.stw(7, 5, post_inc=True)
+    a.mov_a_to_a(0, 7)
+    a.nop(5)
+    a.vmova_a0_vc0()
+    a.nop(3)
+    for ant in range(4):                # shifted up, and to where the fetched ones begin: there every antenna's are the same samples
+        lane_pointer(a, 0, WINDOW + ant * QSTEP, ant)
+        a.mov32_r(WINDOW + ant * QSTEP, 1)
+        a.nop(3)
+        a.call_label("sub_shift_lane")
+        a.nop(2)
+    a.mov32_r(COV4 + 4, 5)
+    a.nop(3)
+    for ant in range(4):
+        a.mov32_r(WINDOW + ant * QSTEP, 0)
+        a.nop(3)
+        a.call_label("sub_pow1")
+        a.nop(2)
+    for i, j in base.COMB4_PAIRS:
+        a.mov32_r(WINDOW + i * QSTEP, 0)
+        a.mov32_r(WINDOW + j * QSTEP, 1)
+        a.nop(3)
+        a.call_label("sub_cross1")
+        a.nop(2)
+
+
+def next_lane(a: ca.CevaAsm, again: str) -> None:
+    """On to the next antenna, at `again`, if there is one"""
+    load(a, LANE, 6)
+    a.nop(1)
+    a.add_imm(6, 1, 6)
+    a.nop(5)
+    store(a, 6, LANE)
+    a.cmp_eq_imm4(6, 4, pr=0)
+    a.nop(3)
+    a.br(f"{again}_all", cc="pr0")
+    a.nop(4)
+    jump(a, again)
+    a.label(f"{again}_all")
+
+
+def lane_pointer(a: ca.CevaAsm, r: int, at: int, lane: int | None = None) -> None:
+    """r = at + how far on that antenna's (None: antenna LANE's) samples are"""
+    if lane is None:
+        load(a, LANE, 6)
+        pointer(a, 5, LANES, 6, 4)
+        a.ldw(5, 2)
+        a.nop(4)
+    else:
+        load(a, LANES + 4 * lane, 2)
+    a.mov32_d(at, 3)
+    a.nop(5)
+    a.add(2, 3, 2)
+    a.nop(5)
+    a.mov_d_to_r(r, 2)
+    a.nop(4)
+
+
+def emit_subs_measure4(a: ca.CevaAsm) -> None:
+    """The 5 MHz program's parts for it, with this one's memory; and sub_shift_lane: an antenna's vectors from r0 shifted up by vc0, to r1,
+    which may be up to a vector before r0."""
+    assert base.Q4_BYTES == QUARTER and WINDOW + 4 * QSTEP <= BINS
+    keep = base.SUMS
+    base.SUMS = SUMS
+    try:
+        base.emit_sub_seen_clip_mean1(a)
+        base.emit_sub_pow1(a)
+        base.emit_sub_cross1(a)
+    finally:
+        base.SUMS = keep
+    a.label("sub_shift_lane")
+    a.mov32_r(64, "s0")
+    repeat(a, base.Q4_VECS // 2, "sub_shift_lane_end")
+    a.vlddw(0, "vi0", mode="s0")
+    a.pkt(ca.enc_vb_vshiftw("vi0", 0, "vi0", logical=True), ca.enc_vlddw(0, "vi1", mode="s0", unit=1))
+    a.pkt(ca.enc_vstdw("vi0", 1, mode="s0"), ca.enc_vb_vshiftw("vi1", 0, "vi1", logical=True))
+    a.label("sub_shift_lane_end")
+    a.vstdw("vi1", 1, mode="s0")
+    a.nop(2)
+    a.ret()
+    a.nop(2)
+
+
+def emit_turns4(a: ca.CevaAsm, s: Shape) -> None:
+    """With four antennas: TURN has each antenna's factor for every 64 samples, 16 times each, antenna after antenna. The 64 that go
+    round within them are used as the bridge gives them."""
+    a.mov32_r(64, "s0")
+    for part, at in enumerate((D["COARSE"], D["COARSE2"])):
+        a.mov32_r(TURNS + 4 * at, 5)
+        a.mov32_r(TURN + part * 64 * 64, 2)
+        a.nop(3)
+        repeat(a, 64, f"turns4_{part}")
+        a.ldw(5, 0, post_inc=True)
+        a.nop(5)
+        a.vmova_a0_vc0()
+        a.nop(3)
+        a.vfill(0, "vi0")
+        a.nop(2)
+        a.label(f"turns4_{part}")
+        a.vstdw("vi0", 2, mode="s0")
+        a.nop(3)
+
+
+def emit_samples4(a: ca.CevaAsm, s: Shape) -> None:
+    """Four antennas' windows, one after the other: shifted up, less the offset, times the antenna's factor, added up in SAMPLES; then
+    all of it times the 64 that go round."""
+    chunks = s.fft // 64
+    assert TURN + 4 * 32 * 64 <= WINDOW and 4 * s.fft + LATE <= SAMPLES - WINDOW
+
+    def one(k: ldpc.Sched) -> None:
+        c = k.ld(1)
+        for _ in range(4):
+            k.st(k.alu("vadd16", k.ld(3), k.mul(k.alu("vsub16", k.shr(k.ld(0), 0, "lshiftw"), "vi7"), c, conj=False)), 2)
+
+    a.mov32_r(SAMPLES, 2)
+    a.mov32_r(64, "s0")
+    a.vxor("vi0", "vi0", "vi0")
+    a.nop(3)
+    repeat(a, s.fft // 32, "samples4_none")
+    a.vstdw("vi0", 2, mode="s0")
+    a.label("samples4_none")
+    a.vstdw("vi0", 2, mode="s0")
+    a.nop(2)
+    const(a, 0, LANE)
+    a.label("samples4_lane")
+    emit_fetch(a, "window4", 4 * s.fft + LATE, IN, True)
+    load(a, LANE, 6)
+    pointer(a, 5, DC, 6, 4)
+    a.ldw(5, 0)
+    a.nop(4)
+    fill(a, 0, "vi7")
+    lane_pointer(a, 0, WINDOW)
+    load(a, LANE, 6)
+    pointer(a, 1, TURN, 6, 32 * 64)
+    load(a, TURNS + 4 * D["TIMES"], 0)
+    a.nop(1)
+    a.vmova_a0_vc0()
+    for r in (2, 3):
+        a.mov32_r(SAMPLES, r)
+    piped(a, "samples4_turn", chunks, one, wk.free("vi7"), 2)
+    next_lane(a, "samples4_lane")
+    a.mov32_r(TURNS + 4 * D["FINE"], 3)
+    a.mov32_r(64, "s0")
+    a.nop(3)
+    for i in range(4):
+        a.vlddw(3, f"vi{4 + i}", mode="s0")
+    a.nop(2)
+    for r, at in ((0, SAMPLES), (2, SAMPLES)):
+        a.mov32_r(at, r)
+
+    def fine(k: ldpc.Sched) -> None:
+        for i in range(4):
+            k.st(k.mul(k.ld(0), f"vi{4 + i}", conj=False), 2)
+
+    piped(a, "samples4_fine", chunks, fine, wk.free("vi4", "vi5", "vi6", "vi7"), 2)
 
 
 def emit_turns(a: ca.CevaAsm, s: Shape) -> None:
@@ -475,6 +780,7 @@ def emit_samples(a: ca.CevaAsm, s: Shape) -> None:
     piped(a, "samples_add", s.window // 64, lambda k: k.st(k.alu("vadd16", k.ld(0), k.ld(1)), 2))
     a.call_label("pick")
     a.nop(2)
+    a.label("samples_have")
     # The transform begins at the symbol, in the middle of the window's part of the prefix: what is before that is as the symbol's end
     a.mov32_r(SAMPLES, 0)
     a.mov32_r(SAMPLES + 4 * s.fft, 1)
@@ -638,19 +944,19 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
         a.vsub16("vi2", "vi1", "vi2")
         a.nop(2)
 
-    base.emit_sums(a, "slope", [CHAN, CHAN + 4], slope, vecs, SUMS)
+    sums(a, "slope", [CHAN, CHAN + 4], slope, vecs)
     store(a, 4, num("SLOPE"))
     store(a, 5, num("SLOPE", 1))
-    base.emit_sums(a, "power", [CHAN], power, vecs, SUMS)
+    sums(a, "power", [CHAN], power, vecs)
     store(a, 4, num("POWER"))
     a.vmovi(-15, 2)
-    base.emit_sums(a, "size", [SAID], size, vecs, SUMS)
+    sums(a, "size", [SAID], size, vecs)
     a.add(4, 5, 4)
     a.nop(5)
     store(a, 4, num("ALL"))
     a.vxor("vi3", "vi3", "vi3")
     a.nop(2)
-    base.emit_sums(a, "along", [SAID], copy, vecs, SUMS)
+    sums(a, "along", [SAID], copy, vecs)
     store(a, 4, num("ALONG"))
 
     # Is it that symbol 0? If it is not clear the other one, and then the one that fits better
@@ -1828,6 +2134,12 @@ def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.Ceva
     base.emit_reply(a, s.tables)
     jump(a, "done")
     a.label("op_measure")
+    load(a, QUAD, 0)
+    a.nop(1)
+    if_zero(a, 0, "measure_two")
+    emit_measure4(a)
+    jump(a, "done")
+    a.label("measure_two")
     emit_measure(a)
     jump(a, "done")
     a.label("op_pairs")
@@ -1844,20 +2156,84 @@ def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.Ceva
     a.nop(5)
     a.band(3, 4)
     a.band(2, 3)
+    a.shift(5, -16, 6)
     a.nop(5)
     store(a, 0, IN)
     store(a, 3, SYM)
     store(a, 4, LEFT)
+    store(a, 6, KEEP)
+    load(a, QUAD, 0)
+    a.nop(1)
+    if_zero(a, 0, "symbols_two")
+    const(a, 4 * s.symbol, STEP)
+    load(a, SYM, 3)
+    a.nop(1)
+    if_zero(a, 3, "burst_new4")
+    jump(a, "symbol_next")
+    a.label("burst_new4")
+    emit_turns4(a, s)
+    jump(a, "symbol_next")
+    a.label("symbols_two")
+    const(a, 8 * s.symbol, STEP)
+    load(a, SYM, 3)
+    a.nop(1)
     if_zero(a, 3, "burst_new")
     jump(a, "symbol_next")
     a.label("burst_new")
     emit_turns(a, s)
     a.label("symbol_next")
+    load(a, QUAD, 0)
+    a.nop(1)
+    if_zero(a, 0, "samples_two")
+    assert 4 * s.fft <= STASH_STEP
+
+    def stash(r: int) -> None:
+        """a<r> = where this symbol's samples are kept"""
+        load(a, SYM, 6)
+        a.mov32_d(STASH - 15 * STASH_STEP, 7)
+        a.nop(4)
+        a.shift(6, 13, 6)
+        a.nop(5)
+        a.add(6, 7, r)
+        a.nop(5)
+
+    load(a, KEEP, 6)
+    a.nop(1)
+    a.cmp_eq_imm4(6, 2, pr=0)
+    a.nop(3)
+    a.br("samples_kept", cc="pr0")
+    a.nop(4)
+    emit_samples4(a, s)
+    load(a, KEEP, 6)
+    a.nop(1)
+    a.cmp_eq_imm4(6, 1, pr=0)
+    a.nop(3)
+    a.br("samples_keep", cc="pr0")
+    a.nop(4)
+    jump(a, "samples_have")
+    a.label("samples_keep")
+    stash(1)
+    a.mov32_d(SAMPLES, 0)
+    a.mov32_d(4 * s.fft, 2)
+    a.nop(5)
+    a.call_label("dma_out")
+    a.nop(2)
+    jump(a, "symbol_on")
+    a.label("samples_kept")
+    stash(0)
+    a.mov32_d(SAMPLES, 1)
+    a.mov32_d(4 * s.fft, 2)
+    a.nop(5)
+    a.call_label("dma_in")
+    a.nop(2)
+    jump(a, "samples_have")
+    a.label("samples_two")
     emit_fetch(a, "window", s.window, IN)
     emit_samples(a, s)
     emit_symbol(a, s, t)
+    a.label("symbol_on")
     load(a, IN, 0)                      # on to the next one; the ring goes round
-    a.mov32_d(8 * s.symbol, 1)
+    load(a, STEP, 1)
     load(a, MB_A0 + 8, 3)
     load(a, MB_A0 + 12, 5)
     a.nop(5)
@@ -1897,6 +2273,8 @@ def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.Ceva
         emit_fold(a)
     emit_sub_rows(a, s)
     emit_sub_smooth(a, s)
+    emit_subs_measure(a)
+    emit_subs_measure4(a)
     wk.emit_sub_gather(a, "gather", PLANES)
     kern.emit_sub_ddma(a, is_out=False, label="dma_in")
     kern.emit_sub_ddma(a, is_out=True, label="dma_out")
@@ -1937,7 +2315,12 @@ CASES = ((4, 3, 1, 7.0, 300.0, 0.5, 48), (4, 5, 0, 11.0, 60.0, 0.4, 48), (4, 0, 
          (2, 5, 1, 11.0, 500.0, 0.0, 24), (2, 0, 1, 4.0, 300.0, 0.4, 12), (2, -1, 0, 1.0, 300.0, 0.4, 12), (1, 3, 0, 10.0, 300.0, 0.0, 12), (1, 5, 1, 14.0, 90.0, 0.5, 12),
          (4, 6, 0, 13.0, 300.0, 0.5, 96), (4, 8, 1, 16.5, 60.0, 0.4, 96), (4, 8, 0, 13.5, 700.0, 0.0, 40), (1, 6, 1, 12.0, 6.0, 0.5, 24), (1, 8, 0, 25.0, 900.0, 0.0, 24),
          (2, 8, 0, 17.0, 200.0, 0.4, 48),
-         (4, 8, 0, 25.0, 300.0, 0.0, 96), (4, 6, 0, 14.0, 300.0, 0.0, 96))
+         (4, 8, 0, 25.0, 300.0, 0.0, 96), (4, 6, 0, 14.0, 300.0, 0.0, 96),
+         (4, 6, 0, 6.0, 300.0, 0.0, 96), (4, 8, 1, 9.0, 300.0, 0.0, 96), (2, 6, 0, 6.0, 300.0, 0.0, 48))
+# From this one on: four antennas, each in a ring of its own, at a noise that one of them alone is not read through (test/ar8030_burst_test.c)
+QUAD_FROM = 18
+KEPT = 19           # this one's second half is kept first (OP_SYMBOLS), and its ring is lost while the first is corrected
+QUAD_SIZE, QUAD_PHASE, QUAD_LATE = (1.0, 0.7, 0.9, 0.5), (0.7, 2.1, -1.3, 2.9), (0, 4, 0, 8)     # as there; bytes
 # For emit_follow(): a reflection that moves, its size and the symbol without a signal
 FOLLOWING = {16: (0.5, 5), 17: (0.25, -9)}
 RING, RING_BYTES = K["iq_ring_base"], 8 * 89600
@@ -1990,6 +2373,7 @@ def verify_loaders(loaders, images, programs) -> None:
 
 def verify(case: int) -> None:
     m, mcs, which, snr, loud, share, passes = CASES[case]
+    quad = case >= QUAD_FROM
     lib = c_code()
     boot5, first, a5, words5, boot_words5 = base.build()
     boot, image, a, words, boot_words, s, t = build(m, lib, first)
@@ -2041,23 +2425,65 @@ def verify(case: int) -> None:
         return sim.pkt - p0
 
     read = lambda at, n: [sim.read_u32(at + 4 * i) for i in range(n)]
+    s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
     # The burst goes round the ring's end
     lead, size = 2048, 2048 + 27 * 2176 + 512
     x, sent = (ctypes.c_int16 * (4 * size))(), (ctypes.c_uint8 * (64 * 2304))()
     carrier = -44.4 if m < 4 else -22.6
-    n = lib.burst_test_make(ctypes.byref(t), mcs, which, ctypes.c_double(snr), ctypes.c_double(carrier), ctypes.c_double(loud), 5 + case, x, sent)
-    if FOLLOWING.get(case):
-        carrier, (reflection, gone) = 0.0, FOLLOWING[case]
-        n = lib.burst_test_moving(ctypes.byref(t), mcs, ctypes.c_double(reflection), ctypes.c_double(snr), gone, 5 + case, x, sent)
-    raw = bytes(x)[:8 * n]
-    first = RING_BYTES - (len(raw) // 3) // 64 * 64
-    sim.load_bytes(RING + first, raw[:RING_BYTES - first])
-    sim.load_bytes(RING, raw[RING_BYTES - first:])
-    ring = lambda sample: RING + (first + 8 * sample) % RING_BYTES
+    sim.write_u32(QUAD, int(quad))
+    if quad:
+        # A ring is shorter than the burst: before each job it gets what the job reads. An antenna's samples lie QUAD_LATE further on.
+        xs = [(ctypes.c_int16 * (2 * size))() for _ in range(4)]
+        each = lambda at: (ctypes.POINTER(ctypes.c_int16) * 4)(*(ctypes.cast(ctypes.addressof(v) + 4 * at, ctypes.POINTER(ctypes.c_int16)) for v in xs))
+        n = lib.burst_test_make_n(ctypes.byref(t), mcs, which, ctypes.c_double(snr), ctypes.c_double(carrier), ctypes.c_double(loud), 5 + case, each(0), 4, 1, sent)
+        raws, first, ring_end, ring_bytes = [bytes(v) for v in xs], STRIDE - 4 * 20000, RING + STRIDE, STRIDE
+        ring = lambda sample: RING + (first + 4 * sample) % STRIDE
+        for lane, late in enumerate(QUAD_LATE):
+            sim.write_u32(LANES + 4 * lane, late)
+
+        def put(sample: int, count: int) -> None:
+            for lane, late in enumerate(QUAD_LATE):
+                at, part = (first + 4 * sample + late) % STRIDE, raws[lane][4 * sample:4 * (sample + count)]
+                sim.load_bytes(RING + lane * STRIDE + at, part[:STRIDE - at])
+                sim.load_bytes(RING + lane * STRIDE, part[STRIDE - at:])
+    else:
+        n = lib.burst_test_make(ctypes.byref(t), mcs, which, ctypes.c_double(snr), ctypes.c_double(carrier), ctypes.c_double(loud), 5 + case, x, sent)
+        if FOLLOWING.get(case):
+            carrier, (reflection, gone) = 0.0, FOLLOWING[case]
+            n = lib.burst_test_moving(ctypes.byref(t), mcs, ctypes.c_double(reflection), ctypes.c_double(snr), gone, 5 + case, x, sent)
+        raw = bytes(x)[:8 * n]
+        first, ring_end, ring_bytes = RING_BYTES - (len(raw) // 3) // 64 * 64, RING + RING_BYTES, RING_BYTES
+        sim.load_bytes(RING + first, raw[:RING_BYTES - first])
+        sim.load_bytes(RING, raw[RING_BYTES - first:])
+        ring = lambda sample: RING + (first + 8 * sample) % RING_BYTES
+        put = lambda sample, count: None
 
     # What the antennas have together, where there is a burst and where there is not
     for sample in (lead + 3 * s.symbol + 64, 8, lead + 9 * s.symbol // 64 * 64):
-        packets = job(OP_MEASURE, ring(sample), 0, RING + RING_BYTES, RING_BYTES)
+        put(sample, TAKEN)
+        packets = job(OP_MEASURE, ring(sample), 0, ring_end, ring_bytes)
+        if quad:
+            part = [[xs[a][2 * (sample + i) + c] for a in range(4) for c in (0, 1)] for i in range(TAKEN)]
+            seen, up = 0, 3
+            for v in part:
+                for c in v:
+                    seen |= c ^ c >> 31
+            while up < 9 and seen < 1024:
+                up, seen = up + 1, seen * 2
+            want = [up] + [0] * 28
+            for v in part:
+                xx = [s16(c << up) for c in v]
+                for i in range(8):
+                    want[17 + i] += v[i]
+                    want[25 + i // 2] += (v[i] ^ v[i] >> 31) >= 0x07C0
+                for i in range(4):
+                    want[1 + i] += (xx[2 * i] * xx[2 * i] + xx[2 * i + 1] * xx[2 * i + 1]) >> 15
+                for j, (i, o) in enumerate(base.COMB4_PAIRS):
+                    want[5 + 2 * j] += (xx[2 * i] * xx[2 * o] + xx[2 * i + 1] * xx[2 * o + 1]) >> 15
+                    want[6 + 2 * j] += (xx[2 * i + 1] * xx[2 * o] - xx[2 * i] * xx[2 * o + 1]) >> 15
+            got = read(COV4, 29)
+            assert got == [w & 0xFFFFFFFF for w in want], [(i, g, w & 0xFFFFFFFF) for i, (g, w) in enumerate(zip(got, want)) if g != w & 0xFFFFFFFF]
+            continue
         part = [x[4 * sample + 4 * i:4 * sample + 4 * i + 4] for i in range(TAKEN)]
         seen, up = 0, 3
         for v in part:
@@ -2073,13 +2499,20 @@ def verify(case: int) -> None:
         assert read(COV, 9) == [w & 0xFFFFFFFF for w in want], (read(COV, 9), want)
     print(f"m {m}: {len(image)} B; measured as in C, {packets} packets without the DMA")
 
-    w = ((ctypes.c_int32 * 2) * 2)((int(16000 * (1 - share)), 0), (int(16000 * share * 0.17), int(-16000 * share * 0.985)))
-    turns = (ctypes.c_uint32 * D["TURN_WORDS"])()
-    dc = (ctypes.c_int16 * 4)()
-    lib.burst_test_turns(ctypes.c_double(carrier / s.fft), ctypes.c_double(loud), w, s.symbol, turns, dc)
+    if quad:    # each by its size, all turned to antenna 0's phase
+        w = ((ctypes.c_int32 * 2) * 4)(*((round(16384 * z / sum(QUAD_SIZE) * math.cos(QUAD_PHASE[0] - ph)), round(16384 * z / sum(QUAD_SIZE) * math.sin(QUAD_PHASE[0] - ph)))
+                                         for z, ph in zip(QUAD_SIZE, QUAD_PHASE)))
+        turns, dc = (ctypes.c_uint32 * D["TURN_WORDS4"])(), (ctypes.c_int16 * 8)()
+        lib.burst_test_turns_n(ctypes.c_double(carrier / s.fft), ctypes.c_double(loud), w, 4, s.symbol, turns, dc)
+    else:
+        w = ((ctypes.c_int32 * 2) * 2)((int(16000 * (1 - share)), 0), (int(16000 * share * 0.17), int(-16000 * share * 0.985)))
+        turns = (ctypes.c_uint32 * D["TURN_WORDS"])()
+        dc = (ctypes.c_int16 * 4)()
+        lib.burst_test_turns(ctypes.c_double(carrier / s.fft), ctypes.c_double(loud), w, s.symbol, turns, dc)
     for i, v in enumerate(turns):
-        sim.write_u32(TURNS + 4 * i, v)
-    for i in (0, 1):
+        if not D["TURN_WORDS"] <= i < D["COARSE2"]:     # the offsets' place
+            sim.write_u32(TURNS + 4 * i, v)
+    for i in range(len(dc) // 2):
         sim.write_u32(DC + 4 * i, struct.unpack("<I", bytes(dc)[4 * i:4 * i + 4])[0])
     sim.write_u32(SIGNS, 1 - which if snr > 14 else which)
     st = State()
@@ -2100,8 +2533,10 @@ def verify(case: int) -> None:
             bins = read(BINS, s.fft)
             got = bins[s.fft - s.tones // 2:] + bins[1:s.tones // 2 + 1]
             at = 4 * (lead + 8 + s.fft // 32 + k * s.symbol)
-            lib.ar8030_burst_row(ctypes.byref(t), turns, dc, (ctypes.c_int16 * (4 * s.fft))(*x[at:at + 4 * s.fft]), row)
-            s16 = lambda v: (v & 0xFFFF) - ((v & 0x8000) << 1)
+            if quad:
+                lib.ar8030_burst_row_n(ctypes.byref(t), turns, dc, each(at // 4), 4, 1, row)
+            else:
+                lib.ar8030_burst_row(ctypes.byref(t), turns, dc, (ctypes.c_int16 * (4 * s.fft))(*x[at:at + 4 * s.fft]), row)
             off = [max(abs(s16(u >> sh) - s16(v >> sh)) for sh in (0, 16)) for u, v in zip(got, row)]
             far = max(far, max(off))
             if "-v" in sys.argv and k in (3, 4):
@@ -2111,7 +2546,12 @@ def verify(case: int) -> None:
             row = (ctypes.c_uint32 * 1728)(*got)
 
         sim.write_u32(G, 99)
-        packets = job(OP_SYMBOLS, ring(lead + 8 + s.fft // 32 + k * s.symbol), k | 1 << 8, RING + RING_BYTES, RING_BYTES, at_ready=exact)
+        if case == KEPT and k >= 15:
+            packets = job(OP_SYMBOLS, 0, k | 1 << 8 | 2 << 16, ring_end, ring_bytes, at_ready=exact)
+        else:
+            put(lead + 8 + s.fft // 32 + k * s.symbol, s.fft + 4)
+            packets = job(OP_SYMBOLS, ring(lead + 8 + s.fft // 32 + k * s.symbol), k | 1 << 8, ring_end, ring_bytes, at_ready=exact)
+            assert sim.read_u32(IN) == ring(lead + 8 + s.fft // 32 + (k + 1) * s.symbol)
         most["header" if k < 3 else "data"] = max(packets, most["header" if k < 3 else "data"])
         lib.ar8030_burst_symbol(ctypes.byref(t), ctypes.byref(st), turns, k, row)
         if k == 2:
@@ -2123,6 +2563,12 @@ def verify(case: int) -> None:
             assert read(NUM, D["NUM_WORDS"]) == [v & 0xFFFFFFFF for v in st.num], (k, read(NUM, 80), list(st.num)[:80])
         if k not in (14, 26):
             continue
+        if case == KEPT and k == 14:
+            for j in range(15, 27):
+                put(lead + 8 + s.fft // 32 + j * s.symbol, s.fft + 4)
+                most["kept"] = max(most.get("kept", 0), job(OP_SYMBOLS, ring(lead + 8 + s.fft // 32 + j * s.symbol), j | 1 << 8 | 1 << 16, ring_end, ring_bytes))
+            for lane in range(4):
+                sim.load_bytes(RING + lane * STRIDE, bytes(STRIDE))
         for plane in range(4):
             for d in range(12):
                 want = [(u & 0xFFFF) | (v & 0xFFFF) << 16 for u, v in zip(st.soft[plane][d][:s.tones], st.soft[plane][(d + 6) % 12][:s.tones])]
@@ -2142,9 +2588,10 @@ def verify(case: int) -> None:
         assert read(info, D["NUM_WORDS"] + D["HEAD_WORDS"]) == read(NUM, D["NUM_WORDS"] + D["HEAD_WORDS"])
         assert b"".join(struct.pack("<I", v) for v in read(out, 16 * vecs * pairs)) == bytes(packed)[:64 * vecs * pairs]
         print(f"MCS {mcs}, {snr} dB, half {half}: bits as in C, {wrong} words wrong after {passes - left} passes, {used} packets")
-    print(f"symbols: up to {far} from the C transform; packets: header {most['header']}, data {most['data']}" + (f"; of the pilots taken over: {dict(much)}" if st.follow else ""))
+    print(f"symbols: up to {far} from the C transform; packets: header {most['header']}, data {most['data']}" + (f", kept {most['kept']}" if "kept" in most else "") + (f"; of the pilots taken over: {dict(much)}" if st.follow else ""))
 
     # Back at 5 MHz, over what the wide program left in data memory; and there once more
+    sim.write_u32(QUAD, 0)              # (that program's MB_COMB)
     back = other(False)
     idle, rnd = idle5, __import__("random").Random(4)
     base.verify_reply(sim, job, rnd, 0x73101870)

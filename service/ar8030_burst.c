@@ -114,14 +114,19 @@ static ar8030_ci16 mul16(ar8030_ci16 a, ar8030_ci16 b) {
 static int16_t clip16(float v) { return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)floorf(v + 0.5f)); }
 
 void ar8030_burst_row(const ar8030_burst_tables *t, const uint32_t turns[FPVOS_BURST_TURN_WORDS], const ar8030_ci16 dc[2], const ar8030_ci16 (*x)[2], ar8030_ci16 *row) {
+    const ar8030_ci16 *const each[2] = { &x[0][0], &x[0][1] };
+    ar8030_burst_row_n(t, turns, dc, each, 2, 2, row);
+}
+
+void ar8030_burst_row_n(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, ar8030_ci16 *row) {
     static ar8030_cf z[2048];
     const int n = t->fft, half = t->tones / 2, times = 1 << turns[FPVOS_BURST_TIMES];
     for (int k = 0; k < n; k++) {
         ar8030_cf *to = &z[(k - n / 32) & (n - 1)];
         int re = 0, im = 0;
-        for (int a = 0; a < 2; a++) {
-            const ar8030_ci16 v = { (int16_t)(x[k][a].i * times - dc[a].i), (int16_t)(x[k][a].q * times - dc[a].q) };
-            const ar8030_ci16 w = mul16(half_word(turns[FPVOS_BURST_FINE + k % 64]), half_word(turns[FPVOS_BURST_COARSE + 32 * a + k / 64])), p = mul16(v, w);
+        for (int a = 0; a < ants; a++) {
+            const ar8030_ci16 s = x[a][k * stride], v = { (int16_t)(s.i * times - dc[a].i), (int16_t)(s.q * times - dc[a].q) };
+            const ar8030_ci16 w = mul16(half_word(turns[FPVOS_BURST_FINE + k % 64]), half_word(turns[fpvos_burst_coarse((uint32_t)a) + k / 64])), p = mul16(v, w);
             re += p.i, im += p.q;
         }
         to->re = (float)re, to->im = (float)im;

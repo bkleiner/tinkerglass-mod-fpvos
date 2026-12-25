@@ -1,5 +1,5 @@
 /*
- * ar8030_burst_test.c — bursts of two antennas' samples, made here, through the burst DSP image's C model. The image's own
+ * ar8030_burst_test.c — bursts of two or four antennas' samples, made here, through the burst DSP image's C model. The image's own
  * check (dsp/ceva/build_fpvos_burst.py) takes its bursts from here too.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -125,34 +125,51 @@ int burst_test_air(const ar8030_burst_tables *t, int mcs, int which, int echo, u
     return len;
 }
 
-/* The same as 12-bit samples, `loud` in the mean on antenna 0 (0.7 times that on 1), the noise `snr_db` below it on each */
-int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
-                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]);
-int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
-                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]) {
+/* How the antennas differ: the signal's size and phase, and the offset */
+static const double k_size[FPVOS_BURST_ANTS_MOST] = { 1.0, 0.7, 0.9, 0.5 }, k_phase[FPVOS_BURST_ANTS_MOST] = { 0.7, 2.1, -1.3, 2.9 };
+static const double k_off[FPVOS_BURST_ANTS_MOST][2] = { { -7.0, 3.0 }, { 11.0, -5.0 }, { 4.0, -9.0 }, { -6.0, 8.0 } };
+
+/* The same as 12-bit samples of `ants` antennas, `loud` in the mean on antenna 0 (0.7, 0.9 and 0.5 times that on the others), the noise
+ * `snr_db` below that on each. Antenna a's sample i is x[a][i * stride]. */
+int burst_test_make_n(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
+                      ar8030_ci16 *const *x, int ants, int stride, uint8_t (*sent)[L]);
+int burst_test_make_n(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
+                      ar8030_ci16 *const *x, int ants, int stride, uint8_t (*sent)[L]) {
     static ar8030_cf air[LEN];
     const int n = t->tones, fft = t->fft, len = burst_test_air(t, mcs, which, 1, seed, air, sent);
     double power = 0.0;
     for (int i = LEAD; i < LEAD + 27 * t->symbol; i++) power += air[i].re * air[i].re + air[i].im * air[i].im;
     const double size = loud / sqrt(power / (27.0 * t->symbol)), hiss = loud * pow(10.0, -snr_db / 20.0) * sqrt((double)fft / n / 2.0);
     for (int i = 0; i < len; i++) {
-        for (int a = 0; a < 2; a++) {
-            const double turned = 2.0 * PI_D * carrier * i / fft + (a ? 2.1 : 0.7), c = cos(turned) * size * (a ? 0.7 : 1.0), d = sin(turned) * size * (a ? 0.7 : 1.0);
-            const double re = air[i].re * c - air[i].im * d + hiss * noise() + (a ? 11.0 : -7.0), im = air[i].re * d + air[i].im * c + hiss * noise() + (a ? -5.0 : 3.0);
-            x[i][a].i = (int16_t)lround(re > 2047.0 ? 2047.0 : re < -2048.0 ? -2048.0 : re);
-            x[i][a].q = (int16_t)lround(im > 2047.0 ? 2047.0 : im < -2048.0 ? -2048.0 : im);
+        for (int a = 0; a < ants; a++) {
+            const double turned = 2.0 * PI_D * carrier * i / fft + k_phase[a], c = cos(turned) * size * k_size[a], d = sin(turned) * size * k_size[a];
+            const double re = air[i].re * c - air[i].im * d + hiss * noise() + k_off[a][0], im = air[i].re * d + air[i].im * c + hiss * noise() + k_off[a][1];
+            x[a][i * stride].i = (int16_t)lround(re > 2047.0 ? 2047.0 : re < -2048.0 ? -2048.0 : re);
+            x[a][i * stride].q = (int16_t)lround(im > 2047.0 ? 2047.0 : im < -2048.0 ? -2048.0 : im);
         }
     }
     return len;
 }
 
+/* Two antennas, one sample after the other, as the ring has them */
+int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
+                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]);
+int burst_test_make(const ar8030_burst_tables *t, int mcs, int which, double snr_db, double carrier, double loud, uint32_t seed,
+                    ar8030_ci16 (*x)[2], uint8_t (*sent)[L]) {
+    ar8030_ci16 *const each[2] = { &x[0][0], &x[0][1] };
+    return burst_test_make_n(t, mcs, which, snr_db, carrier, loud, seed, each, 2, 2, sent);
+}
+
 /* What the bridge tells the DSP for such a burst. The offsets are burst_test_make()'s. */
 void burst_test_turns(double carrier, double loud, const int32_t w[2][2], int symbol, uint32_t *turns, ar8030_ci16 dc[2]);
-void burst_test_turns(double carrier, double loud, const int32_t w[2][2], int symbol, uint32_t *turns, ar8030_ci16 dc[2]) {
+void burst_test_turns_n(double carrier, double loud, const int32_t w[][2], int ants, int symbol, uint32_t *turns, ar8030_ci16 *dc);
+void burst_test_turns_n(double carrier, double loud, const int32_t w[][2], int ants, int symbol, uint32_t *turns, ar8030_ci16 *dc) {
     const int one = 1 << fpvos_burst_times((uint32_t)(loud * loud));
-    fpvos_burst_turns((int32_t)llround(carrier * 4294967296.0), w, (uint32_t)symbol, fpvos_burst_times((uint32_t)(loud * loud)), turns);
-    dc[0] = (ar8030_ci16){ (int16_t)(-7 * one), (int16_t)(3 * one) };
-    dc[1] = (ar8030_ci16){ (int16_t)(11 * one), (int16_t)(-5 * one) };
+    fpvos_burst_turns_n((int32_t)llround(carrier * 4294967296.0), w, (uint32_t)ants, (uint32_t)symbol, fpvos_burst_times((uint32_t)(loud * loud)), turns);
+    for (int a = 0; a < ants; a++) dc[a] = (ar8030_ci16){ (int16_t)(k_off[a][0] * one), (int16_t)(k_off[a][1] * one) };
+}
+void burst_test_turns(double carrier, double loud, const int32_t w[2][2], int symbol, uint32_t *turns, ar8030_ci16 dc[2]) {
+    burst_test_turns_n(carrier, loud, w, 2, symbol, turns, dc);
 }
 
 /* A burst with a reflection of `size`, 6 samples late, that turns once in it against the direct path: the header's channel does not last.
@@ -255,6 +272,53 @@ static void test_burst(int m, int mcs, int which, double snr_db, double carrier,
     }
 }
 
+/* Four antennas, each in a ring of its own, at a noise that one of them alone cannot be read through. Returns the words left wrong with
+ * the weights `w`. */
+static int four(int m, int mcs, double snr_db, double carrier, const int32_t w[FPVOS_BURST_ANTS_MOST][2]) {
+    static ar8030_ci16 x[FPVOS_BURST_ANTS_MOST][LEN], row[AR8030_BURST_TONES];
+    static uint8_t sent[2 * WORDS][L], packed[FPVOS_BURST_BYTES - FPVOS_BURST_BITS], bits[WORDS * L];
+    static ar8030_burst_state st;
+    ar8030_ci16 *const to[FPVOS_BURST_ANTS_MOST] = { x[0], x[1], x[2], x[3] };
+    const ar8030_ci16 *from[FPVOS_BURST_ANTS_MOST];
+    uint32_t turns[FPVOS_BURST_TURN_WORDS4], head[FPVOS_BURST_HEAD_WORDS];
+    ar8030_ci16 dc[FPVOS_BURST_ANTS_MOST];
+    int wrong = 0;
+    if (g_tab.m != m) assert(ar8030_burst_tables_make(&g_tab, m) == 0);
+    (void)burst_test_make_n(&g_tab, mcs, 0, snr_db, carrier, 300.0, 21u + (uint32_t)m, to, FPVOS_BURST_ANTS_MOST, 1, sent);
+    burst_test_turns_n(carrier / g_tab.fft, 300.0, w, FPVOS_BURST_ANTS_MOST, g_tab.symbol, turns, dc);
+    memset(&st, 0, sizeof st);
+    st.signs = 1;
+    for (int k = 0; k < 27; k++) {
+        for (int a = 0; a < FPVOS_BURST_ANTS_MOST; a++) from[a] = x[a] + LEAD + 8 + g_tab.fft / 32 + k * g_tab.symbol;
+        ar8030_burst_row_n(&g_tab, turns, dc, from, FPVOS_BURST_ANTS_MOST, 1, row);
+        ar8030_burst_symbol(&g_tab, &st, turns, k, row);
+        if (k != 14 && k != 26) continue;
+        const int half = k == 26, pairs = (int)fpvos_burst_pairs((uint32_t)rate_of(mcs), (uint32_t)m), data = L - ar8030_ldpc_checks(code_of(mcs));
+        const int left = ar8030_burst_decode(&g_tab, &st, half, 12 * pairs, head, packed);
+        wrong += left;
+        if (left) continue;
+        ar8030_words_bits(packed, code_of(mcs), pairs, bits);
+        for (int v = 0; v < 2 * pairs; v++) assert(memcmp(bits + v * data, sent[half * 2 * pairs + v], (size_t)data) == 0);
+    }
+    return wrong;
+}
+
+static void test_four(void) {
+    static const struct { int m, mcs; double snr_db, carrier; } k[] = { { 2, 6, 6.0, 1.2 }, { 4, 6, 6.0, -22.6 }, { 4, 8, 9.0, -44.4 } };
+    int32_t all[FPVOS_BURST_ANTS_MOST][2], one[FPVOS_BURST_ANTS_MOST][2] = { { 16384, 0 } };
+    double sum = 0.0;
+    for (int a = 0; a < FPVOS_BURST_ANTS_MOST; a++) sum += k_size[a];
+    for (int a = 0; a < FPVOS_BURST_ANTS_MOST; a++) { /* each by its size, all turned to antenna 0's phase */
+        const double size = 16384.0 * k_size[a] / sum, by = k_phase[0] - k_phase[a];
+        all[a][0] = (int32_t)lround(size * cos(by)), all[a][1] = (int32_t)lround(size * sin(by));
+    }
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
+        const int alone = four(k[i].m, k[i].mcs, k[i].snr_db, k[i].carrier, (const int32_t (*)[2])one), together = four(k[i].m, k[i].mcs, k[i].snr_db, k[i].carrier, (const int32_t (*)[2])all);
+        printf("m %d, MCS %d, %.0f dB: %d words wrong with antenna 0 alone, %d with all four\n", k[i].m, k[i].mcs, k[i].snr_db, alone, together);
+        assert(alone > 0 && together == 0);
+    }
+}
+
 /* The reference receiver reads the same */
 static void test_reference(int m, int mcs) {
     static ar8030_ci16 x[LEN][2];
@@ -308,6 +372,7 @@ static void test_follow(void) {
 int main(void) {
     test_tables();
     test_sym0();
+    test_four();
     test_burst(1, 6, 0, 30.0, -1.4, 500.0, 0);
     test_burst(1, 8, 1, 17.0, 0.3, 60.0, 0);
     test_burst(1, 6, 1, 25.0, 0.3, 60.0, 5);

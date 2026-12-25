@@ -276,6 +276,73 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
    **All four antennas** (`--quad`, own L1C, 16 bit over the 0x52110000 DMA) work live since 2026-12-24, 5 MHz only: 14 s up to
    MCS 10, 0 of 1,664 blocks failed there, 820 of 820 pictures, DSP jobs avg 506 us and at most 799. Not measured: what the
    two more antennas gain on a weak signal. Still an option of the bench, the menu's sessions use two. Wide links use two.
+   **Four antennas on wide links** (2026-12-25, in work; simulator only so far). `test/ar8030_burst_fade.c` takes 1, 2 or 4 antennas
+   (`4-6`: antennas 2 and 3 6 dB weaker). 20 MHz, MCS 8, 400 bursts, half bursts lost, first / second, by SNR an antenna:
+
+   | | 1 | 2 | 4 | 4, two of them 6 dB weaker |
+   |---|---|---|---|---|
+   | no reflections, still, 8 dB | 100 / 100 % | 18.2 / 25.5 | 0 / 0 | |
+   | no reflections, still, 11 dB | 28.8 / 39.5 | 0 / 0 | 0 / 0 | |
+   | reflections 5 dB below the direct path, 100 ns, 20 m/s, 10 dB | 99.2 / 99.2 | 62.8 / 63.5 | 0.5 / 1.2 | 17.8 / 18.0 |
+   | the same, 12 dB | 89.8 / 90.5 | 11.0 / 12.5 | 0.2 / 0.0 | 1.8 / 2.5 |
+   | the same, 16 dB | 19.0 / 24.2 | 0.8 / 1.5 | 0 / 0 | |
+   | reflections 10 dB above the direct path, 30 dB | 46.5 / 52.8 | 43.0 / 49.5 | 35.2 / 41.2 | |
+
+   So 3 dB each doubling against noise alone, about 6 dB from two to four with reflections (3 with the weaker pair), and next to nothing where
+   MCS 8 fails for another reason than noise. The model gives every antenna its own phase on every path, mutes none during our reply and has
+   16-bit samples. The C model takes four antennas, each in a ring of its own (`ar8030_burst_row_n()`, `fpvos_burst_turns_n()`: antennas 2 and
+   3's part of the turn lies behind the table, `FPVOS_BURST_COARSE2`).
+   **The wide DSP program, the bridge and the host take four antennas** (2026-12-25; first bench runs below, not flown). `--quad` with `--width=` is allowed now. The bridge asks the L1C for the `0x52110000` capture at the link's rate and tells
+   the DSP at `FPVOS_BURST_AT_QUAD`; jobs 1 and 2 then get antenna 0's address and fetch the other three a stride further on each. The
+   measurement is the 5 MHz program's for four (`FPVOS_BURST_AT_COV4`, 29 words); a symbol's samples are fetched ring by ring, turned by
+   each antenna's own factor and added. An antenna whose samples lie further on can have its offset at `FPVOS_BURST_AT_LANES`; on a
+   link none does (see below), the bridge writes zeros. In the simulator the three new cases (four antennas at MCS 6, 6 dB and MCS 8,
+   9 dB, two antennas at 6 dB for comparison) give the C model's bits; the symbol costs 23,958 packets against 22,203 with two. The
+   image for m = 4 is 127,776 B of 131,072: the measurement's repeated parts became subroutines to make room.
+   **A ring shorter than a burst** (four antennas at 40 MHz: 1 ms against 1.3 ms). The first half's code words had to be done before the
+   ring went over symbol 15, which left them about a third of the passes: words wrong at MCS 8 and 10 in 1 of 100 (shown with two
+   antennas given that little time: 34 of 5,289 against 1 of 8,014). Now the DSP first only keeps the second half's samples as they
+   come, turned and added up (job 2 with `FPVOS_BURST_KEEP`, 5,014 packets a symbol, 8 KB each in SHARERAM at `dsp_burst_stash_base`),
+   the first half is corrected without that limit, and the second goes on from what was kept (`FPVOS_BURST_KEPT`); `burst_keeps()` in
+   the bridge. The first half reaches the host about 0.5 ms later for it. The simulator's case 19 does it that way, with the ring wiped
+   in between.
+   **Bench** (2026-12-25, P1 at 25 mW next to the goggles, fixed width, 20 s each, after both fixes): 40 MHz with four antennas twice:
+   3,815 and 3,803 bursts, none missed, 0 of 8,026 and 0 of 8,019 words wrong at MCS 10, 1 broken picture in the two runs; two
+   antennas in between: 1 of 8,021. 20 MHz with four: 2,865 bursts, 0 of 6,124, no broken picture. The first runs had antenna 0 one
+   sample on at 20 MHz, taken from the recorder: its weight was 0. Stepping through offsets on a link (antennas 0 and 2, 0 to 2
+   samples, both widths) showed that any offset takes an antenna's weight away, so there is none; what the recorder saw was its own.
+   **The menu's session uses all four** (`--quad`, 2026-12-25). First session, 119 s of it read (another air unit, 200 mW, moved
+   about): login, 8 width changes between 20 and 40 MHz, no burst missed, 2 broken pictures, all four antennas with weight and their
+   gains following. 10 MHz with four has never run. **Open: at 20 MHz the ring was overrun 14 times**, all while the signal was weak
+   and the first half took many passes (longest job 453 us); none at 40 MHz, where the second half is kept first. The ring holds 2 ms
+   at 20 MHz and a burst lasts 2.6 ms, so the second half is kept first there too now (`burst_keeps()`: whenever the ring is shorter
+   than a burst; the first half comes about 1 ms later at 20 MHz for it). Installed without a bench run.
+   Open: the signal on the bench is strong, so nothing here says what four antennas gain at a distance; the change to 40 MHz costs
+   more with four (the burst is searched once or twice and the ring is overrun 4 times at the start, against 0 searches and 1 or 2
+   with two antennas); the gain control with four on a wide link was not looked at; not flown.
+   **The capture at 22.4 and 44.8 MS/s** (2026-12-25, P1 on the bench, `~/fpvos-bench/quad`). The bench's recorder takes all four antennas
+   with `--quad`: `FPVOS_JOIN_PROBE=6 FPVOS_JOIN_PROBE_WIDTH=20` or `=40`, 16 bit through the `0x52110000` capture (`S2_WIDE_QUAD`), or with
+   `FPVOS_JOIN_PROBE_PACKED=1` 8 bit through the ring as it is (`S2_WIDE_PACKED`); 83 captures a run, the link held in all of them.
+   How alike two antennas' samples are where both hold a burst (1: the same signal at the same place; median of the captures):
+
+   | | 0-1 | 0-2 | 0-3 | 1-2 | 1-3 | 2-3 |
+   |---|---|---|---|---|---|---|
+   | 8 bit, 22.4 MS/s | 0.80 | 0.79 | 0.77 | 0.88 | 0.81 | 0.92 |
+   | 8 bit, 44.8 MS/s | 0.85 | 0.62 | 0.37 | 0.63 | 0.46 | 0.93 |
+   | 16 bit, 22.4 MS/s | 0.65 | 0.63 | 0.54 | 0.89 | 0.67 | 0.90 |
+   | 16 bit, 44.8 MS/s | 0.68 | 0.86 | 0.89 | 0.81 | 0.89 | 0.53 |
+
+   So **both work at both rates.** At 16 bit each antenna alone holds a clean burst: the symbols' prefix against their end gives 22 to 27 dB
+   at 20 MHz and 23 to 25 dB at 40 MHz on every one of the four. In these recordings one antenna lies a sample off the others (antenna 0 by +1 at
+   22.4 MS/s); the 16-bit rows are taken at the best shift. On a link no antenna is off (above), so that is the recorder's doing.
+   The first 16-bit recordings looked broken (antennas that did not match, long stretches of nothing) because the recorder did not stop
+   the capture: `+0xd0 = 0` alone leaves it running, so each of the twelve parts was copied at another moment. It takes the L1C's whole
+   stop (`+0xd0 = 0, +0x24 = 0, +0xd8 = 1, +0xdc = 1`); with it all four rings end at the same sample (checked with marked memory).
+   One 20 MHz run of five ended after three captures ("duplex stream ended early"), not seen again in the two repeats.
+   Not done: a burst out of a recording through the C model. A 16-bit ring holds 2 ms at 22.4 MS/s and 1 ms at 44.8, less than a burst of
+   2.6 ms, so the DSP has to take its samples while the ring runs, as it does with two antennas.
+   On the way: the probe with a width never began since the rate is the modem's (c28af87), because the modem reads no bursts then; it asks for
+   MCS 6 by itself now. And an antenna that was off took the most gain there is when it came on, and clipped; it takes the others' now.
 6. The start in the modem too: in work. Finding the rhythm and learning symbol 0's signs are still the ARM's, from samples
    and symbols.
 7. Pairing from the menu, and longer runs. Comes first.

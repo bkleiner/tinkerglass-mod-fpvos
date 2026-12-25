@@ -16,6 +16,7 @@
 #define FPVOS_BURST_HALF      12     /* data symbols of a half burst, which has 4 m pairs of code words */
 #define FPVOS_BURST_PAIRS     16
 #define FPVOS_BURST_ANTS      2
+#define FPVOS_BURST_ANTS_MOST 4      /* with all four, 16 bits each, an antenna has a ring of its own */
 
 /* A symbol's window begins in the middle of its prefix. The samples' turn, conjugated, is made of two parts for each antenna:
  * sample 64 c + b by FINE[b] times COARSE[antenna][c], which has the antenna's weight in it. The bridge makes them; the header
@@ -25,6 +26,8 @@
 #define FPVOS_BURST_LEAD      128    /* [3] */
 #define FPVOS_BURST_TIMES     131    /* the samples' shift up, before their offsets come off: fpvos_burst_times() */
 #define FPVOS_BURST_TURN_WORDS 132
+#define FPVOS_BURST_COARSE2   136    /* [2][32]: antennas 2 and 3, when there are four. (The four words before are the offsets') */
+#define FPVOS_BURST_TURN_WORDS4 200
 
 /* The DSP's numbers of a burst, in words, by the header and then for each data symbol: the pilots' sum (2), that as used, how
  * often it was doubled for that */
@@ -72,7 +75,17 @@
 #define FPVOS_BURST_AT_HEAD   0x3c0
 #define FPVOS_BURST_AT_COV    0x480
 #define FPVOS_BURST_AT_TURNS  0x4c0
-#define FPVOS_BURST_AT_DC     0x6d0
+#define FPVOS_BURST_AT_DC     0x6d0   /* [2], or [4] */
+/* Four antennas, 16 bits each, a ring an antenna (FPVOS_BURST_STRIDE bytes from one to the next): AT_QUAD is not 0. Jobs 1 and 2 then have
+ * antenna 0's address, its ring's end and size; AT_LANES: how many bytes later each antenna's own sample is (0 or more; the capture's
+ * lanes are a sample apart). Job 1 leaves what fpvos_comb_read_n(, 4,) reads at AT_COV4. The turn's table has FPVOS_BURST_TURN_WORDS4. */
+#define FPVOS_BURST_AT_QUAD   0x138
+#define FPVOS_BURST_AT_LANES  0x140   /* [4] */
+#define FPVOS_BURST_AT_COV4   0x2300  /* [29] */
+#define FPVOS_BURST_STRIDE    179200
+#define FPVOS_BURST_STASH_FROM 15     /* job 2's a1 | FPVOS_BURST_KEEP: only keep these symbols' samples (four antennas); | FPVOS_BURST_KEPT: go on from those */
+#define FPVOS_BURST_KEEP      0x10000
+#define FPVOS_BURST_KEPT      0x20000
 #define FPVOS_BURST_AT_SYM0   0x8000 /* the two symbols 0 there are, a row each: the air unit's own, the one without a link */
 #define FPVOS_BURST_AT_SAID   0x36800 /* the three header symbols by the channel, row after row, until the next symbols come */
 #define FPVOS_BURST_MAGIC     0xb    /* times the other one's, bit by bit */
@@ -134,20 +147,27 @@ static inline uint32_t fpvos_burst_times(uint32_t power) {
     return s;
 }
 
-/* The turn for a carrier `step` (1/2^32 of a turn a sample), the antennas' weights w (2^15 is 1), symbols of `symbol` samples */
-static inline void fpvos_burst_turns(int32_t step, const int32_t w[FPVOS_BURST_ANTS][2], uint32_t symbol, uint32_t times, volatile uint32_t *to) {
+/* Where antenna a's part of the turn is */
+static inline uint32_t fpvos_burst_coarse(uint32_t a) { return a < 2u ? FPVOS_BURST_COARSE + 32u * a : FPVOS_BURST_COARSE2 + 32u * (a - 2u); }
+
+/* The turn for a carrier `step` (1/2^32 of a turn a sample), the weights w of `ants` antennas (2 or 4; 2^15 is 1), symbols of `symbol`
+ * samples. With four it is FPVOS_BURST_TURN_WORDS4 words. */
+static inline void fpvos_burst_turns_n(int32_t step, const int32_t w[][2], uint32_t ants, uint32_t symbol, uint32_t times, volatile uint32_t *to) {
     to[FPVOS_BURST_TIMES] = times;
     for (uint32_t b = 0u; b < 64u; b++) to[FPVOS_BURST_FINE + b] = fpvos_turn16(0u - (uint32_t)step * b, 32767);
     for (uint32_t c = 0u; c < 32u; c++) {
         int32_t re, im;
         fpvos_turn(0u - (uint32_t)step * 64u * c, &re, &im);
         re >>= 15, im >>= 15;
-        for (uint32_t a = 0u; a < FPVOS_BURST_ANTS; a++) {
+        for (uint32_t a = 0u; a < ants; a++) {
             const int32_t x = (re * w[a][0] - im * w[a][1] + (1 << 14)) >> 15, y = (re * w[a][1] + im * w[a][0] + (1 << 14)) >> 15;
-            to[FPVOS_BURST_COARSE + 32u * a + c] = ((uint32_t)x & 0xffffu) | (uint32_t)y << 16;
+            to[fpvos_burst_coarse(a) + c] = ((uint32_t)x & 0xffffu) | (uint32_t)y << 16;
         }
     }
     for (uint32_t k = 0u; k < 3u; k++) to[FPVOS_BURST_LEAD + k] = fpvos_turn16((uint32_t)step * k * symbol + (k ? FPVOS_BURST_SYM0_TURN : 0u), 16384);
+}
+static inline void fpvos_burst_turns(int32_t step, const int32_t w[FPVOS_BURST_ANTS][2], uint32_t symbol, uint32_t times, volatile uint32_t *to) {
+    fpvos_burst_turns_n(step, w, FPVOS_BURST_ANTS, symbol, times, to);
 }
 
 #endif
