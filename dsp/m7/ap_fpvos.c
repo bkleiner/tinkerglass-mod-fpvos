@@ -2267,7 +2267,7 @@ static void burst_pairs(void) {
     left = (left - (int32_t)(pairs - p) * BURST_PAIR_US) / BURST_PASS_US;
     left = left < 0 ? 0 : left > (int32_t)most ? (int32_t)most : left;
     BURST_DSP(DSP_MB + 0x18u) = p + now == pairs ? to : 0u;
-    burst_job(BURST_CORRECT, 3u, (rate < 3u ? (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE : (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE) + fpvos_burst_cells(rate, p), p | now << 8,
+    burst_job(BURST_CORRECT, 3u, (fpvos_burst_high(rate) ? (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE : (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE) + fpvos_burst_cells(rate, p), p | now << 8,
               to + FPVOS_BURST_BITS + 64u * vecs * p, (uint32_t)left);
 }
 
@@ -2397,20 +2397,20 @@ static uint32_t burst_step(void) {
         }
     }
     if (was == BURST_CORRECT || (was == BURST_WINDOWS && g_b.state == BURST_PAIRS)) {
-        const uint32_t pairs = fpvos_burst_pairs(BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), t->s.m); /* 0: a rate the DSP has no words for */
+        const uint32_t pairs = fpvos_burst_pairs(BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), t->s.m);
         if (was == BURST_CORRECT) {
-            for (uint32_t p = g_b.pair; p < g_b.pair + 2u && p < pairs; p++) g_correct_passes += BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_TOOK + p));
+            for (uint32_t p = g_b.pair; p < g_b.pair + 2u && p < pairs; p++) g_correct_passes += fpvos_burst_took(BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p)));
             g_b.pair += 2u;
         }
         if (g_b.pair >= pairs) {
             if (pairs) fpvos_loop_heard_wide(&g_loop, &BURST_DSP(FPVOS_BURST_AT_HEAD));
             uint32_t wrong = !pairs;
-            for (uint32_t p = 0u; p < pairs; p++) wrong |= BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p));
+            for (uint32_t p = 0u; p < pairs; p++) wrong |= fpvos_burst_fails(BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p)));
             /* Its packet's number tells whether it is still wanted: one that has come whole is not asked for again */
             uint8_t seq = 0u;
             const uint32_t rate = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE);
             uint32_t kind = !pairs ? 0u : fpvos_lost_number((const volatile uint16_t *)(uintptr_t)(BURST_OUT(g_b.made) + 64u + FPVOS_BURST_BITS),
-                                                            FPVOS_BURST_VECS(rate) == 7u, &seq);
+                                                            FPVOS_BURST_VECS(rate), &seq);
             if (!g_b.half) g_hurt.bursts++;
             for (uint32_t i = 0u; i < 2u; i++) { /* bench: has one that was made unreadable come again? */
                 if (!g_hurt.left[i]) continue;

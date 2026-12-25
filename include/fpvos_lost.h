@@ -112,11 +112,11 @@ static inline uint32_t fpvos_lost_block(fpvos_lost *l, int known, uint8_t seq, i
 }
 
 /* The header of the packet in half a burst of a wide link, from the words as the DSP's program leaves them (ar8030_words_bits()):
- * 16 vectors' signs in one, a row of them each, the two words of a pair in turn. `r34`: the code is rate 3/4.
+ * 16 vectors' signs in one, a row of them each, the two words of a pair in turn. `vecs`: FPVOS_BURST_VECS(), by the code: 5 = rate 1/2, 6 = 2/3, 7 = 3/4.
  * Returns 0: none that can be read; 1: a packet with contents, and its number; 2: one without. */
 #define FPVOS_LOST_HEAD     (5u + 8u + 4u * 16u)    /* bytes: the part's, the packet's, its 16 contents at most */
-static inline uint32_t fpvos_lost_number(const volatile uint16_t *packed, uint32_t r34, uint8_t *seq) {
-    const uint32_t from = r34 ? 108u : 72u, to = (from + 15u) / 16u;
+static inline uint32_t fpvos_lost_number(const volatile uint16_t *packed, uint32_t vecs, uint8_t *seq) {
+    const uint32_t from = vecs == 7u ? 108u : vecs == 6u ? 96u : 72u, to = vecs;
     uint8_t s[15], raw[FPVOS_LOST_HEAD];
     static const uint8_t k_start[15] = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1 }; /* ar8030_data_scrambler() */
     for (uint32_t i = 0u; i < 15u; i++) s[i] = k_start[i];

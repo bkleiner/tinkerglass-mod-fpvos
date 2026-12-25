@@ -63,7 +63,7 @@ _Static_assert(FPVOS_LDPC_SETS == FPVOS_WORDS_RATES && FPVOS_WIDE_RATE_COUNT == 
 #define FPVOS_PART_HEADER     5u     /* a block's parts (two at MCS 6, three at MCS 10, else one): this, contents, CRC-16 */
 #define FPVOS_PART_CRC        2u
 #define FPVOS_DATA_MAX        (12 * AR8030_LDPC_N * 2 / 3) /* data bits in a block, MCS 10 */
-#define FPVOS_WIDE_DATA_MAX   (2 * FPVOS_BURST_PAIRS * AR8030_LDPC_N * 3 / 4) /* of a wide link, MCS 8 at 20 and 40 MHz */
+#define FPVOS_WIDE_DATA_MAX   (2 * FPVOS_BURST_PAIRS * AR8030_LDPC_N * 2 / 3) /* of a wide link, MCS 10 at 20 and 40 MHz */
 
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -615,13 +615,14 @@ static void wide_slot(fpvos_rx *rx, const uint8_t *slot) {
     }
     rx->wide_missed = missed;
     if (r < 1u || r > FPVOS_BURST_RATES || half > 1u || (pairs != fpvos_burst_pairs(r, 4u) && pairs != fpvos_burst_pairs(r, 2u) && pairs != fpvos_burst_pairs(r, 1u)) || !pairs) return;
-    static const uint8_t k_rate[FPVOS_BURST_RATES] = { 2, 3, 0, 1, FPVOS_LDPC_BASE, FPVOS_LDPC_SLOW }; /* to k_ldpc_mcs[] */
+    static const uint8_t k_rate[FPVOS_BURST_RATES] = { 2, 3, 0, 1, FPVOS_LDPC_BASE, FPVOS_LDPC_SLOW, 4 }; /* to k_ldpc_mcs[] */
     const size_t rate = k_rate[r - 1u], parts = pairs / (k_ldpc_code[rate] == AR8030_LDPC_R34 ? 4u : 2u);
     const size_t n = 2u * pairs * (size_t)(AR8030_LDPC_N - ar8030_ldpc_checks(k_ldpc_code[rate])) / 8u;
     int whole = 1, macs = 0;
     for (uint32_t p = 0u; p < pairs; p++) {
-        if (rd_le32(head + 4u * (FPVOS_BURST_H_FAILS + p))) whole = 0;
-        rx->stats.passes += rd_le32(head + 4u * (FPVOS_BURST_H_TOOK + p));
+        const uint32_t w = rd_le32(head + 4u * (FPVOS_BURST_H_FAILS + p));
+        if (fpvos_burst_fails(w)) whole = 0;
+        rx->stats.passes += fpvos_burst_took(w);
     }
     ar8030_words_bits(slot + 64u + FPVOS_BURST_BITS, k_ldpc_code[rate], (int)pairs, rx->wide_data);
     const int ok = take_data(rx, rx->wide_data, n, parts ? parts : 1u, whole, (int)half, &macs);

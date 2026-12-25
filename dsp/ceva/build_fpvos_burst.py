@@ -7,7 +7,7 @@ It lies in program memory behind build_fpvos_dsp.py's program. Its loader goes o
 5 MHz one begins. The data memory is not enough for both: job OP_OTHER of either fetches the other's constants from the images, which
 stay in SHARERAM, and starts it. No reset is needed for that. Unlike build_fpvos_dsp.py's, which works on blocks of 1 ms, it takes a burst symbol by symbol out of the sample ring, and corrects
 a half burst a few pairs of code words at a time, so that our reply's symbols can go in between. m = 1 (5 MHz), 2 (10) or 4 (20 and
-40 MHz) times 432 used tones; all rates but MCS 10. service/ar8030_burst.c is the same in C, from the transformed symbols on bit for bit;
+40 MHz) times 432 used tones; all rates, though the bridge does not ask for MCS 10 yet. service/ar8030_burst.c is the same in C, from the transformed symbols on bit for bit;
 include/fpvos_burst.h is what it shares with the AP bridge and the host.
 
     build_fpvos_burst.py            simulate its jobs with the timing checks on, then write the files
@@ -78,28 +78,33 @@ HEAD = NUM + 4 * D["NUM_WORDS"]
 COV = 0x480
 TURNS = 0x4C0
 DC = TURNS + 4 * D["TURN_WORDS"]
-CHAN, POWER, PILOTS, SEQ, SYM0, FFT_TABLES, DECODE, EVERY = 0x800, 0x2400, 0x4000, 0x6400, 0x8000, 0xB780, 0xF680, 0xFC00
+CHAN, POWER, PILOTS, SEQ, SYM0, FFT_TABLES, DECODE, EVERY = 0x800, 0x2400, 0x3F00, 0x6300, D["AT_SYM0"], 0xB480, 0xF380, 0xFC00
 TURN = 0x10000
 WORK, PLANES = 0x14000, D["PLANES"]
 # while a symbol is at work
 WINDOW, SAMPLES, BINS, SCRATCH, TONES, SIGN_ROW, VALUES, OVERS, SUMS = 0x14000, 0x18400, 0x1A800, 0x1C800, 0x1E840, 0x20400, 0x22000, 0x23C00, 0x25800
+INNERS, NOWHERE = BINS, SCRATCH      # MCS 10, once the row is made
+SIX_PLANES = ((VALUES, 0), (INNERS, 0), (OVERS, 1), (OVERS, 0), (VALUES, 1), (INNERS, 1))    # where each comes from, I or Q: bits 0, 2, 4, 1, 3, 5
 HEADS, HEAD_STEP, SUM, CHAN0, SIGNED, SAID = PLANES, 0x1C00, PLANES + 0x5480, PLANES + 0x7000, PLANES + 0x8C00, PLANES + 0xA800     # nothing is in the planes then
 # The channel by the pilots, 20 and 40 MHz only (emit_follow()). The first ones are for good, the others while a symbol is at work
 NODE_TAB, RAMP, ONE = 0x2AA00, 0x2B500, 0xFC80      # [6][112], a vector, 31 words
 PILOT_X, PILOT_H, OFF, EVEN, NODE_A, NODE_B, NODES, BROAD, FOLD, NODE_AT = 0x25C00, 0x25E00, 0x26040, 0x26240, 0x26400, 0x26600, 0x26800, 0x26A00, 0x25900, 0x25A00
 NODE_ROW = 7 * 64
 assert (NUM, HEAD, COV, TURNS, DC) == tuple(D[f"AT_{n}"] for n in ("NUM", "HEAD", "COV", "TURNS", "DC"))
-assert (SAID, SYM0) == (D["AT_SAID"], D["AT_SYM0"])     # the bridge looks there
+assert SAID == D["AT_SAID"]     # the bridge looks there
 assert HEAD + 4 * D["HEAD_WORDS"] <= COV and COV + 36 <= TURNS and TURNS + 4 * D["TURN_WORDS4"] <= CHAN and PLANES + 4 * 12 * 6912 <= 0x7D000
 assert CHAN + 4 * 1728 <= COV4 and COV4 + 4 * 29 <= POWER and LANES + 16 <= FFT_OUT
 TAKEN = 1408
 QUARTER = TAKEN * 4                 # an antenna's samples of a measurement, with four
 LATE = 16                           # so many bytes more are fetched of an antenna's ring: its samples can be up to 12 bytes on (LANES)
 QSTEP = QUARTER + 64
-CODES = ("r12", "r34")
+CODES = ("r12", "r34", "r23")
+SIX = 7                             # MCS 10's rate: six bits a tone
 RATES = {1: (0, 440, D["MOST"], 0), 2: (1, 260, D["MOST"], 0), 3: (0, 440, D["MOST"], 1), 4: (1, 260, D["MOST"], 1), 5: (0, 500, D["MOST_BASE"], 1),
-         6: (0, 500, D["MOST_BASE"], 2)}    # code, so many checks fail at first: noise or another rate, passes for a pair, thin tables
-PAIRS_OF = lambda rate, m: (4 * m, 4 * m, 2 * m, 2 * m, m, m // 2)[rate - 1]
+         6: (0, 500, D["MOST_BASE"], 2), SIX: (2, 330, D["MOST"], 0)}   # code, so many checks fail at first: noise or another rate, passes for a pair,
+                                                                        # tables of a pair, 0: one of the kind for MCS 6, 8 and 10 (emit_high())
+PAIRS_OF = lambda rate, m: (4 * m, 4 * m, 2 * m, 2 * m, m, m // 2, 6 * m)[rate - 1]
+assert max(most for _, _, most, _ in RATES.values()) < 16   # in the head beside the failing checks
 assert len(RATES) == D["RATES"]
 LIMIT = wk.LIMIT
 # How the new kernels are put in order: search()'s
@@ -117,7 +122,8 @@ class Pairs:
 
 
 BEND = D["AT_BEND"]                 # the bridge's: the transmitter's flaws, 20 and 40 MHz only
-assert RAMP + 64 <= BEND and BEND + 4 * W["WORDS"] <= PLANES
+ODDS = 0x2B620                      # for each code and column: which of the vectors at EVERY has ones where FPVOS_BURST_ODD is
+assert RAMP + 64 <= BEND and BEND + 4 * W["WORDS"] <= ODDS and ODDS + 4 * 24 * len(CODES) <= PLANES
 # emit_still(): the symbol's points with nothing around them, what is off, its sum of parts, a row of 128 bytes for each tone away. What is left
 # of the samples and the transform lies there, nothing of the next symbol yet
 POINTS, OFFS, PARTS, AWAY = SAMPLES + 64, BINS, SCRATCH, WINDOW
@@ -150,7 +156,7 @@ class Tables(ctypes.Structure):
         _fields_ = [("at", ctypes.c_uint16), ("positive", ctypes.c_uint8)]
     _fields_ = [("m", ctypes.c_int), ("tones", ctypes.c_int), ("fft", ctypes.c_int), ("symbol", ctypes.c_int), ("pilots", ctypes.c_uint16 * 96 * 24),
                 ("signs", ctypes.c_int8 * 96 * 24), ("turned", ctypes.c_uint8 * 1728 * 24), ("sym0", ctypes.c_int8 * 1728 * 2), ("marks", ctypes.c_int), ("mark", Mark * 56),
-                ("rates", ctypes.c_uint8), ("cells", ctypes.c_uint32 * (16 * 2304) * 2), ("thin", ctypes.c_uint32 * (24 * 1152))]
+                ("rates", ctypes.c_uint8), ("cells", ctypes.c_uint32 * (56 * D["THIN"])), ("thin", ctypes.c_uint32 * (24 * 1152))]
 
 
 def c_code() -> ctypes.CDLL:
@@ -176,15 +182,16 @@ def constants(s: Shape, t: Tables) -> list[tuple[int, bytes]]:
     word = lambda sg: struct.pack("<2h", sg * D["SYM0_RE"], sg * D["SYM0_IM"])
     sym0 = b"".join(word(t.sym0[w][i]) for w in (0, 1) for i in range(n))
     every = struct.pack("<32I", *([0xFFFFFFFF, 0] * 8 + [0, 0xFFFFFFFF] * 8))
-    out = [(PILOTS, pilots), (SEQ, signs), (SYM0, sym0), (EVERY, every), (FFT_TABLES, s.tables.blob), (DECODE, s.code_blob)]
+    odds = b"".join(struct.pack("<I", EVERY + 64 * (turn % 2)) for code in CODES for turn in ldpc.frames(ldpc.base_matrices()[code]))
+    out = [(PILOTS, pilots), (SEQ, signs), (SYM0, sym0), (EVERY, every), (FFT_TABLES, s.tables.blob), (DECODE, s.code_blob), (ODDS, odds)]
     if s.m == 4:
         out += follow_tables(t)
     ends = sorted(out)
-    assert all(a + len(x) <= b for (a, x), (b, _) in zip(ends, ends[1:])) and (ONE + 31 * 4 if s.m == 4 else EVERY + len(every)) <= TURN
+    assert all(a + len(x) <= b for (a, x), (b, _) in zip(ends, ends[1:])) and EVERY + len(every) <= TURN and ONE + 31 * 4 <= TURN
     # In whole 32 bytes: the code behind them in the image must begin at such a place in SHARERAM (tried: from others the chip loads it wrongly)
     out = [(a, x + bytes(-len(x) % 32)) for a, x in out]
     ends = sorted(out)
-    assert all(a + len(x) <= b for (a, x), (b, _) in zip(ends, ends[1:])) and (ONE + 31 * 4 if s.m == 4 else EVERY + len(every)) <= TURN
+    assert all(a + len(x) <= b for (a, x), (b, _) in zip(ends, ends[1:])) and EVERY + len(every) <= TURN and ONE + 31 * 4 <= TURN
     return out
 
 
@@ -1557,6 +1564,19 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     a.label("points_left")
     wk.kernel(a, "left4", vecs // 3, "points_left_end")
     a.label("points_done")
+    load(a, num("RATE"), 3)
+    a.sub_imm(3, SIX, 3)
+    a.nop(5)
+    if_zero(a, 3, "points_six")
+    jump(a, "points_all")
+    a.label("points_six")
+    a.vmovi(-1, 2)
+    for r, at in ((0, OVERS), (2, POWER), (1, INNERS)):
+        a.mov32_r(at, r)
+    a.mov32_r(64, "s0")
+    a.nop(5)
+    wk.kernel(a, "middle", vecs // 3, "points_middle_end")
+    a.label("points_all")
     load(a, SYM, 2)
     a.sub_imm(2, 9, 3)                  # below 0: one of the first six of the first half
     a.sub_imm(2, 15, 4)
@@ -1579,6 +1599,10 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
     fill_const(a, 0xFFFF0000, "vi7")
     a.vmovi(16, 1)
     a.vmovi(-16, 2)
+    load(a, num("RATE"), 3)
+    a.sub_imm(3, SIX, 3)
+    a.nop(5)
+    if_zero(a, 3, "six_planes")
     load(a, OUT, 5)
     a.sub_imm(5, 6, 6)
     a.nop(5)
@@ -1600,6 +1624,27 @@ def emit_symbol(a: ca.CevaAsm, s: Shape, t: Tables) -> None:
                 a.mov32_r(src, 0)
                 a.call_label(f"{name}_{'iq'[q]}")
                 a.nop(2)
+        jump(a, "symbol_done")
+
+    # MCS 10: a value is there once, the first six symbols' in low halves. What the rows' code has for the other place goes to NOWHERE
+    a.label("six_planes")
+    load(a, OUT, 5)
+    a.sub_imm(5, 6, 6)
+    a.nop(5)
+    if_negative(a, 6, "six_first", 7)
+    for name, first in (("join", False), ("split", True)):
+        if first:
+            a.label("six_first")
+        for i, (src, q) in enumerate(SIX_PLANES):
+            load(a, OUT, 5)
+            a.nop(1)
+            for r in (1,) if first else (2, 4):
+                pointer(a, r, PLANES + (6 * i - (0 if first else 6)) * row, 5, row)
+            for r in (2,) if first else (1, 3):
+                a.mov32_r(NOWHERE, r)
+            a.mov32_r(src, 0)
+            a.call_label(f"{name}_{'iq'[q]}")
+            a.nop(2)
         if not first:
             jump(a, "symbol_done")
     a.label("symbol_done")
@@ -2206,6 +2251,19 @@ def emit_scale(a: ca.CevaAsm, s: Shape) -> None:
     a.label("divide")
     divide(a, 191010960)
     a.label("divided")
+    load(a, num("RATE"), 3)
+    a.sub_imm(3, SIX, 3)
+    a.nop(5)
+    if_zero(a, 3, "less_six")
+    jump(a, "less_known")
+    a.label("less_six")                 # 4 / sqrt(42), not 2 / sqrt(10)
+    a.mov32_d(31978, 5)
+    a.nop(5)
+    a.mpy(6, False, 5, False, 6)
+    a.nop(6)
+    a.shift(6, -15, 6)
+    a.nop(5)
+    a.label("less_known")
     store(a, 6, num("LESS"))
 
 
@@ -2243,6 +2301,92 @@ def emit_thin(a: ca.CevaAsm, label: str, to: int) -> None:
     a.nop(5)
     wk.kernel(a, "unpack", D["THIN"] // 16 // 4, f"{label}_unpack")
     gather(a, to)
+
+
+def column(k: ldpc.Sched) -> None:
+    """A column's cells, r0, to their addresses, r1. r3: at EVERY, ones where a bit is in the planes' other half; a8: the next column's such
+    place. vc1 = 2, vc2 = -14; vi5 = the way to that half, vi6 = the cells' bits, vi7 = the planes."""
+    ones = k.ld(3)
+    here = k.alu("vadd32", k.alu("vand", ones, "vi5"), "vi7")
+    for _ in range(ldpc.VECS // 2):
+        w = k.ld(0)
+        for vc in (1, 2):
+            k.st(k.alu("vadd32", k.alu("vand", k.shr(w, vc, "lshift"), "vi6"), here), 1)
+    k.scalar("sc", lambda: ca.enc_mov_a_to_sc(8, "r3"), after=((ones, 5),), before_end=6)
+
+
+def swap(k: ldpc.Sched) -> None:
+    """32 bits' values, r1 to r2: the halves change places where the cell, r0, has its highest bit. vc0 = -15, vc1 = 16, vc2 = -16; vi6 = low halves."""
+    ones = k.shr(k.ld(0), 0)
+    low = k.alu("vand", ones, "vi6")
+    for mask, there, back in ((low, 2, 1), (k.alu("vxor", ones, low), 1, 2)):
+        x = k.ld(1)
+        differ = k.alu("vand", k.alu("vxor", x, k.shr(x, there, "lshift")), mask)
+        k.st(k.alu("vxor", k.alu("vxor", x, differ), k.shr(differ, back, "lshift")), 2)
+
+
+def emit_high(a: ca.CevaAsm, s: Shape) -> None:
+    """The values of the pair whose table is at IN to Pairs.raw, at MCS 6, 8 and 10"""
+    w = Pairs
+    cells = w.place.said                # the decoder needs it only later
+    load(a, IN, 0)
+    a.mov32_d(cells, 1)
+    a.mov32_d(4 * D["THIN"], 2)
+    a.nop(5)
+    a.call_label("dma_in")
+    a.nop(2)
+    load(a, IN, 0)
+    a.mov32_d(4 * D["THIN"], 2)
+    a.nop(5)
+    a.add(0, 2, 0)
+    a.nop(5)
+    store(a, 0, IN)
+    fill_const(a, w.planes, "vi7")
+    load(a, num("RATE"), 3)
+    a.sub_imm(3, SIX, 3)
+    a.nop(5)
+    if_zero(a, 3, "high_six")
+    fill_const(a, 0x3FFFC, "vi6")
+    fill_const(a, 24 * s.row, "vi5")
+    jump(a, "high_known")
+    a.label("high_six")
+    fill_const(a, 0x1FFFC, "vi6")
+    fill_const(a, 18 * s.row, "vi5")
+    a.label("high_known")
+    a.vmovi(2, 1)
+    a.vmovi(-14, 2)
+    load(a, CODE, 3)
+    a.nop(1)
+    pointer(a, 5, ODDS, 3, 4 * 24)
+    a.ldw(5, 9, post_inc=True)
+    a.mov32_r(cells, 0)
+    a.mov32_r(w.addr, 1)
+    a.nop(3)
+    a.mov_d_to_r(3, 9)
+    a.mov32_r(64, "s0")
+    a.nop(4)
+    k = ldpc.Sched(wk.free("vi5", "vi6", "vi7"))
+    k.end = "high_column"
+    column(k)
+    repeat(a, 24, "high_column")
+    a.ldw(5, 8, post_inc=True)          # alone: the chip does not stand such a load on LS1 beside a vector operation
+    scheduled(a, k, 2)
+    gather(a, w.raw)
+    load(a, num("RATE"), 3)
+    a.sub_imm(3, SIX, 3)
+    a.nop(5)
+    if_zero(a, 3, "high_swap")
+    jump(a, "gathered")
+    a.label("high_swap")
+    fill_const(a, 0xFFFF, "vi6")
+    a.vmovi(-15, 0)
+    a.vmovi(16, 1)
+    a.vmovi(-16, 2)
+    for r, at in ((0, cells), (1, w.raw), (2, w.raw)):
+        a.mov32_r(at, r)
+    a.nop(5)
+    piped(a, "high_swapped", 72, swap, wk.free("vi6"), 4)
+    jump(a, "gathered")
 
 
 def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
@@ -2341,19 +2485,7 @@ def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
     a.nop(2)
     jump(a, "gathered")
     a.label("thick")
-    load(a, IN, 0)
-    a.mov32_d(w.addr, 1)
-    a.mov32_d(9216, 2)
-    a.nop(5)
-    a.call_label("dma_in")
-    a.nop(2)
-    load(a, IN, 0)
-    a.mov32_d(9216, 2)
-    a.nop(5)
-    a.add(0, 2, 0)
-    a.nop(5)
-    store(a, 0, IN)
-    gather(a, w.raw)
+    emit_high(a, s)
     a.label("gathered")
     a.mov32_r(64, "s0")
     a.vxor("vi7", "vi7", "vi7")
@@ -2362,7 +2494,10 @@ def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
     load(a, CODE, 3)
     a.nop(1)
     if_zero(a, 3, "r12")
-    jump(a, "r34")
+    a.sub_imm(3, 1, 3)
+    a.nop(5)
+    if_zero(a, 3, "r34")
+    jump(a, "r23")
     bases = ldpc.base_matrices()
     for code in CODES:
         matrix, cols, vecs = bases[code], wk.DATA_COLS[code], wk.OUT_VECS[code]
@@ -2456,14 +2591,18 @@ def emit_pairs(a: ca.CevaAsm, s: Shape) -> None:
     a.nop(5)
     a.call_label("dma_out")
     a.nop(2)
-    for i, cell in ((D["H_FAILS"], FAILS), (D["H_TOOK"], TRIES)):
-        load(a, cell, 3)
-        load(a, PAIR, 2)
-        a.nop(1)
-        pointer(a, 1, HEAD + 4 * i, 2, 4)
-        a.nop(2)
-        a.stw(3, 1)
-        a.nop(2)
+    load(a, FAILS, 3)
+    load(a, TRIES, 5)
+    a.nop(1)
+    a.shift(5, 12, 5)
+    a.nop(5)
+    a.bor(5, 3)
+    load(a, PAIR, 2)
+    a.nop(1)
+    pointer(a, 1, HEAD + 4 * D["H_FAILS"], 2, 4)
+    a.nop(2)
+    a.stw(3, 1)
+    a.nop(2)
     load(a, PAIR, 2)
     load(a, LEFT, 3)
     a.add_imm(2, 1, 2)
@@ -2714,7 +2853,7 @@ def build(m: int, lib: ctypes.CDLL, first: bytes) -> tuple[bytes, bytes, ca.Ceva
 class State(ctypes.Structure):
     """ar8030_burst_state"""
     _fields_ = [("head", ctypes.c_uint32 * 1728 * 3), ("said", ctypes.c_uint32 * 1728 * 3), ("h", ctypes.c_uint32 * 1728), ("power", ctypes.c_int16 * 1728),
-                ("soft", ctypes.c_int16 * 1728 * 12 * 4), ("num", ctypes.c_int32 * D["NUM_WORDS"]), ("signs", ctypes.c_int), ("follow", ctypes.c_int), ("near", ctypes.c_int)]
+                ("soft", ctypes.c_int16 * 1728 * 12 * 6), ("num", ctypes.c_int32 * D["NUM_WORDS"]), ("signs", ctypes.c_int), ("follow", ctypes.c_int), ("near", ctypes.c_int)]
 
 
 # m, MCS, which symbol 0, SNR, how loud, antenna 1's share, the passes there are for a half burst
@@ -2723,15 +2862,16 @@ CASES = ((4, 3, 1, 7.0, 300.0, 0.5, 48), (4, 5, 0, 11.0, 60.0, 0.4, 48), (4, 0, 
          (4, 6, 0, 13.0, 300.0, 0.5, 96), (4, 8, 1, 16.5, 60.0, 0.4, 96), (4, 8, 0, 13.5, 700.0, 0.0, 40), (1, 6, 1, 12.0, 6.0, 0.5, 24), (1, 8, 0, 25.0, 900.0, 0.0, 24),
          (2, 8, 0, 17.0, 200.0, 0.4, 48),
          (4, 8, 0, 25.0, 300.0, 0.0, 96), (4, 6, 0, 14.0, 300.0, 0.0, 96),
-         (4, 6, 0, 6.0, 300.0, 0.0, 96), (4, 8, 1, 9.0, 300.0, 0.0, 96), (2, 6, 0, 6.0, 300.0, 0.0, 48))
-# From this one on: four antennas, each in a ring of its own, at a noise that one of them alone is not read through (test/ar8030_burst_test.c)
-QUAD_FROM = 18
+         (4, 6, 0, 6.0, 300.0, 0.0, 96), (4, 8, 1, 9.0, 300.0, 0.0, 96), (2, 6, 0, 6.0, 300.0, 0.0, 48),
+         (4, 10, 0, 12.5, 300.0, 0.0, 72), (4, 10, 1, 19.5, 60.0, 0.4, 72), (2, 10, 0, 20.0, 300.0, 0.4, 36), (1, 10, 1, 25.0, 300.0, 0.0, 18))
+# These: four antennas, each in a ring of its own, at a noise that one of them alone is not read through (test/ar8030_burst_test.c)
+QUADS = range(18, 22)
 KEPT = 19           # this one's second half is kept first (OP_SYMBOLS), and its ring is lost while the first is corrected
 QUAD_SIZE, QUAD_PHASE, QUAD_LATE = (1.0, 0.7, 0.9, 0.5), (0.7, 2.1, -1.3, 2.9), (0, 4, 0, 8)     # as there; bytes
 # For emit_follow(): a reflection that moves, its size and the symbol without a signal
 FOLLOWING = {16: (0.5, 5), 17: (0.25, -9)}
 # For emit_bend(): how squashed it is told a burst is, 2^12 is 1; for emit_still(): FPVOS_BEND_NEAR, if not as at 20 MHz
-BENDING = {1: 1400, 16: 500, 18: 500, KEPT: 1100}
+BENDING = {1: 1400, 16: 500, 18: 500, 22: 500, KEPT: 1100}
 NEAR = {11: 0, 12: W["NEAR_40"], 17: W["NEAR_40"], KEPT: W["NEAR_40"]}
 RING, RING_BYTES = K["iq_ring_base"], 8 * 89600
 
@@ -2783,7 +2923,7 @@ def verify_loaders(loaders, images, programs) -> None:
 
 def verify(case: int) -> None:
     m, mcs, which, snr, loud, share, passes = CASES[case]
-    quad = case >= QUAD_FROM
+    quad = case in QUADS
     lib = c_code()
     boot5, first, a5, words5, boot_words5 = base.build()
     boot, image, a, words, boot_words, s, t = build(m, lib, first)
@@ -2938,10 +3078,10 @@ def verify(case: int) -> None:
     st.follow = int(m == 4)             # that program always does, the others cannot
     st.signs = 1 - which if snr > 14 else which
     most, far, much = {"header": 0, "data": 0}, 0, collections.Counter()
-    rate = 1 + (6, 8, 3, 5, 0, -1).index(mcs)
+    rate = 1 + (6, 8, 3, 5, 0, -1, 10).index(mcs)
     code, pairs, thin = CODES[RATES[rate][0]], PAIRS_OF(rate, m), RATES[rate][3]
-    table = 9216 if not thin else 4 * D["THIN"] * thin
-    source = bytes(t.cells[rate - 1]) if not thin else bytes(t.thin)[4 * D["THIN"] * {3: 0, 4: 8, 5: 16, 6: 20}[rate]:]
+    table = 4 * D["THIN"] * max(thin, 1)
+    source = bytes(t.thin if thin else t.cells)[4 * D["THIN"] * {1: 0, 2: 16, SIX: 32, 3: 0, 4: 8, 5: 16, 6: 20}[rate]:]
     vecs, left = wk.OUT_VECS[code], passes
     for k in range(27):
         row = (ctypes.c_uint32 * 1728)()
@@ -2998,21 +3138,25 @@ def verify(case: int) -> None:
                 most["kept"] = max(most.get("kept", 0), job(OP_SYMBOLS, ring(lead + 8 + s.fft // 32 + j * s.symbol), j | 1 << 8 | 1 << 16, ring_end, ring_bytes))
             for lane in range(4):
                 sim.load_bytes(RING + lane * STRIDE, bytes(STRIDE))
-        for plane in range(4):
+        for i, plane in enumerate((0, 4, 3, 2, 1, 5) if rate == SIX else ()):
+            for d in range(6):
+                want = [(u & 0xFFFF) | (v & 0xFFFF) << 16 for u, v in zip(st.soft[plane][d][:s.tones], st.soft[plane][d + 6][:s.tones])]
+                assert read(PLANES + (6 * i + d) * s.row, s.tones) == want, (k, plane, d)
+        for plane in range(4 if rate != SIX else 0):
             for d in range(12):
                 want = [(u & 0xFFFF) | (v & 0xFFFF) << 16 for u, v in zip(st.soft[plane][d][:s.tones], st.soft[plane][(d + 6) % 12][:s.tones])]
                 assert read(PLANES + (12 * plane + d) * s.row, s.tones) == want, (k, plane, d)
         half = int(k == 26)
         cells, out, info = K["dsp_burst_thin_base" if thin else "dsp_burst_cells_base"], K["dsp_burst_out_base"] + 64 + D["BITS_AT"], K["dsp_burst_out_base"] + 64
         sim.load_bytes(cells, source[:table * pairs])
-        head, packed = (ctypes.c_uint32 * D["HEAD_WORDS"])(), (ctypes.c_uint8 * (16 * 448))()
+        head, packed = (ctypes.c_uint32 * D["HEAD_WORDS"])(), (ctypes.c_uint8 * (D["PAIRS"] * 448))()
         wrong = lib.ar8030_burst_decode(ctypes.byref(t), ctypes.byref(st), half, passes, head, packed)
         left, used = passes, 0
         for p in range(0, pairs, 2):
             if p == 2 or pairs < 3:
                 base.verify_reply(sim, job, __import__("random").Random(3), 0x73101870)
             used += job(OP_PAIRS, cells + table * p, p | min(2, pairs - p) << 8, out + 64 * vecs * p, left, info if p + 2 >= pairs else 0)
-            left = passes - sum(read(HEAD + 4 * D["H_TOOK"], pairs))
+            left = passes - sum(v >> 12 & 15 for v in read(HEAD + 4 * D["H_FAILS"], pairs))
         assert read(HEAD, D["HEAD_WORDS"]) == list(head), (read(HEAD, 48), list(head))
         assert read(info, D["NUM_WORDS"] + D["HEAD_WORDS"]) == read(NUM, D["NUM_WORDS"] + D["HEAD_WORDS"])
         assert b"".join(struct.pack("<I", v) for v in read(out, 16 * vecs * pairs)) == bytes(packed)[:64 * vecs * pairs]

@@ -305,14 +305,14 @@ static void test_rate(void) {
     } while (0)
 /* the same of a wide link, at MCS `mcs`: `bad` of the 20 fail */
 #define WIDE(mcs, took, bad) do { \
-        static const int in[FPVOS_BURST_RATES] = { 6, 8, 3, 5, 0, -1 }; \
+        static const int in[FPVOS_BURST_RATES] = { 6, 8, 3, 5, 0, -1, 10 }; \
         uint32_t head[FPVOS_BURST_HEAD_WORDS] = { 0u }, r = 0u; \
         while (in[r] != (mcs)) r++; \
         head[FPVOS_BURST_H_RATE] = r + 1u; \
         head[FPVOS_BURST_H_PAIRS] = fpvos_burst_pairs(r + 1u, 4u); \
-        for (uint32_t p = 0u; p < head[FPVOS_BURST_H_PAIRS]; p++) head[FPVOS_BURST_H_TOOK + p] = (took); \
+        for (uint32_t p = 0u; p < head[FPVOS_BURST_H_PAIRS]; p++) head[FPVOS_BURST_H_FAILS + p] = (took) << 12; \
         for (int j = 0; j < 20; j++) { \
-            head[FPVOS_BURST_H_FAILS] = j < (bad) ? 9u : 0u; \
+            head[FPVOS_BURST_H_FAILS] = (took) << 12 | (j < (bad) ? 9u : 0u); \
             fpvos_loop_heard_wide(&l, head); \
         } \
     } while (0)
@@ -355,22 +355,22 @@ static void test_rate(void) {
     WIDE(3, 1u, 0);
     LOOK();
     assert(!l.width.waits && l.rate.wide == 4u && l.rate.received == fpvos_rate_index(3) && !l.width_left);
-    /* the other image counts the rates in another order, and has up to 16 pairs */
-    static const int as[FPVOS_BURST_RATES] = { 6, 8, 3, 5, 0, -1 };
+    /* the other image counts the rates in another order, and has up to 24 pairs */
+    static const int as[FPVOS_BURST_RATES] = { 6, 8, 3, 5, 0, -1, 10 };
     for (uint32_t i = 0u; i < FPVOS_BURST_RATES; i++) {
         const int at = fpvos_rate_index(as[i]), stat = k_fpvos_rate[at].stat;
         const uint64_t all = l.blocks[stat], bad = l.failed[stat], passes = l.passes;
         fpvos_rate_go(&l.rate, at, now);
         WIDE(as[i], 1u, 0);
         assert(l.blocks[stat] == all + 20u && l.failed[stat] == bad && l.passes == passes + 20u * fpvos_burst_pairs(i + 1u, 4u));
-        const uint32_t is = l.falls;
+        const uint32_t is = l.falls, down = as[i] > 0 && at <= FPVOS_RATE_WIDE_TOP; /* (MCS 10 is read on a wide link, but not wanted yet, nor watched) */
         WIDE(as[i], 1u, 2);             /* one bad burst is nothing yet, three half bursts in a row are */
         assert(l.falls == is);
         WIDE(as[i], 1u, 3);
-        assert(l.falls == is + (as[i] > 0) && l.failed[stat] == bad + 5u);
-        assert(l.rate.target == (as[i] > 0 ? fpvos_rate_lower(&l.rate, at) : at)); /* (a wide link does without MCS 5) */
+        assert(l.falls == is + down && l.failed[stat] == bad + 5u);
+        assert(l.rate.target == (down ? fpvos_rate_lower(&l.rate, at) : at)); /* (a wide link does without MCS 5) */
     }
-    /* MCS 10 is not read on a wide link: it is not wanted there */
+    /* a wide link leaves MCS 10 at the next look */
     fpvos_rate_go(&l.rate, top, now);
     LOOK();
     assert(l.rate.target == FPVOS_RATE_WIDE_TOP);

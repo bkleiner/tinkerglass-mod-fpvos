@@ -1,4 +1,4 @@
-/* A few of the air unit's samples, out of a flight, without costing the link anything: a second half at MCS 6 leaves 2 KB of its slot on USB
+/* A few of the air unit's samples, out of a flight, without costing the link anything: a second half at MCS 6 leaves 4 KB of its slot on USB
  * free. With four antennas at 20 and 40 MHz the bridge puts some of that half's samples there, which the DSP has kept: turned and added up,
  * not corrected yet. What was sent the same slot tells, so the rest is what the air unit and the way did to it.
  *
@@ -21,7 +21,10 @@
 #define FPVOS_PEEK_POWERS  48   /* [4]: the antennas' */
 #define FPVOS_PEEK_INFO    64
 #define FPVOS_PEEK_SAMPLES 448  /* words, I | Q << 16 */
-typedef char fpvos_peek_fits[64 + 4 * (FPVOS_PEEK_AT + FPVOS_PEEK_INFO + FPVOS_PEEK_SAMPLES) <= FPVOS_BURST_SLOT_TLM ? 1 : -1];
+/* What the host keeps of a slot: so much, the telemetry at the end */
+#define FPVOS_PEEK_FILE    8192
+#define FPVOS_PEEK_FILE_TLM 7936
+typedef char fpvos_peek_fits[64 + 4 * (FPVOS_PEEK_AT + FPVOS_PEEK_INFO + FPVOS_PEEK_SAMPLES) <= FPVOS_PEEK_FILE_TLM ? 1 : -1];
 
 /* Which piece the n-th one is: symbols 15 to 26 in turn, and all parts of them */
 static inline uint32_t fpvos_peek_where(uint32_t n) { return (15u + n % 12u) | (n / 12u % 4u * 512u) << 16; }

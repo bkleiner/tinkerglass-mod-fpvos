@@ -17,7 +17,7 @@
 
 #define FPVOS_ORDER_WAIT    5u      /* blocks, two in a burst: its burst's other one, and the next two bursts */
 #define FPVOS_ORDER_HELD    16u
-#define FPVOS_ORDER_BYTES   6912u   /* the largest block, MCS 8 at 20 and 40 MHz */
+#define FPVOS_ORDER_BYTES   9216u   /* the largest block, MCS 10 at 20 and 40 MHz */
 #define FPVOS_ORDER_BACK    31      /* a number further back than this: the air unit has started anew */
 
 typedef struct {

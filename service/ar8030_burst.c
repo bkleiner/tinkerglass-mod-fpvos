@@ -13,14 +13,17 @@
 
 enum { L = AR8030_LDPC_N, Z = AR8030_LDPC_Z, S = FPVOS_BURST_HALF, MOST = AR8030_BURST_TONES };
 
-static ar8030_ldpc_rate rate_code(int rate) { return rate == 2 || rate == 4 ? AR8030_LDPC_R34 : AR8030_LDPC_R12; }
+static ar8030_ldpc_rate rate_code(int rate) { return rate == 7 ? AR8030_LDPC_R23 : rate == 2 || rate == 4 ? AR8030_LDPC_R34 : AR8030_LDPC_R12; }
+/* The word of a pair's table that bit i's cell is in, and how far up */
+static size_t cell_at(int rate, int pair, int half, int i) { return fpvos_burst_cells((uint32_t)rate, (uint32_t)pair) / 4u + (size_t)(half * FPVOS_BURST_THIN + i / 32 * 16 + i % 16); }
+static int cell_up(int i) { return i % 32 / 16 * 16; }
 
 int ar8030_burst_tables_make(ar8030_burst_tables *t, int m) {
     static uint16_t pilots[24 * AR8030_BURST_PILOTS], data[24 * AR8030_DATA_MOST];
     static int8_t signs[24 * AR8030_BURST_PILOTS];
     static uint8_t in_phase[24 * AR8030_DATA_MOST], quadrature[24 * AR8030_DATA_MOST];
     static uint32_t map[AR8030_BURST_WORDS * L];
-    static uint16_t narrow[8 * L];
+    static uint16_t narrow[12 * L]; /* MCS 10 */
     if (m != 1 && m != 2 && m != 4) return -1;
     memset(t, 0, sizeof *t);
     t->m = m;
@@ -64,7 +67,7 @@ int ar8030_burst_tables_make(ar8030_burst_tables *t, int m) {
     for (int r = 0; r < FPVOS_BURST_RATES; r++) {
         if (!(t->rates >> r & 1)) continue;
         const int mcs = ar8030_rates_wide[r], pairs = (int)fpvos_burst_pairs((uint32_t)r + 1u, (uint32_t)m), words = 2 * pairs, twice = mcs == -1;
-        const int bits = r < 2 ? 4 : r < 4 ? 2 : 1, own = twice ? nd / 2 : nd, all = S * own * bits, each = bits > 1 ? bits / 2 : 1;
+        const int bits = r == 6 ? 6 : r < 2 ? 4 : r < 4 ? 2 : 1, own = twice ? nd / 2 : nd, all = S * own * bits, each = bits > 1 ? bits / 2 : 1;
         int turn[AR8030_LDPC_COLS];
         ar8030_ldpc_turns(rate_code(r + 1), turn);
         if (m == 1) {
@@ -78,9 +81,11 @@ int ar8030_burst_tables_make(ar8030_burst_tables *t, int m) {
                 for (int half = 0; half <= twice; half++) {
                     const int j = at / bits % own + half * own;
                     if (data[s * nd + j] != data[(s + 12) * nd + j]) return -1;
-                    const uint32_t cell = (uint32_t)(((b % each * 2 + b / each) * S + s) * t->tones + data[s * nd + j]);
-                    if (r < 2) t->cells[r][p * L + i] = FPVOS_BURST_PLANES + 4u * cell;
-                    else t->thin[fpvos_burst_cells((uint32_t)r + 1u, (uint32_t)p) / 4u + (uint32_t)(half * FPVOS_BURST_THIN + i / 32 * 16 + i % 16)] |= cell << (i % 32 / 16 * 16);
+                    const int tone = data[s * nd + j];
+                    const uint32_t cell = (uint32_t)(r == 6 ? ((b / 2 * (S / 2) + s % (S / 2)) * t->tones + tone) | s / (S / 2) << 15 :
+                                                     ((r < 2 ? b / 2 : b % each * 2 + b / each) * S + s) * t->tones + tone);
+                    if (cell > 0xffffu || (fpvos_burst_high((uint32_t)r + 1u) && b % 2 != FPVOS_BURST_ODD(from))) return -1;
+                    (fpvos_burst_high((uint32_t)r + 1u) ? t->cells : t->thin)[cell_at(r + 1, p, half, i)] |= cell << cell_up(i);
                 }
             }
         }
@@ -89,8 +94,14 @@ int ar8030_burst_tables_make(ar8030_burst_tables *t, int m) {
 }
 
 int ar8030_burst_cell(const ar8030_burst_tables *t, int rate, int pair, int half, int i) {
-    if (rate < 3) return (int)(t->cells[rate - 1][pair * L + i] - FPVOS_BURST_PLANES) / 4;
-    return (int)(t->thin[fpvos_burst_cells((uint32_t)rate, (uint32_t)pair) / 4u + (uint32_t)(half * FPVOS_BURST_THIN + i / 32 * 16 + i % 16)] >> (i % 32 / 16 * 16) & 0xffffu);
+    const int high = (int)fpvos_burst_high((uint32_t)rate), cell = (int)((high ? t->cells : t->thin)[cell_at(rate, pair, half, i)] >> cell_up(i) & 0xffffu);
+    if (!high) return cell;
+    int turn[AR8030_LDPC_COLS];
+    ar8030_ldpc_turns(rate_code(rate), turn);
+    const int odd = FPVOS_BURST_ODD(i + turn[i / Z]);
+    if (rate < 3) return cell + 2 * S * t->tones * odd;
+    const int at = cell & 0x7fff, bit = at / (S / 2 * t->tones) * 2 + odd; /* I's three bits, then Q's */
+    return ((bit % 3 * 2 + bit / 3) * S + (cell >> 15) * (S / 2)) * t->tones + at % (S / 2 * t->tones);
 }
 
 int ar8030_burst_sym0_row(int m, uint8_t id, uint32_t row[MOST]) {
@@ -236,6 +247,7 @@ static void header(const ar8030_burst_tables *t, ar8030_burst_state *st) {
      * strongest symbol gives it; so one may be louder here, by half in power and still scaled in full. */
     const int32_t power = num[FPVOS_BURST_POWER] / t->m, mean = power >> 4, due = (power >> 9) * 21183 >> 15;
     num[FPVOS_BURST_LESS] = mean > 5829 ? 191010960 / mean : 32767;
+    if (num[FPVOS_BURST_RATE] == 7) num[FPVOS_BURST_LESS] = num[FPVOS_BURST_LESS] * 31978 >> 15; /* 4 / sqrt(42), not 2 / sqrt(10) */
     int up = -8;
     for (uint32_t high = ((uint32_t)(due * due) + (uint32_t)(due * due) / 2u) >> 8; up < 15 && high < 1u << 23; up++) high <<= 1;
     num[FPVOS_BURST_SHIFT] = up;
@@ -396,6 +408,7 @@ void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, c
             const int mm = (a == 0 && s % 2 == 0 ? ~m : m) ^ (v[a] < 0 ? -1 : 0), all = abs(v[a]), over = all - border, amount = all < limit ? all : limit;
             st->soft[a][s][i] = (int16_t)((amount ^ mm) - mm);
             st->soft[2 + a][s][i] = (int16_t)(over < limit ? over : limit);
+            st->soft[4 + a][s][i] = (int16_t)(abs(st->soft[2 + a][s][i]) - (border >> 1));
         }
     }
 }
@@ -418,7 +431,7 @@ void ar8030_burst_llr(const ar8030_burst_tables *t, const ar8030_burst_state *st
 
 int ar8030_burst_decode(const ar8030_burst_tables *t, const ar8030_burst_state *st, int half, int passes, uint32_t *head, uint8_t *out) {
     const int r = st->num[FPVOS_BURST_RATE] - 1, pairs = (int)fpvos_burst_pairs((uint32_t)r + 1u, (uint32_t)t->m);
-    const int hopeless = r >= 4 ? 500 : r % 2 ? 260 : 440, tries = r >= 4 ? FPVOS_BURST_MOST_BASE : FPVOS_BURST_MOST;
+    const int hopeless = r == 6 ? 330 : r >= 4 ? 500 : r % 2 ? 260 : 440, tries = r == 4 || r == 5 ? FPVOS_BURST_MOST_BASE : FPVOS_BURST_MOST;
     const ar8030_ldpc_rate rate = rate_code(r + 1);
     const int bits = L - ar8030_ldpc_checks(rate), from = bits / 16, to = (from + 15) / 16;
     uint16_t (*packed)[32] = (uint16_t (*)[32])(void *)out;
@@ -441,8 +454,7 @@ int ar8030_burst_decode(const ar8030_burst_tables *t, const ar8030_burst_state *
         }
         passes -= n;
         left += (fails[0] != 0) + (fails[1] != 0);
-        head[FPVOS_BURST_H_FAILS + p] = (uint32_t)fails[0] | (uint32_t)fails[1] << 16;
-        head[FPVOS_BURST_H_TOOK + p] = (uint32_t)n;
+        head[FPVOS_BURST_H_FAILS + p] = (uint32_t)fails[0] | (uint32_t)n << 12 | (uint32_t)fails[1] << 16;
         for (int v = 0; v < 2; v++) {
             for (int i = 0; i < bits; i++) {
                 uint16_t *w = &packed[p * to + i / 16 % to][2 * (i % 16) + v];

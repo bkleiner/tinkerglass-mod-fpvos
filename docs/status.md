@@ -298,7 +298,7 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
    each antenna's own factor and added. An antenna whose samples lie further on can have its offset at `FPVOS_BURST_AT_LANES`; on a
    link none does (see below), the bridge writes zeros. In the simulator the three new cases (four antennas at MCS 6, 6 dB and MCS 8,
    9 dB, two antennas at 6 dB for comparison) give the C model's bits; the symbol costs 23,958 packets against 22,203 with two. The
-   image for m = 4 is 127,776 B of 131,072: the measurement's repeated parts became subroutines to make room.
+   image for m = 4 was 127,776 B of 131,072 then: the measurement's repeated parts became subroutines to make room.
    **A ring shorter than a burst** (four antennas at 40 MHz: 1 ms against 1.3 ms). The first half's code words had to be done before the
    ring went over symbol 15, which left them about a third of the passes: words wrong at MCS 8 and 10 in 1 of 100 (shown with two
    antennas given that little time: 34 of 5,289 against 1 of 8,014). Now the DSP first only keeps the second half's samples as they
@@ -307,7 +307,7 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
    the bridge. The first half reaches the host about 0.5 ms later for it. The simulator's case 19 does it that way, with the ring wiped
    in between.
    **Bench** (2026-12-25, P1 at 25 mW next to the goggles, fixed width, 20 s each, after both fixes): 40 MHz with four antennas twice:
-   3,815 and 3,803 bursts, none missed, 0 of 8,026 and 0 of 8,019 words wrong at MCS 10, 1 broken picture in the two runs; two
+   3,815 and 3,803 bursts, none missed, 0 of 8,026 and 0 of 8,019 words wrong at MCS 8, 1 broken picture in the two runs; two
    antennas in between: 1 of 8,021. 20 MHz with four: 2,865 bursts, 0 of 6,124, no broken picture. The first runs had antenna 0 one
    sample on at 20 MHz, taken from the recorder: its weight was 0. Stepping through offsets on a link (antennas 0 and 2, 0 to 2
    samples, both widths) showed that any offset takes an antenna's weight away, so there is none; what the recorder saw was its own.
@@ -451,7 +451,15 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
     - It was never below 20 MHz in the last two, and there was one login each. After each gap it was at MCS 8 again before the next one, 2.75 s later, and the decoder reported 1 to 11 damaged pictures,
       against 24 to 35 before the host asked for a keyframe as soon as a gap is over (`fpvos_gap_over()`). The first wide burst comes 3.5 s into the link (before: 7).
     - The tables at `dsp_burst_thin_base` were unchanged at the end of all runs.
-    - The limits come from the simulator. A signal weak through distance, and a flight, are still to come. So is MCS 10 at 20 and 40 MHz: its soft values do not fit as they are.
+    - The limits come from the simulator. A signal weak through distance, and a flight, are still to come.
+    - **MCS 10 at 10, 20 and 40 MHz** (2026-12-25, not yet run on the goggles, not switched on): the DSP program decodes it, bit for bit as `ar8030_burst.c`
+      (`build_fpvos_burst.py`, 25 cases, 4 of them MCS 10). That C code on recordings of P1 (`~/fpvos-bench/mcsall`), one antenna: 20 MHz 1,968 of 1,968 checksums, 10.4 passes a half
+      burst; 40 MHz 648 of 648, 8.0 passes. With noise added and no more passes than there is time for (70 and 50): 20 MHz all right at 18.6 dB, 40 MHz all right at
+      19.6 dB, 526 of 648 at 18.0. It costs 7,500 packets a pair besides the passes, MCS 8 5,800. For the room the tables of MCS 6 and 8 went from 32 to 16 bits (800 packets a pair
+      more, half as much to fetch: `BURST_PAIR_US` is to be measured again), and the image may have 151,552 bytes; `fpvos_burst4.bin` has 144,256.
+      A slot on USB has 10,240 bytes now (8,192 before; still 8 of them), so bridge and host take MCS 10. The recordings as such slots through the host's receiver, with the
+      compiler's memory checks: 164 and 54 of 164 and 54 half bursts right, their video comes out. A slot's size is the same at every rate, so 40 MHz takes about 3.9 MB/s
+      on USB, not 3.1 (calculated). Missing: a run on the goggles at the rates in use, then the rate policy (`FPVOS_RATE_WIDE_TOP`, and `fpvos_loop_watch()`, which does not watch MCS 10 on a wide link).
     - A second air unit (2026-12-24) lost the link at every step to 20 MHz until its symbol 0 came from its address; since then up to 40 MHz and back with one login.
       In flight the signal then fell by 30 to 40 dB and the link stayed at 20 MHz for 40 s with every block wrong: the step down looked only at bursts of the rate asked for.
       Changed (`fpvos_width.h`); in the next session it was back at 5 MHz within 1 s. But the air unit had not always gone there too: 1 to 2 s without a picture and a new login, or
@@ -532,7 +540,7 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
     | bench unit, 13 dBm, 20 / 40 MHz (nothing to take back) | 0.2 / 0.4 | 0.2 / 0.4 | 0.3 / 0.0 |
 
     The DSP program is the same bit for bit (`build_fpvos_burst.py`, 21 cases). It costs up to 2,900 packets a symbol where it corrects (22,600 to 25,500 for a data symbol), about 7 passes' time a
-    burst, against some 28 passes saved; nothing where there is nothing to correct. `fpvos_burst4.bin` is 130,464 bytes, 608 are left. `FPVOS_NO_BEND=1` turns it off on the bench; `join: wide:
+    burst, against some 28 passes saved; nothing where there is nothing to correct. `FPVOS_NO_BEND=1` turns it off on the bench; `join: wide:
     peaks squashed by ..., phase wobbles by ...` in the log says what it sees.
     **Live** (2026-12-25, goggles, bench unit disarmed, one antenna, MCS 8, 20 MHz, 200 mW, 23.4 dBm, 10 s each): 1.9 passes a half burst without, 0.0 with, from 2 s on; squashed by 0.32,
     `(corrected)`; no half burst failed of some 3,180 in either, no overrun, longest job 150 us without and 126 with. At 25 mW it stays off by itself (squashed by 0.06 at most, wobble 0.3 deg at most): 20 MHz
@@ -542,7 +550,7 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
     simulated full-power case (1.9) is not what this unit sends. It begins with the power: receiver gain unchanged, 40 MHz MCS 8, 0.7 passes at 15 dBm, 2.8 at 20.7, 7.2 at 22.3, corrected. The wobble's
     size, second by second, spreads 1.3 deg at full power with a strong signal, 0.6 at low power with a weak one: something else moves the phase there. Open: this unit's own amplifier curve (never
     recorded at full power; the curve is the bench unit's), the motors' supply, or the correction with four antennas. Needs samples of this unit at full power.
-    **Samples out of a flight** (`include/fpvos_peek.h`, 2026-12-25): a second half at MCS 6 leaves 2 KB of its USB slot free; with four antennas at 20 and 40 MHz the bridge puts 448 samples of every 8th burst
+    **Samples out of a flight** (`include/fpvos_peek.h`, 2026-12-25): a second half at MCS 6 leaves 2 KB of its USB slot free (4 KB since the slots have 10,240 bytes; the file's pieces still have 8,192); with four antennas at 20 and 40 MHz the bridge puts 448 samples of every 8th burst
     there, uncorrected, and a session keeps them in its run folder's `samples.bin` (at most 150 at low and 1,100 at full power, 10 MB). What was sent follows from the slot's bits. Live on the bench with
     the flight unit at 13.4 dBm, 20 MHz MCS 6, 19 s: 0 of 6,746 half bursts failed, no overrun, 0.0 passes; 150 of 150 pieces read, error -20.1 dB as it came, -21.3 with the correction;
     again at 87 C: -20.8 and -22.5. Full power: to come.
@@ -566,7 +574,7 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
     Synthetic symbols (`test/fpvos_bend_test.c`): a line of 8 deg at 30, 68, 95 or 125 kHz and three at once go from -20 dB to -26 or better; no movement, or noise at -6 to -12 dB, is left as it is.
     The DSP program is the same bit for bit (21 cases). It costs 12,100 packets a data symbol at 40 MHz and 16,000 at 20 (19 and 25 us, only at MCS 6 and 8), some 230 and 310 us a half burst: about 12 to
     15 passes' time, so it is worth it only if the passes do fall that far. With four antennas a data symbol at 40 MHz then takes longer than it lasts (48.6 us); the ring and the kept second half have to
-    cover that. `fpvos_burst4.bin` is 130,784 bytes, 288 are left. `FPVOS_NO_BEND=1` turns both corrections off.
+    cover that. `FPVOS_NO_BEND=1` turns both corrections off.
     **Live** (2026-12-25, bench unit at 13 dBm, disarmed, four antennas, 9 s each): 40 MHz MCS 8, 40 MHz MCS 6 and 20 MHz MCS 8, no half burst failed of about 8,800, 0.0 to 0.1 passes. At 40 MHz
     4 overruns, all in the first second, and as many with the correction off. The first image failed at once on the goggles though it was right in the simulator: a loop of two vector stores did not go round
     (s2-docs 08); `build_fpvos_burst.py` now refuses loops that short. Open: the 5 MHz program (`build_fpvos_dsp.py`) has three loops that short

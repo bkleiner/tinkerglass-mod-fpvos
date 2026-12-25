@@ -27,7 +27,7 @@ typedef struct {
     int      marks;
     struct { uint16_t at; uint8_t positive; } mark[AR8030_BURST_MARKS]; /* place, from symbol 1's first on; at rate r + 1 (bit r) */
     uint8_t  rates;                                                     /* those known at this width: bit r is rate r + 1 */
-    uint32_t cells[2][FPVOS_BURST_TABLE], thin[FPVOS_BURST_THIN_ALL];   /* MCS 6, 8; the others but 10 */
+    uint32_t cells[FPVOS_BURST_CELLS_ALL], thin[FPVOS_BURST_THIN_ALL];  /* MCS 6, 8, 10; the others */
 } ar8030_burst_tables;
 int  ar8030_burst_tables_make(ar8030_burst_tables *t, int m); /* 0, or -1. sym0[0] is FPVOS_BURST_ID_BUILT's */
 /* Which soft value is bit i of a pair's earlier word (the later one's is six symbols on): plane * 12 * tones + symbol * tones + tone. `half`: at
@@ -39,7 +39,7 @@ int  ar8030_burst_sym0_row(int m, uint8_t id, uint32_t row[AR8030_BURST_TONES]);
 typedef struct {
     ar8030_ci16 head[3][AR8030_BURST_TONES], said[3][AR8030_BURST_TONES], h[AR8030_BURST_TONES];
     int16_t     power[AR8030_BURST_TONES];
-    int16_t     soft[4][FPVOS_BURST_HALF][AR8030_BURST_TONES];
+    int16_t     soft[6][FPVOS_BURST_HALF][AR8030_BURST_TONES]; /* I, Q; how far their sizes are over the border; how far those are from the next one (MCS 10) */
     int32_t     num[FPVOS_BURST_NUM_WORDS]; /* FPVOS_BURST_* */
     int         signs;                      /* symbol 0 as it was last */
     int         follow;                     /* set by the caller: `h` and `power` follow the pilots from symbol to symbol */

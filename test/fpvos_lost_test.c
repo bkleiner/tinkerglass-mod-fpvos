@@ -71,9 +71,9 @@ static void test_blocks(void) {
 
 /* The header's bits in the words as the DSP leaves them, by ar8030_words_bits() */
 static void test_number(void) {
-    for (int r34 = 0; r34 < 2; r34++) {
-        const ar8030_ldpc_rate rate = r34 ? AR8030_LDPC_R34 : AR8030_LDPC_R12;
-        const int bits = AR8030_LDPC_N - ar8030_ldpc_checks(rate), vecs = r34 ? 7 : 5, pairs = 4;
+    for (int vecs = 5; vecs <= 7; vecs++) {
+        const ar8030_ldpc_rate rate = vecs == 7 ? AR8030_LDPC_R34 : vecs == 6 ? AR8030_LDPC_R23 : AR8030_LDPC_R12;
+        const int bits = AR8030_LDPC_N - ar8030_ldpc_checks(rate), pairs = 4;
         static uint8_t packed[4 * 7 * 64], data[8 * 2304], back[8 * 2304], scr[8 * 2304], raw[2304];
         static uint16_t words[4 * 7 * 32];
         ar8030_data_scrambler(scr, sizeof scr);
@@ -102,7 +102,7 @@ static void test_number(void) {
             ar8030_words_bits((const uint8_t *)words, rate, pairs, back);
             assert(memcmp(back, data, (size_t)(2 * pairs * bits)) == 0);
             uint8_t seq = 0u;
-            const uint32_t kind = fpvos_lost_number(words, (uint32_t)r34, &seq);
+            const uint32_t kind = fpvos_lost_number(words, (uint32_t)vecs, &seq);
             assert(kind == (count > 16 ? 0u : count ? 1u : 2u) && (!kind || seq == 200 + count));
             /* a bit of the header wrong: none */
             for (int i = 8 * 5; i < 8 * (5 + 8 + 4 * count) && count <= 16; i += 7) {
@@ -113,7 +113,7 @@ static void test_number(void) {
                     packed[at / 8u] = 0u;
                     if (back[i]) words[at / 16u] ^= (uint16_t)(1u << at % 16u);
                 }
-                assert(fpvos_lost_number(words, (uint32_t)r34, &seq) == 0u);
+                assert(fpvos_lost_number(words, (uint32_t)vecs, &seq) == 0u);
                 for (size_t at = 0u; at < 16u * 32u * (size_t)vecs; at++) {
                     packed[at / 8u] = (uint8_t)(1u << at % 8u);
                     ar8030_words_bits(packed, rate, 1, back);

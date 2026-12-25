@@ -785,8 +785,8 @@ int s2_bridge_dsp_image(const uint8_t *boot, size_t boot_len, const uint8_t *ima
 
 static uint8_t *g_burst_ref;      /* what was put there */
 static size_t g_burst_image_len;
-int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE], const uint32_t thin[FPVOS_BURST_THIN_ALL]) {
-    const size_t cells_len = 2u * FPVOS_BURST_TABLE * 4u, thin_len = 4u * FPVOS_BURST_THIN_ALL;
+int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[FPVOS_BURST_CELLS_ALL], const uint32_t thin[FPVOS_BURST_THIN_ALL]) {
+    const size_t cells_len = 4u * FPVOS_BURST_CELLS_ALL, thin_len = 4u * FPVOS_BURST_THIN_ALL;
     if (!boot || !image || !cells || !thin || boot_len == 0u || boot_len > 0x800u || image_len == 0u ||
         image_len > (size_t)(TG_S2DSP_DSP_BURST_CELLS_BASE - TG_S2DSP_DSP_BURST_BASE)) return -1;
     if (write_shm_all((uint32_t)TG_S2DSP_DSP_BURST_BOOT_BASE, boot, boot_len) != 0 ||
@@ -821,7 +821,7 @@ uint32_t s2_bridge_burst_sym0(const uint32_t *row, size_t words) {
 
 int s2_bridge_burst_check(void) {
     if (!g_burst_ref) return -1;
-    const size_t cells = g_burst_image_len, thin = cells + 2u * FPVOS_BURST_TABLE * 4u, all = thin + 4u * FPVOS_BURST_THIN_ALL;
+    const size_t cells = g_burst_image_len, thin = cells + 4u * FPVOS_BURST_CELLS_ALL, all = thin + 4u * FPVOS_BURST_THIN_ALL;
     for (size_t off = 0u; off < all;) {
         uint8_t got[4096];
         const size_t end = off < cells ? cells : off < thin ? thin : all, n = end - off < sizeof got ? end - off : sizeof got;
@@ -1359,7 +1359,7 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
     return -1;
 }
 
-int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE], const uint32_t thin[FPVOS_BURST_THIN_ALL]) {
+int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[FPVOS_BURST_CELLS_ALL], const uint32_t thin[FPVOS_BURST_THIN_ALL]) {
     (void)boot; (void)boot_len; (void)image; (void)image_len; (void)cells; (void)thin;
     return -1;
 }

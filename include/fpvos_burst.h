@@ -13,8 +13,8 @@
 
 #define FPVOS_BURST_TONES     432    /* times m: a symbol's used tones, a row */
 #define FPVOS_BURST_PILOTS    24     /* times m, of a data symbol */
-#define FPVOS_BURST_HALF      12     /* data symbols of a half burst, which has 4 m pairs of code words */
-#define FPVOS_BURST_PAIRS     16
+#define FPVOS_BURST_HALF      12     /* data symbols of a half burst, which has up to 6 m pairs of code words */
+#define FPVOS_BURST_PAIRS     24     /* at MCS 10; 16 at 6 and 8 */
 #define FPVOS_BURST_ANTS      2
 #define FPVOS_BURST_ANTS_MOST 4      /* with all four, 16 bits each, an antenna has a ring of its own */
 
@@ -50,23 +50,29 @@
 #define FPVOS_BURST_H_RATE    0      /* 0: not decoded */
 #define FPVOS_BURST_H_HALF    1
 #define FPVOS_BURST_H_PAIRS   2
-#define FPVOS_BURST_H_FAILS   16     /* [16]: failing checks of a pair's words, the later one's << 16 */
-#define FPVOS_BURST_H_TOOK    32     /* [16]: passes */
+#define FPVOS_BURST_H_FAILS   16     /* [24]: failing checks of a pair's words, the later one's << 16 | passes << 12: fpvos_burst_fails(), fpvos_burst_took() */
 #define FPVOS_BURST_HEAD_WORDS 48
 #define FPVOS_BURST_BITS      (4 * (FPVOS_BURST_HEAD + FPVOS_BURST_HEAD_WORDS)) /* bytes */
-#define FPVOS_BURST_BYTES     (FPVOS_BURST_BITS + 16 * 7 * 64)
-#define FPVOS_BURST_MOST      12     /* passes for a pair, if there is time */
+#define FPVOS_BURST_BYTES     (FPVOS_BURST_BITS + 24 * 6 * 64) /* the most: MCS 10 at 20 and 40 MHz */
+#define FPVOS_BURST_MOST      12     /* passes for a pair, if there is time: 15 fit in the head */
 #define FPVOS_BURST_MOST_BASE 12     /* at MCS 0 and -1 */
-#define FPVOS_BURST_RATES     6      /* that are decoded: not 7, MCS 10, whose soft values do not fit */
+#define FPVOS_BURST_RATES     7
 
 /* Soft values in DMEM: [I, Q, how far their sizes are over the border between points][symbol][tone], a word each: this
- * symbol's in the low half, that of the one six on in the high one, which is the same bit of the pair's other word */
+ * symbol's in the low half, that of the one six on in the high one, which is the same bit of the pair's other word.
+ * MCS 10 has six planes, too many for that: they have the first six symbols only. A bit in one of the last six is in the high half there,
+ * its other word's in the low one. A tone's bits are 0 = I, 1 = its size over the border, 2 = that from the next border, 3 to 5 = the same
+ * of Q; the planes are bits 0, 2, 4, 1, 3, 5. */
 #define FPVOS_BURST_PLANES    0x2c000
-#define FPVOS_BURST_TABLE     (FPVOS_BURST_PAIRS * 2304) /* words: a rate's cells, pair after pair, bit after bit: their addresses */
-/* So at MCS 6 and 8. The others' are half as big: 32 bits' cells in 16 words, by their number in the planes, those of bits 16 to 31 in the
- * upper halves. They lie elsewhere (dsp_burst_thin_base), rate after rate; at MCS -1, where a bit is on two tones, a pair has two tables. */
+/* Which of them is a pair's bit: 16 bits each, 32 bits' in 16 words, those of bits 16 to 31 in the upper halves. By the number in the planes, but
+ * at MCS 6, 8 and 10 by that in either half of them: a bit's place in its word tells which half, FPVOS_BURST_ODD. At MCS 10 | 0x8000
+ * if it is in one of the last six symbols. These three lie at dsp_burst_cells_base, the others at dsp_burst_thin_base; at MCS -1, where a bit is
+ * on two tones, a pair has two tables. */
 #define FPVOS_BURST_THIN      1152   /* words, a pair's */
 #define FPVOS_BURST_THIN_ALL  (24 * FPVOS_BURST_THIN)
+#define FPVOS_BURST_CELLS_ALL (56 * FPVOS_BURST_THIN)
+/* Bit i of a word, before its column is turned: is it a tone's bit 1, 3 or 5? */
+#define FPVOS_BURST_ODD(i)    (~(i) & 1)
 
 /* Where they are in DMEM, besides the 5 MHz program's mailbox: jobs 1 (a0 = 1,408 samples in the ring, a2 = its end, a3 = its size: what the
  * antennas have together, as fpvos_comb_measure() has it), 2 (a0 = symbol k's window there, a1 = k | how many << 8 | 1 << 16: the channel follows the pilots, 20 and 40 MHz only; a2, a3), 3 (a0 = pair p's
@@ -87,22 +93,25 @@
 #define FPVOS_BURST_STASH_FROM 15     /* job 2's a1 | FPVOS_BURST_KEEP: only keep these symbols' samples (four antennas); | FPVOS_BURST_KEPT: go on from those */
 #define FPVOS_BURST_KEEP      0x10000
 #define FPVOS_BURST_KEPT      0x20000
-#define FPVOS_BURST_AT_SYM0   0x8000 /* the two symbols 0 there are, a row each: the air unit's own, the one without a link */
+#define FPVOS_BURST_AT_SYM0   0x7e80 /* the two symbols 0 there are, a row each: the air unit's own, the one without a link */
 #define FPVOS_BURST_AT_SAID   0x36800 /* the three header symbols by the channel, row after row, until the next symbols come */
 #define FPVOS_BURST_AT_BEND   0x2b540 /* the transmitter's flaws, 20 and 40 MHz: fpvos_bend.h */
 #define FPVOS_BURST_MAGIC     0xb    /* times the other one's, bit by bit */
-#define FPVOS_BURST_CELLS     9216   /* bytes, a pair's */
-#define FPVOS_BURST_VECS(rate) ((rate) == 2u || (rate) == 4u ? 7u : 5u) /* 64 bytes each, a pair's bits */
-static inline uint32_t fpvos_burst_pairs(uint32_t rate, uint32_t m) { return rate < 1u || rate > FPVOS_BURST_RATES ? 0u : rate < 3u ? 4u * m : rate < 5u ? 2u * m : rate == 5u ? m : m / 2u; }
-/* Where a pair's cells are: bytes from dsp_burst_cells_base (MCS 6 and 8), or from dsp_burst_thin_base */
+#define FPVOS_BURST_VECS(rate) ((rate) == 2u || (rate) == 4u ? 7u : (rate) == 7u ? 6u : 5u) /* 64 bytes each, a pair's bits */
+static inline uint32_t fpvos_burst_pairs(uint32_t rate, uint32_t m) { return rate < 1u || rate > FPVOS_BURST_RATES ? 0u : rate == 7u ? 6u * m : rate < 3u ? 4u * m : rate < 5u ? 2u * m : rate == 5u ? m : m / 2u; }
+/* A pair's word at H_FAILS */
+static inline uint32_t fpvos_burst_fails(uint32_t word) { return word & 0xffff0fffu; }
+static inline uint32_t fpvos_burst_took(uint32_t word) { return word >> 12 & 15u; }
+static inline uint32_t fpvos_burst_high(uint32_t rate) { return rate < 3u || rate == 7u; } /* MCS 6, 8, 10 */
+/* Where a pair's cells are: bytes from dsp_burst_cells_base (fpvos_burst_high()), or from dsp_burst_thin_base */
 static inline uint32_t fpvos_burst_cells(uint32_t rate, uint32_t pair) {
-    if (rate < 3u) return (rate == 2u ? 4u * FPVOS_BURST_TABLE : 0u) + FPVOS_BURST_CELLS * pair;
-    return 4u * FPVOS_BURST_THIN * (rate == 3u ? pair : rate == 4u ? 8u + pair : rate == 5u ? 16u + pair : 20u + 2u * pair);
+    return 4u * FPVOS_BURST_THIN * (rate == 1u || rate == 3u ? pair : rate == 2u ? 16u + pair : rate == 7u ? 32u + pair : rate == 4u ? 8u + pair : rate == 5u ? 16u + pair : 20u + 2u * pair);
 }
 
 /* A half burst's slot on USB: 64 bytes of head as ever, the numbers and bits, the bridge's words, the sequence number again */
-#define FPVOS_BURST_SLOT      8192
-#define FPVOS_BURST_SLOT_TLM  7936
+#define FPVOS_BURST_SLOT      10240
+#define FPVOS_BURST_SLOT_TLM  9984
+typedef char fpvos_burst_fits[64 + FPVOS_BURST_BYTES <= FPVOS_BURST_SLOT_TLM ? 1 : -1];
 #define FPVOS_BURST_MARK      0x42000000u /* in the head's word 6, | the link's MHz */
 /* The order: this | MHz, 0 = back to 5 MHz and its program. The bridge changes over once the air unit has. With it goes how many
  * ticks (122.88 MHz, signed) later than at 5 MHz the replies follow the bursts. */

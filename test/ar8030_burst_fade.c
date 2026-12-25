@@ -147,7 +147,7 @@ static void receive(const ar8030_burst_tables *t, const ar8030_ci16 x[MOST][LEN]
                     const path *p, double rate, int way, lost *to) {
     static ar8030_ci16 row[AR8030_BURST_TONES];
     static ar8030_burst_state st;
-    static uint8_t packed[FPVOS_BURST_BYTES - FPVOS_BURST_BITS];
+    static uint8_t packed[FPVOS_BURST_PAIRS * 7 * 64];
     static cd h[AR8030_BURST_TONES];
     uint32_t head[FPVOS_BURST_HEAD_WORDS];
     const int n = t->tones, pairs = 4 * t->m;
@@ -176,7 +176,7 @@ static void receive(const ar8030_burst_tables *t, const ar8030_ci16 x[MOST][LEN]
         ar8030_burst_symbol(t, &st, turns, k, row);
         if (k != 14 && k != 26) continue;
         to->half[k == 26] += ar8030_burst_decode(t, &st, k == 26, 6 * pairs, head, packed) != 0;
-        for (int i = 0; i < pairs; i++) to->passes += head[FPVOS_BURST_H_TOOK + i];
+        for (int i = 0; i < pairs; i++) to->passes += fpvos_burst_took(head[FPVOS_BURST_H_FAILS + i]);
     }
 }
 

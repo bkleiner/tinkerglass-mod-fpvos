@@ -78,7 +78,7 @@ int s2_bridge_tune_5g(uint32_t freq_mhz, uint32_t bw_code, s2_rx_stats *out, int
 /* Our own DSP image: stage loader + sections and arm the swap (done in the next ring stream, once the search is held) */
 /* After s2_bridge_dsp_image(): the image's other part, the program for links of 10, 20 and 40 MHz, and the places of its code words' cells: into
  * memory the L1C does not use. The DSP then starts with both. The bridge goes over to it on an order (FPVOS_BURST_ORDER). _check: is all of it still there? 0: yes */
-int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[2 * FPVOS_BURST_TABLE], const uint32_t thin[FPVOS_BURST_THIN_ALL]);
+int s2_bridge_burst_image(const uint8_t *boot, size_t boot_len, const uint8_t *image, size_t image_len, const uint32_t cells[FPVOS_BURST_CELLS_ALL], const uint32_t thin[FPVOS_BURST_THIN_ALL]);
 /* Its symbol 0 (ar8030_burst_sym0_row()) is to be another: returns where it has to be written, 0: nowhere. Only for the check to know it. */
 uint32_t s2_bridge_burst_sym0(const uint32_t *row, size_t words);
 int s2_bridge_burst_check(void);

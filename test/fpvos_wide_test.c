@@ -84,7 +84,7 @@ static void test_track(uint32_t mhz, int mcs, double snr_db, double at, double t
     static ar8030_burst_tables tab;
     static ar8030_burst_state st;
     static ar8030_ci16 x[LEN][2], row[AR8030_BURST_TONES];
-    static uint8_t sent[2 * AR8030_BURST_WORDS][AR8030_LDPC_N], packed[FPVOS_BURST_BYTES - FPVOS_BURST_BITS];
+    static uint8_t sent[2 * AR8030_BURST_WORDS][AR8030_LDPC_N], packed[FPVOS_BURST_PAIRS * 7 * 64];
     uint32_t turns[FPVOS_BURST_TURN_WORDS], head[FPVOS_BURST_HEAD_WORDS];
     fpvos_wide_track t;
     assert(fpvos_wide_shape_of(mhz, &t.s) == 0);
@@ -143,7 +143,7 @@ static int sways(uint32_t mhz, int mcs, double snr_db, double hz, double often, 
     static ar8030_burst_tables tab;
     static ar8030_burst_state st;
     static ar8030_ci16 x[LEN][2], row[AR8030_BURST_TONES];
-    static uint8_t sent[2 * AR8030_BURST_WORDS][AR8030_LDPC_N], packed[FPVOS_BURST_BYTES - FPVOS_BURST_BITS];
+    static uint8_t sent[2 * AR8030_BURST_WORDS][AR8030_LDPC_N], packed[FPVOS_BURST_PAIRS * 7 * 64];
     static uint32_t said[3 * AR8030_BURST_TONES];
     static const int32_t w[2][2] = { { 14000, 0 }, { 0, 0 } };
     const double pi = 3.14159265358979323846;

@@ -768,13 +768,13 @@ static void join_gap_report(join_ctx *c) {
 static void join_peek_write(join_ctx *c) {
     if (!c->session) return;
     if (!c->peek.slots) {
-        uint8_t *q = malloc((size_t)PEEK_QUEUE * FPVOS_BURST_SLOT);
+        uint8_t *q = malloc((size_t)PEEK_QUEUE * FPVOS_PEEK_FILE);
         __atomic_store_n(&c->peek.slots, q, __ATOMIC_RELEASE);
         return;
     }
     const uint32_t head = __atomic_load_n(&c->peek.head, __ATOMIC_ACQUIRE);
     for (; c->peek.tail != head; __atomic_store_n(&c->peek.tail, c->peek.tail + 1u, __ATOMIC_RELEASE)) {
-        const uint32_t *s = (const uint32_t *)(const void *)(c->peek.slots + (size_t)(c->peek.tail % PEEK_QUEUE) * FPVOS_BURST_SLOT);
+        const uint32_t *s = (const uint32_t *)(const void *)(c->peek.slots + (size_t)(c->peek.tail % PEEK_QUEUE) * FPVOS_PEEK_FILE);
         const uint32_t full = s[3]; /* join_peek_slot()'s */
         if (c->peek.n[full] >= (full ? PEEK_FULL : PEEK_LOW)) continue;
         if (!c->peek.f) {
@@ -785,7 +785,7 @@ static void join_peek_write(join_ctx *c) {
             }
             printf("join: keeping samples in %s\n", path);
         }
-        if (fwrite(s, 1, FPVOS_BURST_SLOT, c->peek.f) != FPVOS_BURST_SLOT) c->peek.n[0] = PEEK_LOW, c->peek.n[1] = PEEK_FULL;
+        if (fwrite(s, 1, FPVOS_PEEK_FILE, c->peek.f) != FPVOS_PEEK_FILE) c->peek.n[0] = PEEK_LOW, c->peek.n[1] = PEEK_FULL;
         else if (++c->peek.n[full] == (full ? PEEK_FULL : PEEK_LOW)) printf("join: enough samples at %s power\n", full ? "full" : "low");
         if (c->peek.tail + 1u == head) (void)fflush(c->peek.f);
     }
@@ -794,8 +794,9 @@ static void join_peek_write(join_ctx *c) {
 static void join_peek_slot(join_ctx *c, const uint8_t *slot) {
     uint8_t *q = __atomic_load_n(&c->peek.slots, __ATOMIC_ACQUIRE);
     if (!q || !fpvos_peek_there((const uint32_t *)(const void *)slot) || c->peek.head - __atomic_load_n(&c->peek.tail, __ATOMIC_ACQUIRE) >= PEEK_QUEUE) return;
-    q += (size_t)(c->peek.head % PEEK_QUEUE) * FPVOS_BURST_SLOT;
-    memcpy(q, slot, FPVOS_BURST_SLOT);
+    q += (size_t)(c->peek.head % PEEK_QUEUE) * FPVOS_PEEK_FILE;
+    memcpy(q, slot, FPVOS_PEEK_FILE_TLM);
+    memcpy(q + FPVOS_PEEK_FILE_TLM, slot + FPVOS_BURST_SLOT_TLM, FPVOS_PEEK_FILE - FPVOS_PEEK_FILE_TLM);
     const uint32_t full = __atomic_load_n(&c->peek.full, __ATOMIC_RELAXED);
     memcpy(q + 12u, &full, sizeof full);
     __atomic_store_n(&c->peek.head, c->peek.head + 1u, __ATOMIC_RELEASE);

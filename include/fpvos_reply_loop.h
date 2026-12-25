@@ -275,16 +275,16 @@ FPVOS_LOOP_FN void fpvos_loop_heard(fpvos_reply_loop *l, const volatile uint32_t
     fpvos_loop_half(l, rate, pairs, cost, failed);
 }
 
-/* The same of a wide link: `head` as FPVOS_BURST_AT_HEAD has it, whose rates are in another order: MCS 6, 8, 3, 5, 0, -1 */
+/* The same of a wide link: `head` as FPVOS_BURST_AT_HEAD has it, whose rates are in another order: MCS 6, 8, 3, 5, 0, -1, 10 */
 FPVOS_LOOP_FN void fpvos_loop_heard_wide(fpvos_reply_loop *l, const volatile uint32_t *head) {
     const uint32_t rate = head[FPVOS_BURST_H_RATE], pairs = head[FPVOS_BURST_H_PAIRS];
     if (rate - 1u >= FPVOS_BURST_RATES || pairs - 1u >= FPVOS_BURST_PAIRS) return;
     uint32_t cost = 0u, failed = 0u;
     for (uint32_t p = 0u; p < pairs; p++) {
-        failed |= head[FPVOS_BURST_H_FAILS + p];
-        cost += head[FPVOS_BURST_H_TOOK + p];
+        failed |= fpvos_burst_fails(head[FPVOS_BURST_H_FAILS + p]);
+        cost += fpvos_burst_took(head[FPVOS_BURST_H_FAILS + p]);
     }
-    fpvos_loop_half(l, rate < 3u ? rate + 2u : rate < 5u ? rate - 2u : rate + 1u, pairs, cost, failed);
+    fpvos_loop_half(l, rate < 3u ? rate + 2u : rate < 5u ? rate - 2u : rate < 7u ? rate + 1u : 5u, pairs, cost, failed);
 }
 
 /* The air unit is asked for a width in the next replies: 2 = 5 MHz ... 5 = 40 MHz */

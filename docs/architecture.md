@@ -179,8 +179,11 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
 - *Back.* With the order to leave (`FPVOS_BURST_ORDER_LEAVE`) after three missing bursts, else after 0.5 s without one, or at once when the login is gone, the
   bridge goes back to the 5 MHz program, puts its table and the 5 MHz period back, and searches. It lets the DSP finish its job first: else it would not take the next, and a reset
   with the DSP's DMA under way stops the bus, and the bridge with it. The air unit is back at 5 MHz by itself after about 1 s without replies.
-- *Which rates.* MCS -1, 0, 3, 5, 6 and 8 at every width. MCS 10 is received at 5 MHz only (`ar8030_rx_wide.c` knows it at the others too). The tables of
-  the cells take 32 bits an entry for MCS 6 and 8 and 16 for the others (`dsp_burst_thin_base`), else they would not fit.
+- *Which rates.* MCS -1, 0, 3, 5, 6 and 8 at every width. MCS 10 is received at 10, 20 and 40 MHz too, but the rate policy does not ask for it there yet
+  (`FPVOS_RATE_WIDE_TOP`). Its half burst is the largest: 24 pairs, 9,216 bytes. A slot on USB has 10,240 bytes for it (`FPVOS_BURST_SLOT`), at every rate.
+- *Soft values and tables.* The tables have 16 bits an entry. MCS 6 and 8 have more cells than that can count, but whether a bit is an odd one of its tone follows from
+  its place in the word, so the entry only has to say the rest (`FPVOS_BURST_ODD`, `emit_high()`). At MCS 10 the six planes would be too large with every value there twice,
+  as at the other rates. They are there once, the entry's highest bit says that the two words' values have to change places, and the DSP does that after the fetch.
 - *Which width* (`fpvos_width.h`, run by the bridge every 50 ms; the host says how wide it may get, `FPVOS_SAY_WIDTHS`, and gives it the four packets that
   ask for a width, `FPVOS_SAY_WIDTH`, and when the replies are due at each, `FPVOS_BURST_ORDER_SHIFT`. It allows more than 5 MHz once this air unit's symbol 0 is in
   the image; the bridge reports what it wants, for the log). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
