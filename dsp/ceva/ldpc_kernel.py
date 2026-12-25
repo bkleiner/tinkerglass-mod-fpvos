@@ -6,7 +6,7 @@ A 32-bit lane holds the same bit of both words (int16 each), 6 vectors a column 
 bytes, which a vector load can do. Each column lies twice in a row, so the turned one is in one piece. It stays as the last row
 of a pass turned it, and starts that way, so every pass is the same: tables() has the addresses.
 
-There is no vector compare: a minimum is a sum with a masked difference. Nothing is clamped: a message is at most 3500 and a
+Nothing is clamped: a message is at most 3500 and a
 column has at most 6, so a sum stays within 127 + 21000.
 
 SPDX-License-Identifier: AGPL-3.0-or-later
@@ -236,6 +236,7 @@ class Sched:
 
 
 FREE = [f"vi{i}" for i in range(12)] + [f"vo{i}" for i in range(4)]
+ONE, ONES = 15, -1              # vo3 is all ones in a pass; as an operand
 # Scalar registers. r6 = the table, r7 = what the row said; the kernels have r0..r5
 A_WORD, A_EDGES, A_TWICE, A_STATE, A_MID, A_VALS, A_DOWN, A_ROWS = 3, 2, 5, 8, 9, 10, 11, 12
 mov = lambda src, dst: lambda: ca.enc_mov_a_to_sc(src, dst)
@@ -244,94 +245,117 @@ through = lambda s, ptr: [i for i, (k, a, _) in enumerate(s.ops) if k == "ld" an
 
 
 def round_in() -> Round:
-    """An edge into its row: column (r0) less what the row said (r1); size, value and sign to (r2); least, next and sign so far from (r3) to
-    (r5), both at A_STATE again for the next edge. vc0 = -15. A negative value's size is one less (ones' complement): an operation saved."""
-    ops = [("ld", 0), ("ld", 1), ("vsub16", 0, 1), ("vshiftw", 2, 0), ("vxor", 2, 3),       # 2 value, 3 sign, 4 size
+    """An edge into its row: column (r0) less what the row said (r1); size and value to (r2); least, next and sign so far from (r3) to
+    (r5). A negative value's size is one less (ones' complement): the larger of value and ~value.
+    Next is never below least, so the size has its place among the two by a minimum and a maximum. Of the sign only bit 15 counts."""
+    ops = [("ld", 0), ("ld", 1), ("less", 0, 1), ("less", ONES, 2), ("vmax16", 2, 3),       # 2 value, 3 ~value, 4 size
            ("ld", 3), ("ld", 3), ("ld", 3),                                                 # least, next, sign
-           ("vsub16", 4, 5), ("vshiftw", 8, 0), ("vand", 8, 9),                             # 10: least goes down by
-           ("vsub16", 4, 10), ("vsub16", 11, 6), ("vshiftw", 12, 0), ("vand", 12, 13),      # 14: next does
-           ("vadd16", 5, 10), ("vadd16", 6, 14), ("vxor", 7, 3),
-           ("st", 4, 2), ("st", 2, 2), ("st", 3, 2), ("st", 15, 5), ("st", 16, 5), ("st", 17, 5)]
+           ("vmin16", 6, 4), ("vmax16", 8, 5), ("vmin16", 5, 4), ("vxor", 7, 2),            # 9: next, 10: least
+           ("st", 4, 2), ("st", 2, 2), ("st", 10, 5), ("st", 9, 5), ("st", 11, 5)]
 
     def scalars(at, m, lead):
         r0 = at[0][1] + 1
-        return [(mov(A_WORD, "r0"), "sc", r0, at[0][0] + m - 3), (mov(A_STATE, "r3"), "sc", at[3][1] + 1, at[3][0] + m - 3),
-                (mov(A_STATE, "r5"), "sc", at[5][1] + 1 - m, at[5][0] - 3), (next_word, "ls", lead, r0 - 5)]
-    return Round(ops, 13, scalars, spill=(2,))
+        return [(mov(A_WORD, "r0"), "sc", r0, at[0][0] + m - 3), (next_word, "ls", lead, r0 - 5)]
+    return Round(ops, 5, scalars, spill=(2,), alone=True, back=(3, 5))
 
 
 def kernel_mid(a: ca.CevaAsm, *how: int, end: str | None = None) -> int:
-    """Between: least and next times 1 - 1/2^LESS (vc1 = -LESS): lo and hi. (r3) to (r5): least, hi with the row's sign, what makes lo of hi."""
-    s = Sched(FREE)
+    """Between: least and next times 1 - 1/2^LESS (vc1 = -LESS): lo and hi. (r3) to (r5): lo, hi + least, the row's sign.
+    Where they were, (r0), goes what the next row begins with; (r4): that for least or next, and for the sign."""
+    s = Sched(FREE[:ONE])
     s.end = end
+    cap, none = s.ld(4), s.ld(4)
     for _ in range(VECS):
         least, nxt, odd = s.ld(3), s.ld(3), s.ld(3)
+        for v, read in ((cap, least), (cap, nxt), (none, odd)):
+            s.st(v, 0)
+            s.need(len(s.ops) - 1, read, 1)
         lo = s.alu("vsub16", least, s.shr(least, 1))
         hi = s.alu("vsub16", nxt, s.shr(nxt, 1))
-        for v in (least, s.alu("vxor", hi, odd), s.alu("vxor", lo, hi)):
+        for v in (lo, s.alu("vadd16", hi, least), odd):
             s.st(v, 5)
     return s.run(a, *how)
 
 
 def round_out() -> Round:
-    """And back out: from (r2) and (r3); what the row says to (r1), the column to where A_WORD says, twice. Loads the next word,
-    sets r3 for the next edge."""
-    ops = [("ld", 2), ("ld", 2), ("ld", 2), ("ld", 3), ("ld", 3), ("ld", 3),                # size, value, sign; least, hi, more
-           ("vsub16", 3, 0), ("vshiftw", 6, 0), ("vand", 7, 5),                             # 7: all ones where it is not the least
-           ("vxor", 8, 4), ("vxor", 9, 2), ("vadd16", 10, 1),
-           ("st", 10, 1), ("st", 11, 0), ("st", 11, 4)]
+    """And back out: from (r2) and (r3); what the row says to (r1), the column to where A_WORD says, twice. Loads the next word. The row says hi where the size is the least, else lo: the larger of hi + least - size and lo. For another size
+    is not below next, so hi + least - size is at most least - next / 2^LESS, which is not above lo."""
+    ops = [("ld", 2), ("ld", 2), ("ld", 3), ("ld", 3), ("ld", 3),                           # size, value; lo, hi + least, sign
+           ("less", 3, 0), ("vmax16", 5, 2),
+           ("vxor", 1, 4), ("vshiftw", 7, 0), ("vxor", 6, 8), ("plus", 1, 9),
+           ("st", 9, 1), ("st", 10, 0), ("st", 10, 4)]
 
     def scalars(at, m, lead):
         r0, r4 = (at[0][1] + 1 - m, at[0][0] - 3), (at[4][1] + 1 - m, at[4][0] - 3)
         return [(lambda: ca.enc_add(A_WORD, A_DOWN, A_TWICE), "m", 0, r4[1] - 5), (mov(A_TWICE, "r4"), "sc", *r4, (0, 5)),
-                (mov(A_WORD, "r0"), "sc", *r0), (mov(A_MID, "r3"), "sc", at[3][1] + 1, at[3][0] + m - 3),
+                (mov(A_WORD, "r0"), "sc", *r0),
                 (next_word, "ls", lead, m - 5, (0, 1), (2, 1))]
-    return Round(ops, 6, scalars)
+    return Round(ops, 4, scalars, alone=True, back=(3,))
 
 
-HOW = {"in": 36971, "mid": (0, 3), "out": 17247}      # search()'s
+HOW = {"in": 46582, "mid": (31, 3), "out": 14892}      # search()'s
 SPILL = 6                       # vectors
 
 
 class Round:
     """A loop's round of VECS vectors that all go through the same steps, one vector every `every` packets, and the next round begins
     before the last one is through: with one VB operation in every packet nothing waits. `ops`: a vector's, as Sched's:
-    ("ld", pointer), ("st", value, pointer), ("vshiftw", value, vc), (alu, value, value). The first `lead` packets of a round
+    ("ld", pointer), ("st", value, pointer), ("vshiftw", value, vc), (alu, value, value); "plus" and "less" are the multiplier unit's, beside the VB one.
+    `alone`: the vectors' loads and stores take every place, so the scalar load has a packet of its own, one more a round. `back`: pointers
+    whose last access of a round takes them back to where it began (s1). The first `lead` packets of a round
     are the last ones of the loop's body; so they stand once before the loop, and after it they have run once too often: no store may be
     among them but through a pointer in `spill`."""
-    LAT = {"vxor": 2, "ld": 1}
+    LAT = {"vxor": 2, "vmin16": 2, "vmax16": 2, "ld": 1, "plus": 5, "less": 5}
+    VA = ("plus", "less")
 
-    def __init__(self, ops: list[tuple], every: int, scalars, spill: tuple = ()) -> None:
-        self.ops, self.every, self.size, self.scalars, self.spill = ops, every, every * VECS, scalars, spill
+    def __init__(self, ops: list[tuple], every: int, scalars, spill: tuple = (), alone: bool = False, back: tuple = ()) -> None:
+        self.ops, self.every, self.size, self.scalars, self.spill, self.alone, self.back = ops, every, every * VECS, scalars, spill, alone, back
+        assert all(sum(o[0] in ("ld", "st") and o[-1] == p for o in ops) == 3 for p in back)
+
+    def users(self) -> list[list[int]]:
+        return [[j for j, o in enumerate(self.ops) if o[0] != "ld" and i in (o[1:2] if o[0] in ("st", "vshiftw") else o[1:])] for i in range(len(self.ops))]
 
     def vector(self, rnd: random.Random) -> list[int] | None:
         """When each operation of a vector goes, or nothing: every one as early as it can but for some chance."""
         ops, d = self.ops, self.every
-        vb, mem, store = [0] * d, [0] * d, [0] * d
+        vb, va, mem, store = [0] * d, [0] * d, [0] * d, [0] * d
         idle = rnd.choice((0.0, 0.1, 0.25))
-        users = [[j for j, o in enumerate(ops) if o[0] != "ld" and i in (o[1:2] if o[0] in ("st", "vshiftw") else o[1:])] for i in range(len(ops))]
+        users = self.users()
+        lat = lambda x, o: 1 if o[0] == "st" else self.LAT.get(ops[x][0], 3)
         # Longest way to the end first
         far = [0.0] * len(ops)
         for i in reversed(range(len(ops))):
             far[i] = max([far[j] + self.LAT.get(ops[i][0], 3) for j in users[i]] + [0]) + rnd.uniform(0, 4)
         when = [None] * len(ops)
         ptr = [o[1] if o[0] == "ld" else o[2] if o[0] == "st" else None for o in ops]
-        for t in range(6 * d + 24):
+        late = {p: rnd.randrange(4 * d) if rnd.random() < 0.7 else 0 for p in range(8)}     # a load that waits keeps no register
+        pairs = d - sum(o[0] == "st" for o in ops)      # as many packets may hold two loads: every store needs one of its own
+        for t in range(8 * d + 24):
             for i in sorted((i for i in range(len(ops)) if when[i] is None), key=lambda i: -far[i]):
                 o, s = ops[i], t % d
-                args = () if o[0] == "ld" else o[1:2] if o[0] in ("st", "vshiftw") else o[1:]
-                if any(when[x] is None or when[x] + self.LAT.get(ops[x][0], 3) > t for x in args) or rnd.random() < idle:
+                args = [x for x in (() if o[0] == "ld" else o[1:2] if o[0] in ("st", "vshiftw") else o[1:]) if x >= 0]
+                if any(when[x] is None or when[x] + lat(x, o) > t for x in args) or rnd.random() < idle:
                     continue
                 if ptr[i] is None:
-                    if vb[s]:
+                    unit = va if o[0] in self.VA else vb
+                    if unit[s]:
                         continue
-                    vb[s] = 1
+                    unit[s] = 1
                 else:
-                    q = ptr[i]
-                    before = [j for j in range(i) if ptr[j] == q]
+                    if o[0] == "ld" and t < late[ptr[i]]:
+                        continue
+                    same = [j for j in range(len(ops)) if ptr[j] == ptr[i]]
+                    before = [j for j in same if j < i]
                     if any(when[j] is None or when[j] >= t for j in before) or mem[s] >= 2 or o[0] == "st" and store[s] \
                             or before and t - when[before[0]] >= d:
                         continue
+                    # A vector's stores go within `every` packets: the first one waits until the others can follow
+                    if o[0] == "st" and any(when[ops[j][1]] is None or when[ops[j][1]] >= t + d - len(same) + k for k, j in enumerate(same)):
+                        continue
+                    if o[0] == "ld" and mem[s] > store[s]:
+                        if not pairs:
+                            continue
+                        pairs -= 1
                     mem[s] += 1
                     store[s] += o[0] == "st"
                 when[i] = t
@@ -342,20 +366,21 @@ class Round:
     def registers(self, when: list[int], busy: set, rnd: random.Random, tight: bool):
         """A register for every value of the round, `busy`: the packets with something beside the VB operation; and which of those are full."""
         ops, d, m = self.ops, self.every, self.size
-        users = [[j for j, o in enumerate(ops) if o[0] != "ld" and i in (o[1:2] if o[0] in ("st", "vshiftw") else o[1:])] for i in range(len(ops))]
-        taken = {r: set() for r in range(16)}
+        users = self.users()
+        taken = {r: set() for r in range(ONE)}
         reg = {}
         values = [(when[i] + v * d, i, v) for v in range(VECS) for i, o in enumerate(ops) if o[0] != "st"]
         hard = {}
         for i, o in enumerate(ops):
-            if o[0] not in ("ld", "st", "vshiftw"):
+            if o[0] not in ("ld", "st", "vshiftw", *self.VA):
                 hard.setdefault(o[2], []).append((i, o[1] if o[0] != "vsub16" else None))
                 if o[0] != "vsub16":
                     hard.setdefault(o[1], []).append((i, o[2]))
         for t, i, v in sorted(values):
             span = {x % m for x in range(t, max(when[j] for j in users[i]) + v * d + 1)}
-            low = any((when[j] + v * d) % m in busy and (other is None or reg.get((other, v), 0) >= 8) for j, other in hard.get(i, ()))
-            can = [r for r in range(8 if low else 12 if ops[i][0] == "ld" else 16) if not taken[r] & span]
+            # Both operands of a minimum or maximum are below 8
+            low = any(ops[j][0] in ca.VB_MINMAX or (when[j] + v * d) % m in busy and (other is None or reg.get((other, v), 0) >= 8) for j, other in hard.get(i, ()))
+            can = [r for r in range(8 if low else 12 if ops[i][0] == "ld" else ONE) if not taken[r] & span]
             if not can:
                 return None
             stored = any(ops[j][0] == "st" for j in users[i])
@@ -381,19 +406,24 @@ class Round:
         for v in range(VECS):
             for i, o in enumerate(ops):
                 slots[(when[i] + v * d) % m].append((i, v))
-        extra = {}
+        extra, own = {}, None                   # own: the packet the scalar load goes before
         done = []                               # a scalar one may have to wait for those before it
         for enc, unit, lo, hi, *wait in self.scalars({p: (min(at(p)), max(at(p))) for p in range(8) if at(p)}, m, lead):
             for t in range(max([lo, 0] + [done[k] + n for k, n in wait]), min(hi, m + lead - 1) + 1):
+                if unit == "ls" and self.alone:
+                    own = (enc, t)
+                    done.append(t)
+                    break
                 here = slots[t % m]
                 # A word's load beside a VB operation goes wrong in LS1 (seen on the goggles): LS0, so no store there
-                if t % m not in extra and (unit != "ls" or not any(ops[i][0] == "st" for i, _ in here) and sum(ops[i][0] == "ld" for i, _ in here) < 2):
+                if t % m not in extra and (unit != "ls" or not any(ops[i][0] == "st" for i, _ in here) and sum(ops[i][0] == "ld" for i, _ in here) < 2) \
+                        and not any(ops[i][0] in self.VA for i, _ in here):
                     extra[t % m] = (enc, unit, t)
                     done.append(t)
                     break
             else:
                 return None
-        busy = {s for s in range(m) if s in extra or any(ops[i][0] in ("ld", "st") for i, _ in slots[s])}
+        busy = {s for s in range(m) if s in extra or any(ops[i][0] in ("ld", "st", *self.VA) for i, _ in slots[s])}
         reg = next(filter(None, (self.registers(when, busy, rnd, k > 3) for k in range(16))), None)
         if not reg:
             return None
@@ -402,31 +432,38 @@ class Round:
             now = extra.get(s)
             now = now if now and not (only_first and now[2] >= lead) else None
             enc, unit = [], 1 if now and now[1] == "ls" else 0
-            rank = {"st": 0, "ld": 2}
-            for i, v in sorted(slots[s], key=lambda x: rank.get(ops[x[0]][0], 1)):
+            rank = {"st": 0, "plus": 1, "less": 1, "ld": 3}
+            for i, v in sorted(slots[s], key=lambda x: rank.get(ops[x[0]][0], 2)):
                 if only_first and when[i] + v * d >= lead:
                     continue
                 o = ops[i]
-                n = lambda x: ca_name(reg[x, v])
+                last = v == VECS - 1 and o[0] in ("ld", "st") and o[-1] in self.back and not any(j > i and x[0] == o[0] and x[-1] == o[-1] for j, x in enumerate(ops))
+                mode = "s1" if last else "s0"
+                n = lambda x: ca_name(ONE if x == ONES else reg[x, v])
                 if o[0] == "st":
-                    enc.append(ca.enc_vstdw(n(o[1]), o[2], mode="s0"))
+                    enc.append(ca.enc_vstdw(n(o[1]), o[2], mode=mode))
                     unit = 1
                 elif o[0] == "ld":
-                    enc.append(ca.enc_vlddw(o[1], n(i), mode="s0", unit=unit))
+                    enc.append(ca.enc_vlddw(o[1], n(i), mode=mode, unit=unit))
                     unit += 1
                 elif o[0] == "vshiftw":
                     enc.append(ca.enc_vb_vshiftw(n(o[1]), o[2], n(i)))
+                elif o[0] in self.VA:
+                    enc.append(ca.enc_va_add16(n(o[1]), n(o[2]), n(i), minus=o[0] == "less"))
                 else:
                     x, y = o[1], o[2]
                     if o[0] != "vsub16" and reg[y, v] >= 8 > reg[x, v]:
                         x, y = y, x
-                    enc.append(ca.enc_vb_alu(o[0], n(x), n(y), n(i)))
+                    enc.append((ca.enc_vb_minmax if o[0] in ca.VB_MINMAX else ca.enc_vb_alu)(o[0], n(x), n(y), n(i)))
             if now:
                 enc.append(now[0](0) if now[1] == "ls" else now[0]())
             return enc
         order = [(lead + k) % m for k in range(m)]
         body, begin = [packet(s, False) for s in order], [packet(s, True) for s in range(lead)]
-        if any(sum(map(len, e)) > 8 for e in body + begin):
+        if own:
+            body.insert(own[1] - lead, [own[0](0)])
+        # Nine words went with a VA operation, a VB one, a store of any register and a load
+        if any(sum(map(len, e)) > 8 + any(w[0] == 0xAF82 for w in e) for e in body + begin):
             return None
         return lead, begin, body
 
@@ -541,20 +578,32 @@ def emit_pass(a: ca.CevaAsm, label: str, p: Place) -> None:
     """One pass over all rows: r6 = the decoder's table, a12 = its rows, vc1 = -LESS of its code."""
     a.label(label)
     a.mov32_r(64, "s0")
-    a.vmovi(-15, 0)
+    a.mov32_r(-(3 * VECS - 1) * 64 & 0xFFFFFFFF, "s1")
+    a.vmovi(-1, 0)
     a.ldw(6, A_WORD, post_inc=True)
     a.mov32_r(p.said, 7)
+    a.nop(1)
+    a.emit(ca.enc_vb_vfill(0, "vi0"))
+    a.vmovi(-15, 0)
     a.mov32_d(p.state, A_STATE)
     a.mov32_d(p.mid, A_MID)
     a.mov32_d(p.vals, A_VALS)
     a.mov32_d(COL // 2, A_DOWN)
-    a.nop(3)
+    a.vshiftw("vi0", 0, FREE[ONE])
+    # What the first row begins with; every row leaves it for the next
+    a.mov32_r(p.first, 3)
+    a.mov_a_to_sc(A_STATE, "r5")
+    a.nop(4)
+    a.vlddw(3, "vi0", mode="s0")
+    for k in range(3 * VECS):
+        st = ca.enc_vstdw(f"vi{k % 2}", 5, mode="s0")
+        a.pkt(st, ca.enc_vlddw(3, f"vi{(k + 1) % 2}", mode="s0", unit=1)) if k < 3 * VECS - 1 else a.emit(st)
 
     a.label(f"{label}_row")                     # A_WORD = its edges - 1
     a.mov_a_to_a(A_EDGES, A_WORD)
     a.mov_lci0(A_WORD)
     a.ldw(6, A_WORD, post_inc=True)
-    a.mov32_r(p.first, 3)
+    a.mov_a_to_sc(A_STATE, "r3")
     a.mov_a_to_sc(A_VALS, "r2")
     a.mov_r_r(1, 7)
     a.mov_a_to_sc(A_STATE, "r5")
@@ -564,6 +613,8 @@ def emit_pass(a: ca.CevaAsm, label: str, p: Place) -> None:
     round_in().emit(a, HOW["in"], f"{label}_in")
     a.mov_a_to_sc(A_STATE, "r3")
     a.mov_a_to_sc(A_MID, "r5")
+    a.mov_a_to_sc(A_STATE, "r0")
+    a.mov32_r(p.first + 64, 4)
     a.nop(2)
     kernel_mid(a, *HOW["mid"])
     a.mov_lci0(A_EDGES)

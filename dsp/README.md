@@ -24,8 +24,8 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
    - Job 6 makes one symbol of a reply (`include/fpvos_reply_layout.h`): 7,526 packets.
    - With the tables' address it finds the rate (from the header's marks, the base rates from the tones themselves) and goes on
      to corrected bits when a half burst is complete (`dsp/ceva/words_kernel.py`, decoder in
-     `ldpc_kernel.py`; run either to check it against the C code). Two code words at once, 10,400 packets a pass at
-     rate 1/2, 14,400 at rate 2/3 and 15,600 at rate 3/4, on the goggles 21.6 us at rate 1/2 and 23.2 at 3/4; checking two words takes 1 us. A clean MCS 6 half burst
+     `ldpc_kernel.py`; run either to check it against the C code). Two code words at once, 5,930 packets a pass at
+     rate 1/2, 5,730 at rate 2/3 and 5,980 at rate 3/4, on the goggles 10.1, 9.9 and 10.4 us; checking two words takes 1 us. A clean MCS 6 half burst
      (8 words) takes ~44,000 packets, ~70 us. At most 20 passes a job (24 at MCS 10), so that a bad signal cannot hold up the ring;
      a pair gets 6 of them, at the base rates 12. Four pairs at rate 3/4 (MCS 8) with all 20 come to ~320,000 packets, ~50 us more
      than at MCS 6; six at rate 2/3 (MCS 10) with all 24 to ~435,000. The longest whole job seen live is 874 us, the bridge gives up at 1,100.
@@ -38,7 +38,7 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      2 takes up to four symbols out of the ring, 3 corrects two pairs of code words, 6 is the reply's symbol as above. At 20 and 40 MHz a data
      symbol takes ~22,150 packets, ~5,100 of them for the channel that follows the pilots (27,200 before its rows went through the
      units one vector behind the other; times on the goggles are not measured yet), at 10 MHz ~9,100. The header's last symbol
-     takes 42,600 (62,700), 95,300 when it needs three tries (145,800). A pass over a pair is ~10,400 packets at rate 1/2; beside
+     takes 42,600 (62,700), 95,300 when it needs three tries (145,800). A pass over a pair is ~5,930 packets at rate 1/2; beside
      its passes a pair costs about 1,000 packets less than before. The build runs six cases against `ar8030_burst.c` in the simulator, bit for bit after the transform.
 2. **Cortex-M7 AP firmware, "the bridge" (`dsp/m7/ap_fpvos.c`):**
    - Built via tinkerglass's `build.images` target (`fpvos_ap.bin`, at most 160 KiB, AP ITCM `0x00000400`). Runs in place of

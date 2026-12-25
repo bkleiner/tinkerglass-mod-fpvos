@@ -272,6 +272,29 @@ The simulator's DMA takes its time now, and what is not there yet reads as somet
 The bridge's constants (`BURST_HALF_US` and so on) are as before: measure first. New on the chip, so look at them first if a wide link does not come up: the core at work on data memory while the DMA writes to
 another part of it, and a load, store or shift beside a product that is not conjugated (the transforms only have conjugated ones).
 
+**A pass at half its packets** (2026-12-25; the pass on its own was run on the goggles, not yet on a link): a search through the vector units' opcodes on the goggles found two things the decoder did without.
+- A signed minimum and maximum of 16-bit lanes (`vmin16`, `vmax16`, `enc_vb_minmax()` in `ceva_asm.py`). Both operands have to be in vi0..vi7: the bit that looks like a fourth one of the first operand's register means "without sign".
+- The multiplier unit adds and subtracts 16-bit lanes (`enc_va_add16()`), beside a VB operation, a store and a load in the same packet. Its result can be stored in the next packet, and read by an operation five packets on.
+
+So a size is the larger of a value and its complement, and what a row says is the larger of `hi + least - size` and `lo` (`round_out()` says why; checked for every least and next up to 4,000). An edge takes 5 and 4 packets a vector
+instead of 13 and 6, and the scalar load one more each. `Round` in `ldpc_kernel.py` plans both units; both images have it. Bit for bit as before: all 25 wide cases and the 5 MHz check in the simulator, and on the goggles
+four passes at each rate from the same noisy words as in the simulator: none of 4,608 words differs.
+
+| a pass | packets before | now | on the goggles before | now |
+|---|---|---|---|---|
+| rate 1/2 | 10,395 | 5,930 | 15.6 us | 10.1 |
+| 3/4 | 11,103 | 5,984 | 16.8 | 10.4 |
+| 2/3 | 10,395 | 5,726 | 15.7 | 9.9 |
+
+Times by the M7's cycles, 100 passes without the check. A pass waits about 3 us for something that is not in its packets, before as now, likely two accesses to one block of memory: the next thing to look at.
+A half burst's pairs in the simulator with the DMA: MCS 6 with 30 passes 367 us (528), MCS 8 with 16 passes 262 (360), MCS 10 with 45 passes 580 (833).
+
+**A first version of this was wrong on the chip:** it had the minimum and maximum with the first operand in vi8..vi11 too, so it took other registers. The simulator had the same mistake. On the bench 172 of 712 half bursts at MCS 8 and 126 of 714
+at MCS 6 were lost at 5 MHz, none at MCS 3. The wide images had it as well, but lost nothing at 20 and 40 MHz: with a signal that strong hardly a pass is needed. So a new pass is to be tried with a signal that fades (`FPVOS_GAIN_RAMP=150`), too.
+A new instruction in a kernel is right only once the kernel itself ran on the goggles.
+
+`BURST_PASS_US` is still 20, from the 17.6 measured on a link with the pass of before. With the check some 11.5 should be left; measure it on a weak signal (`FPVOS_GAIN_RAMP=300`) before lowering it. Until then the time saved is not used for more passes.
+
 ## Open items, in order
 
 1. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.

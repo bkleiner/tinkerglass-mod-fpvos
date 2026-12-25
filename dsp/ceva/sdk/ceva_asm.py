@@ -112,6 +112,10 @@ VB_ALU_SPECS: dict[str, tuple[int, int]] = {
 }
 VB_ALU_NAMES: dict[tuple[int, int], str] = {v: k for k, v in VB_ALU_SPECS.items()}
 
+# Signed minimum and maximum of each lane (run on Goggles 3, 2026-12-25)
+VB_MINMAX: dict[str, int] = {"vmax32": 0xBFD0, "vmax16": 0xBFD1, "vmin32": 0xBFD2, "vmin16": 0xBFD3}
+VB_MINMAX_NAMES: dict[int, str] = {v: k for k, v in VB_MINMAX.items()}
+
 # Verified `SC.lbf` control-field encodings (vux / stride0 / stride1)
 SC_LBF_FIXED: dict[tuple[str, int], tuple[int, int]] = {
     ("vux", 1): (0xB3E0, 0x001C),
@@ -1163,6 +1167,27 @@ def enc_vb_alu(
     if b < 8:
         return [op0 | (0x4000 if parallel else 0), c1]
     return [op0 | 0x4000, c1, 0x3808]
+
+
+def enc_vb_minmax(op: str, va: int | str, vb: int | str, vd: int | str, parallel: bool = False) -> list[int]:
+    """
+    `VB.{vmin|vmax}{16|32}{8op} vA[0], vB[0], vD[0]`: D in bits 15:12 (any register), B in 11:9, A in 7:5, both vi0..vi7 only. Bit 8 is not
+    A's: with it the lanes are compared without sign. Bits 4:2 all set, or fewer lanes are written. All of A, B and D tried on Goggles 3, 2026-12-25.
+    An operation of the same unit can read the result in the next packet, a shift or the multiplier unit in the one after.
+    """
+    a, b, d = resolve_vreg(va), resolve_vreg(vb), resolve_vreg(vd)
+    if a >= 8 or b >= 8:
+        raise ValueError(f"{op} takes vi0..vi7, got ({va}, {vb})")
+    return [VB_MINMAX[op] | (0x4000 if parallel else 0), d << 12 | b << 9 | a << 5 | 0x1C]
+
+
+def enc_va_add16(va: int | str, vb: int | str, vd: int | str, minus: bool = False, parallel: bool = False) -> list[int]:
+    """
+    Sum or difference of 16-bit lanes in the multiplier unit, beside a VB operation: A +- B, all sixteen registers each, never an extension
+    word (run on Goggles 3, 2026-12-25). Bits 6:4: the 32-bit words of each half that are written, less one. The result can be stored in the next packet,
+    read by an operation of either unit five packets on (the old one is there until then).
+    """
+    return [0xAF82 | (0x4000 if parallel else 0), minus << 15 | resolve_vreg(va) << 11 | resolve_vreg(vb) << 7 | 0x70 | resolve_vreg(vd)]
 
 
 def enc_vb_vshiftw(
@@ -2385,6 +2410,10 @@ def decode_one(words: list[int], i: int, pc: int) -> tuple[str, int]:
                 vb = (w1 & 3) | (((w1 >> 13) & 1) << 2)
                 vd = (w1 >> 9) & 0xF
                 return f"{par}VB.{name}{{8op}} {format_vreg(va)}, {format_vreg(vb)}, {format_vreg(vd)}", 2
+        if v_np == 0xAF82 and (w1 & 0x70) == 0x70:
+            return f"{par}VA.{'vsub16' if w1 >> 15 else 'vadd16'} {format_vreg(w1 >> 11 & 0xF)}, {format_vreg(w1 >> 7 & 0xF)}, {format_vreg(w1 & 0xF)}", 2
+        if v_np in VB_MINMAX_NAMES and (w1 & 0x001C) == 0x001C:
+            return f"{par}VB.{VB_MINMAX_NAMES[v_np]}{{8op{',u' if w1 & 0x100 else ''}}} {format_vreg(w1 >> 5 & 7)}, {format_vreg(w1 >> 9 & 7)}, {format_vreg(w1 >> 12)}", 2
         if v_np == 0xBFDA and (w1 & 0x801E) == 0x001C:
             lg = "lg" if (w1 & 1) else "ar"
             return (

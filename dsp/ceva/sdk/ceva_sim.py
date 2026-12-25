@@ -119,6 +119,8 @@ def required_distance(producer: str, consumer: str, strict: bool = True) -> int:
         if consumer == "vstdw":
             return 1
         return 2
+    if producer == "va_add":
+        return 1 if consumer == "vstdw" else 5
     if producer == "vlddw":
         return 1
     if producer == "va":
@@ -1279,6 +1281,14 @@ class CevaSim:
                     self._exec_vb_alu(name, va, vb, vd, pc)
                     return i + 2
 
+            if v_np == 0xAF82 and (w1 & 0x70) == 0x70:
+                self._exec_vb_alu("vsub16" if w1 >> 15 else "vadd16", w1 >> 11 & 0xF, w1 >> 7 & 0xF, w1 & 0xF, pc, "va_add")
+                return i + 2
+
+            if v_np in asm_mod.VB_MINMAX_NAMES and (w1 & 0x011F) == 0x001C:
+                self._exec_vb_alu(asm_mod.VB_MINMAX_NAMES[v_np], w1 >> 5 & 7, w1 >> 9 & 7, w1 >> 12, pc)
+                return i + 2
+
             # VB.vshiftw{8op,ar|lg} (16-bit halfword lanes)
             if v_np == 0xBFDA and (w1 & 0x801E) == 0x001C:
                 va = (w1 >> 5) & 0xF
@@ -1458,7 +1468,7 @@ class CevaSim:
             self.sc[ptr] = (self.sc[ptr] + self.sc[s_idx]) & M32
             self._record_write(f"sc{ptr}", pc, "post_inc")
 
-    def _exec_vb_alu(self, name: str, va: int, vb: int, vd: int, pc: int) -> None:
+    def _exec_vb_alu(self, name: str, va: int, vb: int, vd: int, pc: int, how: str = "") -> None:
         self._check_read(f"v{va}", pc, "vb")
         self._check_read(f"v{vb}", pc, "vb")
         a_v, b_v = self.vreg[va], self.vreg[vb]
@@ -1481,8 +1491,13 @@ class CevaSim:
                 out[j] = (x & y) & M32
             elif name == "vxor":
                 out[j] = (x ^ y) & M32
+            elif name in ("vmin32", "vmax32"):
+                out[j] = (min if name == "vmin32" else max)(x, y, key=lambda v: v ^ 0x80000000)
+            elif name in ("vmin16", "vmax16"):
+                of = min if name == "vmin16" else max
+                out[j] = of(x >> 16, y >> 16, key=lambda v: v ^ 0x8000) << 16 | of(x & 0xFFFF, y & 0xFFFF, key=lambda v: v ^ 0x8000)
         self.vreg[vd] = out
-        self._record_write(f"v{vd}", pc, "vb_vxor" if name == "vxor" else "vb_alu")
+        self._record_write(f"v{vd}", pc, how or ("vb_vxor" if name == "vxor" or name[:4] in ("vmin", "vmax") else "vb_alu"))
 
 
 # ---- Comprehensive self-test ------------------------------------------------
