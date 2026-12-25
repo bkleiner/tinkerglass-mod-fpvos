@@ -1874,7 +1874,6 @@ int cmd_join(int argc, char **argv) {
     if (comb_ants == 4 && stream_f && fe.rx_mute) stream_f |= S2_STREAM_F_QUAD;
     else if (comb_ants == 2 && stream_f && ant < 2u && fe.rx_mute) stream_f |= S2_STREAM_F_BOTH;
     if (c->width && !c->widths.fixed && c->probe) c->width = 0;
-    if (c->width && c->widths.fixed && c->rate.max > fpvos_rate_index(8)) c->rate.max = fpvos_rate_index(8); /* a wide link's highest */
     if (c->width && (!stream_f || ant > 1u || comb_ants == 1 || !fe.rx_mute || (c->widths.fixed && !c->seek) || c->probe_width)) { /* else the search begins with the link: join_width_seek() */
         fprintf(stderr, "join: --width needs --ant=0 or 1, two or four antennas and the modem's search\n");
         ok = 0;

@@ -363,17 +363,16 @@ static void test_rate(void) {
         fpvos_rate_go(&l.rate, at, now);
         WIDE(as[i], 1u, 0);
         assert(l.blocks[stat] == all + 20u && l.failed[stat] == bad && l.passes == passes + 20u * fpvos_burst_pairs(i + 1u, 4u));
-        const uint32_t is = l.falls, down = as[i] > 0 && at <= FPVOS_RATE_WIDE_TOP; /* (MCS 10 is read on a wide link, but not wanted yet, nor watched) */
+        const uint32_t is = l.falls, down = as[i] > 0;
         WIDE(as[i], 1u, 2);             /* one bad burst is nothing yet, three half bursts in a row are */
-        assert(l.falls == is);
+        assert(l.falls == is + (as[i] == 10)); /* (enough for that one) */
         WIDE(as[i], 1u, 3);
         assert(l.falls == is + down && l.failed[stat] == bad + 5u);
         assert(l.rate.target == (down ? fpvos_rate_lower(&l.rate, at) : at)); /* (a wide link does without MCS 5) */
     }
-    /* a wide link leaves MCS 10 at the next look */
     fpvos_rate_go(&l.rate, top, now);
     LOOK();
-    assert(l.rate.target == FPVOS_RATE_WIDE_TOP);
+    assert(l.rate.target == top);
     /* with a strong signal on to 40 MHz, once MCS 8 has some to spare */
     for (t = 0; t < 400 && l.width.step < 2; t++) {
         WIDE(k_fpvos_rate[l.rate.target].mcs, 0u, 0);
@@ -409,7 +408,7 @@ static void test_rate(void) {
     LOOK();
     assert(l.key_owed == 1u && l.keys == keys + 1u);
     l.key_owed = 0u;
-    fpvos_rate_go(&l.rate, FPVOS_RATE_WIDE_TOP, now);    /* (the rate went down in it: back to where the test goes on) */
+    fpvos_rate_go(&l.rate, fpvos_rate_index(8), now);    /* (the rate went down in it: back to where the test goes on) */
     for (t = 0; t < 4; t++) { WIDE(8, 1u, 0); LOOK(); }
     /* the setting says 5 MHz from now on: it leaves, and asks for 5 MHz until faster bursts have come right there */
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTHS, FPVOS_WIDTHS(0, 40, 0), ++no)) == 1u);

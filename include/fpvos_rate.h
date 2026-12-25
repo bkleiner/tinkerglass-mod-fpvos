@@ -49,7 +49,7 @@ void *memset(void *dst, int c, size_t n);
 #define FPVOS_RATE_SPOTS       3u
 #define FPVOS_RATE_SPOT_US     1500000u
 /* In flight single bursts get lost whole, both halves, while the ones next to them take few passes: the rate has no part in it, and from the one below
- * there is no way back before the link has left 40 MHz (2026-12-25). So so many failed in a window are still no reason. */
+ * there is no way back before the link has left 40 MHz (2026-12-25). So so many failed in a window are still no reason, but at MCS 10. */
 #define FPVOS_RATE_WIDE_BURST  2u
 #define FPVOS_RATE_SILENT_US   300000u  /* nothing decoded for this long: a step down */
 
@@ -58,9 +58,17 @@ static const struct { int mcs; int stat; } k_fpvos_rate[FPVOS_RATES] = {
     { -1, 6 }, { 0, 5 }, { 3, 0 }, { 5, 1 }, { 6, 2 }, { 8, 3 }, { 10, 4 },
 };
 /* Twice the pairs of code words a half burst has per 5 MHz (MCS -1 has one pair at 5 MHz as well), and 1/100 passes a pair up to which there
- * is enough for the next rate, with 1 dB to spare (fpvos_width.h's table). MCS 10 is not received on a wide link. */
+ * is enough for the next rate, with 1 dB to spare (fpvos_width.h's table). */
 static const struct { uint8_t pairs2, up; } k_fpvos_reserve[FPVOS_RATES] = { { 1, 140 }, { 2, 170 }, { 4, 185 }, { 4, 110 }, { 8, 170 }, { 8, 90 }, { 12, 0 } };
-#define FPVOS_RATE_WIDE_TOP    5
+/* MCS 10 on a wide link. Recordings with noise added: its passes, 0.3 a pair at 25.8 dB, 1.0 from 24 to 22.5, 1.3 at 21, 1.9 at 19.6, 2.2 at 18.6. At
+ * 20 MHz there is time for that, at 40 for 1 to 1.5 a pair. A signal so good leaves MCS 8 next to none, so they do not tell whether it is good
+ * enough: going up is a trial, and one that failed is not made again soon, whatever the passes say. In flight MCS 8 took 0.1 to 0.25 a pair, and
+ * MCS 10 would not have held (2026-12-25: 17 to 18 dB left at full power without the correction of ar8030_burst_still(), which is for 16-QAM only).
+ * First 40 MHz, which carry as much more for the same 3 dB and come sooner: hence the wait. */
+#define FPVOS_RATE_TEN_UP      5u          /* 1/100 passes a pair at MCS 8, at 20 and 40 MHz */
+#define FPVOS_RATE_TEN_AFTER   3000000u    /* at MCS 8 for so long */
+#define FPVOS_RATE_TEN_FIRST   30000000u   /* the first wait after a failure, then four times as long ... */
+#define FPVOS_RATE_TEN_MAX     480000000u
 /* A wide link does without MCS 5: with rate 3/4 it has little against short disturbances. In two flights 1.1 and 2.4 % of its half bursts
  * failed, 0.3 and 1.0 % at MCS 6 after it, 0.0 and 0.3 % at MCS 3. So from MCS 3 on with enough for MCS 6, and 2 dB to spare. */
 #define FPVOS_RATE_WIDE_NOT    3
@@ -123,7 +131,8 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
 static inline int fpvos_rate_lower(const fpvos_rate *r, int t) { return t - 1 - (r->wide > 1u && t - 1 == FPVOS_RATE_WIDE_NOT); }
 static inline int fpvos_rate_higher(const fpvos_rate *r, int t) { return t + 1 + (r->wide > 1u && t + 1 == FPVOS_RATE_WIDE_NOT); }
 
-static inline int fpvos_rate_top(const fpvos_rate *r) { return r->wide > 1u && r->max > FPVOS_RATE_WIDE_TOP ? FPVOS_RATE_WIDE_TOP : r->max; }
+/* MCS 10 on a wide link: rarer trials */
+static inline int fpvos_rate_ten(const fpvos_rate *r, int i) { return r->wide > 1u && k_fpvos_rate[i].mcs == 10; }
 
 static inline void fpvos_rate_go(fpvos_rate *r, int target, uint64_t now_us) {
     r->climbed = 0;
@@ -137,8 +146,9 @@ static inline void fpvos_rate_go(fpvos_rate *r, int target, uint64_t now_us) {
 }
 
 static inline void fpvos_rate_block(fpvos_rate *r, int i, uint64_t now_us) {
-    r->block_us[i] = !r->block_us[i] ? (r->wide > 1u ? FPVOS_RATE_WIDE_FIRST : FPVOS_RATE_BLOCK_US)
-                   : r->block_us[i] >= FPVOS_RATE_BLOCK_MAX / 2u ? FPVOS_RATE_BLOCK_MAX : r->block_us[i] * 2u;
+    const uint32_t first = fpvos_rate_ten(r, i) ? FPVOS_RATE_TEN_FIRST : r->wide > 1u ? FPVOS_RATE_WIDE_FIRST : FPVOS_RATE_BLOCK_US;
+    const uint32_t longest = fpvos_rate_ten(r, i) ? FPVOS_RATE_TEN_MAX : FPVOS_RATE_BLOCK_MAX, times = fpvos_rate_ten(r, i) ? 4u : 2u;
+    r->block_us[i] = !r->block_us[i] ? first : r->block_us[i] >= longest / times ? longest : r->block_us[i] * times;
     r->blocked_until[i] = now_us + r->block_us[i];
     if (i == r->target && r->climbed && now_us - r->since < FPVOS_RATE_SOON_US) r->soon[i] += r->soon[i] < 4u;
     else if (i == r->target && r->climbed) r->soon[i] = 0u;
@@ -244,7 +254,7 @@ static inline void fpvos_rate_hold(fpvos_rate *r, uint64_t now_us, const uint64_
 
 /* fpvos_rate_step()'s choice of the target */
 static inline void fpvos_rate_choose(fpvos_rate *r, uint64_t now_us, const uint64_t dn[FPVOS_RATES], const uint64_t db[FPVOS_RATES]) {
-    const int t = r->target, top = fpvos_rate_top(r);
+    const int t = r->target, top = r->max;
     const int low = 2;                  /* MCS 3 */
     int others = 0;
     uint64_t n = 0u, bad = 0u;
@@ -287,7 +297,7 @@ static inline void fpvos_rate_choose(fpvos_rate *r, uint64_t now_us, const uint6
     }
     const int full = r->n >= FPVOS_RATE_WINDOW_N;
     if (r->n < FPVOS_RATE_LOOK_N || (!full && 8u * r->bad <= r->n)) return;
-    if (8u * r->bad > r->n || r->bad > (r->wide > 1u ? FPVOS_RATE_WIDE_BURST : 1u)) {
+    if (8u * r->bad > r->n || r->bad > (r->wide > 1u && !fpvos_rate_ten(r, t) ? FPVOS_RATE_WIDE_BURST : 1u)) {
         if (t > 0) {
             fpvos_rate_block(r, t, now_us);
             fpvos_rate_go(r, fpvos_rate_lower(r, t), now_us);
@@ -297,13 +307,14 @@ static inline void fpvos_rate_choose(fpvos_rate *r, uint64_t now_us, const uint6
         }
         return;
     }
-    const uint64_t took = 200u * (r->passes - r->passes0), most = (uint64_t)(r->wide > 1u && fpvos_rate_higher(r, t) != t + 1 ? FPVOS_RATE_WIDE_UP3 : k_fpvos_reserve[t].up) * (t || r->wide > 1u ? k_fpvos_reserve[t].pairs2 * r->wide : 2u) * r->n;
-    const int good = !r->bad && took <= most, plenty = (r->wide > 1u ? FPVOS_RATE_WIDE_PLENTY : 2u) * took <= most;
+    const int up = fpvos_rate_higher(r, t), ten = up < FPVOS_RATES && fpvos_rate_ten(r, up);
+    const uint32_t enough = ten && r->wide > 2u ? FPVOS_RATE_TEN_UP : r->wide > 1u && up != t + 1 ? FPVOS_RATE_WIDE_UP3 : k_fpvos_reserve[t].up;
+    const uint64_t took = 200u * (r->passes - r->passes0), most = (uint64_t)enough * (t || r->wide > 1u ? k_fpvos_reserve[t].pairs2 * r->wide : 2u) * r->n;
+    const int good = !r->bad && took <= most, plenty = !ten && (r->wide > 1u ? FPVOS_RATE_WIDE_PLENTY : 2u) * took <= most;
     if (now_us - r->since >= (r->wide > 1u ? FPVOS_RATE_HOLDS_US : 2u * (uint64_t)FPVOS_RATE_BLOCK_US)) r->block_us[t] = 0u; /* it holds */
     r->n = r->bad = 0u;
     r->passes0 = r->passes;
-    const int up = fpvos_rate_higher(r, t);
-    if (!good || up > top || now_us - r->since < FPVOS_RATE_LEAST_US) return;
+    if (!good || up > top || now_us - r->since < (ten ? FPVOS_RATE_TEN_AFTER : FPVOS_RATE_LEAST_US)) return;
     const uint32_t soon = r->soon[up];
     uint64_t until = r->blocked_until[up];
     if (plenty && !(r->refused >> up & 1u)) until += (soon ? FPVOS_RATE_BLOCK_US << (soon - 1u) : 0u) - (uint64_t)r->block_us[up];
@@ -330,7 +341,7 @@ static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t
         r->last_block = now_us;
     }
 
-    if (!r->automatic && r->target != fpvos_rate_top(r)) fpvos_rate_go(r, fpvos_rate_top(r), now_us);
+    if (!r->automatic && r->target != r->max) fpvos_rate_go(r, r->max, now_us);
     if (r->automatic) fpvos_rate_choose(r, now_us, dn, db);
     if (r->received == r->target) {
         r->asks = 0u;

@@ -84,6 +84,8 @@
  * as much as it takes for three in a row to be enough, but not for the two of a single burst. */
 #define FPVOS_FALL_LIMIT    12u     /* quarters of a pass a pair */
 #define FPVOS_FALL_LIMIT6   10u     /* at MCS 10, whose passes run out sooner: 1 dB before the first loss */
+#define FPVOS_FALL_LIMIT6_20 7u     /* the same at 20 MHz. One burst lost is enough there, and half a one at 40: MCS 8 carries nearly as much */
+#define FPVOS_FALL_LIMIT6_40 4u     /* and at 40, where there is time for little more */
 #define FPVOS_FALL_FAILED   8u      /* a pair */
 #define FPVOS_FALL_TIMES    3u      /* the request is this many replies long */
 #define FPVOS_FALL_ONE      64u
@@ -232,7 +234,7 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
 
 /* The rate (an index) that is left for the next lower one as soon as it gets too weak; -1: none */
 static inline int fpvos_loop_watch(const fpvos_reply_loop *l) {
-    if (fpvos_loop_changes(l) || (l->width.steps && l->width.step && l->rate.target >= FPVOS_RATE_AUTO)) return -1;
+    if (fpvos_loop_changes(l)) return -1;
     return fpvos_rate_watch(&l->rate, (int)fpvos_loop_linked(l));
 }
 
@@ -256,8 +258,10 @@ FPVOS_LOOP_FN void fpvos_loop_half(fpvos_reply_loop *l, uint32_t rate, uint32_t 
         return;
     }
     if (failed) cost = FPVOS_FALL_FAILED * pairs;
-    l->level += cost * (FPVOS_FALL_ONE / pairs) - l->level / 8u;
-    if (l->level < 8u * (k_fpvos_rate[w].mcs == 10 ? FPVOS_FALL_LIMIT6 : FPVOS_FALL_LIMIT) * (FPVOS_FALL_ONE / 4u)) return;
+    l->level += cost * FPVOS_FALL_ONE / pairs - l->level / 8u;
+    const int mhz = l->width.steps ? l->width.at[l->width.step] : 5;
+    const uint32_t most = k_fpvos_rate[w].mcs != 10 ? FPVOS_FALL_LIMIT : mhz == 40 ? FPVOS_FALL_LIMIT6_40 : mhz == 20 ? FPVOS_FALL_LIMIT6_20 : FPVOS_FALL_LIMIT6;
+    if (l->level < 8u * most * (FPVOS_FALL_ONE / 4u)) return;
     l->level = 0u;
     l->falls++;
     if (fpvos_rate_fell(&l->rate, w, l->now)) l->ask_left = FPVOS_FALL_TIMES;
@@ -313,7 +317,7 @@ static inline uint32_t fpvos_loop_wide(fpvos_reply_loop *l, uint64_t now, uint32
     if (fpvos_width_step(w, now, &seen)) {
         l->key_down = w->at[w->step] < was;
         if (linked && l->rate.on) { /* the rate to begin with; what is there already when the width is a fixed one */
-            const int first = fpvos_rate_index(w->mcs), most = w->step && l->rate.max > FPVOS_RATE_WIDE_TOP ? FPVOS_RATE_WIDE_TOP : l->rate.max;
+            const int first = fpvos_rate_index(w->mcs), most = l->rate.max;
             fpvos_rate_go(&l->rate, !l->rate.automatic || first < 0 || first > most ? most : first, now);
         }
         l->go = !w->step ? (linked ? FPVOS_BURST_ORDER_LEAVE : 0u) : FPVOS_BURST_ORDER | (uint32_t)w->at[w->step];
