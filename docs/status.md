@@ -255,6 +255,23 @@ the header smooths the channel in two passes instead of six, and a pair's tables
 That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passes would fit into: `BURST_HALF_US` and `BURST_FOLLOW_US` in `ap_fpvos.c` are as before (`BURST_PASS_US`: above), so the symbols' part is not handed out yet: measure first.
 `--no-follow` is gone with it: the 20/40 MHz program always follows the pilots. Left to do, by size: the header's sums, the pilots' sum, the nodes and the division in `emit_follow()`, `emit_pack`.
 
+**No waiting for the DMA** (2026-12-25, numbers from the simulator, never run on the goggles): every fetch was waited for, about 600 us a burst with four antennas at 40 MHz. The packets alone
+did not tell: with 2.25 GB/s in, 3.3 out and 832 M packets/s they give what the logs have (four symbols: 152 us with two antennas, 186 with four). Now the next antenna's window comes while one is added
+up, the next symbol's first two while a symbol is at work (if the job has another one), and the next pair's table while a pair is corrected. No job ends with a DMA at work.
+The products' packets also take the load, the store or the shift that the SDK's transforms have beside theirs (`Sched.beside`), and `still_seek` was written anew for that. Bit for bit as before.
+The simulator's DMA takes its time now, and what is not there yet reads as something else; the check runs one to four symbols a job, as the bridge does.
+
+| with the DMA | before | now |
+|---|---|---|
+| a burst's 27 symbols, four antennas, four a job, `FPVOS_BEND_NEAR` as at 20 MHz (`--case 18`) | 1,678 us | 1,433 |
+| the same as at 40 MHz, one to four a job, the second half kept first (`--case 19`) | 1,646 | 1,473 |
+| two antennas, as at 40 MHz (`--case 17`) | 1,258 | 1,132 |
+| a half burst's pairs, MCS 8, 16 passes | 388 | 360 |
+| MCS 10, 45 passes | 876 | 833 |
+
+The bridge's constants (`BURST_HALF_US` and so on) are as before: measure first. New on the chip, so look at them first if a wide link does not come up: the core at work on data memory while the DMA writes to
+another part of it, and a load, store or shift beside a product that is not conjugated (the transforms only have conjugated ones).
+
 ## Open items, in order
 
 1. One start of our DSP image in eight gave no sign of life; the bridge tries up to three times. Cause unknown.

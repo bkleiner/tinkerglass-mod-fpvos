@@ -67,7 +67,9 @@ class NoRegister(Exception):
 class Sched:
     """Straight-line vector code: operations on values, put into packets by the longest way to the end, registers given on the way.
     One VB operation a packet, and two loads or a store and a load; a second operand from vi8 on takes
-    an extension word that nothing else can stand beside. Loads and stores through one pointer keep their order."""
+    an extension word that nothing else can stand beside. Loads and stores through one pointer keep their order. `beside`: what the SDK's
+    transforms, which run on the goggles, have beside a product may stand there: one load or store on LS0, and a shift."""
+    beside = False
     LAT = {"vxor": 2, "ld": 1, "mul": 5}
     SHIFT = {"vshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d), "lshiftw": lambda v, vc, d: ca.enc_vb_vshiftw(v, vc, d, logical=True),
              "lshift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d, logical=True), "ashift": lambda v, vc, d: ca.enc_vb_vshift(v, vc, d)}
@@ -134,7 +136,7 @@ class Sched:
                 prio[i] = 1000 if not ops[i][1][2] or ops[i][1][3] == 0 else 500
         if seed:
             prio = [p + rnd.uniform(0, 1 + seed % 12) for p in prio]
-        when, reg = {}, {}
+        when, reg, tailed = {}, {}, set()
         free = {r: 0 for r in self.regs}            # register: from which packet on it may be written
         left = [len(u) for u in users]
         t, packets = 0, []
@@ -142,19 +144,22 @@ class Sched:
             ready = sorted((i for i in range(n) if i not in when and all(x in when and when[x] + lat(x) <= t for x in val(i))
                             and (i not in order or when.get(order[i], t) < t)
                             and all(x in when and when[x] + d <= t for x, d in extra[i])), key=lambda i: (-prio[i], i))
-            vb = store = loads = wide = sc = m = 0
+            vb = store = loads = wide = sc = m = va = 0
             pkt = []
             for i in ready:
                 k, args, out = ops[i]
                 if k == "scalar":
                     unit = args[0]
-                    if wide or unit == "ls" and loads + store >= 2 or unit == "sc" and sc or unit == "m" and m:
+                    if wide or va or unit == "ls" and loads + store >= 2 or unit == "sc" and sc or unit == "m" and m:
                         continue
                     when[i] = t
                     loads, sc, m = loads + (unit == "ls"), sc + (unit == "sc"), m + (unit == "m")
                     pkt.append(i)
                     continue
-                if k == "ld" and loads + store >= 2 or k == "st" and (store or loads >= 2) or k not in ("ld", "st") and vb:
+                if k == "ld" and loads + store >= 2 or k == "st" and (store or loads >= 2) or k not in ("ld", "st") and (va if k == "mul" and self.beside else vb):
+                    continue
+                shift = k in ("vshiftw", "lshiftw")
+                if va and (loads + store if k in ("ld", "st") else not shift):
                     continue
                 num = [ca.resolve_vreg(reg[x] if isinstance(x, int) else x) for x in args if not ((k in ("ld", "st") or k in self.SHIFT) and x is not args[0])] \
                     if k != "ld" else []
@@ -162,7 +167,12 @@ class Sched:
                     ops[i] = (k, args[::-1], out)
                     num.reverse()
                 long = k in ("vadd16", "vadd32", "vsub16", "vand", "vxor") and num[1] >= 8 or k == "mul"
-                if long and pkt or wide and k in ("st", "ld"):
+                if k == "mul" and self.beside:
+                    if sc or m or loads + store > 1 or any(ops[x][0] not in ("ld", "st", "vshiftw", "lshiftw") for x in pkt) \
+                            or any(ops[x][0] == "st" and ca.resolve_vreg(reg[ops[x][1][0]]) % 4 for x in pkt) or any(x in tailed for x in pkt):
+                        continue
+                    long = False
+                elif long and pkt or wide and k in ("st", "ld") or va and k == "st" and num[0] % 4:
                     continue
                 if out:
                     # Loads must leave room for what is under way: the last registers are for the arithmetic
@@ -172,8 +182,16 @@ class Sched:
                     stored = any(ops[u][0] == "st" for u in users[i])
                     second = any(ops[u][0] == "vsub16" and ops[u][1][1] == i for u in users[i])
                     r = max(can, key=lambda r: ((ca.resolve_vreg(r) % 4 == 0) == stored, (ca.resolve_vreg(r) < 8) == second, -free[r]))
+                    if shift and len(self.SHIFT[k](reg[args[0]], args[1], r)) > 2:
+                        if va:
+                            continue
+                        tailed.add(i)
                     reg[i], free[r] = r, 1 << 30
                 when[i] = t
+                if k == "mul" and self.beside:
+                    va += 1
+                    pkt.append(i)
+                    continue
                 wide += long
                 vb, store, loads = vb + (k not in ("ld", "st")), store + (k == "st"), loads + (k == "ld")
                 pkt.append(i)
@@ -183,7 +201,7 @@ class Sched:
                     if not left[x]:
                         free[reg[x]] = t + 1
             enc, unit = [], 1 if store else 0
-            for i in sorted(pkt, key=lambda i: {"st": 0, "ld": 2, "scalar": 3}.get(ops[i][0], 1)):
+            for i in sorted(pkt, key=lambda i: {"st": 0, "mul": 1, "ld": 3, "scalar": 4}.get(ops[i][0], 2)):
                 k, args, _ = ops[i]
                 name = lambda x: reg[x] if isinstance(x, int) else x
                 if k == "scalar":
