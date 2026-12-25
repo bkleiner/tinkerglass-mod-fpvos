@@ -112,6 +112,7 @@ typedef struct {
     fpvos_gap gap;
     uint32_t go, go_new, moves;     /* FPVOS_BURST_ORDER for the bridge, and that it is another one; how often */
     uint64_t blocks[FPVOS_RATE_STATS], failed[FPVOS_RATE_STATS], passes; /* half bursts so far, as fpvos_rx_stats counts them */
+    uint64_t blocks1, failed1, passes1; /* the first halves of 5 MHz bursts */
     fpvos_rate rate;
     uint32_t bit[FPVOS_SAY_BITS][FPVOS_LOOP_WORDS], always[FPVOS_LOOP_WORDS], queue[FPVOS_LOOP_QUEUE][FPVOS_LOOP_WORDS];
     uint32_t turn[FPVOS_SAY_RATE_SETS][FPVOS_RATES][FPVOS_LOOP_WORDS];
@@ -122,7 +123,7 @@ typedef struct {
 /* Nobody chooses a rate until the next FPVOS_SAY_POLICY */
 static inline void fpvos_loop_policy_off(fpvos_reply_loop *l) {
     l->policy = l->ask_left = l->watched = l->level = 0u;
-    l->passes = 0u;
+    l->passes = l->blocks1 = l->failed1 = l->passes1 = 0u;
     for (uint32_t i = 0u; i < FPVOS_RATE_STATS; i++) l->blocks[i] = l->failed[i] = 0u;
     l->gap.n = l->gap.bad = 0u;
     l->gap.lost = 0u;
@@ -276,6 +277,7 @@ FPVOS_LOOP_FN void fpvos_loop_heard(fpvos_reply_loop *l, const volatile uint32_t
         failed |= words[FPVOS_WORDS_FAILS + p];
         cost += words[FPVOS_WORDS_TOOK + p];
     }
+    if (!half) l->blocks1++, l->failed1 += failed != 0u, l->passes1 += cost;
     fpvos_loop_half(l, rate, pairs, cost, failed);
 }
 
@@ -304,7 +306,8 @@ static inline uint32_t fpvos_loop_wide(fpvos_reply_loop *l, uint64_t now, uint32
     const int linked = (int)fpvos_loop_linked(l);
     if (!w->steps) return 1u;
     fpvos_width_seen seen = { .linked = linked, .mhz = (int)mhz, .sure = (int)(state & FPVOS_LOOP_SURE),
-                              .mcs = l->rate.received >= 0 ? k_fpvos_rate[l->rate.received].mcs : -99, .passes = l->passes };
+                              .mcs = l->rate.received >= 0 ? k_fpvos_rate[l->rate.received].mcs : -99, .held = !l->rate.automatic, .passes = l->passes,
+                              .halves1 = l->blocks1, .bad1 = l->failed1, .passes1 = l->passes1 };
     uint64_t right = 0u;
     for (int i = 0; i < FPVOS_RATES; i++) {
         const int s = k_fpvos_rate[i].stat;

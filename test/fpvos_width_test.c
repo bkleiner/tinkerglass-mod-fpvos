@@ -22,12 +22,13 @@ typedef struct {
     int no10;             /* MCS 10 fails on a wide link, whatever MCS 8 says */
     int tens, tens20;     /* so often it went to MCS 10 on a wide link; at 20 MHz */
     double lost10;        /* half bursts that failed there */
+    double ages;          /* it moves among reflections: lost of the half bursts at 5 MHz for each rate from MCS 3 on, however strong it is */
     int moves, falls;     /* widths asked for; the modem's own steps down */
     uint64_t wide_at, rate_at; /* when what was asked for gets on air */
     int mhz, rate;        /* it will be this */
     int is;               /* the rate now, an index */
     int watch, fell;
-    double part_n, part_bad, part_passes;
+    double part_n, part_bad, part_passes, part_n1, part_bad1, part_passes1; /* 1: the bursts' first halves */
 } link;
 
 /* From where on half bursts are right, and the passes for a pair from there on in steps of 1 dB. MCS 10 as MCS 8, 3 dB later; at 20 and 40 MHz
@@ -55,6 +56,7 @@ static void start(link *l, int most, int fixed, const char *rate, double db) {
     fpvos_width_init(&l->w, most, fixed);
     assert(fpvos_rate_parse(&l->r, rate) == 0);
     l->s = (fpvos_width_seen){ .linked = 1, .mhz = 5, .sure = 1, .mcs = 0 };
+    l->s.held = !l->r.automatic;
     l->is = l->rate = 1;
     l->mhz = 5;
     l->watch = -1;
@@ -80,7 +82,8 @@ static void run(link *l, double seconds) {
         const double n = l->s.mhz == 40 ? 23.6 : 17.7, o = over(l);
         const int ten = mcs == 10 && l->s.mhz >= 20;
         const double took = ten ? ten_at(o + k_from[l->is] + 0.7) : passes_at(l->is, o), time = l->s.mhz == 40 ? 30.0 / 24.0 : 60.0 / 24.0;
-        const double lost = ten && l->no10 ? 1.0 : ten ? (took > time ? 1.0 : took > 0.9 * time ? 0.1 : 0.0) : o < 0.0 ? 1.0 : o < 0.3 ? 0.1 : 0.0;
+        const double weak = ten && l->no10 ? 1.0 : ten ? (took > time ? 1.0 : took > 0.9 * time ? 0.1 : 0.0) : o < 0.0 ? 1.0 : o < 0.3 ? 0.1 : 0.0;
+        const double aged = l->s.mhz <= 10 && l->is > 1 ? l->ages * (l->is - 1) : 0.0, lost = weak > aged ? weak : aged;
         {
             const uint64_t n0 = (uint64_t)l->part_n, bad0 = (uint64_t)l->part_bad;
             l->part_n += n;
@@ -90,6 +93,12 @@ static void run(link *l, double seconds) {
             l->n[stat] += (uint64_t)l->part_n - n0;
             l->bad[stat] += (uint64_t)l->part_bad - bad0;
         }
+        l->part_n1 += n / 2.0;              /* of what ages the second ones have four fifths */
+        l->part_bad1 += n / 2.0 * (weak > 0.4 * aged ? weak : 0.4 * aged);
+        l->part_passes1 += n / 2.0 * passes_at(l->is, o) * (double)fpvos_width_pairs2(l->s.mhz, mcs) / 2.0;
+        l->s.halves1 = (uint64_t)l->part_n1;
+        l->s.bad1 = (uint64_t)l->part_bad1;
+        l->s.passes1 = (uint64_t)l->part_passes1;
         l->s.halves = (uint64_t)l->part_n;
         l->s.bad = (uint64_t)l->part_bad;
         l->s.passes = (uint64_t)l->part_passes;
@@ -279,6 +288,52 @@ int main(void) {
     l.db = 10.0;
     run(&l, 2.6);
     assert(l.w.step == 0);
+    /* Strong, but on the move, where 5 MHz lose some at every faster rate: 20 MHz all the same, which follow the channel, and they stay */
+    for (double ages = 0.01; ages < 0.045; ages += 0.01) for (double db = 14.0; db < 40.0; db += 2.0) {
+        start(&l, 20, 0, "auto", db);
+        l.ages = ages;
+        run(&l, 12.0);
+        assert(l.s.mhz == 20 && l.moves == 1);
+        run(&l, 60.0);
+        assert(l.s.mhz == 20 && l.moves == 1);
+        /* 10 MHz do not follow it, and a fixed rate would have to hold there: as if nothing moved, MCS 3 is not enough */
+        start(&l, 10, 0, "3", db);
+        l.ages = ages;
+        run(&l, 30.0);
+        assert(l.s.mhz == 5 && l.moves == 0);
+        start(&l, 20, 0, "3", db);
+        l.ages = ages;
+        run(&l, 30.0);
+        assert(l.s.mhz == 5 && l.moves == 0);
+    }
+    /* To 10 MHz only from a second at one rate, whatever the others had left: with this much lost none stays that long */
+    start(&l, 10, 0, "auto", 30.0);
+    l.ages = 0.04;
+    run(&l, 60.0);
+    assert(l.moves == 0);
+    /* Also when it loses many: a quarter of the half bursts at MCS 8 */
+    for (double db = 14.0; db < 40.0; db += 2.0) {
+        start(&l, 20, 0, "auto", db);
+        l.ages = 0.06;
+        run(&l, 12.0);
+        assert(l.s.mhz == 20 && l.moves == 1);
+    }
+    /* Too weak for 20 MHz it stays at 5, moving or not */
+    for (double ages = 0.0; ages < 0.045; ages += 0.02) {
+        start(&l, 20, 0, "auto", 2.0);
+        l.ages = ages;
+        run(&l, 60.0);
+        assert(l.s.mhz == 5 && l.moves == 0);
+    }
+    /* A weak one that comes and goes, 4 dB either way every 1.1 to 1.4 s: not wide again and again */
+    for (int half = 11; half <= 14; half++) for (double db = 5.0; db < 7.5; db += 1.0) {
+        start(&l, 20, 0, "auto", db);
+        for (int i = 0; i < 600; i++) {
+            l.db = db + (i / half % 2 ? -4.0 : 4.0);
+            run(&l, 0.1);
+        }
+        assert(l.moves == 0);
+    }
     /* It does not go to 40 MHz: 20 goes on, asked again ever more rarely */
     start(&l, 40, 0, "auto", 45.0);
     l.refuses = 40;
