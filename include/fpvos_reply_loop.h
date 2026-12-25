@@ -25,6 +25,7 @@
 
 #include "fpvos_bins_sched.h"
 #include "fpvos_burst.h"
+#include "fpvos_lost.h"
 #include "fpvos_rate.h"
 #include "fpvos_reply_layout.h"
 #include "fpvos_width.h"
@@ -41,7 +42,10 @@
 #define FPVOS_SAY_RATE      17u     /* what turns a reply over for a rate: `count` = FPVOS_SAY_RATE_AT() */
 #define FPVOS_SAY_TIMES     18u     /* this one `count` times, after those that wait already */
 #define FPVOS_SAY_COMMAND   19u     /* the same with a command in it */
-#define FPVOS_SAY_WIDTH     20u     /* the packet that asks the air unit for a width: `count` = 2 (5 MHz) .. 5 (40) */
+#define FPVOS_SAY_WIDTH     20u     /* a packet the bridge sends when it sees fit. One that asks the air unit for a width: `count` = 2
+                                     * (5 MHz) .. 5 (40). FPVOS_SAY_KEY: one that asks for a keyframe. The air unit takes a command once by
+                                     * its number, so that one is good for one request, and the host sends the next */
+#define FPVOS_SAY_KEY       6u
 #define FPVOS_SAY_STOP      21u     /* no more replies, forget those that wait. No message, as all from here on */
 #define FPVOS_SAY_GO        22u     /* `count` = the first packet number */
 #define FPVOS_SAY_POLICY    23u     /* `count` = FPVOS_POLICY(): who chooses the rate */
@@ -55,6 +59,7 @@
 /* `on`: up to `most` MHz, else 5 MHz and no other. `fixed`: that width and no other (bench) */
 #define FPVOS_WIDTHS(on, most, fixed) ((uint32_t)(on) | ((most) == 40 ? 3u : (most) == 20 ? 2u : (most) == 10 ? 1u : 0u) << 1 | (uint32_t)(fixed) << 3)
 #define FPVOS_WIDTH_TIMES   8u      /* replies a request for a width goes into: one can get lost */
+#define FPVOS_KEY_TIMES     8u      /* and one for a keyframe, as FPVOS_LINK_REPEAT */
 /* fpvos_loop_policy()'s `state` */
 #define FPVOS_LOOP_SURE     1u      /* the bursts at this width are followed and answered */
 #define FPVOS_LOOP_SEEKS    2u      /* the bridge finds the air unit by itself: without that there is no way back from a wide link */
@@ -69,6 +74,8 @@
     ((uint32_t)((target) + 1) | (uint32_t)((received) + 1) << 4 | ((uint32_t)(requests) & 0xffffu) << 8 | (uint32_t)(policy) << 24)
 /* And of the width: the MHz wanted (0: nobody has said how wide), the ones before, whether it is still to come, the rate to begin
  * with there (MCS + 2, 0: none), how often another one was wanted (8 bits) */
+#define FPVOS_KEYS_REPORT(keys, mended, gone, spared) \
+    (((uint32_t)(keys) & 0xffu) | ((uint32_t)(mended) & 0xffu) << 8 | ((uint32_t)(gone) & 0xffu) << 16 | ((uint32_t)(spared) & 0xffu) << 24)
 #define FPVOS_WIDTH_REPORT(want, from, waits, mcs, moves) \
     ((uint32_t)(want) | (uint32_t)(from) << 8 | (uint32_t)(waits) << 16 | (uint32_t)((mcs) < -1 ? 0 : (mcs) + 2) << 17 | (uint32_t)(moves) << 24)
 
@@ -97,12 +104,17 @@ typedef struct {
     fpvos_width_owed owed;
     uint64_t width_asked;           /* the last request for the width that is to come */
     uint32_t width_code, width_left, have_width; /* the packet that asks, replies it still goes into; bit i: packet i + 2 has come */
+    uint32_t key_left, key_owed, key_down, keys;  /* replies that still ask for a keyframe; one is to be asked for with the next packet
+                                         * for it; the link is on its way to a narrower width; how many were */
+    fpvos_lost lost;
+    fpvos_gap gap;
     uint32_t go, go_new, moves;     /* FPVOS_BURST_ORDER for the bridge, and that it is another one; how often */
     uint64_t blocks[FPVOS_RATE_STATS], failed[FPVOS_RATE_STATS], passes; /* half bursts so far, as fpvos_rx_stats counts them */
     fpvos_rate rate;
     uint32_t bit[FPVOS_SAY_BITS][FPVOS_LOOP_WORDS], always[FPVOS_LOOP_WORDS], queue[FPVOS_LOOP_QUEUE][FPVOS_LOOP_WORDS];
     uint32_t turn[FPVOS_SAY_RATE_SETS][FPVOS_RATES][FPVOS_LOOP_WORDS];
-    uint32_t asks[4][FPVOS_LOOP_WORDS]; /* for 5, 10, 20, 40 MHz */
+    uint32_t asks[5][FPVOS_LOOP_WORDS]; /* for 5, 10, 20, 40 MHz, for the next keyframe */
+    uint32_t key_msg[FPVOS_LOOP_WORDS]; /* for the keyframe that is being asked for */
 } fpvos_reply_loop;
 
 /* Nobody chooses a rate until the next FPVOS_SAY_POLICY */
@@ -110,6 +122,8 @@ static inline void fpvos_loop_policy_off(fpvos_reply_loop *l) {
     l->policy = l->ask_left = l->watched = l->level = 0u;
     l->passes = 0u;
     for (uint32_t i = 0u; i < FPVOS_RATE_STATS; i++) l->blocks[i] = l->failed[i] = 0u;
+    l->gap.n = l->gap.bad = 0u;
+    l->gap.lost = 0u;
     fpvos_rate_init(&l->rate);
 }
 
@@ -118,6 +132,9 @@ static inline void fpvos_loop_reset(fpvos_reply_loop *l) {
     l->widths = l->width_left = l->go = l->go_new = 0u; /* the bridge is at 5 MHz again */
     l->width.steps = 0;
     l->owed.on = 0;
+    l->key_left = l->key_owed = l->key_down = 0u;
+    l->have_width &= 15u;           /* (a packet for a keyframe is the old link's) */
+    fpvos_lost_init(&l->lost);
     fpvos_loop_policy_off(l);
 }
 
@@ -134,6 +151,27 @@ static inline uint32_t fpvos_loop_check(uint32_t head, const uint32_t *msg) {
 static inline uint32_t fpvos_loop_linked(const fpvos_reply_loop *l) { return l->policy >> 5 & 1u; }
 /* The width is changing: what fails now says nothing about the rate */
 static inline uint32_t fpvos_loop_changes(const fpvos_reply_loop *l) { return l->width.steps && l->width.waits && fpvos_loop_linked(l); }
+
+/* A keyframe in the next replies, or as soon as there is a packet that asks for one */
+static inline void fpvos_loop_ask_key(fpvos_reply_loop *l) {
+    if (!fpvos_loop_linked(l)) {
+        l->key_owed = 0u;
+    } else if (l->have_width >> (FPVOS_SAY_KEY - 2u) & 1u) {
+        l->have_width &= ~(1u << (FPVOS_SAY_KEY - 2u));
+        for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) l->key_msg[i] = l->asks[FPVOS_SAY_KEY - 2u][i];
+        l->key_left = FPVOS_KEY_TIMES;
+        l->key_owed = 0u;
+        l->keys++;
+    } else if (!l->key_left) {      /* (else it is being asked for) */
+        l->key_owed = 1u;
+    }
+}
+
+/* A block of a wide link's burst, as fpvos_lost_block() takes it. Returns nonzero if it is worth asking for again. No keyframe for one
+ * that is given up: in the first session (2026-12-25) 45 were, and 3 pictures were damaged. The host sees which, and asks. */
+static inline uint32_t fpvos_loop_block(fpvos_reply_loop *l, int known, uint8_t seq, int whole) {
+    return fpvos_lost_block(&l->lost, known, seq, whole) & FPVOS_LOST_AGAIN;
+}
 
 /* An order has arrived, its message in `in`. They come one after the other; one that is not taken is not reported, and the
  * host sends it again. Returns 1 if taken. */
@@ -162,12 +200,13 @@ FPVOS_LOOP_FN uint32_t fpvos_loop_order(fpvos_reply_loop *l, uint32_t head) {
         l->set[k] = kind == FPVOS_SAY_COMMAND ? 8u : 0u;
         if (count) l->head++;
     } else if (kind == FPVOS_SAY_WIDTH) {
-        if (count - 2u < 4u) {
+        if (count - 2u < 5u) {
             fpvos_loop_copy(l->asks[count - 2u], l->in);
             l->have_width |= 1u << (count - 2u);
+            if (count == FPVOS_SAY_KEY && l->key_owed) fpvos_loop_ask_key(l);
         }
     } else if (kind == FPVOS_SAY_STOP) {
-        l->on = l->ask_left = l->width_left = 0u;
+        l->on = l->ask_left = l->width_left = l->key_left = l->key_owed = 0u;
         l->tail = l->head;
         l->policy &= ~(1u << 5);        /* a login: the host says when it is over */
     } else if (kind == FPVOS_SAY_GO) {
@@ -270,7 +309,9 @@ static inline uint32_t fpvos_loop_wide(fpvos_reply_loop *l, uint64_t now, uint32
         if (k_fpvos_rate[i].mcs >= 3) right += l->blocks[s] - l->failed[s];
     }
     if (linked && !w->step && !w->waits && w->steps > 1 && seen.sure) seen.sure = (int)(state & FPVOS_LOOP_SEEKS);
+    const int was = w->at[w->step];
     if (fpvos_width_step(w, now, &seen)) {
+        l->key_down = w->at[w->step] < was;
         if (linked && l->rate.on) { /* the rate to begin with; what is there already when the width is a fixed one */
             const int first = fpvos_rate_index(w->mcs), most = w->step && l->rate.max > FPVOS_RATE_WIDE_TOP ? FPVOS_RATE_WIDE_TOP : l->rate.max;
             fpvos_rate_go(&l->rate, !l->rate.automatic || first < 0 || first > most ? most : first, now);
@@ -280,6 +321,10 @@ static inline uint32_t fpvos_loop_wide(fpvos_reply_loop *l, uint64_t now, uint32
         l->moves++;
         if (!w->step && linked) fpvos_width_owe(&l->owed, now, right);
         l->width_asked = 0u;
+    }
+    if (l->key_down && !w->waits) { /* it is there: what was lost on the way down damages every picture after it */
+        l->key_down = 0u;
+        fpvos_loop_ask_key(l);
     }
     const int want = w->at[w->step];
     const int owes = fpvos_width_owes(&l->owed, now, linked, !w->step, mhz == 5u, right);
@@ -297,6 +342,12 @@ static inline uint32_t fpvos_loop_wide(fpvos_reply_loop *l, uint64_t now, uint32
  * `go_new` says that the bridge has another order. `mhz`: the link's width now; `state`: FPVOS_LOOP_SURE, _SEEKS */
 FPVOS_LOOP_FN void fpvos_loop_policy(fpvos_reply_loop *l, uint64_t now, uint32_t mhz, uint32_t state) {
     l->now = now;
+    uint64_t halves = 0u, bad = 0u;
+    for (uint32_t i = 0u; i < FPVOS_RATE_STATS; i++) {
+        halves += l->blocks[i];
+        bad += l->failed[i];
+    }
+    if (fpvos_gap_over(&l->gap, halves, bad)) fpvos_loop_ask_key(l);
     const uint32_t wide = fpvos_loop_wide(l, now, mhz, state);
     if (!l->rate.on) return;
     fpvos_rate_width(&l->rate, now, wide, l->passes);
@@ -324,9 +375,10 @@ static inline const uint32_t *fpvos_loop_turn(fpvos_reply_loop *l, uint32_t n, u
 static inline void fpvos_loop_next(fpvos_reply_loop *l, volatile uint32_t *msg) {
     const uint32_t n = l->packet, k = l->tail % FPVOS_LOOP_QUEUE;
     const uint32_t ours = l->width_left && fpvos_loop_linked(l) && (l->have_width >> (l->width_code - 2u) & 1u); /* first, as fpvos_link.h has it */
-    const uint32_t some = !ours && l->head != l->tail;
-    const uint32_t *from = ours ? l->asks[l->width_code - 2u] : some ? l->queue[k] : l->always;
-    const uint32_t set = ours ? 8u : some ? l->set[k] : 0u;
+    const uint32_t key = !ours && l->key_left && fpvos_loop_linked(l);
+    const uint32_t some = !ours && !key && l->head != l->tail;
+    const uint32_t *from = ours ? l->asks[l->width_code - 2u] : key ? l->key_msg : some ? l->queue[k] : l->always;
+    const uint32_t set = ours || key ? 8u : some ? l->set[k] : 0u;
     const uint32_t *turn = fpvos_loop_turn(l, n, set != 0u);
     l->packet = (n + 1u) & 0xffu;
     for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) {
@@ -338,6 +390,7 @@ static inline void fpvos_loop_next(fpvos_reply_loop *l, volatile uint32_t *msg) 
         msg[i] = v;
     }
     if (ours) l->width_left--;
+    if (key) l->key_left--;
     if (some && --l->left[k] == 0u) l->tail++;
 }
 

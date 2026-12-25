@@ -836,6 +836,9 @@ static void dsp_swap(const volatile uint32_t *l1c) {
 
 /* ---- Replies ---- */
 /* Every 50 ms: the width and the rate the next replies ask for, and the width to change over to once the air unit has */
+static uint32_t g_correct_bb, g_correct_passes, g_correct_jobs; /* of a wide link's correction jobs, counted on */
+/* Bench, FPVOS_RXGAIN_HURT0: packets of half bursts that were made unreadable, and whether they come again */
+static struct { uint32_t bursts, left[2], tried[2], came[2], took[2]; uint8_t seq[2]; } g_hurt;
 static uint32_t burst_taken(void);
 static void reply_policy(void) {
     static uint32_t last;
@@ -1320,6 +1323,11 @@ static void stream_tlm(uint32_t at) {
     tw[16] = FPVOS_RATE_REPORT(g_loop.rate.target, g_loop.rate.received, g_loop.rate.requests, g_loop.policy);
     tw[17] = !g_loop.width.steps ? 0u : FPVOS_WIDTH_REPORT(g_loop.width.at[g_loop.width.step], g_loop.width.at[g_loop.width.from],
                                                             g_loop.width.waits, g_loop.width.mcs, g_loop.moves & 0xffu);
+    tw[21] = (g_hurt.tried[0] & 0xffu) | (g_hurt.came[0] & 0xffu) << 8 | (g_hurt.tried[1] & 0xffu) << 16 | (g_hurt.came[1] & 0xffu) << 24;
+    tw[22] = (g_hurt.took[0] & 0xffffu) | (g_hurt.took[1] & 0xffffu) << 16;
+    tw[19] = g_correct_bb;          /* how long a pass of the correction takes: the jobs' ticks, */
+    tw[20] = (g_correct_passes & 0xfffffu) | g_correct_jobs << 20; /* their passes and how many they were */
+    tw[18] = FPVOS_KEYS_REPORT(g_loop.keys, g_loop.lost.mended, g_loop.lost.gone, g_loop.lost.spared);
     tw[24] = g_rxg_tlm[0];
     tw[25] = g_rxg_tlm[1];
     tw[26] = g_comb_tlm;
@@ -1639,8 +1647,9 @@ static void ring_begin(uint32_t ant) {
 #define BURST_ASIDES        6u
 #define BURST_HOP           4096u       /* samples */
 #define BURST_AHEAD_BB      30720u      /* 250 us ahead of symbol 0: the noise is measured there */
-#define BURST_PASS_US       23          /* a pass of the error correction with its check: about 20 by the packets it has left, not measured */
-#define BURST_PAIR_US       12          /* a pair without any */
+#define BURST_PASS_US       20          /* a pass of the error correction with its check: 17.6 as the bridge sees a job of two pairs (20 s at
+                                         * 40 MHz, MCS 6 and 8, 2026-12-25: 23.9 us + 17.6 a pass, the log's "correction jobs") */
+#define BURST_PAIR_US       12          /* a pair without any: 12.0 there */
 #define BURST_SWAY_HEAD     76695       /* 400 Hz at 20 MHz */
 #define BURST_SWAY          7670        /* 40 Hz: less is not worth new turns */
 #define BURST_HALF_US       500         /* the second half's symbols */
@@ -1963,8 +1972,11 @@ static void burst_again(void) {
     const struct fpvos_sched *sc = SCHED;
     const uint32_t k = sc->last_slot & 1u;
     uint32_t due = 0u;
+    /* The window is 20 MHz's. At 40 the reply goes out 1.3 ms sooner after the burst, and with it its header: until 2026-12-25 it was
+     * spoilt when it had long gone, and of 81 half bursts none came again */
+    const int32_t sooner = ((int32_t)BURST_SHIFT(20u) - (int32_t)BURST_SHIFT(g_burst_mhz)) * 100 / 12288;
     for (uint32_t i = 0u; i < 2u; i++)
-        if (g_b.again.bad[i]) due |= (uint32_t)fpvos_again_due(&g_b.again, i, -burst_us_to(g_b.again.at[i]), sc->slot[k].state == FPVOS_SLOT_PLAYING);
+        if (g_b.again.bad[i]) due |= (uint32_t)fpvos_again_due(&g_b.again, i, sooner - burst_us_to(g_b.again.at[i]), sc->slot[k].state == FPVOS_SLOT_PLAYING);
     if (!due) return;
     volatile uint32_t *head = (volatile uint32_t *)(uintptr_t)(sc->slot[k].addr + FPVOS_SLOT_SYM_AT);
     for (uint32_t i = 0u; i < 2u * FPVOS_SLOT_SYM_SAMPLES; i++) head[i] = 0u;
@@ -1987,7 +1999,10 @@ static void burst_next(int looked) {
     if (g_b.aside_by) t->at = fpvos_wide_add(&t->s, t->at, -g_b.aside_by); /* found nowhere: the next one is due at the place again */
     g_b.aside_by = 0;
     g_b.aside = 0u;
-    for (uint32_t i = g_b.k >= 15u; !looked && i < 2u; i++) burst_unread(i); /* from symbol 15 on the first has been read */
+    for (uint32_t i = g_b.k >= 15u; !looked && i < 2u; i++) { /* from symbol 15 on the first has been read */
+        (void)fpvos_loop_block(&g_loop, 0, 0u, 0);
+        burst_unread(i);
+    }
     if (looked) {
         const fpvos_wide_found f = fpvos_wide_look(t, &BURST_DSP(FPVOS_BURST_AT_NUM), g_b.swayed ? &g_b.sway : 0);
         fpvos_wide_next(t, &f);
@@ -2211,6 +2226,7 @@ static uint32_t burst_step(void) {
     if (was) {
         const uint32_t took = bb_since(g_b.job_bb);
         if (took > g_b.longest) g_b.longest = took;
+        if (was == BURST_CORRECT) g_correct_bb += took, g_correct_jobs++;
         g_b.job = BURST_NOTHING;
         g_dsp_jobs++;
     }
@@ -2274,12 +2290,40 @@ static uint32_t burst_step(void) {
     }
     if (was == BURST_CORRECT || (was == BURST_WINDOWS && g_b.state == BURST_PAIRS)) {
         const uint32_t pairs = fpvos_burst_pairs(BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE), t->s.m); /* 0: a rate the DSP has no words for */
-        if (was == BURST_CORRECT) g_b.pair += 2u;
+        if (was == BURST_CORRECT) {
+            for (uint32_t p = g_b.pair; p < g_b.pair + 2u && p < pairs; p++) g_correct_passes += BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_TOOK + p));
+            g_b.pair += 2u;
+        }
         if (g_b.pair >= pairs) {
             if (pairs) fpvos_loop_heard_wide(&g_loop, &BURST_DSP(FPVOS_BURST_AT_HEAD));
             uint32_t wrong = !pairs;
             for (uint32_t p = 0u; p < pairs; p++) wrong |= BURST_DSP(FPVOS_BURST_AT_HEAD + 4u * (FPVOS_BURST_H_FAILS + p));
-            if (wrong) burst_unread(g_b.half), g_b.unread = 1u;
+            /* Its packet's number tells whether it is still wanted: one that has come whole is not asked for again */
+            uint8_t seq = 0u;
+            const uint32_t rate = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE);
+            uint32_t kind = !pairs ? 0u : fpvos_lost_number((const volatile uint16_t *)(uintptr_t)(BURST_OUT(g_b.made) + 64u + FPVOS_BURST_BITS),
+                                                            FPVOS_BURST_VECS(rate) == 7u, &seq);
+            if (!g_b.half) g_hurt.bursts++;
+            for (uint32_t i = 0u; i < 2u; i++) { /* bench: has one that was made unreadable come again? */
+                if (!g_hurt.left[i]) continue;
+                g_hurt.left[i]--;
+                if (wrong || kind != 1u || seq != g_hurt.seq[i]) continue;
+                g_hurt.came[i]++;
+                g_hurt.took[i] += FPVOS_RXGAIN_HURT_WAIT - g_hurt.left[i];
+                g_hurt.left[i] = 0u;
+            }
+            if (!wrong && kind == 1u && (g_bench & (g_b.half ? FPVOS_RXGAIN_HURT1 : FPVOS_RXGAIN_HURT0)) && g_hurt.bursts % FPVOS_RXGAIN_HURT_EVERY == 0u) {
+                volatile uint32_t *o = (volatile uint32_t *)(uintptr_t)(BURST_OUT(g_b.made) + 64u);
+                o[FPVOS_BURST_HEAD + FPVOS_BURST_H_FAILS] = 1u;                    /* the host is not to use it */
+                for (uint32_t i = 0u; i < 16u; i++) o[FPVOS_BURST_BITS / 4u + i] = 0u; /* nor know what it was */
+                g_hurt.seq[g_b.half] = seq;
+                g_hurt.left[g_b.half] = FPVOS_RXGAIN_HURT_WAIT;
+                g_hurt.tried[g_b.half]++;
+                wrong = 1u;
+                kind = 0u;
+            }
+            if (wrong) g_b.unread = 1u;
+            if ((wrong ? kind != 2u : kind == 1u) && fpvos_loop_block(&g_loop, kind == 1u, seq, !wrong)) burst_unread(g_b.half); /* (2: nothing in it) */
             if (g_b.half && !g_b.unread) fpvos_again_good(&g_b.again);
             if (g_b.made - g_b.sent < BURST_SLOTS - 2u) burst_tell(pairs != 0u);
             else g_b.overruns += 1u << 12;

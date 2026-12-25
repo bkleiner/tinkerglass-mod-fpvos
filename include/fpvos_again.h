@@ -17,7 +17,8 @@
 
 #include <stdint.h>
 
-/* us after the burst's begin. The reply is on the air from 3,285 on, its header from 3,560; by 2,600 the L1C has taken it */
+/* us after the burst's begin, at 5 to 20 MHz; at 40 the reply and with it all of this is 1,311 us sooner (fpvos_width_shift), which the
+ * caller adds. The reply is on the air from 3,285 on, its header from 3,560; by 2,600 the L1C has taken it */
 #define FPVOS_AGAIN_FROM    2600
 #define FPVOS_AGAIN_TO      3500
 #define FPVOS_AGAIN_MOST    8u      /* in a row, 45 ms: without any reply the air unit gives the link up after 1 s */

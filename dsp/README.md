@@ -51,7 +51,8 @@ DJI Goggles 3 (`zv902`, fw `01.00.1600`) Sparrow2 (C5) modem SoC:
      - `CMD_STREAM_DUPLEX`: what the DSP makes of the IQ dump ring, and orders the other way. `CMD_L1C_STAT`, `CMD_STREAM_FIQ`
        and `CMD_RFC_SPLICE` are for `tx-cal`
    - Follows the bursts from the DSP's numbers, renews its table of turns and times the replies (`include/fpvos_track.h`).
-   - Runs the replies and chooses the rate and the width they ask for (`include/fpvos_reply_loop.h`, `fpvos_rate.h`, `fpvos_width.h`), sets the gains (`fpvos_rx_gain.h`),
+   - Runs the replies and chooses the rate and the width they ask for (`include/fpvos_reply_loop.h`, `fpvos_rate.h`, `fpvos_width.h`), reads each packet's number on a
+     wide link to know what to ask for again and when to ask for a keyframe (`fpvos_lost.h`), sets the gains (`fpvos_rx_gain.h`),
      follows wide links (`fpvos_wide.h`).
 3. **Cortex-M7 L1C firmware (`dsp/m7/l1c_fpvos.c`, `dsp/m7/l1c/`):**
    - `fpvos_l1c_standalone.bin`, at most 64 KiB, L1C ITCM `0x71000000`. Runs in place of DJI's l1c.img.

@@ -198,6 +198,10 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words: the last two are idle ms and frames */
 #define S2_FIQ_RATE_OFF      61568u /* 1 word, the first of them: FPVOS_RATE_REPORT */
 #define S2_FIQ_WIDTH_OFF     61572u /* 1 word, the second: FPVOS_WIDTH_REPORT */
+#define S2_FIQ_KEYS_OFF      61576u /* 1 word, the third: FPVOS_KEYS_REPORT */
+#define S2_FIQ_HURT_OFF      61588u /* 1 word, bench (FPVOS_RXGAIN_HURT0): first halves made unreadable and how many of their packets came again, second
+                                     * halves and theirs, 8 bits each; the next word: blocks it took them, summed, 16 bits each */
+#define S2_FIQ_CORRECT_OFF   61580u /* 2 words: a wide link's correction jobs so far: their time in ticks of 122.88 MHz; their passes (20 bits) and how many (12) */
 #define S2_DUPLEX_MAX_FRAMES 65535u
 #define S2_DUPLEX_CONTINUOUS 0xffffffffu /* unlimited continuous duplex streaming (standalone DWC3 AP) */
 #define S2_DUPLEX_MAX_CHUNK  16384u

@@ -19,12 +19,13 @@ Sparrow2 radio (volatile RAM, stock O4 restored on exit)
                       the errors (LDPC) at every rate
                       and makes the symbols of our replies
   AP (M7)             ap_fpvos.c: USB bulk both ways, DSP jobs, follows the bursts, runs the replies,
-                      chooses the rate and the width
+                      chooses the rate and the width, asks for what was lost again and for a
+                      keyframe when it stays lost
         |  internal USB bulk
 Goggles Linux SoC, fpvos_view
   fpvos_rx.c          burst timing, packets from the corrected bits (3 worker threads); all of
                       the demodulation and correction until the DSP does it
-  fpvos_join.c        links, says what the replies are to say, keyframe requests
+  fpvos_join.c        links, says what the replies are to say, keyframe requests for the decoder
   fpvos_reply.c       a reply's coding; fpvos_link.h: what it says
   ar8030_stream.c     H.265 records -> access units
   video_out.c         VC8000D hardware decoder -> video plane
@@ -121,8 +122,8 @@ for the next burst. The host starts it once with a position, a period and an off
 runs the same code, for its own rhythm and the signal display.
 
 The replies go with the bursts. The host works out the first one's time; the bridge notes how long after a burst that is and
-from then on sets the replies' clock itself, every 128 bursts. The host still compares with its own rhythm once a second and
-would correct a difference over 0.5 us.
+from then on sets the replies' clock itself, every 128 bursts. Until then the host compares with its own rhythm once a second and
+corrects a difference over 0.5 us; after that it leaves the clock to the bridge.
 
 **Wide links** (the setting "Max bandwidth"; `join --width=auto:MAX`, or `10`, `20`, `40` for just that one; our own L1C only). A second program in the DSP's image (`build_fpvos_burst.py`, one file per width) takes a burst
 symbol by symbol straight out of the ring as the samples arrive, not in blocks of 1 ms: at 44.8 MS/s the ring holds 2 ms, and a burst is 1.35.
@@ -177,9 +178,9 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   the image; the bridge reports what it wants, for the log). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
   another build of the program. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
   error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more; to 40
-  after 1 s with enough at MCS 8. Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 or when the rate falls below that; from 20 to 5
+  after 1 s with enough at MCS 8, which is at most 0.5 passes a pair (8 a half burst; with 0.9 it went up on a middling signal and came back four times in 30 s). Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 or when the rate falls below that; from 20 to 5
   when not even MCS 0 has held for 0.5 s, or when most of 1 s failed and the rate stayed the same all the same (the air unit does not hear our requests). A step that did not
-  hold is left alone for 2 s, and twice as long, up to 32 s, if it fails again within a minute of being tried again. After every step down the host asks for a keyframe.
+  hold is left alone for 2 s, and twice as long, up to 32 s, if it fails again within a minute of being tried again. After every step down, once the narrower link is there, the bridge asks for a keyframe.
   While the width changes, the rates' policy (`fpvos_rate.h`) and the modem's quick step down rest, and nothing lost then counts against a rate.
   Pairing takes 5 MHz and the host's search; once the air unit has taken us the modem searches by itself and the width goes up as in any session.
 - *Whether it is back.* The base rates come at 5 MHz whatever width the air unit is set to, so they do not tell. After a return the bridge goes on asking for
@@ -342,6 +343,10 @@ video. An idle packet has no payload, only the full control message. A packet se
 is the same byte for byte. The air unit also skips numbers now and then without any video missing; why is not known.
 After a damaged or lost block the packets behind it wait for the good copy, at most 5 blocks (14 ms at 20 MHz), and it goes in its place (`fpvos_order.h`); a
 damaged one is used only if none comes. A gap in the numbers alone holds nothing up. `mended=` in join's status line counts the copies used.
+The data stays with the host: the DSP leaves the bits 16 to a word in rows, and taking a block of up to 55,000 of them apart is more than the
+bridge's loop has time for between two replies. The bridge reads the packet's header only, some 200 bits, and keeps count by the numbers
+(`fpvos_lost.h`, wide links only): which have come whole and which are worth asking for again. It also counts what it takes for given up when the host stops waiting, for the log only: the count
+is too high (45 in the first session, with 3 damaged pictures).
 
 ### Uplink (5 MHz mode, slot 0)
 
@@ -391,9 +396,11 @@ damaged one is used only if none comes. A gap in the numbers alone holds nothing
   ~1,100 recorded replies, one in the login and one afterwards. So it is a flag that says "fine" in every recording, or a
   reply that arrives counts as an answer. A run in which every other reply was spoilt fits both: the air unit then sent about
   one packet per cycle twice. The bridge makes use of that on a wide link (`fpvos_again.h`): the reply to a burst that could not be read has been ordered already,
-  so its header is blanked while it is on the air, at most 8 times in a row. The P1's radio is set to repeat a packet up to 100 times.
+  so its header is blanked while it is on the air, at most 8 times in a row. Not for a damaged block whose number has come whole already, nor when the copy
+  could no longer come within the 5 blocks the host waits. The P1's radio is set to repeat a packet up to 100 times.
   **What it repeats** (in flight, 2026-12-25): the second half of the burst before the one whose reply is missing, and that one's first half, in the next burst. So for a lost first half
-  the reply to its own burst is spoilt, for a second half the reply to the next burst.
+  the reply to its own burst is spoilt, for a second half the reply to the next burst. The reply is spoilt 2,600 to 3,500 us after the burst's begin, just before its
+  header goes out; at 40 MHz, where the reply follows the burst 1,311 us sooner, so much sooner too. Until 2026-12-25 it was not, and at 40 MHz nothing ever came again.
 
 ### Higher layers
 
@@ -406,6 +413,10 @@ damaged one is used only if none comes. A gap in the numbers alone holds nothing
   width `0x24`, rate strategy `0x25`, start video `0x28`. They go to payload port 3. After a login we send start video, then a
   keyframe request, each in 8 replies in a row with one message number; later only keyframe requests. If no video comes for
   1 s on a link, both are sent again: when all 8 replies are lost the air unit sends idle packets and nothing else.
+- **Who asks for a keyframe.** The host for what the decoder sees: a damaged or missing picture, a queue it had to empty, no picture at all.
+  The bridge for what the link shows (`fpvos_reply_loop.h`): a gap in the signal
+  that is over, a narrower link that has come. It says so in 8 replies in a row and reports the count; the host then gives it the packet for the next one
+  (`FPVOS_SAY_WIDTH` with `FPVOS_SAY_KEY`), because the air unit takes a command once by its message number, and holds its own request for the same damage back.
 - **The air unit's power** (`fpvos_air.h`): kestrel-air sends at 13 dBm until its flight controller reports armed, unless its
   setting (`0x23`) is off, and disarmed and hot (from 95 C until under 87 C) also then. Type 5 says about 4 times a second whether it does,
   type 4 every 2 s what is set. In a session we ask for the mod's settings when the reports name others, 3 times at most. Going to low

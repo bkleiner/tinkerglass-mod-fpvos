@@ -84,6 +84,45 @@ static void test_loop(void) {
         fpvos_loop_next(&l, got);
         assert(memcmp(got, want, sizeof got) == 0);
     }
+    /* A keyframe the modem asks for by itself. Not before there is a link. */
+    fpvos_link kf = k, kq;
+    kf.key_left = 100u;
+    kf.key_no = 99u;
+    kq = kf;
+    assert(fpvos_link_message(&kq, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTH, FPVOS_SAY_KEY, ++no)) == 1u);
+    fpvos_loop_ask_key(&l);
+    assert(!l.key_left && !l.key_owed && !l.keys);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_POLICY, FPVOS_POLICY(0, 0, 0, 1), ++no)) == 1u);
+    fpvos_loop_ask_key(&l);
+    assert(l.key_left == FPVOS_KEY_TIMES && l.keys == 1u);
+    for (uint32_t i = 0u; i < FPVOS_KEY_TIMES + 2u; i++) {
+        assert(fpvos_link_message(i < FPVOS_KEY_TIMES ? &kf : &a, (uint8_t)l.packet, -493312.5, 500.0f, want) == 0);
+        fpvos_loop_next(&l, got);
+        assert(memcmp(got, want, sizeof got) == 0);
+    }
+    /* a block that is damaged is asked for again, and given up when no copy comes: no keyframe for that, the host sees what it damaged */
+    assert(fpvos_loop_block(&l, 1, 10u, 1) == 0u && fpvos_loop_block(&l, 1, 11u, 0) != 0u);
+    for (uint8_t n = 12u; n < 20u; n++) assert(fpvos_loop_block(&l, 1, n, 1) == 0u);
+    assert(l.lost.gone == 1u && l.keys == 1u && !l.key_owed && !l.key_left);
+    /* The packet is good for one request. The next waits for the host's next packet */
+    fpvos_loop_ask_key(&l);
+    assert(l.key_owed == 1u && !l.key_left && l.keys == 1u);
+    kf.key_no = 100u;
+    kq = kf;
+    assert(fpvos_link_message(&kq, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTH, FPVOS_SAY_KEY, ++no)) == 1u);
+    assert(l.key_left == FPVOS_KEY_TIMES && l.keys == 2u && !l.key_owed);
+    /* the one after that comes while it is still being said: it does not change what is said */
+    kq = kf;
+    kq.key_no = 101u;
+    assert(fpvos_link_message(&kq, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTH, FPVOS_SAY_KEY, ++no)) == 1u);
+    for (uint32_t i = 0u; i < FPVOS_KEY_TIMES + 1u; i++) {
+        assert(fpvos_link_message(i < FPVOS_KEY_TIMES ? &kf : &a, (uint8_t)l.packet, -493312.5, 500.0f, want) == 0);
+        fpvos_loop_next(&l, got);
+        assert(memcmp(got, want, sizeof got) == 0);
+    }
     for (uint32_t i = 0u; i < FPVOS_LOOP_QUEUE; i++) assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_TIMES, 1u, ++no)) == 1u);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_TIMES, 1u, no + 1u)) == 0u && l.last == no); /* full: once more later */
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_STOP, 0u, ++no)) == 1u && !l.on && l.head == l.tail);
@@ -348,14 +387,30 @@ static void test_rate(void) {
     WIDE(8, 0u, 0);
     LOOK();
     assert(!l.width.waits && l.rate.wide == 4u);
-    /* too weak for that: back to 20, and what was lost on the way is the host's to mend */
+    /* too weak for that: back to 20. What was lost on the way damages every picture after it: a keyframe once it is there, with the
+     * host's next packet for one */
+    const uint32_t keys = l.keys;
+    l.key_owed = 0u;                /* (of the gaps above) */
     for (t = 0; t < 40 && !l.go_new; t++) { WIDE(8, 2u, 0); LOOK(); }
-    assert(l.go_new && l.width.step == 1 && l.go == (FPVOS_BURST_ORDER | 20u) && l.width_code == 4u);
+    assert(l.go_new && l.width.step == 1 && l.go == (FPVOS_BURST_ORDER | 20u) && l.width_code == 4u && !l.key_owed && l.keys == keys);
     l.go_new = 0u;
     mhz = 20u;
     WIDE(8, 1u, 0);
     LOOK();
-    assert(!l.width.waits);
+    assert(!l.width.waits && l.key_owed == 1u);
+    x = k;
+    x.key_left = 1u;
+    assert(fpvos_link_message(&x, 0u, -493312.5, 500.0f, l.in) == 0);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTH, FPVOS_SAY_KEY, ++no)) == 1u && l.keys == keys + 1u && l.key_left == FPVOS_KEY_TIMES);
+    while (l.key_left) fpvos_loop_next(&l, got);
+    /* a gap in the signal: one when it is over, not while nothing comes */
+    for (t = 0; t < 4; t++) { WIDE(8, 1u, 20); LOOK(); assert(!l.key_owed); }
+    WIDE(8, 1u, 0);
+    LOOK();
+    assert(l.key_owed == 1u && l.keys == keys + 1u);
+    l.key_owed = 0u;
+    fpvos_rate_go(&l.rate, FPVOS_RATE_WIDE_TOP, now);    /* (the rate went down in it: back to where the test goes on) */
+    for (t = 0; t < 4; t++) { WIDE(8, 1u, 0); LOOK(); }
     /* the setting says 5 MHz from now on: it leaves, and asks for 5 MHz until faster bursts have come right there */
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTHS, FPVOS_WIDTHS(0, 40, 0), ++no)) == 1u);
     WIDE(8, 1u, 0);
@@ -403,7 +458,7 @@ static void test_rate(void) {
     LOOK();
     assert(l.rate.target == -1);
     fpvos_loop_reset(&l);
-    assert(l.falls == falls && !l.rate.on && l.have[3] && l.have_width == 15u && !l.width.steps); /* the host goes by its changes; the patterns stay */
+    assert(l.falls == falls && !l.rate.on && l.have[3] && l.have_width == 15u && !l.width.steps && !l.key_owed); /* the host goes by its changes; the patterns stay */
 #undef HALF
 #undef LOOK
 #undef SAYS

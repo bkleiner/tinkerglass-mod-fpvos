@@ -127,6 +127,7 @@ static inline uint64_t fpvos_width_pairs2(int mhz, int mcs) {
     return m * (mcs == 10 ? 12u : mcs >= 6 ? 8u : mcs >= 3 ? 4u : mcs == 0 || m == 1u ? 2u : 1u);
 }
 
+#define FPVOS_WIDTH_UP40       50u       /* 1/100 passes a pair at MCS 8 up to which 40 MHz are tried: 8 a half burst */
 /* 1/100 passes a pair up to which there is enough for the next step, and the rate to begin with there; -1: any number will do, 0: none.
  * 20 MHz are 6 dB, and then MCS 3 has 2.5 left; 10 MHz are 3 */
 static inline int fpvos_width_up(const fpvos_width *w, int mcs, int *first) {
@@ -136,7 +137,9 @@ static inline int fpvos_width_up(const fpvos_width *w, int mcs, int *first) {
         *first = w->at[1] == 10 ? 5 : 3;
         return mcs == 6 ? 200 : mcs == 8 ? 240 : mcs == 10 ? -1 : 0;
     }
-    return mcs == 8 ? 90 : 0;           /* 20 to 40 MHz: 3 dB and 4 */
+    /* 20 to 40 MHz: 3 dB. With 0.9 it went up at 12 to 15 passes a half burst and came back four times in 30 s, a keyframe and lost
+     * blocks each time (2026-12-25, the air unit at 25 mW); a strong signal has 0.1 to 0.5 */
+    return mcs == 8 ? FPVOS_WIDTH_UP40 : 0;
 }
 #define FPVOS_WIDTH_ENOUGH0    140u      /* 1/100 passes at MCS -1 up to which MCS 0 holds */
 #define FPVOS_WIDTH_DOWN40     160u      /* 1/100 passes at MCS 8 from which on 40 MHz are too much: 2.5 dB are left */
