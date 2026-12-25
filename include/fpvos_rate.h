@@ -7,6 +7,7 @@
  * Pure logic with no I/O or clock, for the host test. The same at every width (fpvos_width.h). The error correction's passes say how
  * much is in reserve, so the next rate is asked for as soon as there is enough for it. Should it not hold all the same, it is left
  * alone for a while, longer each time; not so with half the passes, 3 to 5 dB more: then it was a gap in the signal, not the rate.
+ * Unless it failed right after the step up: short disturbances break blocks at the higher rate and hardly show in the passes of the lower.
  * The way down is quicker than that: the modem asks for the next lower rate by itself (fpvos_reply_loop.h), and
  * fpvos_rate_fell() takes note of it. What is here goes down too, for what the modem does not see.
  *
@@ -32,6 +33,7 @@
 #define FPVOS_RATE_GONE_US     150000u  /* 3 in 4 failed for so long, whatever the rate: to MCS 3 at once */
 #define FPVOS_RATE_BLOCK_US    1000000u /* a rate that failed is not tried for this long, then twice as long ... */
 #define FPVOS_RATE_BLOCK_MAX   32000000u
+#define FPVOS_RATE_SOON_US     800000u  /* failed so soon after the step up: 1 s, then 2, 4 and 8 without it, whatever the passes say */
 #define FPVOS_RATE_SILENT_US   300000u  /* nothing decoded for this long: a step down */
 
 /* lowest first; `stat` is the rate's place in fpvos_rx_stats.coded_blocks */
@@ -55,6 +57,8 @@ typedef struct {
     uint32_t n, bad;    /* blocks at the target since it was reached or the window began */
     uint64_t blocked_until[FPVOS_RATES];
     uint32_t block_us[FPVOS_RATES];
+    uint32_t soon[FPVOS_RATES]; /* so often in a row it failed right after the step up */
+    int      climbed;   /* the target was reached from below */
     uint32_t refused;   /* bit i: the air unit did not go there when asked */
     uint32_t wide;      /* the width in 5 MHz: 1, 2, 4, and 4 for 40 too */
     uint64_t passes, passes0; /* so far; when the window began */
@@ -88,6 +92,7 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
 static inline int fpvos_rate_top(const fpvos_rate *r) { return r->wide > 1u && r->max > FPVOS_RATE_WIDE_TOP ? FPVOS_RATE_WIDE_TOP : r->max; }
 
 static inline void fpvos_rate_go(fpvos_rate *r, int target, uint64_t now_us) {
+    r->climbed = 0;
     r->target = target;
     r->asks = 0u;
     r->last_ask = 0u;
@@ -100,6 +105,8 @@ static inline void fpvos_rate_block(fpvos_rate *r, int i, uint64_t now_us) {
     r->block_us[i] = !r->block_us[i] ? FPVOS_RATE_BLOCK_US
                    : r->block_us[i] >= FPVOS_RATE_BLOCK_MAX / 2u ? FPVOS_RATE_BLOCK_MAX : r->block_us[i] * 2u;
     r->blocked_until[i] = now_us + r->block_us[i];
+    if (i == r->target && r->climbed && now_us - r->since < FPVOS_RATE_SOON_US) r->soon[i] += r->soon[i] < 4u;
+    else if (i == r->target && r->climbed) r->soon[i] = 0u;
 }
 
 /* Before each fpvos_rate_step(): how wide the link is (in 5 MHz; 4 for 40) and the passes so far. What failed at another width
@@ -113,6 +120,7 @@ static inline void fpvos_rate_width(fpvos_rate *r, uint64_t now_us, uint32_t wid
     r->passes0 = passes;
     memset(r->blocked_until, 0, sizeof r->blocked_until);
     memset(r->block_us, 0, sizeof r->block_us);
+    memset(r->soon, 0, sizeof r->soon);
 }
 
 /* A gap in the signal, seen in the counters over all rates: nonzero once when it is over, the time to ask for a keyframe. What was lost
@@ -250,7 +258,14 @@ static inline void fpvos_rate_choose(fpvos_rate *r, uint64_t now_us, const uint6
     if (now_us - r->since >= 2u * (uint64_t)FPVOS_RATE_BLOCK_US) r->block_us[t] = 0u; /* it holds */
     r->n = r->bad = 0u;
     r->passes0 = r->passes;
-    if (good && t < top && now_us - r->since >= FPVOS_RATE_LEAST_US && ((plenty && !(r->refused >> (t + 1) & 1u)) || now_us >= r->blocked_until[t + 1])) fpvos_rate_go(r, t + 1, now_us);
+    if (!good || t >= top || now_us - r->since < FPVOS_RATE_LEAST_US) return;
+    const uint32_t soon = r->soon[t + 1];
+    uint64_t until = r->blocked_until[t + 1];
+    if (plenty && !(r->refused >> (t + 1) & 1u)) until += (soon ? FPVOS_RATE_BLOCK_US << (soon - 1u) : 0u) - (uint64_t)r->block_us[t + 1];
+    if (now_us < until) return;
+    r->soon[t] = 0u; /* this one is good */
+    fpvos_rate_go(r, t + 1, now_us);
+    r->climbed = 1;
 }
 
 /* Call about every 50 ms with the receiver's block counters. `linked`: the handshake is over.

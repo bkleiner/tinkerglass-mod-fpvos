@@ -14,6 +14,7 @@ static struct {
     int      rate, wanted, limit; /* above `limit` a third of the blocks fails */
     int      deaf, silent, moves, held;
     int      honest;  /* the passes at `limit` show that it is the limit; else 3/4 of what the next rate may have */
+    int      plenty;  /* the passes at `limit` show plenty in reserve though the next rate does not hold */
     uint64_t passes;
     unsigned acc;
 } A;
@@ -35,7 +36,7 @@ static void run(fpvos_rate *r, double seconds, int linked) {
             if (A.rate > A.limit && ++A.acc % 3u == 0u) A.bad[k_fpvos_rate[A.rate].stat]++;
         }
         if (A.held) { fpvos_rate_hold(r, A.now, A.n, A.bad); continue; }
-        if (A.rate >= A.limit && !A.silent) A.passes += (A.honest ? 200u : k_fpvos_reserve[A.rate].up * 3u / 4u) * k_fpvos_reserve[A.rate].pairs2 * 15u / 200u;
+        if (A.rate >= A.limit && !A.silent) A.passes += (A.honest ? 200u : k_fpvos_reserve[A.rate].up * (A.plenty ? 1u : 3u) / 4u) * k_fpvos_reserve[A.rate].pairs2 * 15u / 200u;
         fpvos_rate_width(r, A.now, r->wide, A.passes);
         const int ask = fpvos_rate_step(r, A.now, A.n, A.bad, linked);
         assert(ask <= r->max);
@@ -90,6 +91,13 @@ int main(void) {
     begin(&r, "auto", 0, 5); /* MCS 10 is too much though the passes hardly show it: tried again ever more rarely */
     run(&r, 300, 1);
     assert(A.rate == 5 && A.moves >= 7 && A.moves <= 5 + 2 * 14);
+    begin(&r, "auto", 0, 3); /* short disturbances: they say plenty. Once more after 1 s, then 2, 4 and 8, not at once each time */
+    A.plenty = 1;
+    run(&r, 100, 1);
+    assert(A.rate == 3 && A.moves >= 3 + 2 * 8 && A.moves <= 3 + 2 * 16);
+    A.limit = 6; /* over: back within the 8 s, and that is forgotten */
+    run(&r, 14, 1);
+    assert(A.rate == 6 && !r.soon[4]);
     begin(&r, "auto", 0, 5); /* they do: never tried */
     A.honest = 1;
     run(&r, 300, 1);
