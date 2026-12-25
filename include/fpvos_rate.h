@@ -4,21 +4,27 @@
  * The receiver chooses the rate: the header of its replies carries a request, repeated until the air unit's
  * bursts arrive at that rate (fpvos_link.h puts it there).
  *
+ * It runs on the modem (fpvos_reply_loop.h), which has every half burst's passes and puts the request into the reply itself.
  * Pure logic with no I/O or clock, for the host test. The same at every width (fpvos_width.h). The error correction's passes say how
  * much is in reserve, so the next rate is asked for as soon as there is enough for it. Should it not hold all the same, it is left
  * alone for a while, longer each time; not so with half the passes, 3 to 5 dB more: then it was a gap in the signal, not the rate.
  * Unless it failed right after the step up: short disturbances break blocks at the higher rate and hardly show in the passes of the lower.
- * The way down is quicker than that: the modem asks for the next lower rate by itself (fpvos_reply_loop.h), and
- * fpvos_rate_fell() takes note of it. What is here goes down too, for what the modem does not see.
+ * The way down is quicker than that: fpvos_loop_half() asks for the next lower rate half burst by half burst, and
+ * fpvos_rate_fell() takes note of it. What is here goes down too, for what that does not see.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef FPVOS_RATE_H
 #define FPVOS_RATE_H
 
+#include <stddef.h>
 #include <stdint.h>
+#ifndef FPVOS_RATE_BARE     /* the modem's bridge has no C library: it leaves out what reads text and what takes floating point */
 #include <stdlib.h>
 #include <string.h>
+#else
+void *memset(void *dst, int c, size_t n);
+#endif
 
 #define FPVOS_RATES            7
 #define FPVOS_RATE_STATS       7    /* fpvos_rx_stats counts as many */
@@ -84,12 +90,18 @@ static inline int fpvos_rate_index(int mcs) {
     return -1;
 }
 
-/* "3": always MCS 3. "auto": up to MCS 10, "auto:3": up to MCS 3. Returns 0, or -1 if it is none of these. */
-static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
+/* Off, nothing known */
+static inline void fpvos_rate_init(fpvos_rate *r) {
     memset(r, 0, sizeof *r);
     r->target = r->received = -1;
     r->max = FPVOS_RATE_AUTO;
     r->wide = 1u;
+}
+
+#ifndef FPVOS_RATE_BARE
+/* "3": always MCS 3. "auto": up to MCS 10, "auto:3": up to MCS 3. Returns 0, or -1 if it is none of these. */
+static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
+    fpvos_rate_init(r);
     if (!strncmp(s, "auto", 4)) {
         r->automatic = 1;
         s += 4;
@@ -102,6 +114,7 @@ static inline int fpvos_rate_parse(fpvos_rate *r, const char *s) {
     r->on = 1;
     return 0;
 }
+#endif
 
 /* The next one down and up */
 static inline int fpvos_rate_lower(const fpvos_rate *r, int t) { return t - 1 - (r->wide > 1u && t - 1 == FPVOS_RATE_WIDE_NOT); }
@@ -327,6 +340,7 @@ static inline int fpvos_rate_step(fpvos_rate *r, uint64_t now_us, const uint64_t
     return r->target;
 }
 
+#ifndef FPVOS_RATE_BARE
 /* 0..100 for DJI's signal bars, from a second's blocks. Its UI warns from 55 down: here 5 % failed. */
 static inline int fpvos_rate_quality(uint64_t blocks, uint64_t bad) {
     static const struct { double loss, q; } p[] = { { 0, 100 }, { 0.01, 80 }, { 0.05, 55 }, { 0.2, 20 }, { 1, 1 } };
@@ -336,5 +350,6 @@ static inline int fpvos_rate_quality(uint64_t blocks, uint64_t bad) {
     while (i < 4 && x > p[i].loss) i++;
     return (int)(p[i - 1].q + (x - p[i - 1].loss) * (p[i].q - p[i - 1].q) / (p[i].loss - p[i - 1].loss) + 0.5);
 }
+#endif
 
 #endif /* FPVOS_RATE_H */

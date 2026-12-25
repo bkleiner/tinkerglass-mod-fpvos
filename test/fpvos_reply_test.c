@@ -96,45 +96,78 @@ static void test_loop(void) {
     assert(fpvos_loop_order(&l, head) == 1u);
 }
 
-/* It asks for the lower rate by itself: what the DSP says of the half bursts, one by one */
-static void test_fall(void) {
+/* The modem chooses the rate. Its replies are what we would send ourselves, and it goes by what the DSP says of the half bursts */
+static void test_rate(void) {
     static fpvos_reply_loop l;
     uint32_t want[FPVOS_LOOP_WORDS], got[FPVOS_LOOP_WORDS], no = 0u;
-    fpvos_link k, high, low;
+    uint64_t now = 1000000u;
+    uint32_t mhz = 5u, state = FPVOS_LOOP_SURE | FPVOS_LOOP_SEEKS; /* what the bridge would see */
+    fpvos_link k, x;
     fpvos_link_init(&k, k_ground, 15u, 0, 7u);
     memcpy(k.air, k_air, 4u);
     k.have_air = 1;
-    high = low = k;
     fpvos_loop_reset(&l);
-    for (uint32_t b = 0u; b < 8u; b++) {
-        fpvos_link x = k, y = k;
+    for (uint32_t b = 0u; b < FPVOS_SAY_BITS; b++) {
+        fpvos_link y = k;
+        if (b >= 8u) y.start_left = 1u;
+        x = y;
         assert(fpvos_link_message(&y, 0u, -493312.5, 500.0f, want) == 0);
-        assert(fpvos_link_message(&x, (uint8_t)(1u << b), -493312.5, 500.0f, l.in) == 0);
+        assert(fpvos_link_message(&x, (uint8_t)(1u << b % 8u), -493312.5, 500.0f, l.in) == 0);
         for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) l.in[i] ^= want[i];
         assert(order(&l, FPVOS_SAY_HEAD(b, 0u, ++no)) == 1u);
     }
-    fpvos_link x = k;
+    x = k;
     assert(fpvos_link_message(&x, 0u, -493312.5, 500.0f, l.in) == 0);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_ALWAYS, 0u, ++no)) == 1u);
-    high.mcs = 8;                       /* odd ones name the rate we have */
-    x = high;
-    assert(fpvos_link_message(&x, 0u, -493312.5, 500.0f, l.in) == 0);
-    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_ODD, 0u, ++no)) == 1u);
     assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_GO, 0u, ++no)) == 1u);
+    /* the patterns, as join makes them: a reply with the rate in it and the same one without */
+    for (uint32_t at = 0u; at < FPVOS_SAY_RATE_SETS * FPVOS_RATES; at++) {
+        const uint32_t rate = at % FPVOS_RATES, set = at / FPVOS_RATES;
+        fpvos_link a = k, b;
+        if (set & 2u) a.key_left = 1u;
+        b = a;
+        fpvos_link_ask_rate(&b, k_fpvos_rate[rate].mcs, set & 1u ? 0u : 1u);
+        assert(fpvos_link_message(&a, 1u, -493312.5, 500.0f, want) == 0);
+        assert(fpvos_link_message(&b, 1u, -493312.5, 500.0f, l.in) == 0);
+        for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) l.in[i] ^= want[i];
+        assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_RATE, FPVOS_SAY_RATE_AT(rate, set & 1u, set >> 1), ++no)) == 1u);
+    }
+    for (uint32_t i = 0u; i < FPVOS_SAY_RATE_SETS; i++) assert(l.have[i] == (1u << FPVOS_RATES) - 1u);
 
-    uint32_t w[FPVOS_WORDS_HEAD / 4u] = { 4u, 0u, 4u };
+    uint32_t w[FPVOS_WORDS_HEAD / 4u] = { 4u, 0u, 4u }; /* MCS 8 */
 #define HALF(passes, fails) do { \
         for (uint32_t p = 0u; p < FPVOS_WORDS_PAIRS; p++) w[FPVOS_WORDS_FAILS + p] = 0u, w[FPVOS_WORDS_TOOK + p] = ((passes) + p) / 4u; \
         w[FPVOS_WORDS_FAILS + 1] = (fails); \
         fpvos_loop_heard(&l, w, w[1] ? 16u : 5u, 11u); \
         w[1] ^= 1u; \
     } while (0)
+#define LOOK() fpvos_loop_policy(&l, now += 50000u, mhz, state)
+/* the next reply is what `link` would say */
+#define SAYS(link) do { \
+        x = (link); \
+        assert(fpvos_link_message(&x, (uint8_t)l.packet, -493312.5, 500.0f, want) == 0); \
+        fpvos_loop_next(&l, got); \
+        assert(memcmp(got, want, sizeof got) == 0); \
+    } while (0)
+    /* nobody has said who decides: nothing is asked, nothing left */
     for (int i = 0; i < 100; i++) HALF(20u, 50u);
-    assert(l.falls == 0u);              /* nothing to watch yet */
-    fpvos_link_ask_rate(&low, 6, 200u);
-    x = low;
-    assert(fpvos_link_message(&x, 0u, -493312.5, 500.0f, l.in) == 0);
-    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_FALL, FPVOS_FALL_AT(4u, FPVOS_FALL_LIMIT), ++no)) == 1u);
+    LOOK();
+    assert(l.falls == 0u && l.rate.target == -1 && l.blocks[3] == 100u && l.failed[3] == 100u);
+    for (uint32_t i = 0u; i < 4u; i++) SAYS(k);
+    const int top = fpvos_rate_index(10);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_POLICY, FPVOS_POLICY(1, 1, top, 1), ++no)) == 1u);
+    assert(l.rate.on && l.rate.automatic && l.rate.max == top && l.blocks[3] == 0u);
+    for (int i = 0; i < 20; i++) HALF(4u, 0u);
+    LOOK();
+    assert(l.rate.target == fpvos_rate_index(8) && l.rate.received == l.rate.target && !l.ask_left);
+    assert(FPVOS_RATE_REPORT(l.rate.target, l.rate.received, l.rate.requests, l.policy) == (6u | 6u << 4 | l.policy << 24));
+    /* odd ones name the rate we have, whatever the number */
+    fpvos_link high = k, low = k, lower = k;
+    high.mcs = 8;
+    fpvos_link_ask_rate(&low, 6, 100u);
+    fpvos_link_ask_rate(&lower, 5, 100u);
+    for (uint32_t i = 0u; i < 300u; i++) SAYS(high);
+
     for (int i = 0; i < 1000; i++) HALF(11u, 0u);
     assert(l.falls == 0u);
     for (int i = 0; i < 20; i++) {      /* one damaged burst now and then */
@@ -150,64 +183,230 @@ static void test_fall(void) {
     int n = 0;
     for (int j = 0; j < 40; j++) HALF(4u, 0u);
     for (; !l.falls; n++) HALF(0u, 500u); /* gone all at once: no hope, so no passes */
-    assert(n == 3);
-    /* the next replies ask, whatever waits, and then none names the higher rate */
-    const uint32_t head = FPVOS_SAY_HEAD(FPVOS_SAY_FALL, FPVOS_FALL_AT(3u, FPVOS_FALL_LIMIT), no + 1u);
-    for (uint32_t i = 0u; i < 9u; i++) {
-        const uint8_t s = (uint8_t)l.packet;
-        if (i < 3u) assert(order(&l, head) == 0u); /* not while it is being said */
-        x = i < 3u ? low : k;
-        assert(fpvos_link_message(&x, s, -493312.5, 500.0f, want) == 0);
-        fpvos_loop_next(&l, got);
-        assert(memcmp(got, want, sizeof got) == 0);
-    }
+    assert(n == 3 && l.rate.target == fpvos_rate_index(6) && l.ask_left == FPVOS_FALL_TIMES);
+    /* what the air unit still sends at the old rate fails too: that says nothing about the one we asked for */
+    for (int j = 0; j < 30; j++) HALF(0u, 500u);
+    assert(l.falls == 1u && l.rate.target == fpvos_rate_index(6));
+    /* the next replies ask, also one with a command, and then every other one names the lower rate */
+    fpvos_link key = low;
+    key.key_left = 100u;
+    x = key;
+    assert(fpvos_link_message(&x, 0u, -493312.5, 500.0f, l.in) == 0);
+    for (uint32_t i = 0u; i < FPVOS_LOOP_WORDS; i++) l.in[i] ^= l.turn[2][fpvos_rate_index(6)][i]; /* the host's has no rate in it */
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_COMMAND, 4u, ++no)) == 1u);
+    for (uint32_t i = 0u; i < 3u; i++) SAYS(key);
+    low.mcs_left = key.mcs_left = 0u;   /* said: from here on it is named */
+    SAYS(key);
+    for (uint32_t i = 0u; i < 9u; i++) SAYS(low);
+    /* until the air unit follows it is asked for again, every 250 ms */
+    w[0] = 4u;
+    HALF(4u, 0u);
+    LOOK();
+    assert(l.ask_left == FPVOS_RATE_RUN && l.rate.requests == 1u);
+    low.mcs_left = 100u;
+    for (uint32_t i = 0u; i < 3u; i++) SAYS(low);
+    for (int j = 0; j < 4; j++) { HALF(4u, 0u); LOOK(); }
+    assert(!l.ask_left && l.rate.requests == 1u);
+    HALF(4u, 0u);
+    LOOK();
+    assert(l.ask_left == FPVOS_RATE_RUN && l.rate.requests == 2u);
+    while (l.ask_left) fpvos_loop_next(&l, got);
+    w[0] = 3u;                          /* it has followed */
     for (int j = 0; j < 40; j++) HALF(4u, 0u);
+    LOOK();
+    assert(l.rate.received == fpvos_rate_index(6) && !l.ask_left);
     for (n = 0; l.falls == 1u; n++) HALF(15u, 0u); /* weaker and weaker, but nothing lost yet */
-    printf("fall: %d half bursts at 15 passes\n", n);
-    assert(n < 20);
-    while (l.fall_left) fpvos_loop_next(&l, got);
-    w[0] = 3u;                          /* the air unit has followed */
-    for (int j = 0; j < 100; j++) HALF(16u, 0u);
-    assert(l.falls == 2u);
-    w[0] = 1u, w[2] = 2u;               /* two pairs: at 3 passes each it is too much as well */
-    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_FALL, FPVOS_FALL_AT(1u, FPVOS_FALL_LIMIT), ++no)) == 1u);
-    for (int j = 0; j < 100; j++) HALF(8u, 0u);     /* 2 and 2 */
-    assert(l.falls == 2u);
-    for (int j = 0; j < 100; j++) HALF(14u, 0u);    /* 3 and 3 */
-    assert(l.falls > 2u);
-    while (l.fall_left) fpvos_loop_next(&l, got);
+    printf("rate: left after %d half bursts at 15 passes\n", n);
+    assert(n < 20 && l.rate.target == fpvos_rate_index(5));
+    for (uint32_t i = 0u; i < 3u; i++) SAYS(lower);
+    w[0] = 2u, w[2] = 2u;               /* MCS 5 has two pairs: at 3 passes each it is too much as well */
+    for (int j = 0; j < 40; j++) HALF(8u, 0u);      /* 2 and 2 */
+    LOOK();
+    assert(l.falls == 2u && l.rate.target == fpvos_rate_index(5));
+    for (int j = 0; j < 100 && l.falls == 2u; j++) HALF(14u, 0u);    /* 3 and 3 */
+    assert(l.falls == 3u && l.rate.target == fpvos_rate_index(3));
+    w[0] = 1u;
+    for (int j = 0; j < 40; j++) HALF(8u, 0u);
+    LOOK();
     const uint32_t before = l.falls;
-    w[0] = 6u, w[1] = 0u, w[2] = 1u;    /* down at a base rate, and that fails too: the host's requests must get through */
+    w[0] = 6u, w[1] = 0u, w[2] = 1u;    /* down at a base rate, and that fails too: nothing lower is asked for in a hurry */
     w[FPVOS_WORDS_FAILS] = 50u;
     for (int j = 0; j < 100; j++) fpvos_loop_heard(&l, w, 5u, 11u);
-    assert(l.falls == before);
-    /* another limit, for the bench */
-    w[0] = 4u, w[2] = 4u;
-    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_FALL, FPVOS_FALL_AT(4u, 4u), ++no)) == 1u);
-    for (int j = 0; j < 100; j++) HALF(3u, 0u);
-    assert(l.falls == before);
-    for (int j = 0; j < 100; j++) HALF(6u, 0u);
-    assert(l.falls > before);
-    /* a wide link: the other image counts its rates in another order, and has up to 16 pairs */
-    static const uint32_t as[FPVOS_BURST_RATES][2] = { { 3u, 16u }, { 4u, 16u }, { 1u, 8u }, { 2u, 8u }, { 0u, 4u }, { 0u, 2u } }; /* MCS 6, 8, 3, 5, 0, -1 */
-    for (uint32_t i = 0u; i < FPVOS_BURST_RATES; i++) {
-        uint32_t wide[FPVOS_BURST_HEAD_WORDS] = { 0u };
-        const uint32_t is = l.falls;
-        wide[FPVOS_BURST_H_RATE] = i + 1u;
-        wide[FPVOS_BURST_H_PAIRS] = as[i][1];
-        while (l.fall_left) fpvos_loop_next(&l, got);
-        assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_FALL, FPVOS_FALL_AT(as[i][0] ? as[i][0] : 1u, FPVOS_FALL_LIMIT), ++no)) == 1u);
-        for (uint32_t p = 0u; p < as[i][1]; p++) wide[FPVOS_BURST_H_TOOK + p] = 1u;
-        for (int j = 0; j < 100; j++) fpvos_loop_heard_wide(&l, wide);
-        wide[FPVOS_BURST_H_FAILS + as[i][1] - 1u] = 9u; /* one bad burst is nothing yet, three half bursts in a row are */
-        for (int j = 0; j < 2; j++) fpvos_loop_heard_wide(&l, wide);
-        assert(l.falls == is);
-        fpvos_loop_heard_wide(&l, wide);
-        assert(l.falls == is + (as[i][0] != 0u));
+    assert(l.falls == before && l.blocks[5] == 100u && l.failed[5] == 100u);
+
+    /* with a strong signal it goes up again, a step at a time, and stays */
+    w[0] = 1u, w[2] = 2u;
+    for (int t = 0; t < 400 && l.rate.target < top; t++) {
+        const int at = l.rate.target;
+        w[0] = (uint32_t)k_fpvos_rate[at].stat + 1u;
+        w[2] = k_fpvos_reserve[at].pairs2 / 2u;
+        for (int j = 0; j < 20; j++) HALF(w[2] - 1u, 0u); /* less than a pass a pair: MCS 10 takes that */
+        LOOK();
+        while (l.ask_left) fpvos_loop_next(&l, got);
     }
+    printf("rate: MCS 10 again %.1f s later\n", (double)(now - 1000000u) / 1e6);
+    assert(l.rate.target == top && l.falls == before);
+
+    /* The width. The packets that ask for one, as join makes them, and how wide it may get */
+    for (uint32_t code = 2u; code < 6u; code++) {
+        x = k;
+        fpvos_link_ask_width(&x, (uint8_t)code);
+        assert(fpvos_link_message(&x, 0u, -493312.5, 500.0f, l.in) == 0);
+        assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTH, code, ++no)) == 1u);
+    }
+    LOOK();
+    assert(!l.width.steps && !l.go_new && l.rate.wide == 1u);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTHS, FPVOS_WIDTHS(1, 40, 0), ++no)) == 1u);
+    assert(l.width.steps == 3 && l.width.at[1] == 20 && l.width.at[2] == 40);
+/* a tick's half bursts as the air unit sends them: at 5 MHz at the rate we have, with `took` passes a pair */
+#define NARROW(took) do { \
+        const int at = l.rate.received < 0 ? top : l.rate.received; \
+        w[0] = (uint32_t)k_fpvos_rate[at].stat + 1u, w[2] = (k_fpvos_reserve[at].pairs2 + 1u) / 2u; \
+        for (int j = 0; j < 20; j++) HALF(4u * (took), 0u); \
+    } while (0)
+/* the same of a wide link, at MCS `mcs`: `bad` of the 20 fail */
+#define WIDE(mcs, took, bad) do { \
+        static const int in[FPVOS_BURST_RATES] = { 6, 8, 3, 5, 0, -1 }; \
+        uint32_t head[FPVOS_BURST_HEAD_WORDS] = { 0u }, r = 0u; \
+        while (in[r] != (mcs)) r++; \
+        head[FPVOS_BURST_H_RATE] = r + 1u; \
+        head[FPVOS_BURST_H_PAIRS] = fpvos_burst_pairs(r + 1u, 4u); \
+        for (uint32_t p = 0u; p < head[FPVOS_BURST_H_PAIRS]; p++) head[FPVOS_BURST_H_TOOK + p] = (took); \
+        for (int j = 0; j < 20; j++) { \
+            head[FPVOS_BURST_H_FAILS] = j < (bad) ? 9u : 0u; \
+            fpvos_loop_heard_wide(&l, head); \
+        } \
+    } while (0)
+    /* without a way back it stays at 5 MHz, however good the signal */
+    state = FPVOS_LOOP_SURE;
+    for (int t = 0; t < 60; t++) { NARROW(0u); LOOK(); }
+    assert(!l.width.step && !l.go_new);
+    state |= FPVOS_LOOP_SEEKS;
+    int t = 0;
+    for (; t < 40 && !l.go_new; t++) { NARROW(0u); LOOK(); }
+    printf("rate: 20 MHz wanted after %d ms at MCS 10\n", 50 * t);
+    /* up: the bridge has its order, and the next replies ask for the width and the rate to begin with there */
+    assert(l.go_new && l.go == (FPVOS_BURST_ORDER | 20u) && l.moves == 1u);
+    assert(l.width.step == 1 && l.width.waits && l.rate.target == fpvos_rate_index(3));
+    assert(l.width_left == FPVOS_WIDTH_TIMES && l.ask_left == FPVOS_RATE_RUN);
+    assert(FPVOS_WIDTH_REPORT(l.width.at[l.width.step], l.width.at[l.width.from], l.width.waits, l.width.mcs, l.moves) ==
+           (20u | 5u << 8 | 1u << 16 | 5u << 17 | 1u << 24));
+    l.go_new = 0u;
+    fpvos_link wider = k, asks;
+    fpvos_link_ask_width(&wider, 4u);
+    wider.width_left = 100u;
+    wider.mcs = 3;
+    asks = wider;
+    asks.mcs_left = 100u;
+    for (uint32_t i = 0u; i < FPVOS_WIDTH_TIMES; i++) SAYS(i < FPVOS_RATE_RUN ? asks : wider);
+    wider.width_left = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) SAYS(wider);
+    /* until it is there nothing counts against a rate, and it is asked for every 250 ms */
+    const uint32_t fell = l.falls;
+    for (t = 1; t <= 12; t++) {
+        w[0] = 5u, w[2] = 6u;
+        for (int j = 0; j < 20; j++) HALF(0u, 500u);
+        LOOK();
+        assert(l.rate.target == fpvos_rate_index(3) && l.falls == fell && !l.go_new);
+        assert((l.width_left == FPVOS_WIDTH_TIMES) == (t % 5 == 0) && (l.ask_left == FPVOS_RATE_RUN) == (t % 5 == 0));
+        while (l.width_left || l.ask_left) fpvos_loop_next(&l, got);
+    }
+    /* the air unit has changed and the bridge with it */
+    mhz = 20u;
+    WIDE(3, 1u, 0);
+    LOOK();
+    assert(!l.width.waits && l.rate.wide == 4u && l.rate.received == fpvos_rate_index(3) && !l.width_left);
+    /* the other image counts the rates in another order, and has up to 16 pairs */
+    static const int as[FPVOS_BURST_RATES] = { 6, 8, 3, 5, 0, -1 };
+    for (uint32_t i = 0u; i < FPVOS_BURST_RATES; i++) {
+        const int at = fpvos_rate_index(as[i]), stat = k_fpvos_rate[at].stat;
+        const uint64_t all = l.blocks[stat], bad = l.failed[stat], passes = l.passes;
+        fpvos_rate_go(&l.rate, at, now);
+        WIDE(as[i], 1u, 0);
+        assert(l.blocks[stat] == all + 20u && l.failed[stat] == bad && l.passes == passes + 20u * fpvos_burst_pairs(i + 1u, 4u));
+        const uint32_t is = l.falls;
+        WIDE(as[i], 1u, 2);             /* one bad burst is nothing yet, three half bursts in a row are */
+        assert(l.falls == is);
+        WIDE(as[i], 1u, 3);
+        assert(l.falls == is + (as[i] > 0) && l.failed[stat] == bad + 5u);
+        assert(l.rate.target == (as[i] > 0 ? fpvos_rate_lower(&l.rate, at) : at)); /* (a wide link does without MCS 5) */
+    }
+    /* MCS 10 is not read on a wide link: it is not wanted there */
+    fpvos_rate_go(&l.rate, top, now);
+    LOOK();
+    assert(l.rate.target == FPVOS_RATE_WIDE_TOP);
+    /* with a strong signal on to 40 MHz, once MCS 8 has some to spare */
+    for (t = 0; t < 400 && l.width.step < 2; t++) {
+        WIDE(k_fpvos_rate[l.rate.target].mcs, 0u, 0);
+        LOOK();
+        while (l.width_left || l.ask_left) fpvos_loop_next(&l, got);
+    }
+    printf("rate: 40 MHz wanted %.1f s after 20\n", 0.05 * t);
+    assert(l.width.step == 2 && l.go_new && l.go == (FPVOS_BURST_ORDER | 40u) && l.width_code == 5u);
+    l.go_new = 0u;
+    mhz = 40u;
+    WIDE(8, 0u, 0);
+    LOOK();
+    assert(!l.width.waits && l.rate.wide == 4u);
+    /* too weak for that: back to 20, and what was lost on the way is the host's to mend */
+    for (t = 0; t < 40 && !l.go_new; t++) { WIDE(8, 2u, 0); LOOK(); }
+    assert(l.go_new && l.width.step == 1 && l.go == (FPVOS_BURST_ORDER | 20u) && l.width_code == 4u);
+    l.go_new = 0u;
+    mhz = 20u;
+    WIDE(8, 1u, 0);
+    LOOK();
+    assert(!l.width.waits);
+    /* the setting says 5 MHz from now on: it leaves, and asks for 5 MHz until faster bursts have come right there */
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_WIDTHS, FPVOS_WIDTHS(0, 40, 0), ++no)) == 1u);
+    WIDE(8, 1u, 0);
+    LOOK();
+    assert(l.go_new && l.go == FPVOS_BURST_ORDER_LEAVE && !l.width.step && l.width.waits && l.owed.on && l.width_code == 2u);
+    l.go_new = 0u;
+    fpvos_link narrow = k;
+    fpvos_link_ask_width(&narrow, 2u);
+    narrow.width_left = 100u;
+    narrow.mcs = k_fpvos_rate[l.rate.target].mcs;
+    narrow.mcs_left = 100u;
+    SAYS(narrow);
+    while (l.width_left || l.ask_left) fpvos_loop_next(&l, got);
+    mhz = 5u;
+    w[0] = 6u, w[1] = 0u, w[2] = 1u;    /* the base rates come at 5 MHz whatever the air unit is set to: they do not tell */
+    for (t = 0; t < 30; t++) {
+        for (int j = 0; j < 20; j++) HALF(4u, 0u);
+        LOOK();
+        while (l.ask_left) fpvos_loop_next(&l, got);
+    }
+    assert(!l.width.waits && l.owed.on && l.width_left);
+    NARROW(1u);
+    l.rate.received = fpvos_rate_index(3);
+    NARROW(1u);
+    LOOK();
+    assert(!l.owed.on);
+    while (l.width_left || l.ask_left) fpvos_loop_next(&l, got);
+    for (t = 0; t < 60; t++) { NARROW(0u); LOOK(); }
+    assert(!l.width.step && !l.go_new && !l.width_left);
+#undef NARROW
+#undef WIDE
+
+    /* always the same rate, for the bench */
+    const uint32_t falls = l.falls;
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_POLICY, FPVOS_POLICY(1, 0, fpvos_rate_index(5), 1), ++no)) == 1u);
+    assert(l.rate.target == -1 && !l.rate.automatic && !l.passes);
+    w[0] = 3u, w[1] = 0u, w[2] = 4u;
+    for (int j = 0; j < 20; j++) HALF(0u, 500u);
+    LOOK();
+    assert(l.rate.target == fpvos_rate_index(5) && l.ask_left == FPVOS_RATE_RUN && l.falls == falls);
+    /* a login: no rate is spoken of until the host says that it is over */
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_STOP, 0u, ++no)) == 1u && !l.ask_left);
+    assert(order(&l, FPVOS_SAY_HEAD(FPVOS_SAY_GO, 1u, ++no)) == 1u);
+    for (uint32_t i = 0u; i < 4u; i++) SAYS(k);
+    LOOK();
+    assert(l.rate.target == -1);
     fpvos_loop_reset(&l);
-    assert(l.falls > 2u && !l.fall_rate); /* the host goes by its changes */
+    assert(l.falls == falls && !l.rate.on && l.have[3] && l.have_width == 15u && !l.width.steps); /* the host goes by its changes; the patterns stay */
 #undef HALF
+#undef LOOK
+#undef SAYS
 }
 
 static void test_wave(void) {
@@ -455,7 +654,7 @@ int main(void) {
     test_headers();
     test_wave();
     test_loop();
-    test_fall();
+    test_rate();
     test_link();
     test_ground();
     test_command_layout();

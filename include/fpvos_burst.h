@@ -89,12 +89,14 @@ static inline uint32_t fpvos_burst_cells(uint32_t rate, uint32_t pair) {
 #define FPVOS_BURST_SLOT      8192
 #define FPVOS_BURST_SLOT_TLM  7936
 #define FPVOS_BURST_MARK      0x42000000u /* in the head's word 6, | the link's MHz */
-/* The order (DUPLEX_OP_WIDE): a0 = this | MHz, 0 = back to 5 MHz and its program; a1 = how many ticks (122.88 MHz, signed) later than at
- * 5 MHz the replies follow the bursts. The bridge changes over once the air unit has. */
+/* The order: this | MHz, 0 = back to 5 MHz and its program. The bridge changes over once the air unit has. With it goes how many
+ * ticks (122.88 MHz, signed) later than at 5 MHz the replies follow the bursts. */
 #define FPVOS_BURST_ORDER     0x100u
 #define FPVOS_BURST_ORDER_NOW 0x200u /* bench: at once */
 #define FPVOS_BURST_ORDER_LEAVE 0x400u /* back to 5 MHz, once the air unit has gone there. An order for 20 MHz at 40, or for 40 at 20, is
                                         * carried out in the same way: these have one program */
+/* The bridge gives itself these orders (fpvos_reply_loop.h). From the host comes only, once for each width: a0 = this | MHz, a1 as above */
+#define FPVOS_BURST_ORDER_SHIFT 0x1000u
 
 /* The channel follows the pilots within a burst on a link of `mhz`: the program for 20 and 40 MHz does it, that for 10 MHz cannot. */
 static inline uint32_t fpvos_burst_follows(uint32_t mhz) { return mhz >= 20u; }

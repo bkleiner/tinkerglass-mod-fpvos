@@ -195,7 +195,9 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_FIQ_RXGAIN2_OFF   61616u /* 2 words, antennas 2 and 3 (same format as S2_FIQ_RXGAIN_OFF) */
 #define S2_FIQ_COMB2_OFF     61624u /* 1 word: how much of ant 2 and (<<16) of ant 3 was in the last burst's sum; 2^15 = 1 */
 #define S2_FIQ_COMB_EXCL_OFF 61628u /* 1 word: 4-bit clipping-excluded antenna mask */
-#define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words (empty DEV_READs, idle ms, frames) */
+#define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words: the last two are idle ms and frames */
+#define S2_FIQ_RATE_OFF      61568u /* 1 word, the first of them: FPVOS_RATE_REPORT */
+#define S2_FIQ_WIDTH_OFF     61572u /* 1 word, the second: FPVOS_WIDTH_REPORT */
 #define S2_DUPLEX_MAX_FRAMES 65535u
 #define S2_DUPLEX_CONTINUOUS 0xffffffffu /* unlimited continuous duplex streaming (standalone DWC3 AP) */
 #define S2_DUPLEX_MAX_CHUNK  16384u

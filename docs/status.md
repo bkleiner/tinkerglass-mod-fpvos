@@ -155,8 +155,7 @@ of one antenna in 6 slots (`S2_FIQ_WIDE`; word 11 on: filter settings and gain s
 unit's last OSD screen at the end, which has its temperature.
 
 `FPVOS_GAIN_RAMP=MS` turns the receive gain down by 2 dB every MS from 9 s on, to the lowest there is, for 1 s, and prints the
-correction passes a half burst at each step. `FPVOS_FALL_AT=N` sets the modem's limit for its step down in quarters of a pass a
-pair (12 without it, 10 at MCS 10; at most 31). `passes=` in the status line is the last second's average a half burst.
+correction passes a half burst at each step. `passes=` in the status line is the last second's average a half burst.
 
 ## Things to know before changing the receiver
 

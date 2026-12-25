@@ -18,6 +18,7 @@
  * (1 % of the half bursts, with the 57 passes there is time for in one at 20 MHz. At 40 MHz it is 42, and MCS 6 fails below 10.2, MCS 8 below 12.2.)
  * Twice the width is 3 dB less signal in each tone.
  *
+ * It runs on the modem (fpvos_reply_loop.h), which sees the bursts and changes over with the air unit.
  * Pure logic with no I/O or clock, for the host test.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -25,8 +26,13 @@
 #ifndef FPVOS_WIDTH_H
 #define FPVOS_WIDTH_H
 
+#include <stddef.h>
 #include <stdint.h>
+#ifndef FPVOS_RATE_BARE     /* the modem's bridge has no C library: it leaves out what reads text */
 #include <string.h>
+#else
+void *memset(void *dst, int c, size_t n);
+#endif
 
 #define FPVOS_WIDTH_STEPS      3
 #define FPVOS_WIDTH_UP_US      1000000u  /* with enough in reserve for so long: up */
@@ -261,11 +267,13 @@ static inline int fpvos_width_owes(fpvos_width_owed *o, uint64_t now, int linked
  * replies stay. At 40 the time there is for the burst is 1,400 us shorter, and symbol 0, from which we count, comes 89 us sooner in it. */
 static inline int fpvos_width_shift(int mhz) { return mhz == 40 ? 40 - 1400 + 89 : mhz == 20 ? 40 : 0; }
 
+#ifndef FPVOS_RATE_BARE
 /* The setting: "20 MHz" as in mod.json; 0: it is none of them */
 static inline int fpvos_width_parse(const char *v) {
     int mhz = 0;
     while (*v >= '0' && *v <= '9' && mhz < 100) mhz = 10 * mhz + *v++ - '0';
     return fpvos_width_ok(mhz) && (!*v || *v == '\n' || *v == '\r' || !strncmp(v, " MHz", 4)) ? mhz : 0;
 }
+#endif
 
 #endif /* FPVOS_WIDTH_H */

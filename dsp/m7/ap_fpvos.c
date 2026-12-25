@@ -19,6 +19,7 @@
 #include "s2/s2_cm7.h"
 #include "s2/s2_dwc3.h"
 
+#define FPVOS_RATE_BARE
 #include "../../include/fpvos_again.h"
 #include "../../include/fpvos_combine.h"
 #include "../../include/fpvos_l1c_lite.h"
@@ -115,7 +116,7 @@
 #define DUPLEX_OP_TURN      7u
 #define DUPLEX_OP_BINS      8u
 #define DUPLEX_OP_SAY       9u
-#define DUPLEX_OP_WIDE      10u /* FPVOS_BURST_ORDER; bench: a0 = 1: 22.4 MS/s, 2: 44.8, in pieces of one ring; 0: back */
+#define DUPLEX_OP_WIDE      10u /* FPVOS_BURST_ORDER_SHIFT; bench: a0 = 1: 22.4 MS/s, 2: 44.8, in pieces of one ring; 0: back */
 #define DUPLEX_MAX_CHUNK    16384u
 #define DUPLEX_CONTINUOUS   0xffffffffu
 #define DUPLEX_RX_ARM       17408u /* 17 x 1024 B >= 16 B hdr + 16384 B payload */
@@ -834,6 +835,21 @@ static void dsp_swap(const volatile uint32_t *l1c) {
 }
 
 /* ---- Replies ---- */
+/* Every 50 ms: the width and the rate the next replies ask for, and the width to change over to once the air unit has */
+static uint32_t burst_taken(void);
+static void reply_policy(void) {
+    static uint32_t last;
+    const uint32_t now = ap_now_ms();
+    if ((uint32_t)(now - last) < 50u) return;
+    last = now;
+    const uint32_t sure = g_burst_mhz ? burst_taken() >= FPVOS_WIDE_SURE : g_ul_known;
+    fpvos_loop_policy(&g_loop, 1000u * (uint64_t)now, g_burst_mhz ? g_burst_mhz : 5u,
+                      (sure ? FPVOS_LOOP_SURE : 0u) | (g_seek_on ? FPVOS_LOOP_SEEKS : 0u));
+    if (!g_loop.go_new) return;
+    g_loop.go_new = 0u;
+    g_burst_go = g_loop.go;
+}
+
 static uint32_t reply_begin(void) {
     struct fpvos_sched *sc = SCHED;
     if (!g_loop.on || g_dsp_state != DSP_RUNS || sc->enable != FPVOS_SCHED_MAGIC) return 0u;
@@ -1301,6 +1317,9 @@ static void stream_tlm(uint32_t at) {
     sched_tlm(tw);
     g_dx_prof[7]++;
     for (uint32_t i = 0u; i < 8u; i++) tw[16u + i] = g_dx_prof[i];
+    tw[16] = FPVOS_RATE_REPORT(g_loop.rate.target, g_loop.rate.received, g_loop.rate.requests, g_loop.policy);
+    tw[17] = !g_loop.width.steps ? 0u : FPVOS_WIDTH_REPORT(g_loop.width.at[g_loop.width.step], g_loop.width.at[g_loop.width.from],
+                                                            g_loop.width.waits, g_loop.width.mcs, g_loop.moves & 0xffu);
     tw[24] = g_rxg_tlm[0];
     tw[25] = g_rxg_tlm[1];
     tw[26] = g_comb_tlm;
@@ -1539,12 +1558,12 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
             fpvos_bins_order(&g_bins, h.a0, (int32_t)h.a1, g_bins_period);
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_WIDE) {
-            if (h.a0 == 0u || (h.a0 & (FPVOS_BURST_ORDER | FPVOS_BURST_ORDER_LEAVE))) {
-                g_burst_go = h.a0;
-                if (h.a0 & FPVOS_BURST_ORDER) BURST_SHIFT(h.a0 & 0xffu) = h.a1;
+            if (h.a0 & FPVOS_BURST_ORDER_SHIFT) {
+                BURST_SHIFT(h.a0 & 0xffu) = h.a1;
+            } else {
+                g_wide_want = h.a0 <= 2u ? h.a0 : 0u;
+                g_wide_lpf = h.a1;
             }
-            g_wide_want = h.a0 <= 2u ? h.a0 : 0u;
-            g_wide_lpf = h.a1;
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_END) {
             g_duplex_end = 1u;
@@ -1659,6 +1678,7 @@ static struct {
 } g_b;
 
 static uint32_t burst_now(void) { return fpvos_wide_time(&g_b.t.s, bb_now()) / 16u; }
+static uint32_t burst_taken(void) { return g_b.t.taken; }
 /* a - b in samples, the shorter way round */
 static int32_t burst_from(uint32_t a, uint32_t b) { return fpvos_wide_from(&g_b.t.s, a * 16u, b * 16u) / 16; }
 static uint32_t burst_add(uint32_t a, int32_t b) { return fpvos_wide_add(&g_b.t.s, a * 16u, b * 16) / 16u; }
@@ -2666,6 +2686,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
             (void)s2_dwc3_poll(&g_usb);
             if (duplex) (void)duplex_poll(8u);
             if (g_duplex_end || g_dx_next_cmd || !g_usb.configured) break;
+            if (duplex) reply_policy();
 
             uint32_t best_seq = 0u, best_base = 0u;
             cm7_dmb();
