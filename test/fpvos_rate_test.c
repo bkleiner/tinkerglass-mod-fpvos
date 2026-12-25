@@ -184,6 +184,18 @@ int main(void) {
     assert(!fpvos_gap_over(&g, 72u, 12u) && !fpvos_gap_over(&g, 90u, 16u) && !fpvos_gap_over(&g, 90u, 16u) && !fpvos_gap_over(&g, 108u, 17u));
     assert(fpvos_gap_over(&g, 126u, 17u) && !fpvos_gap_over(&g, 144u, 17u));
 
+    /* a damaged picture: a keyframe is asked for at once, again until one has come, and not for each picture lost */
+    fpvos_key k = { 0 };
+    assert(!fpvos_key_due(&k, 1000000u) && fpvos_key_whole(&k, 1000000u) == 0u);
+    fpvos_key_broken(&k, 1000000u);
+    assert(fpvos_key_due(&k, 1000000u) && !fpvos_key_due(&k, 1000001u));
+    fpvos_key_broken(&k, 1020000u);
+    assert(!fpvos_key_due(&k, 1149999u) && fpvos_key_due(&k, 1150000u) && fpvos_key_due(&k, 1300000u));
+    assert(!fpvos_key_due(&k, 1450000u) && fpvos_key_due(&k, 1800000u)); /* three in vain: less often */
+    assert(fpvos_key_whole(&k, 1880000u) == 880000u && !fpvos_key_due(&k, 9000000u));
+    fpvos_key_broken(&k, 1890000u); /* it was damaged itself, or the next one is */
+    assert(!fpvos_key_due(&k, 1890000u) && fpvos_key_due(&k, 1950000u));
+
     assert(fpvos_rate_quality(0, 0) == 0 && fpvos_rate_quality(300, 0) == 100 && fpvos_rate_quality(100, 1) == 80);
     assert(fpvos_rate_quality(100, 5) == 55 && fpvos_rate_quality(100, 100) == 1);
     for (int b = 1; b <= 300; b++) assert(fpvos_rate_quality(300, (uint64_t)b) <= fpvos_rate_quality(300, (uint64_t)b - 1u));

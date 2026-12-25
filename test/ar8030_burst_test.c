@@ -113,6 +113,7 @@ int burst_test_air(const ar8030_burst_tables *t, int mcs, int which, int echo, u
             const int i = t->mark[m].at % n;
             if (s == 1 + t->mark[m].at / n) bins[i < n / 2 ? fft - n / 2 + i : i - n / 2 + 1].re = t->mark[m].positive >> r & 1 ? 1.0f : -1.0f;
         }
+        for (int k = 0; (s == 1 || s == 2) && k < fft; k++) bins[k] = (ar8030_cf){ bins[k].re * 0.8327f, bins[k].re * 0.5537f }; /* as symbol 0 */
         for (int k = 0; echo && k < fft; k++) {
             const double a = 2.0 * PI_D * (k < fft / 2 ? k : k - fft) / (double)fft;
             const ar8030_cf h = { (float)(1.0 + 0.4 * cos(6.0 * a + 1.0)), (float)(-0.4 * sin(6.0 * a + 1.0)) }, v = bins[k];

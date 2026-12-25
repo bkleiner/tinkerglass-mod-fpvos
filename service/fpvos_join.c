@@ -123,6 +123,7 @@ typedef struct {
     double           carrier_hz;         /* the uplink's centre from the radio's */
     float            tx_rms;
     uint32_t         key_runs;           /* keyframe requests made */
+    fpvos_key        key;                /* a picture was damaged or lost, and no keyframe has come since; s_mu */
     fpvos_rate       rate;               /* automatic, or --mcs=; stepped by the control thread, max and on never change */
     pthread_mutex_t  s_mu;
 
@@ -246,6 +247,27 @@ static void jp_report(void) {
            g_jp_gap_hist[6], g_jp_gap_hist[7]);
 }
 
+/* A keyframe if one is due, at once: every picture until it comes is spoilt */
+static void join_key(join_ctx *c, uint64_t now) {
+    pthread_mutex_lock(&c->s_mu);
+    const int ask = !c->link.login && c->link.have_air && fpvos_key_due(&c->key, now);
+    if (ask) {
+        c->key_runs++;
+        fpvos_link_ask_keyframe(&c->link);
+    }
+    pthread_mutex_unlock(&c->s_mu);
+}
+
+/* The receiver has a damaged picture, or one is missing. After join_on_au() for that picture. */
+static void join_on_damage(void *ctx) {
+    join_ctx *c = (join_ctx *)ctx;
+    const uint64_t now = join_now_us();
+    pthread_mutex_lock(&c->s_mu);
+    fpvos_key_broken(&c->key, now);
+    pthread_mutex_unlock(&c->s_mu);
+    join_key(c, now);
+}
+
 static void join_on_osd(const ar8030_osd_screen *s, void *ctx) { fpvos_osd_link_screen(&((join_ctx *)ctx)->osd, s); }
 
 /* ---- RX: USB thread enqueues FIQ1 slots, decode thread feeds fpvos_rx ---- */
@@ -254,6 +276,13 @@ static void join_on_au(const uint8_t *annexb, size_t len, int is_keyframe, void 
     uint64_t now = join_now_us();
     __atomic_fetch_add(&c->video_aus, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&c->last_video_us, now, __ATOMIC_RELAXED);
+    if (is_keyframe) {
+        pthread_mutex_lock(&c->s_mu);
+        const uint32_t asks = c->key.asks;
+        const uint64_t us = fpvos_key_whole(&c->key, now);
+        pthread_mutex_unlock(&c->s_mu);
+        if (us) printf("join: pictures whole again %u ms after a loss, asked %u times\n", (unsigned)(us / 1000u), asks);
+    }
     if (!c->vout) return;
     const ar8030_picture_mode mode = fpvos_rx_picture_mode(c->rx);
     pthread_mutex_lock(&c->au_mu);
@@ -716,7 +745,7 @@ static void join_gap_slot(join_ctx *c) {
         c->gap.at = h[4];
         c->gap.step = (int32_t)h[8];
         c->gap.mhz = h[6] & 0xffu;
-        c->gap.finds = h[9] >> 16;
+        c->gap.finds = h[9] >> 16 & 0xffu;
         memcpy(c->gap.gain, c->gain_tlm, sizeof c->gap.gain);
         c->gap.since = join_now_us();
         return;
@@ -736,7 +765,7 @@ static void join_gap_report(join_ctx *c) {
     if (fpvos_wide_shape_of(c->gap.mhz, &s) == 0) {
         const double period = s.period_q8 / 256.0 / 122.88, away = fpvos_wide_from(&s, c->gap.after[4], c->gap.at) / 16.0 / s.per_ms * 1000.0;
         printf("join: gap: %u ms at %u MHz, back %+.0f us off its place, carrier %+.0f Hz, then %+.0f, %u searches, power there %u to %u (%u/%u after), gain %u/%u, then %u/%u steps down\n",
-               (unsigned)(c->gap.us / 1000u), c->gap.mhz, remainder(away, period), wide_hz(&s, c->gap.step), wide_hz(&s, (int32_t)c->gap.after[8]), ((c->gap.after[9] >> 16) - c->gap.finds) & 0xffffu, c->gap.low, c->gap.high,
+               (unsigned)(c->gap.us / 1000u), c->gap.mhz, remainder(away, period), wide_hz(&s, c->gap.step), wide_hz(&s, (int32_t)c->gap.after[8]), ((c->gap.after[9] >> 16) - c->gap.finds) & 0xffu, c->gap.low, c->gap.high,
                c->gap.after[12], c->gap.after[13], c->gap.gain[0] >> 24 & 0x7fu, c->gap.gain[1] >> 24 & 0x7fu, c->gap.gain_after[0] >> 24 & 0x7fu, c->gap.gain_after[1] >> 24 & 0x7fu);
     }
     __atomic_store_n(&c->gap.told, over, __ATOMIC_RELEASE);
@@ -1210,8 +1239,17 @@ static void *join_ctl_worker(void *arg) {
     const uint64_t fade_from = fade && strchr(fade, ':') ? strtoull(strchr(fade, ':') + 1, NULL, 0) * 1000000u : 3000000u;
     const char *gap = getenv("FPVOS_GAP"), *gap_ms = gap ? strchr(gap, ':') : NULL, *gap_s = gap_ms ? strchr(gap_ms + 1, ':') : NULL;
     const uint64_t gap_us = gap_ms ? strtoull(gap_ms + 1, NULL, 0) * 1000u : 0u, gap_from = gap_s ? strtoull(gap_s + 1, NULL, 0) * 1000000u : 9000000u;
+    const uint32_t gap_n = gap && !strncmp(gap, "blind", 5u) ? (uint32_t)strtoul(gap + 5, NULL, 10) & 0xffu : 0u;
+    /* bench: fpvos_again.h off, fpvos_sway off */
+    const uint32_t without = (getenv("FPVOS_NO_AGAIN") ? FPVOS_RXGAIN_NO_AGAIN : 0u) | (getenv("FPVOS_NO_SWAY") ? FPVOS_RXGAIN_NO_SWAY : 0u);
     int faded = 0, gapped = 0;
     join_ctx *c = k->c;
+    if (without) {
+        pthread_mutex_lock(&c->a_mu);
+        c->gain_bench = without;
+        c->gain_req = 1;
+        pthread_mutex_unlock(&c->a_mu);
+    }
     uint64_t t_status = join_now_us(), t_anchor = t_status;
     k->last_osd = k->video_t0 = t_status;
     k->falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
@@ -1335,12 +1373,13 @@ static void *join_ctl_worker(void *arg) {
         }
 
         join_gap_report(c);
-        /* FPVOS_GAP=blind|mute|shift:MS[:S] (bench): from S on every 4 s for that long; what it does is in fpvos_rx_gain.h */
-        const int gap_now = gap_us && now - fade_t0 >= gap_from && (now - fade_t0 - gap_from) % 4000000u < gap_us;
+        /* FPVOS_GAP=blind|mute|shift:MS[:S] (bench): from S on every 4 s for that long; blindN: every second, N bursts each time. What
+         * it does is in fpvos_rx_gain.h */
+        const int gap_now = gap_us && now - fade_t0 >= gap_from && (now - fade_t0 - gap_from) % (gap_n ? 1000000u : 4000000u) < gap_us;
         if (gap_now != gapped) {
             gapped = gap_now;
             pthread_mutex_lock(&c->a_mu);
-            c->gain_bench = gap_now ? gap[0] == 'b' ? FPVOS_RXGAIN_BLIND : gap[0] == 'm' ? FPVOS_RXGAIN_MUTE : FPVOS_RXGAIN_SHIFT : 0u;
+            c->gain_bench = without | (gap_now ? gap[0] == 'b' ? FPVOS_RXGAIN_BLIND | gap_n : gap[0] == 'm' ? FPVOS_RXGAIN_MUTE : FPVOS_RXGAIN_SHIFT : 0u);
             c->gain_req = 1;
             pthread_mutex_unlock(&c->a_mu);
             printf("join: bench: %s %s, %u replies so far\n", gap, gap_now ? "begins" : "ends", t.fires);
@@ -1395,6 +1434,7 @@ static void *join_ctl_worker(void *arg) {
             pthread_mutex_unlock(&c->s_mu);
             printf("join: the decoder fell behind: asking for a keyframe (%u)\n", c->key_runs);
         }
+        join_key(c, now);
         if (c->key_soon && !login) {
             c->key_soon = 0;
             k->last_ask = now;
@@ -1552,8 +1592,8 @@ static void *join_ctl_worker(void *arg) {
             if (st.slots_wide) {
                 uint32_t h[16];
                 memcpy(h, c->burst_head, sizeof h);
-                printf("join: wide: %u MHz slots=%llu halves=%llu taken=%u missed=%u finds=%u late=%+.2f carrier=%+.1f Hz place=%u lag=%u power=%u/%u over=%x state=%u longest=%u us\n", h[6] & 0xffu,
-                       (unsigned long long)st.slots_wide, (unsigned long long)st.halves_wide, h[5], h[9] & 0xffffu, h[9] >> 16, (int32_t)h[10] / 16.0,
+                printf("join: wide: %u MHz slots=%llu halves=%llu taken=%u missed=%u finds=%u again=%u late=%+.2f carrier=%+.1f Hz place=%u lag=%u power=%u/%u over=%x state=%u longest=%u us\n", h[6] & 0xffu,
+                       (unsigned long long)st.slots_wide, (unsigned long long)st.halves_wide, h[5], h[9] & 0xffffu, h[9] >> 16 & 0xffu, h[9] >> 24, (int32_t)h[10] / 16.0,
                        (int32_t)h[8] / 4294967296.0 * 11.2e6 * ((h[6] & 0xffu) == 40u ? 4.0 : (h[6] & 0xffu) == 20u ? 2.0 : 1.0) + 480062.5,
                        h[11] & 0xfffffu, h[11] >> 20, h[12], h[13], h[14] & 0xffffffu, h[14] >> 24 & 15u, (unsigned)(h[15] / 123u));
             }
@@ -1791,6 +1831,7 @@ int cmd_join(int argc, char **argv) {
         rcfg.on_beacon = join_on_beacon;
         rcfg.on_mac = join_on_mac;
         rcfg.on_osd = join_on_osd;
+        rcfg.on_damage = join_on_damage;
         rcfg.cb_ctx = c;
         c->vout = fpvos_video_open(FPVOS_CODEC_HEVC, c->mode.width ? (int)c->mode.width : 1920, c->mode.width ? (int)c->mode.height : 1080, 1);
         if (!c->vout) fprintf(stderr, "join: warning: VC8000D video_out unavailable\n");

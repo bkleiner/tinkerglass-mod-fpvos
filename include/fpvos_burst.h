@@ -119,6 +119,10 @@ static inline int fpvos_burst_sym0(const uint8_t *u, const uint8_t *v, int m, in
 #define FPVOS_BURST_ID_BUILT  0x0f /* in the image as it is built; the host puts the air unit's there before it asks for a width */
 #define FPVOS_BURST_SYM0_RE   27287
 #define FPVOS_BURST_SYM0_IM   18143
+/* The two header symbols after it are turned by the same angle, 1/2^32 of a turn: so in 191 recorded bursts at 10, 20 and 40 MHz. (The 5 MHz
+ * link's program has a table of its own; there neither is turned.) Left in until 2026-12-25: they then fitted symbol 0 only just, and not at
+ * all if the carrier was 300 to 600 Hz higher than thought. */
+#define FPVOS_BURST_SYM0_TURN 401099233u
 
 /* The shift for samples of this power (the mean of I^2 + Q^2, the louder antenna's): as far up as five times their size fits, turned
  * and through the transform's first stage; a sample at the converter's end (2047) fits at 3. */
@@ -141,7 +145,7 @@ static inline void fpvos_burst_turns(int32_t step, const int32_t w[FPVOS_BURST_A
             to[FPVOS_BURST_COARSE + 32u * a + c] = ((uint32_t)x & 0xffffu) | (uint32_t)y << 16;
         }
     }
-    for (uint32_t k = 0u; k < 3u; k++) to[FPVOS_BURST_LEAD + k] = fpvos_turn16((uint32_t)step * k * symbol, 16384);
+    for (uint32_t k = 0u; k < 3u; k++) to[FPVOS_BURST_LEAD + k] = fpvos_turn16((uint32_t)step * k * symbol + (k ? FPVOS_BURST_SYM0_TURN : 0u), 16384);
 }
 
 #endif

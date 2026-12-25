@@ -29,9 +29,11 @@
 #define FPVOS_GAIN_MAX_UP          2u       /* a step up too far costs more than a slow recovery */
 
 /* Bench, in DUPLEX_OP_RXGAIN a0: what a wide link has to get over (join: FPVOS_GAP) */
-#define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's */
+#define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's; bits [7:0]: only so many, 0: until told otherwise */
 #define FPVOS_RXGAIN_MUTE          0x02000000u /* no replies */
 #define FPVOS_RXGAIN_SHIFT         0x04000000u /* once: the next burst is looked for 1 ms too late, as if the air unit had moved */
+#define FPVOS_RXGAIN_NO_AGAIN      0x08000000u /* a reply also for a burst that could not be read (fpvos_again.h) */
+#define FPVOS_RXGAIN_NO_SWAY       0x10000000u /* one carrier for the whole burst (fpvos_sway) */
 
 typedef struct {
     uint32_t down;              /* 2 dB steps below the stock gain */

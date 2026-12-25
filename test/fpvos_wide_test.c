@@ -8,6 +8,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ar8030_burst.h"
 #include "fpvos_wide.h"
@@ -114,7 +115,7 @@ static void test_track(uint32_t mhz, int mcs, double snr_db, double at, double t
             ar8030_burst_symbol(&tab, &st, turns, (int)k, row);
             if (k == 14u || k == 26u) left += ar8030_burst_decode(&tab, &st, k == 26u, 6 * 4 * (int)t.s.m, head, packed);
         }
-        const fpvos_wide_found f = fpvos_wide_look(&t, (const uint32_t *)st.num);
+        const fpvos_wide_found f = fpvos_wide_look(&t, (const uint32_t *)st.num, 0);
         const double e = remainder(t.at + t.at_q8 / 256.0 - due, t.s.wrap) / 16.0, c = (t.step / 4294967296.0 - carrier) * t.s.fft;
         if (n < 3 || n == 39) printf("%2u MHz burst %2d: %+.2f samples off, says %+.2f; carrier %+.4f tones off, says %+.4f; %d words wrong%s\n", mhz, n, e, -f.late / 16.0, c,
                                      -f.step / 4294967296.0 * t.s.fft, left, f.ours ? "" : ", not ours");
@@ -133,7 +134,77 @@ static void test_track(uint32_t mhz, int mcs, double snr_db, double at, double t
     const uint32_t tx = fpvos_wide_reply(&t, 1000u, &frac);
     assert(fabs(remainder(tx + frac / 256.0 - 1000.0 - (t.at / 16.0) * 122880.0 / t.s.per_ms, FPVOS_SCHED_WRAP)) < 0.02);
     st.num[FPVOS_BURST_ALONG] = st.num[FPVOS_BURST_ALL] / 2; /* someone else's */
-    assert(!fpvos_wide_look(&t, (const uint32_t *)st.num).ours);
+    assert(!fpvos_wide_look(&t, (const uint32_t *)st.num, 0).ours);
+}
+
+/* The air unit's carrier sways by `hz` either way, `often` times a second. `follows`: as the bridge does it (ap_fpvos.c), else one carrier for
+ * the whole burst. Returns the words that came out wrong, all of them for a burst not taken for the air unit's. */
+static int sways(uint32_t mhz, int mcs, double snr_db, double hz, double often, int follows) {
+    static ar8030_burst_tables tab;
+    static ar8030_burst_state st;
+    static ar8030_ci16 x[LEN][2], row[AR8030_BURST_TONES];
+    static uint8_t sent[2 * AR8030_BURST_WORDS][AR8030_LDPC_N], packed[FPVOS_BURST_BYTES - FPVOS_BURST_BITS];
+    static uint32_t said[3 * AR8030_BURST_TONES];
+    static const int32_t w[2][2] = { { 14000, 0 }, { 0, 0 } };
+    const double pi = 3.14159265358979323846;
+    fpvos_wide_track t;
+    assert(fpvos_wide_shape_of(mhz, &t.s) == 0);
+    if (tab.m != (int)t.s.m) assert(ar8030_burst_tables_make(&tab, (int)t.s.m) == 0);
+    const double rate = 1000.0 * t.s.per_ms, carrier = -480062.5 / rate;
+    const uint32_t times = fpvos_burst_times(40000u);
+    const ar8030_ci16 dc[2] = { { (int16_t)(-7 * (1 << times)), (int16_t)(3 * (1 << times)) }, { 0, 0 } };
+    int left = 0, twice = 0, others = 0, all = 0;
+    double off = 0.0;
+    fpvos_wide_start(&t, 16u * 100000u, (int32_t)llround(carrier * 4294967296.0));
+    for (int n = 0; n < 24; n++) {
+        uint32_t turns[FPVOS_BURST_TURN_WORDS], head[FPVOS_BURST_HEAD_WORDS];
+        fpvos_sway sway;
+        (void)burst_test_make(&tab, mcs, 0, snr_db, carrier * t.s.fft, 200.0, 77u + (uint32_t)n, x, sent);
+        const double from = n * 0.005634; /* s */
+        for (int i = 0; i < LEN; i++) {
+            const double a = hz / often * (cos(2.0 * pi * often * from) - cos(2.0 * pi * often * (from + (i - LEAD) / rate))), c = cos(a), d = sin(a);
+            const double re = x[i][0].i + 7.0, im = x[i][0].q - 3.0; /* the converter's offset stays where it is */
+            x[i][0] = (ar8030_ci16){ (int16_t)lround(re * c - im * d - 7.0), (int16_t)lround(re * d + im * c + 3.0) };
+        }
+        int32_t turned = t.step;
+        int swayed = 0, again = 0;
+        all = 2 * 4 * (int)t.s.m;
+        fpvos_burst_turns(turned, w, t.s.symbol, times, turns);
+        fpvos_sway_begin(&sway, turned);
+        for (uint32_t k = 0u, count; k < FPVOS_WIDE_SYMS; k += count) {
+            count = k ? 4u : 3u;
+            if (swayed && k) {
+                turned = fpvos_sway_due(&sway, k, count);
+                fpvos_burst_turns(turned, w, t.s.symbol, times, turns);
+            }
+            for (uint32_t i = k; i < k + count; i++) {
+                sway.step[i] = turned;
+                ar8030_burst_row(&tab, turns, dc, (const ar8030_ci16 (*)[2])x + LEAD + fpvos_wide_from(&t.s, 16u * fpvos_wide_window(&t, i) % t.s.wrap, t.at) / 16, row);
+                ar8030_burst_symbol(&tab, &st, turns, (int)i, row);
+                if (i == 14u || i == 26u) left += ar8030_burst_decode(&tab, &st, i == 26u, 6 * 4 * (int)t.s.m, head, packed);
+            }
+            if (swayed && k) fpvos_sway_heard(&sway, &t.s, (const uint32_t *)st.num, k, count);
+            if (k || !follows) continue;
+            for (uint32_t i = 0u; i < 3u; i++) memcpy(said + i * 432u * t.s.m, st.said[i], 432u * t.s.m * 4u);
+            sway.points = 0u;
+            swayed = fpvos_sway_head(&sway, &t.s, said);
+            assert(swayed);
+            const int32_t step = fpvos_sway_due(&sway, 0u, 3u);
+            const double is = hz * sin(2.0 * pi * often * (from + 1.5 * t.s.symbol / rate));
+            off = fmax(off, fabs((step / 4294967296.0 - carrier) * rate - is));
+            if (!again && abs(step - turned) > 76695) {
+                again = 1, twice++, count = 0u; /* from the header on once more */
+                turned = step;
+                fpvos_burst_turns(turned, w, t.s.symbol, times, turns);
+            }
+        }
+        const fpvos_wide_found f = fpvos_wide_look(&t, (const uint32_t *)st.num, swayed ? &sway : 0);
+        others += !f.ours;
+        if (!follows) continue;
+        assert(f.ours && !f.half && f.swayed);
+    }
+    printf("%2u MHz, carrier sways %4.0f Hz %3.0f times a second, %s: %d words wrong, %d bursts not taken, header at most %.0f Hz off, read twice in %d of 24 bursts\n", mhz, hz, often, follows ? "followed" : "not followed", left, others, off, twice);
+    return left + others * all;
 }
 
 /* The clock goes on over a change of width: whole cycles at the new width from the reply the first burst would have had */
@@ -238,6 +309,11 @@ int main(void) {
         }
         for (uint32_t n = 0u; n < 12u; n++) assert(fpvos_wide_try(&s, -77, n) == -77 + (n % 4u == 2u ? turn : n % 4u == 3u ? -turn : 0));
     }
+    assert(sways(20u, 6, 25.0, 1000.0, 250.0, 0) > 0 && sways(20u, 6, 25.0, 1000.0, 250.0, 1) == 0);
+    assert(sways(20u, 8, 25.0, 1600.0, 250.0, 0) > 400 && sways(20u, 8, 25.0, 1600.0, 250.0, 1) == 0);
+    assert(sways(20u, 6, 25.0, 1600.0, 400.0, 1) == 0);
+    assert(sways(10u, 6, 25.0, 1000.0, 250.0, 1) == 0 && sways(40u, 8, 25.0, 1600.0, 250.0, 1) == 0);
+    assert(sways(20u, 6, 13.0, 0.0, 250.0, 0) == 0 && sways(20u, 6, 13.0, 0.0, 250.0, 1) == 0); /* and it does no harm */
     puts("fpvos_wide_test: ok");
     return 0;
 }

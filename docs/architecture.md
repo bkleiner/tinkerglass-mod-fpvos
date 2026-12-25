@@ -145,6 +145,12 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   little signal changes nothing. The host asks for it with the order (`FPVOS_BURST_ORDER_FOLLOW`), the bridge does it at 20 and 40 MHz
   (`fpvos_burst_follows()`). By the simulator a symbol then takes the DSP 40 to 52 us with fetching it at 40 MHz instead of 33 to 42, and one comes every 48.6: it may fall
   behind, the ring holds 2 ms. That costs about 5 of 115 passes a burst at 20 MHz and 3 to 8 of 80 to 90 at 40.
+- *The carrier within a burst* (`fpvos_sway`). Shaken in flight, it can move by 1 kHz and more within a burst. A symbol's pilots put its turn right, but
+  not the tones that then run into each other. So the bridge measures it from symbol to symbol and gives the DSP a new table of turns for each job; the DSP's
+  program is the same. The header's two BPSK symbols, squared, show it up to 2.5 kHz either way; if it is more than 400 Hz off there, the header is read once more.
+  A burst judged by its neighbouring symbols alone moves the carrier a little at most, and one that leaps counts as good only when the next one agrees.
+- *The header's angle.* At 10, 20 and 40 MHz all three header symbols are turned by 33.6 degrees against the pilots (191 recorded bursts), at 5 MHz none is (385). Until
+  2026-12-25 only symbol 0 was turned back. The three then fitted each other only just, and not at all with the carrier 300 to 600 Hz higher than thought.
 - *Half a symbol early.* Symbol 0 is on the even tones only, so it repeats after half a transform, and the pattern before it goes on like it: it fits
   half a symbol early as well, and so do position and carrier. The odd tones are turned round there. Pilots are on odd tones in every other
   symbol or so: if neighbours disagree in sign, the tracker moves on by half a transform (`fpvos_wide_look()`).
@@ -375,7 +381,8 @@ is the same byte for byte. The air unit also skips numbers now and then without 
 - **How a receiver says that a packet is missing is not known.** The other 24 PHY bits of the uplink header have two values in all
   ~1,100 recorded replies, one in the login and one afterwards. So it is a flag that says "fine" in every recording, or a
   reply that arrives counts as an answer. A run in which every other reply was spoilt fits both: the air unit then sent about
-  one packet per cycle twice.
+  one packet per cycle twice. The bridge makes use of that on a wide link (`fpvos_again.h`): the reply to a burst that could not be read has been ordered already,
+  so its header is blanked while it is on the air, at most 8 times in a row. The P1's radio is set to repeat a packet up to 100 times. Not tried on the air yet.
 
 ### Higher layers
 

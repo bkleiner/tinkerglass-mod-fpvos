@@ -130,6 +130,31 @@ static inline int fpvos_gap_over(fpvos_gap *g, uint64_t n, uint64_t bad) {
     return over;
 }
 
+/* Pictures build on each other: a damaged or missing one spoils all after it until a keyframe, or for the 17 pictures in which intra refresh
+ * goes over the whole picture. So ask for a keyframe at once, and again until one has come whole: the request or the keyframe can get lost. */
+#define FPVOS_KEY_AGAIN_US     150000u  /* one takes some 85 ms to come */
+#define FPVOS_KEY_LATER_US     500000u  /* after three in vain */
+typedef struct { int broken; uint32_t asks; uint64_t since, asked; } fpvos_key;
+static inline void fpvos_key_broken(fpvos_key *k, uint64_t now_us) {
+    if (k->broken) return;
+    k->broken = 1;
+    k->asks = 0u;
+    k->since = now_us;
+}
+/* A keyframe has come; if it is damaged itself, fpvos_key_broken() follows. How long it took, 0: nothing was broken */
+static inline uint64_t fpvos_key_whole(fpvos_key *k, uint64_t now_us) {
+    const uint64_t us = k->broken ? now_us - k->since : 0u;
+    k->broken = 0;
+    return us;
+}
+/* Nonzero: ask now */
+static inline int fpvos_key_due(fpvos_key *k, uint64_t now_us) {
+    if (!k->broken || (k->asked && now_us - k->asked < (k->asks < 3u ? FPVOS_KEY_AGAIN_US : FPVOS_KEY_LATER_US))) return 0;
+    k->asked = now_us;
+    k->asks++;
+    return 1;
+}
+
 /* Which rate (an index) the modem is to watch and leave for the next lower one by itself; -1: none */
 static inline int fpvos_rate_watch(const fpvos_rate *r, int linked) {
     return r->on && r->automatic && linked && r->target > 0 && k_fpvos_rate[r->target].mcs >= 3 ? r->target : -1;

@@ -385,6 +385,17 @@ About 20 us is expected; measure it, then set it. If so, 75 passes fit at 20 MHz
     - The gain goes up while bursts stay away, by 16 dB at most. Each gap is in the log (`join: gap:`): how long, how far the bursts have moved, how loud it was where they should have been.
     - Tried on the goggles: `FPVOS_GAP=shift:400:9` (bench; the place is 1 ms off, 4 times): back after 72 to 83 ms, one login. Not tried: `blind` and `mute` of the same switch, the encoder's
       new start, a flight. `FPVOS_FADE` does nothing to an air unit close by: it is still received at the lowest gain.
+    **Its second flight: short freezes, then the picture comes back from the top down** (2026-12-25; found and changed on the Mac, not on the goggles yet):
+    - *Why bursts were lost: our mistake.* The header check turned only one of three symbols back by 33.6 degrees (architecture.md, "The header's angle"). Of the recorded 20 MHz bursts it took
+      97 to 100 % with the carrier 200 Hz off or less, none with it 300 to 600 Hz higher. After all 19 gaps in the flight's log the carrier was 297 to 586 Hz higher, never lower. Now all of them
+      are taken from 1,200 Hz below to 1,200 above.
+    - *Why the carrier moves* is likely vibration, not proven: on the ground it drifts with the temperature, in flight it jumps by 1 to 3 kHz from second to second and a half burst takes 17 passes
+      instead of 0.2. It is now followed within a burst. Recordings with a sway of 1,000 Hz, 250 times a second, put on them, 20 MHz: 428 of 7,488 code words wrong before, none now.
+      In the simulator (20 dB, four motors) 1,105 of 2,646 blocks were lost before, none now; with 1,600 Hz 1,777 and 78. Fading alone costs the same as before.
+    - *Why 21 ms became 0.6 to 1 s.* Only a check every 0.5 s asked for a whole picture. Now it is asked for as soon as one is damaged or missing, and again after 0.15 s (`fpvos_key`).
+    - A burst that cannot be read is to come again (`fpvos_again.h`). A safety net, it covers what is known 3.5 ms after the burst's begin, about half in the simulator.
+    - On the goggles first: a still link, no worse than before; `FPVOS_GAP=blind3:20` with and without `FPVOS_NO_AGAIN=1` (does the air unit send again?); `FPVOS_NO_SWAY=1` for one carrier a burst;
+      `longest=` and `over=` for the bridge's own time. Then a flight: `join: gap:` and `join: pictures whole again` lines.
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
     lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
     At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other
