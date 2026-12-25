@@ -189,7 +189,9 @@ It works at the radio's rate, with a transform of 1,024 or 2,048 points, correct
   ask for a width, `FPVOS_SAY_WIDTH`, and when the replies are due at each, `FPVOS_BURST_ORDER_SHIFT`. It allows more than 5 MHz once this air unit's symbol 0 is in
   the image; the bridge reports what it wants, for the log). Up step by step, as far as the setting goes: 5 MHz, 20, 40; 10 MHz only if that is the most allowed, because it needs
   another build of the program. The rate has its own policy, the same at every width, so a weaker signal costs rate first. The measure for both is how many passes the
-  error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more; to 40
+  error correction takes, which tells the reserve long before a block fails. To 20 MHz, beginning at MCS 3, after 1 s with enough reserve at MCS 6 or more.
+  On the move among reflections 5 MHz loses half bursts at the faster rates however strong the signal is, mostly the second ones, and no rate stays for a second; so there the second also
+  goes on over the rate's changes, by the first halves alone, with more in reserve asked of the slower rates (then beginning at MCS 0 from a rate below 5). To 40
   after 1 s with enough at MCS 8, which is at most 0.5 passes a pair (8 a half burst; with 0.9 it went up on a middling signal and came back four times in 30 s). Down one step at a time: from 40 to 20 after 0.2 s with less than 2.5 dB left at MCS 8 and none failed.
   When half bursts fail there, the rate goes first and the width waits: 1.2 s for MCS 8 to be back (`FPVOS_WIDTH_DIP_US`), less if MCS 6 does not hold either, and not at the third
   such dip with less than 5 s from one to the next, because each breaks a picture. A dip that is over leaves no block behind. From 20 to 5

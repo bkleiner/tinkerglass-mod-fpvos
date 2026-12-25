@@ -45,6 +45,7 @@ void *memset(void *dst, int c, size_t n);
 #define FPVOS_WIDTH_DIPS_US    5000000u
 #define FPVOS_WIDTH_LOW_US     500000u   /* 20 MHz where not even MCS 0 holds, for so long: 5 */
 #define FPVOS_WIDTH_LOST_US    1000000u  /* most of so long failed, and the rate stays the same: 5 MHz. The air unit may not hear us ask for a lower one */
+#define FPVOS_WIDTH_ROW        5         /* with less in reserve while the rate changes, for so many of the first: up as well */
 #define FPVOS_WIDTH_LEAST_N    32u       /* half bursts for a look */
 #define FPVOS_WIDTH_WAIT_US    3000000u  /* not there by then: given up */
 #define FPVOS_WIDTH_BLOCK_US   2000000u  /* a step that did not hold is not tried for so long, then twice as long ... */
@@ -57,7 +58,9 @@ typedef struct {
     int      mhz;       /* 5 if no other */
     int      sure;      /* its bursts are followed and answered */
     int      mcs;       /* as the last ones came */
+    int      held;      /* the rate is a fixed one */
     uint64_t halves, bad, passes;
+    uint64_t halves1, bad1, passes1; /* of these the bursts' first halves */
 } fpvos_width_seen;
 
 typedef struct {
@@ -71,6 +74,9 @@ typedef struct {
     uint64_t since;     /* asked for, or there, since then */
     int      seen_mcs;  /* the windows are of this rate */
     uint64_t up_t0, up_n0, up_bad0, up_passes0, down_t0, down_n0, down_bad0, down_passes0;
+    uint64_t sum_t0, sum_n0, sum_bad0, sum_passes0; /* the last look at 5 MHz, and since sum_t0, over all rates: */
+    uint64_t sum_n, sum_bad, sum_took, sum_most, sum_loose;
+    int      row;       /* that many times on end it was enough by the loose measure */
     uint64_t low_t0;    /* since then nothing above MCS -1 has held */
     uint64_t lost_t0, lost_n0, lost_bad0;
     int      lost_mcs;
@@ -104,6 +110,11 @@ static inline void fpvos_width_windows(fpvos_width *w, uint64_t now, const fpvos
     w->up_n0 = w->down_n0 = s->halves;
     w->up_bad0 = w->down_bad0 = s->bad;
     w->up_passes0 = w->down_passes0 = s->passes;
+}
+
+static inline void fpvos_width_sum_from(fpvos_width *w, uint64_t now) {
+    w->sum_t0 = now;
+    w->sum_n = w->sum_bad = w->sum_took = w->sum_most = w->sum_loose = 0u;
 }
 
 static inline void fpvos_width_lost_from(fpvos_width *w, uint64_t now, const fpvos_width_seen *s) {
@@ -179,8 +190,46 @@ static inline int fpvos_width_leaves40(fpvos_width *w, uint64_t now, const fpvos
     return 0;
 }
 
+/* The same at 5 MHz while the rate goes up and down. There the channel is measured once a burst. On the move among reflections it is another
+ * one by the burst's end, so the faster rates lose half bursts however strong the signal is, no rate stays for a second, and 20 MHz, which
+ * follow the channel, would never be tried. So here the second goes on over the changes, and only the bursts' first halves are looked at:
+ * the channel is still nearly right in them, while a signal too weak shows in both alike. Each brings what its rate may take, as above, and
+ * all of them together are to have done with that. The slower rates have to have a lot left (`most`), for much of what they take may be a
+ * signal too weak; or somewhat less (`loose`) for 5 s on end. One that failed counts FPVOS_WIDTH_FAILED passes a pair on top, for a
+ * hopeless one takes none. MCS 10 tells nothing about MCS 8 and is left out. (What came in the look in which the rate changes counts for the
+ * new one: one in some ten.) Not to 10 MHz, which do not follow either, and not at a fixed rate, which would have to hold there */
+#define FPVOS_WIDTH_FAILED     4u
+static inline int fpvos_width_moving(fpvos_width *w, uint64_t now, const fpvos_width_seen *s) {
+    static const struct { int mcs; uint64_t most, loose; } k[] = { { 0, 0u, 70u }, { 3, 30u, 110u }, { 5, 30u, 75u }, { 6, 200u, 200u }, { 8, 240u, 240u } };
+    const uint64_t n = s->halves1 - w->sum_n0, bad = s->bad1 - w->sum_bad0, passes = s->passes1 - w->sum_passes0;
+    w->sum_n0 = s->halves1;
+    w->sum_bad0 = s->bad1;
+    w->sum_passes0 = s->passes1;
+    if (w->step || w->waits || w->fixed || w->steps < 2 || w->at[1] == 10 || s->held || !s->sure || s->mhz != 5 || s->mcs < 0) {
+        fpvos_width_sum_from(w, now);
+        w->row = 0;
+        return 0;
+    }
+    const uint64_t pairs2 = fpvos_width_pairs2(5, s->mcs);
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) {
+        if (k[i].mcs != s->mcs) continue;
+        w->sum_n += n;
+        w->sum_bad += bad;
+        w->sum_took += 200u * passes + 100u * FPVOS_WIDTH_FAILED * pairs2 * bad;
+        w->sum_most += k[i].most * pairs2 * n;
+        w->sum_loose += k[i].loose * pairs2 * n;
+    }
+    if (now - w->sum_t0 < FPVOS_WIDTH_UP_US) return 0;
+    const int some = w->sum_n >= FPVOS_WIDTH_LEAST_N && 8u * w->sum_bad <= w->sum_n;
+    w->row = some && w->sum_took <= w->sum_loose ? w->row + 1 : 0;
+    const int good = some && (w->sum_took <= w->sum_most || w->row >= FPVOS_WIDTH_ROW);
+    fpvos_width_sum_from(w, now);
+    return good && now >= w->blocked_until[1];
+}
+
 /* About every 50 ms. Nonzero: something else is wanted from now on, at[step], to begin with `mcs` */
 static inline int fpvos_width_step(fpvos_width *w, uint64_t now, const fpvos_width_seen *s) {
+    const int moving = s->linked && fpvos_width_moving(w, now, s);
     if (!s->linked) { /* a login takes 5 MHz */
         const int was = w->step;
         if (was) fpvos_width_block(w, was, now);
@@ -188,6 +237,9 @@ static inline int fpvos_width_step(fpvos_width *w, uint64_t now, const fpvos_wid
         w->since = w->low_t0 = now;
         fpvos_width_windows(w, now, s);
         fpvos_width_lost_from(w, now, s);
+        fpvos_width_sum_from(w, now);
+        w->sum_n0 = s->halves1, w->sum_bad0 = s->bad1, w->sum_passes0 = s->passes1;
+        w->row = 0;
         return was != 0;
     }
     if (w->step >= w->steps) { /* the setting has changed */
@@ -205,6 +257,10 @@ static inline int fpvos_width_step(fpvos_width *w, uint64_t now, const fpvos_wid
             return 1;
         }
         fpvos_width_lost_from(w, now, s);
+    }
+    if (moving) { /* (at 5 MHz) */
+        fpvos_width_go(w, 1, s->mcs >= 5 ? 3 : 0, now, s);
+        return 1;
     }
     const int mhz = w->at[w->step];
     if (w->waits) {
