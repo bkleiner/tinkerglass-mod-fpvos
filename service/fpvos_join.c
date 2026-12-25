@@ -27,6 +27,7 @@
 #include "fpvos_rate.h"
 #include "fpvos_reply.h"
 #include "fpvos_osd_link.h"
+#include "fpvos_fall.h"
 #include "fpvos_peek.h"
 #include "fpvos_rx.h"
 #include "fpvos_rx_gain.h"
@@ -205,6 +206,8 @@ typedef struct {
         uint64_t since, us;
         uint32_t after[16], gain_after[2];
     } gap;
+    fpvos_falls      falls_kept;    /* half bursts around some that failed (fpvos_fall.h): USB thread, the main one while `falls_due` is set */
+    int              falls_due;     /* __atomic */
     double           probe_late;    /* by how much the replies are moved for that, us */
     int              probe_width;   /* FPVOS_JOIN_PROBE_WIDTH=10, 20 or 40 (bench): the same at so many MHz; 0: 5 MHz as ever */
     uint64_t         probe_t0, probe_back, probe_ask, probe_all, probe_bad; /* start, last request; blocks at the highest rate so far, failed */
@@ -747,6 +750,25 @@ static void join_gap_slot(join_ctx *c) {
 /* The carrier as the wide status line has it */
 static double wide_hz(const fpvos_wide_shape *s, int32_t step) { return step / 4294967296.0 * 1000.0 * s->per_ms + 480062.5; }
 
+/* USB thread */
+static void join_fall_slot(join_ctx *c, const uint8_t *slot) {
+    uint32_t gain[4], comb[2];
+    if (__atomic_load_n(&c->falls_due, __ATOMIC_ACQUIRE)) return; /* it is not in the log yet */
+    memcpy(gain, slot + S2_FIQ_RXGAIN_OFF, 8u);
+    memcpy(gain + 2, slot + S2_FIQ_RXGAIN2_OFF, 8u);
+    memcpy(comb, slot + S2_FIQ_COMB_OFF, 4u);
+    memcpy(comb + 1, slot + S2_FIQ_COMB2_OFF, 4u);
+    if (fpvos_fall_put(&c->falls_kept, (const uint32_t *)(const void *)slot, gain, comb)) __atomic_store_n(&c->falls_due, 1, __ATOMIC_RELEASE);
+}
+static void join_fall_report(join_ctx *c) {
+    if (!__atomic_load_n(&c->falls_due, __ATOMIC_ACQUIRE)) return;
+    char text[FPVOS_FALL_TEXT];
+    fpvos_fall_say(&c->falls_kept, text, sizeof text);
+    fpvos_fall_done(&c->falls_kept);
+    __atomic_store_n(&c->falls_due, 0, __ATOMIC_RELEASE);
+    printf("join: half bursts failed at %s\n", text);
+}
+
 static void join_gap_report(join_ctx *c) {
     const uint32_t over = __atomic_load_n(&c->gap.over, __ATOMIC_ACQUIRE);
     if (over == c->gap.told) return;
@@ -838,6 +860,7 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
         memcpy(&c->burst_bend, slot + 64u + 4u * FPVOS_BURST_BEND, sizeof c->burst_bend);
         __atomic_store_n(&c->burst_us, join_now_us(), __ATOMIC_RELAXED);
         join_gap_slot(c);
+        join_fall_slot(c, slot);
         join_peek_slot(c, slot);
     }
     if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
@@ -1444,6 +1467,7 @@ static void *join_ctl_worker(void *arg) {
         }
 
         join_gap_report(c);
+        join_fall_report(c);
         /* FPVOS_GAP=blind|mute|shift:MS[:S] (bench): from S on every 4 s for that long; blindN: every second, N bursts each time. What
          * it does is in fpvos_rx_gain.h */
         const int gap_now = gap_us && now - fade_t0 >= gap_from && (now - fade_t0 - gap_from) % (gap_n ? 1000000u : 4000000u) < gap_us;

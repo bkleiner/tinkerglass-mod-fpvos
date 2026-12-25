@@ -35,7 +35,7 @@ void *memset(void *dst, int c, size_t n);
 #define FPVOS_RATE_ASK_MAX     8u       /* automatic: a higher rate not given after this many requests is left alone */
 #define FPVOS_RATE_LEAST_US    300000u  /* at a rate at least this long before the next, as Open8030 */
 #define FPVOS_RATE_LOOK_N      24u      /* half bursts for a quick look (350 to 470 come in a second): one step down with more than 1 in 8 failed */
-#define FPVOS_RATE_WINDOW_N    64u      /* for a full one: down with more than 1 failed, up with none */
+#define FPVOS_RATE_WINDOW_N    64u      /* for a full one: down with more than 1 failed (on a wide link WIDE_BURST), up with none */
 #define FPVOS_RATE_GONE_US     150000u  /* 3 in 4 failed for so long, whatever the rate: to MCS 3 at once */
 #define FPVOS_RATE_BLOCK_US    1000000u /* a rate that failed is not tried for this long, then twice as long ... */
 #define FPVOS_RATE_BLOCK_MAX   32000000u
@@ -48,6 +48,9 @@ void *memset(void *dst, int c, size_t n);
 #define FPVOS_RATE_WIDE_FIRST  4000000u /* the first wait after a failure */
 #define FPVOS_RATE_SPOTS       3u
 #define FPVOS_RATE_SPOT_US     1500000u
+/* In flight single bursts get lost whole, both halves, while the ones next to them take few passes: the rate has no part in it, and from the one below
+ * there is no way back before the link has left 40 MHz (2026-12-25). So so many failed in a window are still no reason. */
+#define FPVOS_RATE_WIDE_BURST  2u
 #define FPVOS_RATE_SILENT_US   300000u  /* nothing decoded for this long: a step down */
 
 /* lowest first; `stat` is the rate's place in fpvos_rx_stats.coded_blocks */
@@ -284,7 +287,7 @@ static inline void fpvos_rate_choose(fpvos_rate *r, uint64_t now_us, const uint6
     }
     const int full = r->n >= FPVOS_RATE_WINDOW_N;
     if (r->n < FPVOS_RATE_LOOK_N || (!full && 8u * r->bad <= r->n)) return;
-    if (8u * r->bad > r->n || r->bad > 1u) {
+    if (8u * r->bad > r->n || r->bad > (r->wide > 1u ? FPVOS_RATE_WIDE_BURST : 1u)) {
         if (t > 0) {
             fpvos_rate_block(r, t, now_us);
             fpvos_rate_go(r, fpvos_rate_lower(r, t), now_us);

@@ -2261,11 +2261,10 @@ static void burst_pairs(void) {
     if (g_b.half == 0u) {
         const int32_t over = g_b.keep ? left : burst_us_to(16u * fpvos_wide_window(t, 15u)) + ring - 350;
         const int32_t half = BURST_HALF_US + (fpvos_burst_follows(g_burst_mhz) ? BURST_FOLLOW_US : 0) + (rate < 3u ? (int32_t)g_b.bend.near * BURST_NEAR_US : 0);
-        left = left > 400 + half ? (left - half) / 2 : left / 2;
+        left = fpvos_wide_first(left, half, pairs, BURST_PAIR_US, BURST_PASS_US);
         if (over < left) left = over;
     }
-    left = (left - (int32_t)(pairs - p) * BURST_PAIR_US) / BURST_PASS_US;
-    left = left < 0 ? 0 : left > (int32_t)most ? (int32_t)most : left;
+    left = fpvos_wide_passes(left, pairs - p, most, BURST_PAIR_US, BURST_PASS_US);
     BURST_DSP(DSP_MB + 0x18u) = p + now == pairs ? to : 0u;
     burst_job(BURST_CORRECT, 3u, (fpvos_burst_high(rate) ? (uint32_t)TG_S2DSP_DSP_BURST_CELLS_BASE : (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE) + fpvos_burst_cells(rate, p), p | now << 8,
               to + FPVOS_BURST_BITS + 64u * vecs * p, (uint32_t)left);

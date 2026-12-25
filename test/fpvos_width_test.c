@@ -179,6 +179,46 @@ int main(void) {
         l.db += 60.0;
         run(&l, 2.75);
     }
+    /* A dip at 40 MHz, wherever in a look, too deep for MCS 8 and not for MCS 6: it stays, and MCS 8 is back within 1.2 s */
+    for (int ms = 50; ms <= 250; ms += 50) for (int i = 0; i < 8; i++) {
+        start(&l, 40, 0, "auto", 30.0);
+        run(&l, 14.0 + 0.05 * i);
+        assert(l.s.mhz == 40 && mcs(&l) == 8);
+        l.moves = 0;
+        for (int k = 0; k < 6; k++) { /* one every 7 s: each is the first */
+            l.db = 19.7;
+            run(&l, 0.001 * ms);
+            l.db = 30.0;
+            run(&l, 1.2);
+            assert(l.s.mhz == 40 && mcs(&l) == 8 && l.moves == 0);
+            run(&l, 5.0 + 0.05 * (i + 3 * k));
+        }
+    }
+    /* One a second: given up at the third at the latest, and 40 MHz come back once it is quiet */
+    start(&l, 40, 0, "auto", 30.0);
+    run(&l, 14.0);
+    l.moves = 0;
+    for (int k = 0; k < 3; k++) {
+        l.db = 19.7;
+        run(&l, 0.15);
+        l.db = 30.0;
+        run(&l, 0.85);
+    }
+    assert(l.moves >= 1 && l.w.step == 1);
+    run(&l, 8.0);
+    assert(l.s.mhz == 40 && mcs(&l) == 8);
+    /* It stays as weak as that: 20 MHz within 1.7 s, also where MCS 6 does not hold, and little is lost while it waits */
+    for (int weak = 0; weak < 2; weak++) {
+        start(&l, 40, 0, "auto", 30.0);
+        run(&l, 14.0);
+        l.moves = 0;
+        l.db = weak ? 15.0 : 19.7;
+        run(&l, 0.4);
+        bad = l.s.bad;
+        run(&l, 1.3);
+        assert(l.s.bad - bad <= 8u);
+        assert(l.s.mhz == 20 && l.moves == 1);
+    }
     /* So deep that nothing holds at 20 MHz: 5 within 2 s. A bad moment is not enough for that */
     start(&l, 20, 0, "auto", 30.0);
     run(&l, 14.0);

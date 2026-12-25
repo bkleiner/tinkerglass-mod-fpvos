@@ -260,7 +260,47 @@ static void test_follows(void) {
     assert(fpvos_burst_follows(20u) && fpvos_burst_follows(40u) && !fpvos_burst_follows(10u) && !fpvos_burst_follows(5u));
 }
 
+/* A burst at 40 MHz with four antennas, as the bridge does it: jobs of two pairs, 12 us a pair and 17.6 a pass, `want` passes a pair (12 or more:
+ * it stays wrong). Returns how many us before the next burst it is done */
+static double share(uint32_t pairs, const int want[2], int symbols, int fails[2], int passes[2]) {
+    double t = 27 * 48.6 + 150.0;
+    for (int h = 0; h < 2; h++) {
+        if (h) t += symbols;
+        fails[h] = passes[h] = 0;
+        for (uint32_t p = 0u; p < pairs; p += 2u) {
+            int32_t left = (int32_t)(4234.0 - t) - 150;
+            if (!h) left = fpvos_wide_first(left, 830, pairs, 12, 20);
+            int n = (int)fpvos_wide_passes(left, pairs - p, 12u * pairs, 12, 20);
+            for (int i = 0; i < 2; i++) {
+                const int got = want[h] < n ? (want[h] < 12 ? want[h] : 12) : n < 12 ? n : 12;
+                n -= got;
+                passes[h] += got;
+                fails[h] += got < want[h] || want[h] >= 12;
+                t += 12.0 + 17.6 * got;
+            }
+        }
+    }
+    return 4234.0 - t;
+}
+static void test_share(void) {
+    int fails[2], passes[2];
+    for (int symbols = 700; symbols <= 1000; symbols += 100) {
+        for (int first = 0; first <= 20; first++) for (int second = 0; second <= 20; second++) {
+            assert(share(16u, (const int[2]){ first, second }, symbols, fails, passes) > 100.0); /* never late, whatever they take */
+            if (first <= 3) assert(!fails[0]);
+            if (second <= 1 && symbols <= 800) assert(!fails[1]); /* also after a first half that cannot be saved */
+            if (first <= 1 && second <= 3) assert(!fails[1]);
+            assert(share(24u, (const int[2]){ first, second }, symbols, fails, passes) > 100.0); /* MCS 10 */
+            if (first <= 1) assert(!fails[0]);
+            if (second == 0 || (second == 1 && symbols <= 800)) assert(!fails[1]);
+        }
+    }
+    assert(share(16u, (const int[2]){ 99, 1 }, 830, fails, passes) > 100.0 && fails[0] == 16 && !fails[1] && passes[0] > 50 && passes[0] < 70);
+    assert(fpvos_wide_passes(-500, 16u, 192u, 12, 20) == 0u && fpvos_wide_passes(100000, 16u, 192u, 12, 20) == 192u);
+}
+
 int main(void) {
+    test_share();
     test_only5(10u);
     test_only5(20u);
     test_only5(40u);

@@ -54,7 +54,7 @@ fpvos_view join --assets=DIR --live-tx --seconds=16 --width=auto:20   # as the m
 - Without `--live-tx` nothing is transmitted. The other defaults are what the menu uses, but for the width.
 - `--ant=1` is the default: on the bench antennas 0 and 2 clip the converter. It is what the search for the rhythm from samples listens to; once
   the DSP runs, antennas 0 and 1 are added up. `--no-both` keeps to the one.
-- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; flown at 20 MHz, not at 40). There is no switch for it.
+- At 20 and 40 MHz the channel follows the pilots within a burst ("Open items"; flown at 20 and 40 MHz). There is no switch for it.
 - The modem looks for the air unit itself, and again after a loss, once `pair` names it and unless pairing. An air unit switched
   on later is first found from samples, then the modem takes over. `--no-seek` leaves that to the ARM.
 - `--ul-us=3285`, the default, puts most replies on air at about +3307 us. The real start is ~20 us later than the option says,
@@ -593,6 +593,40 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
 
     The disturbance was as strong as before (samples at 20 MHz, full power, as they came: -15.3 dB, before -14.8), so the gain is the correction's. Not the same path flown, so rate, width and bitrate compare
     only roughly. 40 MHz still does not last: in spells of 2 to 4 s the passes climb to 6 to 10 and a few half bursts fail, then it goes back to 20 MHz. 6 overruns, all in seconds next to a width change.
+
+    **40 MHz through a short dip** (2026-12-25, flown, see below). All five times it left 40 MHz in that flight, 4 to 7 passes a half burst were followed by 2 to 7 failed ones within a
+    second; there is time for some 42 passes, so time was not short. The rate fell to MCS 6, the width policy took that for too much and went to 20 MHz within 0.2 s, and stayed away 2, 4, 8
+    and 16 s. Only the fifth time the signal was weak. Now the width waits (architecture.md, "Which width"). The policies' simulation, 30 times 60 s each, before / now:
+
+    | | s of 60 at 40 MHz | half bursts failed | width changes |
+    |---|---|---|---|
+    | a dip of 0.05 to 0.3 s every 3 to 10 s | 21 / 43 | 1.14 / 1.32 % | 8.8 / 5.8 |
+    | every 1 to 3 s | 7 / 19 | 2.07 / 2.69 % | 9.0 / 8.9 |
+    | slow fading by 6 dB | 16 / 16 | 0.06 / 0.04 % | 8.8 / 8.8 |
+    | no dips; or too weak for 40 MHz | 60; 0.3, both | 0, both | 0; 1, both |
+
+    So it holds 40 MHz about twice as long at the price of a few more failed half bursts. What the dips are is open. For that the log now has the half bursts around such failures (`include/fpvos_fall.h`, "half bursts failed
+    at"): 32 before and 24 after, with rate, passes, failed pairs, our overruns, bursts that were not there, power and gain. At most one a second and 200 a session.
+
+    **Flown** (2026-12-25 17:50, flight unit, four antennas, with MCS 10's larger USB slot, 61 s at full power): 40 MHz in 54 of 61 s (14 of 66 the flight before), 88 % of the half bursts at MCS 8, 0.18 % failed
+    (0.21), no decoder error, video 11.8 Mbit/s in the median (9.4). Not the same path. Passes at 40 MHz MCS 8: 3.9.
+
+    **One bad half burst cost four or five** (2026-12-25, fixed, flown). In 7 of that flight's 9 reports a half burst takes 82 to 118 passes and fails, the next gets none and fails whole, then
+    comes an overrun and in 6 of them a missed burst. `burst_pairs()` gave the first half half of the time that was left, but reckoned that anew for each of its 8 jobs, so it could take nearly all. A model with
+    the bridge's times gives 125 passes, 0 for the second half and 0.6 ms too late. Now the second half's symbols and a pass for each of its pairs are set aside (`fpvos_wide_first()`): 61 and 16 passes, done
+    0.2 ms before the next burst. Where both halves can be corrected in time, nothing changes. On the bench with
+    the gain turned down until half bursts failed, the two halves took some 50 and 27 passes, 77 and 9 before; no overrun, but there was none before either. What makes the first one bad is open.
+    Flown at 18:05 (60 s at full power): overruns 7 -> 0, a second half without a pass 7 times -> once, blocks lost for good 19 -> 10. But as many half bursts failed (48, before 50), and 40 MHz in 34 of 60 s only (54 of 61):
+    6.1 passes there (4.1), so more was on the air or in the way.
+
+    **A lost burst no longer lowers the rate** (2026-12-25, bench, not flown). What was left of that flight's losses are mostly single bursts lost whole, both halves, with readable ones next to them. Two failed in a window of 64
+    sent the link to MCS 6, and from there it had too little in reserve to be back within the 1.2 s that 40 MHz wait. Now it takes three in a window (`FPVOS_RATE_WIDE_BURST`), or as before three looks with failures,
+    each within 1.5 s. In the model, with a burst lost every 2.5 s on average: 60 of 60 s at 40 MHz, 35 before. The price: 20 half bursts lost instead of 14 while a signal falls by 2 dB a second, 61 instead of 46 at 6 dB.
+
+    **Were they misread, or was something on the air?** The log's report ("half bursts failed at") now ends with "close:", up to 16 half bursts around those that failed, each `#place[h]:fit,late,step;weights;sizes,angles`: h for a
+    second half, how well symbol 0 fits (%), 1/16 samples behind its place, the carrier its symbols were turned back by, the four antennas' weights (%), and for each of its 12 data symbols the size of the pilots' sum
+    (8: as the channel says) and its angle (1/16 turn). Sizes that fall in a few symbols only: something was on the air. Angles that run away, a fit or a place that differs from the neighbours': misread.
+
     **The probe** (`FPVOS_JOIN_PROBE`) did not begin on 4e137c9 (the link stayed at MCS 0), likely since the AP makes the requests (c28af87). 293b44b has the host ask by itself again; not tried since.
     On the ground none of 6,045 failed. No overrun. The rate still changed 44 times in 50 s.
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts

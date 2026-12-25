@@ -427,4 +427,16 @@ static inline uint32_t fpvos_wide_period_ticks(const fpvos_wide_track *t) { /* /
     return t->period / 35u * t->s.div * 256u + (t->period % 35u * 256u + t->period_q8) * t->s.div / 35u;
 }
 
+/* The time for the error correction, asked for anew before each job of two pairs. Of the `left` us until the next burst the first half may
+ * have all but the second half's symbols and a pass for each of its pairs, which is what most take. It was half of what was left, each time again,
+ * so a half burst that could not be saved took nearly all: the second got no pass, and the next burst came before we were done (flight of 2026-12-25). */
+static inline int32_t fpvos_wide_first(int32_t left, int32_t symbols, uint32_t pairs, int32_t pair_us, int32_t pass_us) {
+    return left - symbols - (int32_t)pairs * (pair_us + pass_us);
+}
+/* And the passes that fit into it, with `pairs` still to come */
+static inline uint32_t fpvos_wide_passes(int32_t left, uint32_t pairs, uint32_t most, int32_t pair_us, int32_t pass_us) {
+    const int32_t n = (left - (int32_t)pairs * pair_us) / pass_us;
+    return n < 0 ? 0u : (uint32_t)n > most ? most : (uint32_t)n;
+}
+
 #endif
