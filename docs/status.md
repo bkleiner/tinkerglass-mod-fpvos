@@ -511,14 +511,86 @@ That is about 170,000 of a 40 MHz burst's 1.6 million, which some ten more passe
     header had gone. With the window moved by the reply's time: 36 of 36 and 43 of 43, no decoder error.
     **Changes of width after that:** 48 changes between 20 and 40 MHz in two runs (the setting switched every 2 to 3 s; `FPVOS_AIR=1` has a bench run follow the settings' width and
     power), no block lost at any, no decoder error. Before, about 6 of 96 lost a burst. The step up to 40 MHz now wants 0.5 passes a pair at most (`FPVOS_WIDTH_UP40`), not 0.9.
-    **Full power is not the cause of the many passes in flight.** Bench, air unit at 23.4 dBm (`FPVOS_AIR=1`, settings 200 mW and low power off; set back to 25 mW and on after): 20 MHz,
-    1.3 to 1.8 passes a half burst, no failure in 24 s. In the flight of the same day it was 16 to 23 at MCS 6 and 8, far and near, and 0 at low power on the ground with a stronger signal:
-    so neither the air unit's transmitter at full power nor our receiver's level. What is left differs between flight and bench: the motors running and the craft moving. Not tested.
+    **Full power squashes the signal's peaks** (2026-12-25, bench, air unit disarmed, no motors; this corrects an earlier entry here that ruled full power out). Air unit the bench unit, MCS 8, live:
+    20 MHz 0.0 passes a half burst at 13 dBm, 9.5 at 23.3 dBm; 40 MHz 1.6 at full power (two runs at noon: 1.6 and 1.8). In the recordings the power climbs for 1.5 s at one receiver gain: the
+    peaks fall from 8.7 to 5.6 dB above the mean, the points' error rises from -25.8 to -19.4 dB, -23.4 at 2 dB below the end. Taking out common phase, amplitude and delay
+    gains 0.1 to 0.3 dB; taking out one fixed curve of gain against amplitude gains 3 to 5. Settled part, DSP model: 2.7 (20 MHz) and 2.8 passes (40 MHz) before, 0.0 after.
+    Open: whether the air unit's amplifier or our receiver's input does it on that bench (the channel is too flat to tell). In flight it is not our receiver: 18.3 to 18.9 passes at 20 MHz MCS 6
+    over 50 dB of receiver gain (n = 141). Flights are another air unit, the flight unit: at full power on the bench it had 15.4 to 15.7 (10:40, not known whether armed). Recorded at 13 dBm only.
+    **The flight unit also wobbles its phase at 67.50 kHz** (3.4 deg rms, bench unit 0.2; the camera's line rate at 1080p60): error -20.3 to -21.0 dB already at 13 dBm. DSP model, its MCS 8
+    recordings, one antenna, passes a half burst at 20 / 40 MHz: as recorded 3.8 / 5.6; with the bench unit's full-power curve put on them 16.0 / 15.1, no word wrong, as in flight and in the
+    10:40 runs; then with the line taken out 15.0 / 12.6, the curve undone 5.4 / 5.9, both 1.8 / 1.6. A simulation: this unit has not been recorded at full power.
+    **Both are taken back on the DSP** (2026-12-25, `include/fpvos_bend.h`, 20 and 40 MHz, two or four antennas; squashing taken back live on the bench, the wobble and four antennas not yet; not flown). Before the transform every sample is
+    multiplied by 1 + a u + b u^2 - j wobble, u its power; the AP chooses a and b by how squashed the last bursts were and predicts the wobble with a loop over the bursts. The DSP's C model with
+    the AP's code on the recordings, passes a half burst, no word wrong anywhere (first the loops learn: 12 bursts for the wobble; the last column is after that):
+
+    | recording | without | with, all of it | settled |
+    |---|---|---|---|
+    | flight unit, full power put on, 20 MHz / 40 MHz | 16.0 / 15.1 | 2.8 / 4.9 | 1.9 / 2.3 |
+    | flight unit, 13 dBm, 20 / 20 (another) / 40 MHz | 3.8 / 4.6 / 5.6 | 1.8 / 1.6 / 4.3 | 1.3 / 1.2 / 2.0 |
+    | bench unit, power climbing to full, 20 / 40 MHz | 0.9 / 3.1 | 0.0 / 1.7 | 0.0 / 0.1 |
+    | bench unit, 13 dBm, 20 / 40 MHz (nothing to take back) | 0.2 / 0.4 | 0.2 / 0.4 | 0.3 / 0.0 |
+
+    The DSP program is the same bit for bit (`build_fpvos_burst.py`, 21 cases). It costs up to 2,900 packets a symbol where it corrects (22,600 to 25,500 for a data symbol), about 7 passes' time a
+    burst, against some 28 passes saved; nothing where there is nothing to correct. `fpvos_burst4.bin` is 130,464 bytes, 608 are left. `FPVOS_NO_BEND=1` turns it off on the bench; `join: wide:
+    peaks squashed by ..., phase wobbles by ...` in the log says what it sees.
+    **Live** (2026-12-25, goggles, bench unit disarmed, one antenna, MCS 8, 20 MHz, 200 mW, 23.4 dBm, 10 s each): 1.9 passes a half burst without, 0.0 with, from 2 s on; squashed by 0.32,
+    `(corrected)`; no half burst failed of some 3,180 in either, no overrun, longest job 150 us without and 126 with. At 25 mW it stays off by itself (squashed by 0.06 at most, wobble 0.3 deg at most): 20 MHz
+    0 failed; 40 MHz 1 failed and 1 overrun, both in the first 2 s.
+    **First menu session with it** (2026-12-25 16:05, the flight unit, four antennas, installed 67bda014; 78 s at full power): **far from enough.** Both `(corrected)` nearly throughout, but the median is 13.1 passes a half
+    burst against 16.5 to 19.5 in five of the six sessions before (7.5 in the other); 94 of 28,260 half bursts failed (0.33 %, before 0.12 to 0.41 %), 35 rate changes, 3 overruns, mostly MCS 6 at 20 MHz. So the
+    simulated full-power case (1.9) is not what this unit sends. It begins with the power: receiver gain unchanged, 40 MHz MCS 8, 0.7 passes at 15 dBm, 2.8 at 20.7, 7.2 at 22.3, corrected. The wobble's
+    size, second by second, spreads 1.3 deg at full power with a strong signal, 0.6 at low power with a weak one: something else moves the phase there. Open: this unit's own amplifier curve (never
+    recorded at full power; the curve is the bench unit's), the motors' supply, or the correction with four antennas. Needs samples of this unit at full power.
+    **Samples out of a flight** (`include/fpvos_peek.h`, 2026-12-25): a second half at MCS 6 leaves 2 KB of its USB slot free; with four antennas at 20 and 40 MHz the bridge puts 448 samples of every 8th burst
+    there, uncorrected, and a session keeps them in its run folder's `samples.bin` (at most 150 at low and 1,100 at full power, 10 MB). What was sent follows from the slot's bits. Live on the bench with
+    the flight unit at 13.4 dBm, 20 MHz MCS 6, 19 s: 0 of 6,746 half bursts failed, no overrun, 0.0 passes; 150 of 150 pieces read, error -20.1 dB as it came, -21.3 with the correction;
+    again at 87 C: -20.8 and -22.5. Full power: to come.
+    **Our receiver squashes too, close by** (2026-12-25, 40 MHz MCS 8, menu session, the flight unit at 13.4 dBm, gain -50/-68/-54/-54 for 73 s): squashed by 0.30, where this unit has 0.02 to 0.08 at that
+    power in other places. Corrected it took 0.6 passes, none of 35,202 half bursts failed. It does not explain the 13 passes at full power: those were 8.7 at a weak signal (-18) and 14 at a strong one (-62).
+    **What is left at full power is a second line, at about 95 kHz** (flight of 2026-12-25 16:30, the flight unit, 1,095 pieces at full power, 20 MHz MCS 6, 55 s; build cfaf5a98): phase only (size 0.017 rms, all
+    lines together), 8 deg peak on average, 2.7 to 12.6 from piece to piece, there from arming to landing, not at low power, which also means motors off. Error over signal: as it came -14.8 dB,
+    amplitude curve off -17.1, 67.5 kHz off too -17.6, the 95 kHz line fitted and taken off -21.8. This unit's own curve would be only 0.3 dB better than the one in use. 12.2 passes in that flight, 0.04 % of
+    26,500 half bursts at MCS 6 and 8 failed, 3 overruns. From piece to piece (45 ms) the line's phase is not steady (no better than chance), so the 67.5 kHz loop cannot do it. A motor controller's PWM
+    fits (some run at 96 kHz; four of them beat, so the size swings), not proven: full power and running motors came together. Taking it out means following it from symbol to symbol within a burst;
+    how steady it is there has not been measured (one piece a burst so far). At its source: a filter in the air unit's supply.
+    **Any movement of the phase within a symbol is taken out now** (2026-12-25, `ar8030_burst_still()`, `emit_still()`; it replaces the 67.5 kHz loop described above, which was made for one unit). The
+    symbol's own points tell what leaked from tone to tone; `docs/architecture.md` has how. The DSP's C model on recordings of the flight unit with full power's squashing put on, and with four lines near
+    95 kHz (4 deg each) as motors might make them, passes a half burst, no word wrong anywhere (squashing corrected in all columns):
+
+    | recording | without | with |
+    |---|---|---|
+    | 20 MHz / 40 MHz | 5.7 / 6.2 | 2.0 / 2.0 |
+    | and the lines at 95 kHz | 15.1 / 14.7 | 4.8 / 5.7 |
+
+    Synthetic symbols (`test/fpvos_bend_test.c`): a line of 8 deg at 30, 68, 95 or 125 kHz and three at once go from -20 dB to -26 or better; no movement, or noise at -6 to -12 dB, is left as it is.
+    The DSP program is the same bit for bit (21 cases). It costs 12,100 packets a data symbol at 40 MHz and 16,000 at 20 (19 and 25 us, only at MCS 6 and 8), some 230 and 310 us a half burst: about 12 to
+    15 passes' time, so it is worth it only if the passes do fall that far. With four antennas a data symbol at 40 MHz then takes longer than it lasts (48.6 us); the ring and the kept second half have to
+    cover that. `fpvos_burst4.bin` is 130,784 bytes, 288 are left. `FPVOS_NO_BEND=1` turns both corrections off.
+    **Live** (2026-12-25, bench unit at 13 dBm, disarmed, four antennas, 9 s each): 40 MHz MCS 8, 40 MHz MCS 6 and 20 MHz MCS 8, no half burst failed of about 8,800, 0.0 to 0.1 passes. At 40 MHz
+    4 overruns, all in the first second, and as many with the correction off. The first image failed at once on the goggles though it was right in the simulator: a loop of two vector stores did not go round
+    (s2-docs 08); `build_fpvos_burst.py` now refuses loops that short. Open: the 5 MHz program (`build_fpvos_dsp.py`) has three loops that short
+    (`comb4_wfill`, `sub_copy_hist_end`, `sub_decim4_p16_q_vec`; the image with them is in use and works). Lengthen them and move the check to `CevaAsm.finalize()`, which
+    sees every loop, with the next change to that program; it then needs a live run. That unit has next to nothing to take out, so this shows only that it does no harm.
+    **Flown** (2026-12-25 17:15, the flight unit, build 3ce16aa1, 66 s at full power, four antennas), against the flight of 16:30 without it (cfaf5a98); medians over seconds at one rate:
+
+    | at full power | 16:30 | now |
+    |---|---|---|
+    | passes a half burst, 20 MHz MCS 8 | 12.2 (20 s) | 2.4 (30 s) |
+    | the same at 40 MHz MCS 8 | 6.9 (3 s) | 5.2 (8 s) |
+    | half bursts at MCS 8, of all | 30 % | 69 % |
+    | video, median | 7.0 Mbit/s | 9.4 Mbit/s |
+    | seconds at 40 MHz | 5 of 121 | 14 of 66 |
+    | half bursts failed / picture errors | 0.20 % / 5 | 0.21 % / 1 |
+
+    The disturbance was as strong as before (samples at 20 MHz, full power, as they came: -15.3 dB, before -14.8), so the gain is the correction's. Not the same path flown, so rate, width and bitrate compare
+    only roughly. 40 MHz still does not last: in spells of 2 to 4 s the passes climb to 6 to 10 and a few half bursts fail, then it goes back to 20 MHz. 6 overruns, all in seconds next to a width change.
+    **The probe** (`FPVOS_JOIN_PROBE`) did not begin on 4e137c9 (the link stayed at MCS 0), likely since the AP makes the requests (c28af87). 293b44b has the host ask by itself again; not tried since.
     On the ground none of 6,045 failed. No overrun. The rate still changed 44 times in 50 s.
     **The channel follows the pilots within a burst** (2026-12-25, 20 and 40 MHz; simulator, recordings and the DSP's simulator, not on the goggles yet). Half bursts
     lost at 20 MHz, MCS 8 with reflections 5 dB below the direct path, 35 dB, first / second half: at 20 m/s 73 / 83 % without, none with it; at 40 m/s 84 / 84 and 0 / 7 %. At 40 MHz, 20 m/s: 49 / 87 and 0 / 1 %.
     At the noise limit (8.5 dB) both lose about 3 %. Of the recording at 20 MHz whose signal changed within bursts 138 of 1,856 code words were wrong, now 6; the other
-    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool. The 20/40 MHz program has 2,464 bytes left in SHARERAM.
+    recordings stay the same within the noise. `test/ar8030_burst_fade.c` is the tool.
     To do: `join --width=20 --mcs=8`, then `--width=40` on the goggles, failed half bursts, passes and overruns (against the build before it, as the switch is gone); then in flight.
     Open: a signal that is weak because of distance, not of our gain. To look at there: hunting between two rates, and the longest DSP job.
 

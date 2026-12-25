@@ -172,6 +172,21 @@ void burst_test_turns(double carrier, double loud, const int32_t w[2][2], int sy
     burst_test_turns_n(carrier, loud, w, 2, symbol, turns, dc);
 }
 
+/* What the bridge tells the DSP of a transmitter so squashed (2^12 is 1), for bursts as above whose weights come to `weight` */
+void burst_test_bend(int mhz, double loud, double weight, int squashed, uint32_t *to);
+void burst_test_bend(int mhz, double loud, double weight, int squashed, uint32_t *to) {
+    fpvos_wide_shape s;
+    fpvos_bend b;
+    memset(&b, 0, sizeof b);
+    assert(fpvos_wide_shape_of((uint32_t)mhz, &s) == 0);
+    fpvos_bend_width(&b, &s);
+    b.sizes = 8u;
+    b.squashed = squashed;
+    const double v = loud * weight * (1 << fpvos_burst_times((uint32_t)(loud * loud)));
+    memset(to, 0, 4 * FPVOS_BEND_WORDS);
+    fpvos_bend_due(&b, (uint32_t)(v * v / 32768.0 * 64.0), to);
+}
+
 /* A burst with a reflection of `size`, 6 samples late, that turns once in it against the direct path: the header's channel does not last.
  * 0: none. In data symbol `gone` (< 0: none) there is hardly a signal. On antenna 0 alone; the carrier is right, its size is 300. */
 int burst_test_moving(const ar8030_burst_tables *t, int mcs, double size, double snr_db, int gone, uint32_t seed, ar8030_ci16 (*x)[2], uint8_t (*sent)[L]) {

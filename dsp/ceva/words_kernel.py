@@ -136,6 +136,7 @@ def repeat(a: ca.CevaAsm, n: int, label: str) -> None:
     a.nop(7)
     a.mov_lci0(1)
     a.nop(3)
+    a.loops = getattr(a, "loops", []) + [(label, a.pc)]
     a.bkrep(label)
 
 

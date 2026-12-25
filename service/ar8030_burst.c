@@ -118,19 +118,48 @@ void ar8030_burst_row(const ar8030_burst_tables *t, const uint32_t turns[FPVOS_B
     ar8030_burst_row_n(t, turns, dc, each, 2, 2, row);
 }
 
+void ar8030_burst_bend(ar8030_ci16 v[2048], int k, uint32_t b[FPVOS_BEND_WORDS]) {
+    enum { N = 2048 };
+    const uint32_t how = b[FPVOS_BEND_HOW];
+    const int up = 1 << b[FPVOS_BEND_UP], sums = 1 << b[FPVOS_BEND_UP_SUMS], limit = half_word(b[FPVOS_BEND_LIMIT]).i;
+    const ar8030_ci16 a = half_word(b[FPVOS_BEND_A]), sq = half_word(b[FPVOS_BEND_B]);
+    if ((how & FPVOS_BEND_SIZES) && (k == 3 || k == 4)) {
+        int32_t s = 0, ss = 0;
+        for (int i = 0; i < N; i++) {
+            const ar8030_ci16 p = { (int16_t)(mulc16(v[i], v[i]).i * sums), 0 };
+            s += (uint16_t)p.i, ss += (uint16_t)mulc16(p, p).i;
+        }
+        b[FPVOS_BEND_SIZE + 2 * (k - 3)] = (uint32_t)s, b[FPVOS_BEND_SIZE + 2 * (k - 3) + 1] = (uint32_t)ss;
+    }
+    if (!(how & FPVOS_BEND_ON)) return;
+    for (int i = 0; i < N; i++) {
+        const int16_t p = mulc16(v[i], v[i]).i;
+        const ar8030_ci16 q = { (int16_t)(p * up), 0 }, t = mul16(sq, q);
+        const ar8030_ci16 f = { p < limit ? (int16_t)(t.i + a.i) : (int16_t)0, (int16_t)(t.q + a.q) }, g = mul16(f, q);
+        const ar8030_ci16 d = mul16(v[i], g);
+        v[i] = (ar8030_ci16){ (int16_t)(v[i].i + d.i * 16), (int16_t)(v[i].q + d.q * 16) };
+    }
+}
+
 void ar8030_burst_row_n(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, ar8030_ci16 *row) {
+    ar8030_burst_row_bent(t, turns, dc, x, ants, stride, 0, 0, row);
+}
+void ar8030_burst_row_bent(const ar8030_burst_tables *t, const uint32_t *turns, const ar8030_ci16 *dc, const ar8030_ci16 *const *x, int ants, int stride, int sym,
+                           uint32_t *b, ar8030_ci16 *row) {
     static ar8030_cf z[2048];
+    static ar8030_ci16 s16[2048];
     const int n = t->fft, half = t->tones / 2, times = 1 << turns[FPVOS_BURST_TIMES];
     for (int k = 0; k < n; k++) {
-        ar8030_cf *to = &z[(k - n / 32) & (n - 1)];
         int re = 0, im = 0;
         for (int a = 0; a < ants; a++) {
             const ar8030_ci16 s = x[a][k * stride], v = { (int16_t)(s.i * times - dc[a].i), (int16_t)(s.q * times - dc[a].q) };
             const ar8030_ci16 w = mul16(half_word(turns[FPVOS_BURST_FINE + k % 64]), half_word(turns[fpvos_burst_coarse((uint32_t)a) + k / 64])), p = mul16(v, w);
             re += p.i, im += p.q;
         }
-        to->re = (float)re, to->im = (float)im;
+        s16[k] = (ar8030_ci16){ (int16_t)re, (int16_t)im };
     }
+    if (b && n == 2048) ar8030_burst_bend(s16, sym, b);
+    for (int k = 0; k < n; k++) z[(k - n / 32) & (n - 1)] = (ar8030_cf){ (float)s16[k].i, (float)s16[k].q };
     ar8030_fft(z, n);
     for (int i = 0; i < t->tones; i++) {
         const ar8030_cf v = z[i < half ? n - half + i : i - half + 1];
@@ -278,6 +307,40 @@ static void follow(const ar8030_burst_tables *t, ar8030_burst_state *st, int d, 
     }
 }
 
+static int16_t low16(int32_t v) { return (int16_t)(uint16_t)(uint32_t)v; }
+void ar8030_burst_still(int n, int near, const int16_t *power, int32_t f, ar8030_ci16 *x) {
+    static ar8030_ci16 row[MOST + 32], off[MOST], sum[MOST]; /* `row` has nothing at both its ends; that a tone is missing in the middle is left out */
+    ar8030_ci16 *const p = row + 16, c[2 * 8 + 1];
+    int16_t lane[16] = { 0 }, all = 0;
+    memset(row, 0, sizeof row), memset(sum, 0, sizeof sum);
+    for (int i = 0; i < n; i++) { /* the points, at one and three times half the border, and what is off, times 32. Pilots count as points: they are few */
+        const int border = power[i] * f >> 15, v[2] = { x[i].i, x[i].q };
+        int16_t o[2], e[2];
+        for (int a = 0; a < 2; a++) {
+            const int s = v[a] < 0 ? -1 : 0, big = border - (v[a] ^ s) < 0 ? border : 0;
+            o[a] = (int16_t)(low16(((border >> 1) + big) * 32) ^ s), e[a] = low16(v[a] * 32 - o[a]);
+        }
+        p[i] = (ar8030_ci16){ o[0], o[1] }, off[i] = (ar8030_ci16){ e[0], e[1] };
+    }
+    /* Every other 16 tones are enough to tell the parts */
+    for (int i = 0; i < n; i += i % 16 == 15 ? 17 : 1) lane[i % 16] = low16(lane[i % 16] + (mulc16(p[i], p[i]).i >> 3));
+    for (int l = 0; l < 16; l++) all = low16(all + (lane[l] >> 5));
+    const int16_t less = (int16_t)(all < 1025 ? 32767 : (1 << 25) / all);
+    for (int k = 1; k <= 2 * near; k++) { /* a phase only: the part from k tones below is minus the conjugate of the one from above */
+        int16_t re[16] = { 0 }, im[16] = { 0 };
+        ar8030_ci16 both = { 0, 0 };
+        for (int i = 0; i < n; i += i % 16 == 15 ? 17 : 1) {
+            const ar8030_ci16 u = mulc16(off[i], p[i - k]), v = mulc16(off[i], p[i + k]);
+            re[i % 16] = low16(re[i % 16] + u.i - v.i), im[i % 16] = low16(im[i % 16] + u.q + v.q);
+        }
+        for (int l = 0; l < 16; l++) both = add16(both, (ar8030_ci16){ (int16_t)(re[l] >> 4), (int16_t)(im[l] >> 4) });
+        c[k] = mulc16(both, (ar8030_ci16){ less, 0 });
+    }
+    for (int k = 1; k <= 2 * near; k++)
+        for (int i = 0; i < n; i++) sum[i] = add16(sum[i], sub16(mul16(p[i - k], c[k]), mulc16(p[i + k], c[k])));
+    for (int i = 0; i < n; i++) x[i] = sub16(x[i], (ar8030_ci16){ (int16_t)(low16(sum[i].i + 16) >> 5), (int16_t)(low16(sum[i].q + 16) >> 5) });
+}
+
 void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, const uint32_t turns[FPVOS_BURST_TURN_WORDS], int k, ar8030_ci16 *x) {
     const int n = t->tones;
     int32_t *num = st->num;
@@ -322,8 +385,13 @@ void ar8030_burst_symbol(const ar8030_burst_tables *t, ar8030_burst_state *st, c
     const int32_t f = q * num[FPVOS_BURST_LESS] >> 15, limit = q * AR8030_SOFT_LIMIT >> 15;
     for (int i = 0; i < n; i++) {
         const ar8030_ci16 z = mulc16(x[i], by);
+        x[i].i = left < 0 ? (int16_t)(z.i >> -left) : low16((int32_t)((uint32_t)z.i << left));
+        x[i].q = left < 0 ? (int16_t)(z.q >> -left) : low16((int32_t)((uint32_t)z.q << left));
+    }
+    if (st->near && (num[FPVOS_BURST_RATE] == 1 || num[FPVOS_BURST_RATE] == 2)) ar8030_burst_still(n, st->near, st->power, f, x);
+    for (int i = 0; i < n; i++) {
         const int m = -(int)t->turned[d][i], border = st->power[i] * f >> 15;
-        const int v[2] = { left < 0 ? z.i >> -left : (int16_t)(uint16_t)((uint32_t)z.i << left), left < 0 ? z.q >> -left : (int16_t)(uint16_t)((uint32_t)z.q << left) };
+        const int v[2] = { x[i].i, x[i].q };
         for (int a = 0; a < 2; a++) {
             const int mm = (a == 0 && s % 2 == 0 ? ~m : m) ^ (v[a] < 0 ? -1 : 0), all = abs(v[a]), over = all - border, amount = all < limit ? all : limit;
             st->soft[a][s][i] = (int16_t)((amount ^ mm) - mm);

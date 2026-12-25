@@ -27,6 +27,7 @@
 #include "fpvos_rate.h"
 #include "fpvos_reply.h"
 #include "fpvos_osd_link.h"
+#include "fpvos_peek.h"
 #include "fpvos_rx.h"
 #include "fpvos_rx_gain.h"
 #include "fpvos_session.h"
@@ -191,7 +192,13 @@ typedef struct {
     uint64_t         aus_us;
     int              width_seek;    /* the modem finds the air unit by itself: 1 from the start, 2 since we asked */
     uint32_t         burst_head[16]; /* of the last slot from a wide link, and when it came; __atomic */
+    uint32_t         burst_bend;     /* FPVOS_BURST_BEND of it */
     uint64_t         burst_us;
+    struct {                    /* a session's samples (fpvos_peek.h) on their way to a file; head, tail, full: __atomic */
+        uint8_t *slots;
+        uint32_t head, tail, full, n[2]; /* the air unit is at full power; how many are written: low, full */
+        FILE    *f;
+    } peek;
     struct {                    /* bursts of a wide link that stay away: USB thread; `over`, `told`: __atomic */
         uint32_t n, at, mhz, finds, low, high, gain[2], over, told;
         int32_t  step;          /* the carrier before it */
@@ -673,6 +680,7 @@ static void join_air(join_ctx *c, int linked, uint64_t now) {
     pthread_mutex_lock(&c->rx_mu);
     const ar8030_air_report r = fpvos_rx_osd(c->rx)->air;
     pthread_mutex_unlock(&c->rx_mu);
+    __atomic_store_n(&c->peek.full, r.low_power == 0 && r.dbm > 20.0f ? 1u : 0u, __ATOMIC_RELAXED);
     int say, value;
     char text[64];
     const int ask = fpvos_air_step(&c->air, &want, &r, linked, now, &say, &value);
@@ -752,6 +760,47 @@ static void join_gap_report(join_ctx *c) {
     __atomic_store_n(&c->gap.told, over, __ATOMIC_RELEASE);
 }
 
+/* Every 50 ms in a session: the samples to the run folder, for whoever looks into a flight. At most 10 MB; a session's
+ * file takes the place of the last one's with its first samples. */
+#define PEEK_QUEUE 64u
+#define PEEK_LOW   150u
+#define PEEK_FULL  1100u
+static void join_peek_write(join_ctx *c) {
+    if (!c->session) return;
+    if (!c->peek.slots) {
+        uint8_t *q = malloc((size_t)PEEK_QUEUE * FPVOS_BURST_SLOT);
+        __atomic_store_n(&c->peek.slots, q, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t head = __atomic_load_n(&c->peek.head, __ATOMIC_ACQUIRE);
+    for (; c->peek.tail != head; __atomic_store_n(&c->peek.tail, c->peek.tail + 1u, __ATOMIC_RELEASE)) {
+        const uint32_t *s = (const uint32_t *)(const void *)(c->peek.slots + (size_t)(c->peek.tail % PEEK_QUEUE) * FPVOS_BURST_SLOT);
+        const uint32_t full = s[3]; /* join_peek_slot()'s */
+        if (c->peek.n[full] >= (full ? PEEK_FULL : PEEK_LOW)) continue;
+        if (!c->peek.f) {
+            char path[256];
+            if (fpvos_run_file(path, sizeof path, "samples.bin") != 0 || !(c->peek.f = fopen(path, "wb"))) {
+                c->peek.n[0] = PEEK_LOW, c->peek.n[1] = PEEK_FULL;
+                continue;
+            }
+            printf("join: keeping samples in %s\n", path);
+        }
+        if (fwrite(s, 1, FPVOS_BURST_SLOT, c->peek.f) != FPVOS_BURST_SLOT) c->peek.n[0] = PEEK_LOW, c->peek.n[1] = PEEK_FULL;
+        else if (++c->peek.n[full] == (full ? PEEK_FULL : PEEK_LOW)) printf("join: enough samples at %s power\n", full ? "full" : "low");
+        if (c->peek.tail + 1u == head) (void)fflush(c->peek.f);
+    }
+}
+/* USB thread: word 3, the bridge's clock, gives way to what is known of the power */
+static void join_peek_slot(join_ctx *c, const uint8_t *slot) {
+    uint8_t *q = __atomic_load_n(&c->peek.slots, __ATOMIC_ACQUIRE);
+    if (!q || !fpvos_peek_there((const uint32_t *)(const void *)slot) || c->peek.head - __atomic_load_n(&c->peek.tail, __ATOMIC_ACQUIRE) >= PEEK_QUEUE) return;
+    q += (size_t)(c->peek.head % PEEK_QUEUE) * FPVOS_BURST_SLOT;
+    memcpy(q, slot, FPVOS_BURST_SLOT);
+    const uint32_t full = __atomic_load_n(&c->peek.full, __ATOMIC_RELAXED);
+    memcpy(q + 12u, &full, sizeof full);
+    __atomic_store_n(&c->peek.head, c->peek.head + 1u, __ATOMIC_RELEASE);
+}
+
 static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
     uint32_t mark;
@@ -785,8 +834,10 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     if (len == S2_FIQ_WORDS_BYTES) memcpy(&c->track, slot + S2_FIQ_WORDS_OFF + 12u, 4u);
     if (len == S2_FIQ_BURST_BYTES) {
         memcpy(c->burst_head, slot, sizeof c->burst_head);
+        memcpy(&c->burst_bend, slot + 64u + 4u * FPVOS_BURST_BEND, sizeof c->burst_bend);
         __atomic_store_n(&c->burst_us, join_now_us(), __ATOMIC_RELAXED);
         join_gap_slot(c);
+        join_peek_slot(c, slot);
     }
     if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
         len != S2_FIQ_SEEK_BYTES && len != S2_FIQ_BURST_BYTES && (c->probe_width < 20 || wide) &&
@@ -1263,9 +1314,10 @@ static void *join_ctl_worker(void *arg) {
     const char *gap = getenv("FPVOS_GAP"), *gap_ms = gap ? strchr(gap, ':') : NULL, *gap_s = gap_ms ? strchr(gap_ms + 1, ':') : NULL;
     const uint64_t gap_us = gap_ms ? strtoull(gap_ms + 1, NULL, 0) * 1000u : 0u, gap_from = gap_s ? strtoull(gap_s + 1, NULL, 0) * 1000000u : 9000000u;
     const uint32_t gap_n = gap && !strncmp(gap, "blind", 5u) ? (uint32_t)strtoul(gap + 5, NULL, 10) & 0xffu : 0u;
-    /* bench: fpvos_again.h off, fpvos_sway off */
+    /* bench: fpvos_again.h off, fpvos_sway off, fpvos_bend.h off */
     const char *hurt = getenv("FPVOS_HURT"); /* 0, 1: that half of every 61st burst counts as unreadable, 2: both */
     const uint32_t without = (getenv("FPVOS_NO_AGAIN") ? FPVOS_RXGAIN_NO_AGAIN : 0u) | (getenv("FPVOS_NO_SWAY") ? FPVOS_RXGAIN_NO_SWAY : 0u) |
+                             (getenv("FPVOS_NO_BEND") ? FPVOS_RXGAIN_NO_BEND : 0u) |
                              (!hurt ? 0u : hurt[0] == '0' ? FPVOS_RXGAIN_HURT0 : hurt[0] == '1' ? FPVOS_RXGAIN_HURT1 : FPVOS_RXGAIN_HURT0 | FPVOS_RXGAIN_HURT1);
     int faded = 0, gapped = 0;
     join_ctx *c = k->c;
@@ -1298,6 +1350,7 @@ static void *join_ctl_worker(void *arg) {
             g_stop = 1; /* --seconds elapsed: end the duplex stream now, not at the epoch boundary */
             break;
         }
+        join_peek_write(c);
         s2_sched_tlm t = c->tlm;
         /* (a wider signal begins at another time and cannot be read: the replies keep to what was, until the link is lost and
          * the signal back at 5 MHz) */
@@ -1626,6 +1679,9 @@ static void *join_ctl_worker(void *arg) {
                        (int32_t)h[8] / 4294967296.0 * 11.2e6 * ((h[6] & 0xffu) == 40u ? 4.0 : (h[6] & 0xffu) == 20u ? 2.0 : 1.0) + 480062.5,
                        h[11] & 0xfffffu, h[11] >> 20, h[12], h[13], h[14] & 0xffffffu, h[14] >> 24 & 15u, (unsigned)(h[15] / 123u),
                        jobs, jobs ? (now0 - k->correct[0]) / 122.88 / jobs : 0.0, jobs ? (double)(((now1 & 0xfffffu) - (k->correct[1] & 0xfffffu)) & 0xfffffu) / jobs : 0.0);
+                const uint32_t bend = c->burst_bend; /* fpvos_bend.h */
+                if ((h[6] & 0xffu) >= 20u) printf("join: wide: peaks squashed by %.2f%s, phase within a symbol %s\n", (int16_t)bend / 4096.0, bend >> 16 & 1u ? " (corrected)" : "",
+                                                  bend >> 24 ? "corrected" : "left as it is");
                 const uint32_t hu = c->hurt[0], took = c->hurt[1];
                 if (hu) printf("join: bench: made unreadable and come again: first halves %u, %u (%.1f blocks later), second halves %u, %u (%.1f)\n", hu & 0xffu, hu >> 8 & 0xffu,
                                hu >> 8 & 0xffu ? (double)(took & 0xffffu) / (hu >> 8 & 0xffu) : 0.0, hu >> 16 & 0xffu, hu >> 24, hu >> 24 ? (double)(took >> 16) / (hu >> 24) : 0.0);

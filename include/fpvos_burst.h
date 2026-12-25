@@ -41,6 +41,7 @@
 #define FPVOS_BURST_LESS      8      /* the soft values' factor and shift, by the channel */
 #define FPVOS_BURST_SHIFT     9
 #define FPVOS_BURST_DUE       10     /* what the pilots' sum / 16 m should be by the channel */
+#define FPVOS_BURST_BEND      11     /* from the bridge: how squashed the bursts are | 1 << 16 if that is corrected | FPVOS_BEND_NEAR << 24 */
 #define FPVOS_BURST_SUMS      16     /* [24][4] */
 #define FPVOS_BURST_NUM_WORDS 112
 
@@ -88,6 +89,7 @@
 #define FPVOS_BURST_KEPT      0x20000
 #define FPVOS_BURST_AT_SYM0   0x8000 /* the two symbols 0 there are, a row each: the air unit's own, the one without a link */
 #define FPVOS_BURST_AT_SAID   0x36800 /* the three header symbols by the channel, row after row, until the next symbols come */
+#define FPVOS_BURST_AT_BEND   0x2b540 /* the transmitter's flaws, 20 and 40 MHz: fpvos_bend.h */
 #define FPVOS_BURST_MAGIC     0xb    /* times the other one's, bit by bit */
 #define FPVOS_BURST_CELLS     9216   /* bytes, a pair's */
 #define FPVOS_BURST_VECS(rate) ((rate) == 2u || (rate) == 4u ? 7u : 5u) /* 64 bytes each, a pair's bits */
