@@ -8,6 +8,7 @@
  *   stock       Restore DJI's stock O4 radio firmware (resets Sparrow2 + restarts dji_sdrs_agent)
  *   join        Link to a paired air unit: uplink replies, live video, OSD (fpvos_join.c)
  *   tx-cal      Measure the transmit timing (fpvos_cmd_txcal.c)
+ *   tx-safe     Zero-emission TX calibration audit, power solver, and PA-OFF IQMC/LO cal (fpvos_tx_cal.c)
  *   osd-test    Made-up OSD in DJI's overlay, without the radio
  *   self-test   Verify MAC, WiMAX LDPC, air command, and rhythm tracker on device
  *
@@ -32,6 +33,7 @@
 #include "ar8030_tx.h"
 #include "fpvos_osd_link.h"
 #include "fpvos_session.h"
+#include "fpvos_tx_cal.h"
 #include "fpvos_view_internal.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
@@ -329,8 +331,9 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "panel-guard")) return panel_out_guard_main(fpvos_video_panel_reset);
     if (!strcmp(cmd, "osd-test")) return cmd_osd_test(argc, argv);
 
-    const int join = !strcmp(cmd, "join"), cal = !strcmp(cmd, "tx-cal"), stock = !strcmp(cmd, "stock");
-    if (join || cal || stock) {
+    const int join = !strcmp(cmd, "join"), cal = !strcmp(cmd, "tx-cal"),
+              safe = !strcmp(cmd, "tx-safe"), stock = !strcmp(cmd, "stock");
+    if (join || cal || safe || stock) {
         const char *why = NULL;
         const int child = join && argc > 2 && !strcmp(argv[2], "--session"); /* has the session's lock */
         if (child && !fpvos_radio_claimed()) {
@@ -342,9 +345,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (child) fpvos_session_status_on();
-        return join ? cmd_join(argc, argv) : cal ? cmd_tx_cal(argc, argv) : fpvos_radio_stock() == 0 ? 0 : 1;
+        return join ? cmd_join(argc, argv)
+             : cal  ? cmd_tx_cal(argc, argv)
+             : safe ? cmd_tx_safe(argc, argv)
+                    : fpvos_radio_stock() == 0 ? 0 : 1;
     }
 
-    fprintf(stderr, "usage: fpvos_view session|replay <file>|tx-cal|join|osd-test|stock|self-test\n");
+    fprintf(stderr, "usage: fpvos_view session|replay <file>|tx-cal|tx-safe|join|osd-test|stock|self-test\n");
     return 2;
 }

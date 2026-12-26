@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "fpvos_tx_cal.h"
+#include "fpvos_tx_pwr.h"
 #include "fpvos_tx_sched.h"
 #include "ar8030_burst.h"
 #include "ar8030_tx.h"
@@ -1237,7 +1239,8 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
         else if (!strcmp(a, "--no-rx-mute")) fe->rx_mute = 0u; /* ant 0/1 */
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
-                 !strcmp(a, "--quad")) { /* handled by cmd_join */ }
+                 !strcmp(a, "--quad") || !strncmp(a, "--region=", 9) || !strncmp(a, "--tx-power=", 11) || !strncmp(a, "--tx-cap=", 9) ||
+                 !strncmp(a, "--tx-rms=", 9) || !strcmp(a, "--no-tx-cal")) { /* handled by cmd_join */ }
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
             *ok = 0;
@@ -1777,7 +1780,10 @@ static int join_seek(join_ctx *c, uint32_t sel, int tries, int *err, uint32_t *s
  * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
 int cmd_join(int argc, char **argv) {
     const char *assets = NULL;
-    int bind = 0, live = 0, ok = 1;
+    const char *reg_str = "auto";
+    int bind = 0, live = 0, ok = 1, do_tx_cal = 1;
+    double tx_pwr_dbm = 0.5 * (double)TG_S2DSP_TX_PWR_DEFAULT_CAP_HDB;
+    double tx_cap_dbm = 0.5 * (double)TG_S2DSP_TX_PWR_MAX_CAP_HDB;
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
     uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MAX;
     uint32_t ant = 1u, secs = 0u;
@@ -1823,6 +1829,22 @@ int cmd_join(int argc, char **argv) {
         else if (!strcmp(argv[i], "--free-panel")) c->free_panel = 1;
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
         else if (!strcmp(argv[i], "--quad")) comb_ants = 4;
+        else if (!strncmp(argv[i], "--region=", 9)) reg_str = argv[i] + 9;
+        else if (!strncmp(argv[i], "--tx-power=", 11)) tx_pwr_dbm = atof(argv[i] + 11);
+        else if (!strncmp(argv[i], "--tx-cap=", 9)) tx_cap_dbm = atof(argv[i] + 9);
+        else if (!strncmp(argv[i], "--tx-rms=", 9)) {
+            float rms = (float)atof(argv[i] + 9);
+            if (rms >= 20.0f && rms <= 2000.0f) c->tx_rms = rms;
+            else ok = 0;
+        }
+        else if (!strcmp(argv[i], "--no-tx-cal")) do_tx_cal = 0;
+    }
+    uint32_t reg_blk = FPVOS_TX_REGION_CE;
+    int reg_auto = 1;
+    char reg_cc[4] = { 0 };
+    if (fpvos_tx_parse_region(reg_str, &reg_blk, &reg_auto, reg_cc) != 0) {
+        fprintf(stderr, "join: invalid --region=%s (use auto|ce|fcc|0..14)\n", reg_str);
+        ok = 0;
     }
     c->comb_ants = comb_ants;
     c->secs = secs;
@@ -1882,8 +1904,9 @@ int cmd_join(int argc, char **argv) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--live-tx] [--bind] [--channel=N] [--seconds=N]\n"
                         "         [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]]\n"
                         "         [--ant=0..3|auto] [--no-both|--quad] [--no-seek] [--no-rx-mute] [--rx-off]\n"
-                        "         [--tx-gain=0x00..0x15] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
-                        "         [--free-run]\n");
+                        "         [--tx-gain=0x00..0x15] [--tx-power=DBM] [--tx-cap=DBM] [--region=auto|ce|fcc|0..14]\n"
+                        "         [--tx-rms=LSB] [--no-tx-cal] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS]\n"
+                        "         [--carrier-hz=HZ] [--slots=A,B] [--free-run]\n");
         free(c);
         return 2;
     }
@@ -1935,6 +1958,59 @@ int cmd_join(int argc, char **argv) {
     s2_rx_stats rst;
     memset(&rst, 0, sizeof rst);
     if ((tuned = loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0)) {
+        if (live) {
+            if (!reg_auto && s2_bridge_tx_pwr_stage_region(reg_blk, 3000) != 0) {
+                fprintf(stderr, "join: refusing --live-tx: failed to stage pwr.bin region=%u\n", reg_blk);
+                tuned = 0;
+            }
+            int32_t cap_hdb = (int32_t)llround(tx_cap_dbm * 2.0);
+            if (cap_hdb < 0) cap_hdb = 0;
+            if (cap_hdb > TG_S2DSP_TX_PWR_MAX_CAP_HDB) cap_hdb = TG_S2DSP_TX_PWR_MAX_CAP_HDB;
+            struct fpvos_l1c_tx_tlm tx_tlm;
+            memset(&tx_tlm, 0, sizeof tx_tlm);
+            if (tuned && s2_bridge_tx_pwr_init(reg_blk, cap_hdb, &tx_tlm, 3000) != 0) {
+                fprintf(stderr, "join: refusing --live-tx: stock calibration/thermal gate failed (valid=0x%x temp_flags=0x%x)\n",
+                        tx_tlm.valid_mask, tx_tlm.temp_flags);
+                tuned = 0;
+            }
+            if (tuned && do_tx_cal) {
+                fpvos_tx_cal_result cres;
+                if (fpvos_tx_cal_run(2u, 0, 1, &cres) != 0) {
+                    fprintf(stderr, "join: warning: PA-OFF internal loopback TX IQMC/LO cal failed; using unity trims\n");
+                }
+                /* Restore normal RXDFE 15.36 MS/s RX mode after loopback capture. */
+                if (s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) != 0) {
+                    fprintf(stderr, "join: post-cal re-tune %u MHz failed\n", freq_mhz);
+                    tuned = 0;
+                }
+            }
+            if (tuned) {
+                uint8_t tx_ant = (fe.fem_bank2_en && fe.fem_bank2_tx == 0x01u) ? 2u : 0u;
+                int32_t req_hdb = (int32_t)llround(tx_pwr_dbm * 2.0);
+                if (req_hdb < -20) req_hdb = -20;
+                if (req_hdb > 62) req_hdb = 62;
+                if (s2_bridge_tx_pwr_set(open8030_channel_freq_khz(ch), tx_ant, 2u, 0u, 0u,
+                                         (int8_t)req_hdb, 0u, 0, &tx_tlm, 2000) != 0 ||
+                    tx_tlm.reject_mask != 0u) {
+                    char rbuf[128];
+                    fpvos_tx_fmt_reject(tx_tlm.reject_mask, rbuf, sizeof rbuf);
+                    fprintf(stderr, "join: refusing --live-tx: stock TX power solver rejected (%s)\n", rbuf);
+                    tuned = 0;
+                } else {
+                    printf("join: TX power solved region=%u(%s) ant=%u req=%+.1fdBm cap=%+.1fdBm -> "
+                           "regcap=%+.1fdBm eff=%+.1fdBm idx=%u rfic=0x%02x dig=0x%02x PA=%d/%dC Die=%.1fC\n",
+                           reg_blk, reg_cc, tx_ant, 0.5 * req_hdb, 0.5 * cap_hdb,
+                           0.5 * (int8_t)(tx_tlm.solved_word1 & 0xffu),
+                           0.5 * (int8_t)((tx_tlm.solved_word1 >> 8) & 0xffu),
+                           tx_tlm.solved_word0 & 0xffu, (tx_tlm.solved_word0 >> 8) & 0xffu,
+                           (tx_tlm.solved_word0 >> 16) & 0xffu,
+                           (int8_t)(tx_tlm.temps_word & 0xffu), (int8_t)((tx_tlm.temps_word >> 8) & 0xffu),
+                           0.1 * (int16_t)((tx_tlm.temps_word >> 16) & 0xffffu));
+                }
+            }
+        }
+    }
+    if (tuned) {
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
         const int own_dsp = fpvos_dsp_image_load() == 0;
@@ -2209,6 +2285,17 @@ int cmd_join(int argc, char **argv) {
                              ls.rfc_last_dcnt, ls.rfc_sample[0], ls.rfc_sample[1], ls.rfc_sample[2],
                              ls.rfc_sample[3], ls.ap_tx_ok, ls.ap_tx_err);
             printf("\n");
+        }
+        if (live) {
+            struct fpvos_l1c_tx_tlm tx_fin;
+            if (s2_bridge_tx_pwr_query(&tx_fin, 1000) == 0 && tx_fin.magic == FPVOS_L1C_TX_TLM_MAGIC) {
+                printf("join: tx-safety final PA=%d/%dC Die=%.1fC tflags=0x%x duty_rej=%u duty_ticks=%u idx=%u rfic=0x%02x dig=0x%02x\n",
+                       (int8_t)(tx_fin.temps_word & 0xffu), (int8_t)((tx_fin.temps_word >> 8) & 0xffu),
+                       0.1 * (int16_t)((tx_fin.temps_word >> 16) & 0xffffu),
+                       tx_fin.temp_flags & 0xffu, tx_fin.temp_flags >> 8, tx_fin.duty_ticks,
+                       tx_fin.solved_word0 & 0xffu, (tx_fin.solved_word0 >> 8) & 0xffu,
+                       (tx_fin.solved_word0 >> 16) & 0xffu);
+            }
         }
         rc = stream_ok || g_stop ? 0 : 1;
     }
