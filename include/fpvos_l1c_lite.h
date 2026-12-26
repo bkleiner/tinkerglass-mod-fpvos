@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fpvos_tx_pwr.h"
 #include "fpvos_tx_sched.h"
 
 /* Mailbox at L1C DTCM 0x20000000 (AP global bus address 0x71200000). */
@@ -19,6 +20,9 @@
 #define FPVOS_L1C_VERSION           1u
 #define FPVOS_L1C_MBOX_LOCAL        0x20000000u
 #define FPVOS_L1C_MBOX_GLOBAL       0x71200000u
+#define FPVOS_L1C_TX_TLM_MAGIC      0x31505854u /* 'TXP1' */
+#define FPVOS_L1C_TX_TLM_LOCAL      0x20000100u
+#define FPVOS_L1C_TX_TLM_GLOBAL     0x71200100u
 
 /* Band 4 (5.8 GHz) LO bounds (5470..5970 MHz, covering all Band-4 fpvOS channels). */
 #define FPVOS_L1C_BAND4_NF_MIN      0x08ecu     /* 5470.5 MHz (nf = freq_mhz - 3186) */
@@ -67,6 +71,10 @@ enum fpvos_l1c_cmd {
     FPVOS_L1C_CMD_CAL_DCOC       = 9, /* a0: ant_mask (0=active), a1: mode (0=cal, 1=reset), a2: 0 */
     FPVOS_L1C_CMD_STOP           = 10,/* args: 0, 0, 0 */
     FPVOS_L1C_CMD_SET_LPF        = 11,/* bench: a0: RX LPF mult (FPVOS_L1C_LPF_MULT_*), until the next change of rate */
+    FPVOS_L1C_CMD_TX_PWR_INIT    = 12,/* a0: region_id (0=FCC,1=CE), a1: user_cap_hdb (0=default), a2: 0 */
+    FPVOS_L1C_CMD_TX_PWR_SET     = 13,/* a0: freq_khz (0=cur), a1: packed query, a2: 0=apply | 1=dry-run solve */
+    FPVOS_L1C_CMD_TX_CAL_SET     = 14,/* a0: lane|(flags<<8)|(rx_dcoc_byp<<16), a1: c_phase|(g_q<<16), a2: dc_i|(dc_q<<16) */
+    FPVOS_L1C_CMD_TX_LOOPBACK    = 15,/* zero-emission PA-OFF internal RFIC1 TX->RX loopback burst (0x5200c814==0) */
 };
 
 enum fpvos_l1c_state {
@@ -144,6 +152,29 @@ _Static_assert(offsetof(struct fpvos_l1c_mbox, cur_nf)   == 0x30u, "cur_nf offse
 _Static_assert(offsetof(struct fpvos_l1c_mbox, rx_power) == 0xb0u, "rx_power offset");
 _Static_assert(offsetof(struct fpvos_l1c_mbox, door2_en) == 0xc0u, "door2_en offset");
 _Static_assert(sizeof(struct fpvos_l1c_mbox) <= 0x100u, "mailbox fits 256 B DTCM header");
+
+/* Extended TX power solver, live SCP thermal, calibration, and duty-cycle telemetry
+ * published at L1C DTCM 0x20000100 (AP global 0x71200100). */
+struct fpvos_l1c_tx_tlm {
+    uint32_t magic;         /* +0x00: FPVOS_L1C_TX_TLM_MAGIC ('TXP1') */
+    uint32_t valid_mask;    /* +0x04: bit0=pwr.bin, bit1=rf_nvram.bin, bit2=amt.bin (0x7=all valid) */
+    uint32_t blob_crc;      /* +0x08: FNV-1a over validated calibration blobs */
+    uint32_t region_id;     /* +0x0c: active pwr.bin region block (0=FCC, 1=CE, ...) */
+    int32_t  user_cap_hdb;  /* +0x10: configured power cap in 0.5 dB steps */
+    uint32_t reject_mask;   /* +0x14: latest fpvos_tx_pwr_solution.reject_mask (0=SAFE) */
+    uint32_t solved_word0;  /* +0x18: idx | (rfic_gain<<8) | (dig_gain<<16) | (res45<<24) | (res41<<29) */
+    uint32_t solved_word1;  /* +0x1c: reg_cap | (eff_tgt<<8) | (amt_trim<<16) | (tcomp<<24) */
+    uint32_t solved_word2;  /* +0x20: ant_off_q2 | (cal_temp<<8) | (spdt_b2<<16) | (fem_tx_b1<<24) */
+    uint32_t temps_word;    /* +0x24: pa0_c[7:0] | (pa1_c[7:0]<<8) | (die_d10[15:0]<<16) */
+    uint32_t temp_flags;    /* +0x28: valid | (throttle<<1) | (cutoff<<2) | (duty_rejects<<8) */
+    uint32_t cal_flags;     /* +0x2c: FPVOS_TX_CAL_* active on TX lane */
+    uint32_t cal_iqmc;      /* +0x30: (c_phase & 0xffff) | ((g_q & 0xffff) << 16) */
+    uint32_t cal_dc;        /* +0x34: (dc_i & 0xffff) | ((dc_q & 0xffff) << 16) */
+    uint32_t duty_ticks;    /* +0x38: current 100 ms sliding-window TX ticks */
+    uint32_t tx_lpf_cap;    /* +0x3c: RFIC1 TX analog LPF cap written | (lb_fem_b1 << 16) */
+};
+
+_Static_assert(sizeof(struct fpvos_l1c_tx_tlm) == 64u, "tx_tlm size");
 
 /* ---- Pure freestanding Band 4 PLL, RF table, gain, RXDFE, and TX safety helpers ---- */
 
@@ -539,13 +570,24 @@ static inline uint32_t fpvos_l1c_tx_ramp_tap(uint32_t i) {
 /* Defense-in-depth TX safety gate enforced inside standalone L1C before ANY live TX fire:
  *   - SPI count 2..64, desc count 5..32
  *   - burst_ticks in 1..245,760 (<= 2.000 ms hard cap)
- *   - fpvos_sched_spi_safe(): gain <= 0x15, whitelisted Band-4 TX regs only, unconditional
- *     both-chain TX-off & RX-restore at end of SPI program. */
-static inline int fpvos_l1c_tx_safety_check(const uint32_t *spi, uint32_t sc,
-                                            uint32_t dc, uint32_t burst_ticks) {
+ *   - fpvos_sched_spi_safe_ex(): gain <= max_gain, whitelisted Band-4 TX regs only,
+ *     unconditional both-chain TX-off & RX-restore at end of SPI program
+ *   - fpvos_sched_desc_safe(): cold-switching invariant (no SPDT switch while PA ON),
+ *     no simultaneous TX+RX on same FEM, unconditional PA-OFF & TXDFE-STOP. */
+static inline int fpvos_l1c_tx_safety_check_ex(const uint32_t *spi, uint32_t sc,
+                                               const uint32_t *desc, uint32_t dc,
+                                               uint32_t burst_ticks, uint8_t max_gain) {
     if (sc < 2u || sc > 64u || dc < 5u || dc > 32u) return 0;
     if (burst_ticks == 0u || burst_ticks > FPVOS_L1C_MAX_BURST_TICKS) return 0;
-    return fpvos_sched_spi_safe(spi, sc);
+    if (!fpvos_sched_spi_safe_ex(spi, sc, max_gain)) return 0;
+    if (desc && !fpvos_sched_desc_safe(desc, dc, FPVOS_L1C_MAX_BURST_TICKS)) return 0;
+    return 1;
+}
+
+static inline int fpvos_l1c_tx_safety_check(const uint32_t *spi, uint32_t sc,
+                                            uint32_t dc, uint32_t burst_ticks) {
+    return fpvos_l1c_tx_safety_check_ex(spi, sc, (const uint32_t *)0, dc,
+                                        burst_ticks, FPVOS_SCHED_TX_GAIN_MAX);
 }
 
 #endif /* FPVOS_L1C_LITE_H */

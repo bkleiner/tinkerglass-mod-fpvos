@@ -146,6 +146,20 @@
     "rxdfe_door2_wr_cnt": 1376846052,
     "rxdfe_door2_lane_stride": 179200,
     "rxdfe_door2_ring_words": 44800,
-    "rxdfe_door2_blocks": 4
+    "rxdfe_door2_blocks": 4,
+    "pwr_table_shm_base": 1929379840,
+    "pwr_table_hdr_off": 352,
+    "pwr_table_block_bytes": 8192,
+    "rf_nvram_b4_tx_off": 3588,
+    "scp_temp_pa0_addr": 1627391296,
+    "scp_temp_pa1_addr": 1627391300,
+    "scp_temp_die_addr": 1627391764,
+    "tx_pwr_default_cap_hdb": 25,
+    "tx_pwr_max_cap_hdb": 62,
+    "tx_duty_window_ms": 100,
+    "tx_duty_max_ticks": 4300800,
+    "tx_cold_sw_ticks": 250,
+    "tx_pa_pre_ticks": 504,
+    "tx_pa_post_ticks": 553
   }
 }

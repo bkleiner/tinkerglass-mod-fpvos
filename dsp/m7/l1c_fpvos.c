@@ -29,6 +29,9 @@
 __attribute__((section(".mailbox")))
 static volatile struct fpvos_l1c_mbox g_mbox;
 
+__attribute__((section(".tx_tlm")))
+static volatile struct fpvos_l1c_tx_tlm g_tx_tlm;
+
 static uint32_t g_prev_sf;
 static uint32_t g_cur_lpf_mult;
 static int      g_has_tuned;
@@ -42,6 +45,8 @@ static void clear_mbox(void)
 {
     volatile uint8_t *p = (volatile uint8_t *)&g_mbox;
     for (size_t i = 0u; i < sizeof(g_mbox); i++) p[i] = 0u;
+    volatile uint8_t *q = (volatile uint8_t *)&g_tx_tlm;
+    for (size_t i = 0u; i < sizeof(g_tx_tlm); i++) q[i] = 0u;
 }
 
 static void sync_gain_mbox(void)
@@ -207,6 +212,9 @@ static enum fpvos_l1c_status handle_tune(uint32_t freq_arg, uint32_t mode_arg, i
     g_mbox.state             = FPVOS_L1C_STATE_RUNNING;
     agc_reset(auto_gain);
     sync_gain_mbox();
+    /* Re-solve TX power & resonator/LPF for the new frequency so a channel change
+     * can never inherit an old channel's gain or transmit on a forbidden channel. */
+    tx_pwr_recheck_on_retune(lo_khz, &g_tx_tlm);
 
     /* Mirror into SHARERAM L1C_SHM telemetry so existing diagnostics work identically. */
     volatile uint32_t *shm = (volatile uint32_t *)(uintptr_t)L1C_CTRL_SHM_ADDR;
@@ -358,6 +366,20 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         return FPVOS_L1C_OK;
     }
 
+    case FPVOS_L1C_CMD_TX_PWR_INIT:
+        return tx_pwr_init(a0, (int32_t)a1, &g_tx_tlm);
+
+    case FPVOS_L1C_CMD_TX_PWR_SET: {
+        uint32_t fkhz = a0 ? a0 : g_mbox.center_khz;
+        return tx_pwr_set(fkhz, a1, a2, &g_tx_tlm);
+    }
+
+    case FPVOS_L1C_CMD_TX_CAL_SET:
+        return tx_cal_set(a0, a1, a2, &g_tx_tlm);
+
+    case FPVOS_L1C_CMD_TX_LOOPBACK:
+        return tx_run_loopback(a0, a1, a2, &g_mbox, &g_tx_tlm);
+
     default:
         return FPVOS_L1C_BAD_CMD;
     }
@@ -365,7 +387,8 @@ static uint32_t dispatch_cmd(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
 
 void HardFault_Handler(void)
 {
-    /* Unconditionally power off TX on any fault before halting. */
+    /* Unconditionally power off external PA and TX DAC on any fault before halting. */
+    S2_REG32(RF_GPIO_BANK1) = 0u;
     afe_tx2_power(0u);
     g_mbox.fault_cfsr = S2_REG32(CM7_SCB_CFSR);
     g_mbox.fault_hfsr = S2_REG32(CM7_SCB_HFSR);
@@ -384,6 +407,8 @@ int main(void)
     /* Cold-boot AFE 247 MHz PLL + 4x RX ADC + 780 MHz DSP PLL + RF GPIO reset
      * (matches silicon-verified l1c_ofdm.c cold boot; MEASURE_RC/BB_TIMER_0/TXDFE2 run on first TUNE). */
     g_mbox.afe_locked = (uint32_t)rfic_init_afe_clocks();
+    tx_read_scp_temps();
+    tx_publish_tlm(&g_tx_tlm);
 
     cm7_dmb();
     g_mbox.magic = FPVOS_L1C_MAGIC;
@@ -405,7 +430,7 @@ int main(void)
                     for (unsigned a = 0u; a < 4u; a++) g_mbox.rx_power[a] = 0u;
                     g_tx_seen_in_ms = g_tx_active ? 1u : 0u;
                 }
-                tx_on_1khz_tick(&g_mbox);
+                tx_on_1khz_tick(&g_mbox, &g_tx_tlm);
                 if (g_mbox.state == FPVOS_L1C_STATE_RUNNING && !tx_touched) {
                     rxdfe_read_hw_telemetry(g_mbox.hw_power, g_mbox.hw_clip);
                 }

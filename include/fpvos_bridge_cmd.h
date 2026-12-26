@@ -21,6 +21,12 @@
 #define FPVS_CMD_SCHED_CTL     19u
 #define FPVS_CMD_STREAM_DUPLEX 20u
 #define FPVS_CMD_DSP_CTL       21u
+#define FPVS_CMD_TX_PWR        22u
+#define FPVS_TX_PWR_OP_QUERY   0u
+#define FPVS_TX_PWR_OP_INIT    1u
+#define FPVS_TX_PWR_OP_SET     2u
+#define FPVS_TX_PWR_OP_CAL_SET 3u
+#define FPVS_TX_PWR_OP_LOOPBACK 4u
 #define FPVS_SCHED_OP_CONFIG   1u
 #define FPVS_SCHED_OP_START    2u
 #define FPVS_SCHED_OP_ANCHOR   3u
@@ -44,6 +50,7 @@ enum {
 static inline int fpvs_cmd_repeats(uint32_t cmd, uint32_t a0) {
     if (cmd == FPVS_CMD_RFC_SPLICE) return 0;
     if (cmd == FPVS_CMD_SCHED_CTL) return a0 == FPVS_SCHED_OP_STOP || a0 == FPVS_SCHED_OP_STATUS;
+    if (cmd == FPVS_CMD_TX_PWR) return a0 != FPVS_TX_PWR_OP_LOOPBACK;
     return 1;
 }
 
