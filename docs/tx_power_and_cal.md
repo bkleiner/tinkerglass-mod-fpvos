@@ -25,7 +25,7 @@ During volatile radio boot (`service/s2_loader.c`), the host stages three read-o
 
 With `--region=auto` (the default for `join`, `tx-cal`, and `tx-safe`), `s2_detect_region_block()` determines the active `pwr.bin` region block on-device:
 
-1. Reads the two-letter ISO country code from on-device `cp_nvram.bin` (`+0x51`), if readable and valid ASCII.
+1. Reads the two-letter ISO country code from on-device `cp_nvram.bin` (`+0x52`, after the `0x50`-byte `SDRH` header and 2-byte prefix), if readable and valid ASCII.
 2. Falls back to Android system properties (`persist.dji.country_code`, `dji.country_code`, `ro.boot.country_code`, `persist.sys.country`).
 3. Maps explicit FCC jurisdictions (`US`, `CA`, `PR`) to region block `0` (FCC); **all other or unknown values safely default to region block `1` (CE, `+12.5 dBm` cap)**.
 
@@ -143,3 +143,9 @@ Because every step below keeps the goggles unmodified (no dummy loads or externa
    fpvos_view join --assets=DIR --live-tx --seconds=30
    ```
    Confirm `join: TX power solved ...` logs at startup, `tx-cal: PA-OFF loopback ...` converges, and `join: tx-safety final PA=... Die=...` shows stable PA temperatures well below the 80 °C throttle threshold with `duty_rej=0`.
+
+### Verified on Goggles 3 (`zv902`, fw `01.00.1600`)
+
+- `tx-safe audit`: **5/5 PASS (`errors=0`)** — auto-detected `region=0 (cc=US)` from `cp_nvram.bin +0x52`, validated real `pwr.bin` + `rf_nvram.bin` + `amt.bin` (`blobs=0x7`), live `scp.img` sensors `PA0=54°C / PA1=52°C / Die=53.6°C`, forbidden-channel lockouts (`5725`/`5845 MHz`), RX-only/OOB rejections, 4-antenna × 3-channel solver matrix, and PA-OFF internal loopback TX cal (**IRR 28.9 → 76.6 dB, LO −40.9 → −63.0 dBc**).
+- `tx-safe solve`: verified `--region=ce` hard-clamps a `+24.0 dBm` request down to `eff=+12.5 dBm` (`idx=45, rfic=0x41`), while `--region=fcc` solves `eff=+24.0 dBm` (`idx=22, rfic=0xc2`, capped by `pwr.bin` `+29.0 dBm`).
+- `join --live-tx --width=auto:20 --quad --seconds=10` (paired air unit on CH 15, `+12.5 dBm` default): PA-OFF TX cal converged (**IRR 29.1 → 67.6 dB, LO −43.7 → −69.3 dBc**), **1,772/1,772** cold-switching uplink replies fired (`misses=0, late=0, wd=0, duty_rej=0`), 20 MHz MCS 10 (14.7 Mbps) decoded **572/572** 1080p60 pictures with 0 drops/errors, `PA=54/52°C Die=53.6°C` unchanged, and stock O4 restored cleanly on exit.

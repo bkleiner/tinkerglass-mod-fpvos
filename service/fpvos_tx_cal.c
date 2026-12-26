@@ -21,8 +21,8 @@
 #define TXCAL_PI          3.14159265358979323846
 #define TXCAL_FS_HZ       27000000.0
 #define TXCAL_TONE_KHZ    2000
-#define TXCAL_SKIP_FRAMES 2048u
-#define TXCAL_MEAS_FRAMES 2048u /* 2048 x 8 B = 16 KiB (4 x 4 KiB USB reads) */
+#define TXCAL_SKIP_FRAMES 6000u
+#define TXCAL_MEAS_FRAMES 13500u /* 0.500 ms @ 27 MS/s = exact 1000.000 cycles of 2 MHz -> zero leakage */
 #define TXCAL_GAIN_HI     0x46u
 #define TXCAL_GAIN_LO     0x04u
 
@@ -101,7 +101,7 @@ static int lb_burst_measure(uint8_t lane, uint8_t tx_gain, int fast_ret,
         return -1;
     }
     if (s2_bridge_tx_loopback(lane, tx_gain, fast_ret, 0, rx_dcoc_byp, 0,
-                              cw_khz, 512u, rx_gain_db, &tlm, 3000) != 0) {
+                              cw_khz, 0x2fau, rx_gain_db, &tlm, 3000) != 0) {
         return -1;
     }
     /* Hard safety assertion: external FEM Bank 1 MUST remain 0x00 during loopback! */

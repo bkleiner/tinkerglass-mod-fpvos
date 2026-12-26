@@ -315,7 +315,13 @@ static uint32_t txdfe2_init(void)
     cm7_dsb();
     afe_tx2_power(0u);
 
-    /* Pulse TXDFE2 lane reset (bit 0 = common, bit 3 = lane 2) and clear TXDFETOP latches. */
+    /* Enable TXDFE sample clock divider & global clocks/resets (stock 0x71030bbc / 0x73018a30),
+     * then pulse TXDFE2 lane reset (bit 0 = common, bit 3 = lane 2) and clear TXDFETOP latches. */
+    S2_REG32(MDM_RST_BASE + 0x0164u) = 0x000f0000u;
+    S2_REG32(MDM_RST_BASE + 0x0030u) = 0x000f8000u;
+    S2_REG32(MDM_RST_BASE + 0x0054u) = 0x008f8000u;
+    S2_REG32(MDM_RST_BASE + 0x0058u) = 0x008f8000u;
+    cm7_dsb();
     S2_REG32(MDM_RST_BASE + 0x00d8u) = (1u << 3) | 1u;
     cm7_dsb();
     for (volatile uint32_t d = 0u; d < 128u; d++) cm7_nop();
@@ -325,14 +331,18 @@ static uint32_t txdfe2_init(void)
     S2_REG32(TXDFETOP_MMIO + 0x14u) = 0x0fffffffu;
     S2_REG32(TXDFETOP_MMIO + 0x28u) = 0x0fffffffu;
     S2_REG32(TXDFETOP_MMIO + 0x3cu) = 0x0fffffffu;
-    S2_REG32(TXDFETOP_MMIO + 0x10u) = 0x0fffffffu;
-    S2_REG32(TXDFETOP_MMIO + 0x24u) = 0x0fffffffu;
-    S2_REG32(TXDFETOP_MMIO + 0x38u) = 0x0fffffffu;
+    S2_REG32(TXDFETOP_MMIO + 0x10u) = 0u;
+    S2_REG32(TXDFETOP_MMIO + 0x24u) = 0u;
+    S2_REG32(TXDFETOP_MMIO + 0x38u) = 0u;
 
     for (uint32_t s = 0u; s < TXDFE_RING_SLOTS; s++) {
         for (uint32_t i = 0u; i < TXDFE_DESC_WORDS; i++) g_txdfe_cfg_ring[s][i] = 0u;
         for (uint32_t i = 0u; i < TXDFE_STS_WORDS; i++)  g_txdfe_sts_ring[s][i] = 0u;
     }
+
+    /* Zero DPD (+0x0500) and TX FIR (+0x2900) tables cleanly */
+    for (uint32_t off = 0x0500u; off < 0x0700u; off += 4u) S2_REG32(TXDFE2_MMIO + off) = 0u;
+    for (uint32_t off = 0x2900u; off < 0x2a00u; off += 4u) S2_REG32(TXDFE2_MMIO + off) = 0u;
 
     uint32_t cfg_global = (uint32_t)(uintptr_t)g_txdfe_cfg_ring + DTCM_TO_GLOBAL;
     uint32_t sts_global = (uint32_t)(uintptr_t)g_txdfe_sts_ring + DTCM_TO_GLOBAL;
@@ -419,6 +429,9 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
     int32_t  rx_gain   = (int32_t)a2;
 
     if (g_tx_active) tx_force_safe_off();
+    /* Keep main loop out of RXDFE/AGC while loopback owns IQ_RING_DEFAULT! */
+    mb->state = FPVOS_L1C_STATE_IDLE;
+    g_rx_active_mask = 0u;
 
     if (do_stop) {
         afe_tx2_power(0u);
@@ -490,9 +503,10 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
     } else {
         int32_t cw_hz = (int32_t)(int16_t)(a1 & 0xffffu) * 1000;
         int16_t amp   = (int16_t)((a1 >> 16) & 0xffffu);
-        if (amp == 0) amp = 512;
-        d0[0]  = (1u << 31) | (1u << 30) | (0xa0u << 16) | 0x90u;
-        d0[1]  = (7u << 28) | (2u << 24) | (14u << 14); /* 16x interp, 14 syms = 1.000 ms */
+        if (amp == 0) amp = 0x2fa; /* stock loopback CW I=762, Q=0 */
+        /* Exact stock bw_sel=0 (8x HB interp, 61.44 MS/s, NCO @ 494 MHz = 1:1 Hz) CW descriptor. */
+        d0[0]  = (1u << 31) | (1u << 30) | (0x140u << 16) | 0x120u;
+        d0[1]  = (8u << 28) | (1u << 24) | (14u << 14); /* 8x interp, 14 syms = 1.000 ms */
         d0[6]  = (1u << 12);
         d0[7]  = (1u << 27) | (1u << 26) | (1u << 25) | (1u << 24) | (1u << 23);
         d0[8]  = (1u << 31) | ((uint32_t)(uint16_t)amp & 0x0fffu);
@@ -500,7 +514,7 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
         d0[11] = (0x16u << 12);
         d0[12] = TXDFE_RESAMP_30M72;
         d0[14] = tx_nco_step_494m(cw_hz);
-        d0[16] = 0x0080u | (0x3fu << 16) | (1u << 9) | (1u << 11) | (1u << 12) |
+        d0[16] = 0x0080u | (0x7fu << 16) | (1u << 9) | (1u << 11) | (1u << 12) |
                  (1u << 13) | (1u << 14) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31);
         d0[17] = 0x98000000u;
         d0[19] = 0x1fba0000u;
@@ -515,52 +529,71 @@ static enum fpvos_l1c_status tx_run_loopback(uint32_t a0, uint32_t a1, uint32_t 
         d0[30] = 0x000cu;
         d0[31] = 0x0018u;
         d0[32] = 0x0010u;
-        d0[35] = 30720u;
+        d0[35] = 61440u;
     }
     fpvos_tx_desc_apply_cal(d0, 0x80u, &g_tx_cal[0]);
     for (uint32_t i = 0u; i < TXDFE_DESC_WORDS; i++) g_txdfe_cfg_ring[0][i] = d0[i];
-    fpvos_l1c_txdfe_build_flush(g_txdfe_cfg_ring[0], g_txdfe_cfg_ring[1]);
+    if (dma_mode) {
+        fpvos_l1c_txdfe_build_flush(g_txdfe_cfg_ring[0], g_txdfe_cfg_ring[1]);
+    } else {
+        /* Exact stock Slot 1 CW flush/tail descriptor (0x71017fb4, fft_code=8, tag=0x2a). */
+        for (uint32_t i = 0u; i < TXDFE_DESC_WORDS; i++) g_txdfe_cfg_ring[1][i] = d0[i];
+        g_txdfe_cfg_ring[1][1]  = (8u << 28) | (1u << 24) | (1u << 14);
+        g_txdfe_cfg_ring[1][6]  = (1u << 12);
+        g_txdfe_cfg_ring[1][7] &= ~(0x7fu << 16);
+        g_txdfe_cfg_ring[1][9]  = 0x00000015u;
+        g_txdfe_cfg_ring[1][11] = (0x16u << 12);
+        g_txdfe_cfg_ring[1][16] |= (1u << 15);
+        g_txdfe_cfg_ring[1][33] = 0u;
+        g_txdfe_cfg_ring[1][34] = 0u;
+        g_txdfe_cfg_ring[1][35] = (0x2au << 18) | 61440u;
+    }
     g_txdfe_widx = 2u;
     cm7_isb();
     cm7_dsb();
     S2_REG32(TXDFE2_DOORBELL) = 2u;
     cm7_dsb();
 
-    /* Zero-PA (0x29000001) simultaneous 1.000 ms TXDFE2 + RXDFE(2,3) sequencer! */
+    /* Exact stock simultaneous 1.000 ms TXDFE2 + RXDFE(2,3) loopback sequencer (PA STRICTLY OFF!). */
     const uint32_t tm = 1u << (18u + 2u); /* Lane 2 */
     const uint32_t rm = 0x0cu << 18;      /* Lanes 2 & 3 */
     const uint32_t seq[16] = {
         0x00000001u,
         0x29000001u,               /* FEM Bank 1 = 0x00 (PA STRICTLY OFF!) */
         0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
-        0x388001f4u | tm,          /* TXDFE2 arm */
-        0x30010a8cu | tm,          /* TXDFE2 start */
-        0x3800000au | rm,          /* RXDFE(2,3) simultaneous capture start */
-        0x0000ffffu,               /* 1.000 ms burst wait */
-        0x3880e000u | tm,          /* TXDFE2 flush */
-        0x38000050u | rm,          /* RXDFE stop */
-        0x300001eau | tm,          /* TXDFE2 gate OFF */
+        0x38800001u | tm,          /* TXDFE2 start */
+        0x30010a8cu | tm,          /* TXDFE2/DAC gate ON (+21.97 us) */
+        0x3800000au | rm,          /* RXDFE(2,3) simultaneous capture start (+10 ticks) */
+        0x0000ffffu,               /* wait 65535 ticks */
+        0x3880dfb1u | tm,          /* TXDFE2 flush at +1.000 ms (0x1e000 - 0x50 - 0xffff) */
+        0x38000050u | rm,          /* RXDFE stop (+0x50 ticks) */
+        0x300001eau | tm,          /* TXDFE2/DAC gate OFF (+0x1ea ticks) */
         0x29000001u,               /* FEM Bank 1 = 0x00 */
         0x10000000u,
         0x00000001u,
     };
+    S2_REG32(0x52000c14u) = 0u;
+    S2_REG32(0x52000c10u) = 0xffff0000u;
     S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0u;
+    S2_REG32(MDM_CLK_BASE + 0x04u) &= ~1u;
     for (uint32_t i = 0u; i < 16u; i++) S2_REG32(MDM_SEQ0_RAM + i * 4u) = seq[i];
     cm7_dsb();
     cm7_isb();
+    S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0xffffffffu;
     S2_REG32(MDM_SEQ0_CTRL + 0x14u) = 0x00000010u;
     S2_REG32(MDM_SEQ0_CTRL + 0x10u) = 0x00000001u;
     cm7_dsb();
 
-    /* Wait up to ~5 ms for RXDFE lane 2 completion (1.000 ms burst + margins). */
-    for (uint32_t w = 0u; w < 200000u; w++) {
+    /* Wait up to ~10 ms for RXDFE lane 2 completion (1.000 ms burst + margins) + DMA drain. */
+    for (uint32_t w = 0u; w < 2000000u; w++) {
         if (S2_REG32(rxdfe_lane_base(2u) + 0xbcu) >= 1u) break;
         cm7_nop();
     }
+    rfic_delay_us(200u);
     afe_tx2_power(0u);
     S2_REG32(RF_GPIO_BANK1) = 0u;
     cm7_dsb();

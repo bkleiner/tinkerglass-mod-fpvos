@@ -894,6 +894,28 @@ static enum fpvos_l1c_status rfic_tx_loopback_enter(uint32_t tx_lane, uint8_t tx
     rx_adc_enable_lane(2u, 1);
     rx_adc_enable_lane(3u, 1);
 
+    /* Ensure RX front-end tanks (banks 4..7) & TX bank 3/8 biases are initialized (matches rfic_tune_port). */
+    uint32_t f_mhz = (lo_khz + 500u) / 1000u;
+    uint32_t nf = (f_mhz >= 3186u) ? (f_mhz - 3186u) : 2653u;
+    const struct fpvos_band4_rf_cal rf = fpvos_l1c_band4_rf_lookup(nf);
+    const uint8_t b74_41 = (uint8_t)(0x03u | ((uint32_t)rf.rxfe_t0 << 3));
+    const uint8_t b56_41 = (uint8_t)(0x04u | (((uint32_t)rf.rxfe_t12 & 0x0fu) << 3));
+    const uint8_t b56_47 = (uint8_t)(0x04u | (((uint32_t)rf.rxfe_t12 >> 4) << 4));
+    const uint16_t fe_prep[] = {
+        0x7c07u, (uint16_t)(0x4100u | b74_41), 0x4764u,
+        0x7c04u, (uint16_t)(0x4100u | b74_41), 0x4764u,
+        0x7c05u, (uint16_t)(0x4100u | b56_41), (uint16_t)(0x4700u | b56_47),
+        0x7c06u, (uint16_t)(0x4100u | b56_41), (uint16_t)(0x4700u | b56_47),
+        0x7c03u, 0x4269u, 0x4307u, 0x4422u, 0x46f3u, 0x470fu, 0x4b16u, 0x4064u,
+        0x7c08u, 0x4269u, 0x4307u, 0x4422u, 0x46f3u, 0x470fu, 0x4b16u, 0x4064u,
+        0x7c00u,
+    };
+    for (size_t i = 0u; i < sizeof(fe_prep) / sizeof(fe_prep[0]); i++) {
+        if (!rfic_spi_write(&spi, (uint8_t)(fe_prep[i] >> 8), (uint8_t)(fe_prep[i] & 0xffu))) {
+            return FPVOS_L1C_TIMEOUT;
+        }
+    }
+
     /* TX+RX loopback PLL distribution (B0 0x01=0x1f, 0x00=0x1f, B1 loopback distribution). */
     static const uint16_t pll_txrx[] = {
         0x7c01u, 0x4006u, 0x4681u, 0x4801u, 0x4912u, 0x5603u, 0x5800u, 0x5cbbu, 0x5d29u,

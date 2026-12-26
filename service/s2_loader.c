@@ -117,12 +117,12 @@ static int read_pwr_region_slice(uint32_t region_blk, uint8_t out[FPVOS_TX_PWR_B
 
 uint32_t s2_detect_region_block(char cc_out[4]) {
     char cc[4] = { 0, 0, 0, 0 };
-    /* 1. Live cp_nvram.bin region string at +0x51 (populated by stock host personality stamping). */
+    /* 1. Live cp_nvram.bin region string at +0x52 (0x50-byte SDRH header + 2-byte prefix + ISO CC). */
     int f = open(CALI_DIR "cp_nvram.bin", O_RDONLY | O_CLOEXEC);
     if (f >= 0) {
         uint8_t hdr[4] = { 0 }, raw[2] = { 0 };
         if (pread(f, hdr, 4u, 0) == 4 && memcmp(hdr, "SDRH", 4u) == 0 &&
-            pread(f, raw, 2u, 0x51) == 2 &&
+            pread(f, raw, 2u, 0x52) == 2 &&
             ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) &&
             ((raw[1] >= 'A' && raw[1] <= 'Z') || (raw[1] >= 'a' && raw[1] <= 'z'))) {
             cc[0] = (char)raw[0];
