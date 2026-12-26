@@ -16,6 +16,7 @@
 
 #include "fpvos_burst.h"
 #include "fpvos_bins_sched.h"
+#include "fpvos_l1c_lite.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -292,6 +293,28 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop_fl
 /* Reset Sparrow2 and restart DJI's stock dji_sdrs_agent (restores stock O4).
  * wait != 0 waits for the stock 2ca3:1020 USB device to re-enumerate. */
 int s2_radio_stock(int wait);
+
+/* Auto-detect regulatory region block from on-device cp_nvram.bin / system properties,
+ * falling back safely to FPVOS_TX_REGION_CE (1, +12.5 dBm). Writes 2-char ISO code if cc_out != NULL. */
+uint32_t s2_detect_region_block(char cc_out[4]);
+
+/* Stage active 8 KiB pwr.bin region block into volatile SHARERAM 0x73000000 via CMD_WRITE_SHM. */
+int s2_bridge_tx_pwr_stage_region(uint32_t region_blk, int timeout_ms);
+
+/* Stock-faithful L1C TX power solver, thermal telemetry, TXDFE IQMC/DC cal, and PA-OFF loopback RPCs. */
+int s2_bridge_tx_pwr_query(struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_pwr_init(uint32_t region_blk, int32_t user_cap_hdb,
+                          struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_pwr_set(uint32_t freq_khz, uint8_t ant_idx, uint8_t pwr_mode,
+                         uint8_t mimo_2tx, uint8_t papr_hdb, int8_t req_pwr_hdb,
+                         uint8_t lpf_sel, int dry_run,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_cal_set(uint8_t lane, uint8_t flags, int16_t c_phase, uint16_t g_q,
+                         int16_t dc_i, int16_t dc_q, int rx_dcoc_mode,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_loopback(uint8_t lane, uint8_t tx_gain, int fast_retrigger, int do_stop,
+                          int rx_dcoc_byp, int dma_mode, int16_t cw_khz, uint16_t cw_amp,
+                          int32_t rx_gain_db, struct fpvos_l1c_tx_tlm *out, int timeout_ms);
 
 #ifdef __cplusplus
 }

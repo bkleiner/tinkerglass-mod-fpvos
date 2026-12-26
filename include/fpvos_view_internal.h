@@ -22,6 +22,7 @@ int fpvos_dsp_image_load(void);
 int fpvos_burst_image_load(int m); /* its other part, for wide links: 5 m MHz (m = 4 for 40 too) */
 
 int cmd_tx_cal(int argc, char **argv);    /* service/fpvos_cmd_txcal.c */
+int cmd_tx_safe(int argc, char **argv);   /* service/fpvos_tx_cal.c */
 int cmd_join(int argc, char **argv);      /* service/fpvos_join.c */
 const char *fpvos_run_root(void);         /* tinkerglass's run directory */
 

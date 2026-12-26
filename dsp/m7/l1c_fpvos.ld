@@ -12,7 +12,8 @@ MEMORY
 {
     ITCM    (rx)  : ORIGIN = 0x00000000, LENGTH = 0x0004c800
     MAILBOX (rw)  : ORIGIN = 0x20000000, LENGTH = 0x00000100
-    DTCM    (rwx) : ORIGIN = 0x20000100, LENGTH = 0x0006ef00
+    TX_TLM  (rw)  : ORIGIN = 0x20000100, LENGTH = 0x00000100
+    DTCM    (rwx) : ORIGIN = 0x20000200, LENGTH = 0x0006ee00
 }
 
 __stack_top = ORIGIN(DTCM) + LENGTH(DTCM);
@@ -32,6 +33,11 @@ SECTIONS
     {
         KEEP(*(.mailbox))
     } > MAILBOX
+
+    .tx_tlm (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.tx_tlm))
+    } > TX_TLM
 
     .bss (NOLOAD) : ALIGN(4)
     {

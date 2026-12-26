@@ -41,6 +41,8 @@
 #include "fpvos_reply.h"
 #include "fpvos_rx.h"
 #include "fpvos_session.h"
+#include "fpvos_tx_cal.h"
+#include "fpvos_tx_pwr.h"
 #include "fpvos_view_internal.h"
 #include "open8030_mac.h"
 #include "s2_loader.h"
@@ -350,7 +352,9 @@ int cmd_tx_cal(int argc, char **argv) {
     uint8_t tx_gain = AR8030_S2_TX_GAIN_SAFE_MIN;
     uint32_t ant_rx = 3u, n_frames = 48u;
     int32_t latency = (int32_t)TG_S2DSP_L1C_LITE_RFC_LATENCY_TICKS;
-    const char *assets_dir = NULL, *save_prefix = NULL;
+    const char *assets_dir = NULL, *save_prefix = NULL, *reg_str = "auto";
+    double tx_pwr_dbm = 0.0; /* conservative minimum bench level for timing shots */
+    double tx_cap_dbm = 0.5 * (double)TG_S2DSP_TX_PWR_DEFAULT_CAP_HDB;
     ar8030_s2_rfc_tx_fe_opts fe;
     memset(&fe, 0, sizeof fe);
     fe.fem_bank1_en = 1u;
@@ -428,10 +432,24 @@ int cmd_tx_cal(int argc, char **argv) {
             g_txcal_wave = argv[i] + 7;
         } else if (!strncmp(argv[i], "--save=", 7)) {
             save_prefix = argv[i] + 7;
+        } else if (!strncmp(argv[i], "--region=", 9)) {
+            reg_str = argv[i] + 9;
+        } else if (!strncmp(argv[i], "--tx-power=", 11)) {
+            tx_pwr_dbm = atof(argv[i] + 11);
+        } else if (!strncmp(argv[i], "--tx-cap=", 9)) {
+            tx_cap_dbm = atof(argv[i] + 9);
         }
     }
     if (n_shots < 1) n_shots = 1;
     if (n_shots > TXCAL_MAX_SHOTS) n_shots = TXCAL_MAX_SHOTS;
+
+    uint32_t reg_blk = FPVOS_TX_REGION_CE;
+    int reg_auto = 1;
+    char reg_cc[4] = { 0 };
+    if (fpvos_tx_parse_region(reg_str, &reg_blk, &reg_auto, reg_cc) != 0) {
+        fprintf(stderr, "tx-cal: invalid --region=%s (use auto|ce|fcc|0..14)\n", reg_str);
+        return 2;
+    }
 
     size_t ap_len = 0, l1c_len = 0;
     uint8_t *ap = fpvos_load_ap_image(&ap_len), *l1c = fpvos_load_l1c_image(&l1c_len);
@@ -457,6 +475,41 @@ int cmd_tx_cal(int argc, char **argv) {
     if (s2_bridge_tune_5g(freq_mhz, 0x104u, &st, 5000) != 0) {
         fprintf(stderr, "tx-cal: tune %u MHz failed\n", freq_mhz);
         goto restore;
+    }
+
+    if (live_tx) {
+        if (!reg_auto && s2_bridge_tx_pwr_stage_region(reg_blk, 3000) != 0) {
+            fprintf(stderr, "tx-cal: failed to stage pwr.bin region=%u\n", reg_blk);
+            goto restore;
+        }
+        int32_t cap_hdb = (int32_t)llround(tx_cap_dbm * 2.0);
+        if (cap_hdb > TG_S2DSP_TX_PWR_MAX_CAP_HDB) cap_hdb = TG_S2DSP_TX_PWR_MAX_CAP_HDB;
+        struct fpvos_l1c_tx_tlm tx_tlm;
+        memset(&tx_tlm, 0, sizeof tx_tlm);
+        if (s2_bridge_tx_pwr_init(reg_blk, cap_hdb, &tx_tlm, 3000) != 0) {
+            fprintf(stderr, "tx-cal: refusing --live-tx: calibration/thermal init failed (valid=0x%x temp_flags=0x%x)\n",
+                    tx_tlm.valid_mask, tx_tlm.temp_flags);
+            goto restore;
+        }
+        uint8_t tx_ant = (fe.fem_bank2_en && fe.fem_bank2_tx == 0x01u) ? 2u : 0u;
+        int32_t req_hdb = (int32_t)llround(tx_pwr_dbm * 2.0);
+        if (req_hdb < -20) req_hdb = -20;
+        if (req_hdb > 62) req_hdb = 62;
+        if (s2_bridge_tx_pwr_set(open8030_channel_freq_khz(ch), tx_ant, 2u, 0u, 0u,
+                                 (int8_t)req_hdb, 0u, 0, &tx_tlm, 2000) != 0 ||
+            tx_tlm.reject_mask != 0u) {
+            char rbuf[128];
+            fpvos_tx_fmt_reject(tx_tlm.reject_mask, rbuf, sizeof rbuf);
+            fprintf(stderr, "tx-cal: refusing --live-tx: stock TX power solver rejected (%s)\n", rbuf);
+            goto restore;
+        }
+        printf("tx-cal: TX power solved region=%u(%s) ant=%u req=%+.1fdBm -> eff=%+.1fdBm idx=%u rfic=0x%02x dig=0x%02x PA=%d/%dC Die=%.1fC\n",
+               reg_blk, reg_cc, tx_ant, 0.5 * req_hdb,
+               0.5 * (int8_t)((tx_tlm.solved_word1 >> 8) & 0xffu),
+               tx_tlm.solved_word0 & 0xffu, (tx_tlm.solved_word0 >> 8) & 0xffu,
+               (tx_tlm.solved_word0 >> 16) & 0xffu,
+               (int8_t)(tx_tlm.temps_word & 0xffu), (int8_t)((tx_tlm.temps_word >> 8) & 0xffu),
+               0.1 * (int16_t)((tx_tlm.temps_word >> 16) & 0xffffu));
     }
 
     /* Optional rhythm lock: if an air unit is up, fire into its DL->UL gap like a real reply. */

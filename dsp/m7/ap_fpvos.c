@@ -76,8 +76,10 @@
 
 /* Volatile TX waveform staging buffer & safety bounds */
 #define RF_NVRAM_BASE       ((uint32_t)TG_S2DSP_RF_NVRAM_BASE)
-#define RF_NVRAM_B4_TX_OFF  (0x354u + 4u * 46u * 4u)
-#define RF_NVRAM_B4_MIN_IDX 44u
+#define RF_NVRAM_B4_TX_OFF  ((uint32_t)TG_S2DSP_RF_NVRAM_B4_TX_OFF)
+#define RF_NVRAM_B4_MIN_IDX 78u
+#define PWR_TABLE_BASE      ((uint32_t)TG_S2DSP_PWR_TABLE_SHM_BASE)
+#define PWR_TABLE_BYTES     ((uint32_t)TG_S2DSP_PWR_TABLE_BLOCK_BYTES)
 #define TX_BUF_BASE         ((uint32_t)TG_S2DSP_TX_BUF_BASE)
 #define TX_MAX_SAMPLES      ((uint32_t)TG_S2DSP_TX_MAX_SAMPLES)
 #define TX_BUF_MAX_BYTES    (TX_MAX_SAMPLES * 4u)
@@ -100,6 +102,12 @@
 #define CMD_SCHED_CTL       19u
 #define CMD_STREAM_DUPLEX   20u
 #define CMD_DSP_CTL         21u
+#define CMD_TX_PWR          22u
+#define TX_PWR_OP_QUERY     0u
+#define TX_PWR_OP_INIT      1u
+#define TX_PWR_OP_SET       2u
+#define TX_PWR_OP_CAL_SET   3u
+#define TX_PWR_OP_LOOPBACK  4u
 
 #define SCHED_OP_CONFIG     1u
 #define SCHED_OP_START      2u
@@ -420,7 +428,9 @@ static uint32_t sched_config(const uint32_t *p, uint32_t nwords) {
             if (n * 8u > burst) return 0xe0000029u;
         }
     }
-    if (live && !fpvos_sched_spi_safe(spi, scnt)) return 0xe000002au;
+    if (live && (!fpvos_sched_spi_safe(spi, scnt) || !fpvos_sched_desc_safe(desc, dcnt, SCHED_MAX_BURST))) {
+        return 0xe000002au;
+    }
 
     sched_stop();
     volatile uint32_t *rcmd = (volatile uint32_t *)(uintptr_t)L1C_RFC_CMD_BASE;
@@ -2570,6 +2580,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         uint32_t len  = req->a1 & ~3u;
         const uint32_t boot = (uint32_t)TG_S2DSP_DSP_IMAGE_BOOT_BASE;
         int in_img = (addr >= FIQ_RING_BASE && addr <= FIQ_RING_BASE + FIQ_RING_SLOTS * FIQ_SLOT_BYTES - len) ||
+                     (addr >= PWR_TABLE_BASE && addr <= PWR_TABLE_BASE + PWR_TABLE_BYTES - len) ||
                      (addr >= boot && addr <= boot + MAX_SHM_XFER - len) ||
                      (addr >= (uint32_t)TG_S2DSP_DSP_BURST_BASE && addr <= (uint32_t)TG_S2DSP_DSP_BURST_OUT_BASE - len) ||
                      (addr >= (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE && addr <= (uint32_t)TG_S2DSP_DSP_BURST_THIN_BASE + 4u * FPVOS_BURST_THIN_ALL - len) ||
@@ -2995,6 +3006,40 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
         if (ring) iq_ring_stop(dump);
         (void)usb_tx_wait(200u);
         sched_stop();
+        break;
+    }
+
+    case CMD_TX_PWR: {
+        uint32_t op  = req->a0;
+        uint32_t len = req->a1;
+        uint32_t args[3] = { 0u, 0u, 0u };
+        if (len > 0u) {
+            if (len > sizeof(args) || (len & 3u) != 0u) {
+                send_rsp(CMD_TX_PWR, 0xe0000040u, NULL, 0u);
+                break;
+            }
+            if (usb_recv_all((uint8_t *)args, len) < 0) {
+                send_rsp(CMD_TX_PWR, 0xe000000au, NULL, 0u);
+                break;
+            }
+        }
+        uint32_t st = FPVOS_L1C_OK;
+        if (op == TX_PWR_OP_INIT) {
+            st = l1c_lite_rpc(FPVOS_L1C_CMD_TX_PWR_INIT, args[0], args[1], 0u);
+        } else if (op == TX_PWR_OP_SET) {
+            st = l1c_lite_rpc(FPVOS_L1C_CMD_TX_PWR_SET, args[0], args[1], args[2]);
+        } else if (op == TX_PWR_OP_CAL_SET) {
+            st = l1c_lite_rpc(FPVOS_L1C_CMD_TX_CAL_SET, args[0], args[1], args[2]);
+        } else if (op == TX_PWR_OP_LOOPBACK) {
+            st = l1c_lite_rpc(FPVOS_L1C_CMD_TX_LOOPBACK, args[0], args[1], args[2]);
+        } else if (op != TX_PWR_OP_QUERY) {
+            send_rsp(CMD_TX_PWR, 0xe0000041u, NULL, 0u);
+            break;
+        }
+        uint32_t tlm_out[sizeof(struct fpvos_l1c_tx_tlm) / 4u];
+        const volatile uint32_t *src = (const volatile uint32_t *)(uintptr_t)FPVOS_L1C_TX_TLM_GLOBAL;
+        for (uint32_t i = 0u; i < sizeof(tlm_out) / 4u; i++) tlm_out[i] = src[i];
+        send_rsp(CMD_TX_PWR, st, tlm_out, (uint32_t)sizeof(tlm_out));
         break;
     }
 

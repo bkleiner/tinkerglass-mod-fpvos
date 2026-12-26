@@ -95,6 +95,66 @@ static const struct { const char *part, *file; } k_stage[] = {
     { "modem-sparrow-ipc",     SET_DIR "ipc.bin" },
 };
 
+static int read_pwr_region_slice(uint32_t region_blk, uint8_t out[FPVOS_TX_PWR_BLOCK_BYTES]) {
+    if (region_blk > FPVOS_TX_REGION_MAX) return -1;
+    int f = open(FW_DIR "pwr.bin", O_RDONLY | O_CLOEXEC);
+    if (f < 0) return -1;
+    uint8_t hdr[4] = { 0 };
+    if (pread(f, hdr, 4u, 0) != 4 || memcmp(hdr, "SDRH", 4u) != 0) {
+        close(f);
+        return -1;
+    }
+    off_t off = (off_t)(TG_S2DSP_PWR_TABLE_HDR_OFF + region_blk * TG_S2DSP_PWR_TABLE_BLOCK_BYTES);
+    size_t got = 0u;
+    while (got < FPVOS_TX_PWR_BLOCK_BYTES) {
+        ssize_t n = pread(f, out + got, FPVOS_TX_PWR_BLOCK_BYTES - got, off + (off_t)got);
+        if (n <= 0) { close(f); return -1; }
+        got += (size_t)n;
+    }
+    close(f);
+    return 0;
+}
+
+uint32_t s2_detect_region_block(char cc_out[4]) {
+    char cc[4] = { 0, 0, 0, 0 };
+    /* 1. Live cp_nvram.bin region string at +0x52 (0x50-byte SDRH header + 2-byte prefix + ISO CC). */
+    int f = open(CALI_DIR "cp_nvram.bin", O_RDONLY | O_CLOEXEC);
+    if (f >= 0) {
+        uint8_t hdr[4] = { 0 }, raw[2] = { 0 };
+        if (pread(f, hdr, 4u, 0) == 4 && memcmp(hdr, "SDRH", 4u) == 0 &&
+            pread(f, raw, 2u, 0x52) == 2 &&
+            ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) &&
+            ((raw[1] >= 'A' && raw[1] <= 'Z') || (raw[1] >= 'a' && raw[1] <= 'z'))) {
+            cc[0] = (char)raw[0];
+            cc[1] = (char)raw[1];
+        }
+        close(f);
+    }
+    /* 2. Fallback to Android region properties if cp_nvram had no country string. */
+    if (!cc[0]) {
+        static const char *const k_props[3] = {
+            "persist.sys.country", "ro.boot.country", "ro.product.locale.region"
+        };
+        for (size_t i = 0u; i < 3u; i++) {
+            char v[PROP_VALUE_MAX] = { 0 };
+            if (__system_property_get(k_props[i], v) >= 2 &&
+                ((v[0] >= 'A' && v[0] <= 'Z') || (v[0] >= 'a' && v[0] <= 'z')) &&
+                ((v[1] >= 'A' && v[1] <= 'Z') || (v[1] >= 'a' && v[1] <= 'z'))) {
+                cc[0] = v[0];
+                cc[1] = v[1];
+                break;
+            }
+        }
+    }
+    if (cc_out) {
+        cc_out[0] = cc[0] ? cc[0] : '-';
+        cc_out[1] = cc[1] ? cc[1] : '-';
+        cc_out[2] = 0;
+        cc_out[3] = 0;
+    }
+    return fpvos_tx_region_from_cc(cc);
+}
+
 static uint64_t mono_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -392,6 +452,24 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
 
     for (size_t i = 0; i < sizeof k_stage / sizeof *k_stage; i++) {
         if ((stop && *stop) || fb_file(fd, k_stage[i].part, k_stage[i].file) < 0) goto done;
+    }
+    /* Stage active 8 KiB pwr.bin regulatory region block into volatile SHARERAM 0x73000000. */
+    {
+        char cc[4] = { 0 };
+        uint32_t reg_blk = s2_detect_region_block(cc);
+        uint8_t *pwr_buf = malloc(FPVOS_TX_PWR_BLOCK_BYTES);
+        if (pwr_buf) {
+            if (read_pwr_region_slice(reg_blk, pwr_buf) == 0 &&
+                fb_send(fd, NULL, pwr_buf, FPVOS_TX_PWR_BLOCK_BYTES) == 0 &&
+                lk_cmd(tty, out, sizeof out, "mc 0x%x 0x%x 0x%x", S2_DOWNLOAD_BUF,
+                       (unsigned)TG_S2DSP_PWR_TABLE_SHM_BASE, (unsigned)FPVOS_TX_PWR_BLOCK_BYTES) == 0) {
+                fprintf(stderr, "s2_loader: staged pwr.bin region=%u (cc=%s) at 0x%08x\n",
+                        reg_blk, cc, (unsigned)TG_S2DSP_PWR_TABLE_SHM_BASE);
+            } else {
+                fprintf(stderr, "s2_loader: warning: pwr.bin region=%u staging skipped (L1C will block live TX)\n", reg_blk);
+            }
+            free(pwr_buf);
+        }
     }
     /* Zero shared L1C control/RFC/TXDFE/sched SHARERAM blocks (0x733f8100..0x733f86ff). */
     uint8_t zeros[1536];
@@ -1330,6 +1408,82 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
                                    NULL, out_frames, timeout_ms);
 }
 
+int s2_bridge_tx_pwr_stage_region(uint32_t region_blk, int timeout_ms) {
+    uint8_t *buf = malloc(FPVOS_TX_PWR_BLOCK_BYTES);
+    if (!buf) return -1;
+    int rc = read_pwr_region_slice(region_blk, buf);
+    if (rc == 0) {
+        rc = s2_bridge_write_shm((uint32_t)TG_S2DSP_PWR_TABLE_SHM_BASE, buf, 4096u, timeout_ms);
+        if (rc == 0) {
+            rc = s2_bridge_write_shm((uint32_t)TG_S2DSP_PWR_TABLE_SHM_BASE + 4096u, buf + 4096u, 4096u, timeout_ms);
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+static int tx_pwr_rpc(uint32_t op, const uint32_t *args, size_t nwords,
+                      struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    uint32_t st = 0u, got = 0u;
+    struct fpvos_l1c_tx_tlm tmp;
+    memset(&tmp, 0, sizeof tmp);
+    int rc = bridge_xfer_ex(FPVS_CMD_TX_PWR, op, (uint32_t)(nwords * 4u),
+                            args, nwords * 4u, &tmp, sizeof tmp, &got, &st, timeout_ms);
+    if (out && got == sizeof tmp) *out = tmp;
+    if (rc < 0 || got != sizeof tmp) return -1;
+    return (st == FPVOS_L1C_OK) ? 0 : -(int)st;
+}
+
+int s2_bridge_tx_pwr_query(struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    return tx_pwr_rpc(FPVS_TX_PWR_OP_QUERY, NULL, 0u, out, timeout_ms);
+}
+
+int s2_bridge_tx_pwr_init(uint32_t region_blk, int32_t user_cap_hdb,
+                          struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    uint32_t args[2] = { region_blk, (uint32_t)user_cap_hdb };
+    return tx_pwr_rpc(FPVS_TX_PWR_OP_INIT, args, 2u, out, timeout_ms);
+}
+
+int s2_bridge_tx_pwr_set(uint32_t freq_khz, uint8_t ant_idx, uint8_t pwr_mode,
+                         uint8_t mimo_2tx, uint8_t papr_hdb, int8_t req_pwr_hdb,
+                         uint8_t lpf_sel, int dry_run,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    uint32_t packed = ((uint32_t)ant_idx & 0x0fu)
+                    | (((uint32_t)pwr_mode & 0x0fu) << 4)
+                    | (((uint32_t)(mimo_2tx ? 1u : 0u)) << 8)
+                    | (((uint32_t)papr_hdb & 0x0fu) << 12)
+                    | (((uint32_t)(uint8_t)req_pwr_hdb) << 16)
+                    | (((uint32_t)lpf_sel & 0x07u) << 24);
+    uint32_t args[3] = { freq_khz, packed, dry_run ? 1u : 0u };
+    return tx_pwr_rpc(FPVS_TX_PWR_OP_SET, args, 3u, out, timeout_ms);
+}
+
+int s2_bridge_tx_cal_set(uint8_t lane, uint8_t flags, int16_t c_phase, uint16_t g_q,
+                         int16_t dc_i, int16_t dc_q, int rx_dcoc_mode,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    uint32_t a0 = ((uint32_t)lane & 0x0fu) | (((uint32_t)flags & 0x0fu) << 8);
+    if (rx_dcoc_mode > 0) a0 |= (1u << 16);
+    else if (rx_dcoc_mode < 0) a0 |= (1u << 17);
+    uint32_t a1 = ((uint32_t)(uint16_t)c_phase) | (((uint32_t)g_q) << 16);
+    uint32_t a2 = ((uint32_t)(uint16_t)dc_i) | (((uint32_t)(uint16_t)dc_q) << 16);
+    uint32_t args[3] = { a0, a1, a2 };
+    return tx_pwr_rpc(FPVS_TX_PWR_OP_CAL_SET, args, 3u, out, timeout_ms);
+}
+
+int s2_bridge_tx_loopback(uint8_t lane, uint8_t tx_gain, int fast_retrigger, int do_stop,
+                          int rx_dcoc_byp, int dma_mode, int16_t cw_khz, uint16_t cw_amp,
+                          int32_t rx_gain_db, struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    uint32_t a0 = ((uint32_t)lane & 0x0fu)
+                | (((uint32_t)tx_gain) << 8)
+                | (fast_retrigger ? (1u << 16) : 0u)
+                | (do_stop        ? (1u << 17) : 0u)
+                | (rx_dcoc_byp    ? (1u << 18) : 0u)
+                | (dma_mode       ? (1u << 19) : 0u);
+    uint32_t a1 = ((uint32_t)(uint16_t)cw_khz) | (((uint32_t)cw_amp) << 16);
+    uint32_t args[3] = { a0, a1, (uint32_t)rx_gain_db };
+    return tx_pwr_rpc(FPVS_TX_PWR_OP_LOOPBACK, args, 3u, out, timeout_ms);
+}
+
 #else /* Non-Android host stub */
 
 int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop) {
@@ -1474,6 +1628,52 @@ int s2_bridge_sched_ready(uint32_t slot, uint32_t seq, s2_sched_tlm *out, int ti
 
 int s2_bridge_tx_stage_at(uint32_t addr, const void *data, size_t len, int timeout_ms) {
     (void)addr; (void)data; (void)len; (void)timeout_ms;
+    return -1;
+}
+
+uint32_t s2_detect_region_block(char cc_out[4]) {
+    if (cc_out) { cc_out[0] = '-'; cc_out[1] = '-'; cc_out[2] = 0; cc_out[3] = 0; }
+    return FPVOS_TX_REGION_CE;
+}
+
+int s2_bridge_tx_pwr_stage_region(uint32_t region_blk, int timeout_ms) {
+    (void)region_blk; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_pwr_query(struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_pwr_init(uint32_t region_blk, int32_t user_cap_hdb,
+                          struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    (void)region_blk; (void)user_cap_hdb; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_pwr_set(uint32_t freq_khz, uint8_t ant_idx, uint8_t pwr_mode,
+                         uint8_t mimo_2tx, uint8_t papr_hdb, int8_t req_pwr_hdb,
+                         uint8_t lpf_sel, int dry_run,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    (void)freq_khz; (void)ant_idx; (void)pwr_mode; (void)mimo_2tx; (void)papr_hdb;
+    (void)req_pwr_hdb; (void)lpf_sel; (void)dry_run; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_cal_set(uint8_t lane, uint8_t flags, int16_t c_phase, uint16_t g_q,
+                         int16_t dc_i, int16_t dc_q, int rx_dcoc_mode,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    (void)lane; (void)flags; (void)c_phase; (void)g_q; (void)dc_i; (void)dc_q;
+    (void)rx_dcoc_mode; (void)out; (void)timeout_ms;
+    return -1;
+}
+
+int s2_bridge_tx_loopback(uint8_t lane, uint8_t tx_gain, int fast_retrigger, int do_stop,
+                          int rx_dcoc_byp, int dma_mode, int16_t cw_khz, uint16_t cw_amp,
+                          int32_t rx_gain_db, struct fpvos_l1c_tx_tlm *out, int timeout_ms) {
+    (void)lane; (void)tx_gain; (void)fast_retrigger; (void)do_stop; (void)rx_dcoc_byp;
+    (void)dma_mode; (void)cw_khz; (void)cw_amp; (void)rx_gain_db; (void)out; (void)timeout_ms;
     return -1;
 }
 
