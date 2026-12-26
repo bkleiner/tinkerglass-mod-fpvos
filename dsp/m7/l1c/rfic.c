@@ -72,15 +72,43 @@ static void rf_gpio_set(uint32_t pin, int high)
     else      *reg &= ~bit;
 }
 
+/* Cold-boot RFIC power rails, RF GPIO IOMUX (stock 0x730186c8), and hardware reset pulse. */
 static void rfic_hw_power_reset(void)
 {
-    S2_REG32(0x400050d0u) = 0x00010060u;
     S2_REG32(0x520000f8u) = 0u;
     S2_REG32(0x5200cc18u) = 0u;
     S2_REG32(0x5200cc38u) = 0u;
+    /* Guarantee all 2.4/5.8 GHz FEM PAs & LNAs are strictly 0 BEFORE enabling RF GPIO pads! */
+    S2_REG32(0x5200c810u) = 0u;
+    S2_REG32(RF_GPIO_BANK1) = 0u;
+    S2_REG32(RF_GPIO_BANK2) = 0u;
     S2_REG32(0x5200c868u) = 0u;
     S2_REG32(0x5200c86cu) = 0u;
     S2_REG32(0x5200c870u) = 0u;
+    cm7_dsb();
+
+    /* Exact stock L1C RF GPIO & RFIC pad IOMUX init (0x730186c8 -> 0x400050d0..0x400051dc).
+     * Without this, 0x400050d4..0x40005148 stay at LK reset default 0x00010015/0x00010011 and
+     * 0x5200c810/c814/c818 FEM PA, LNA, and SPDT signals never reach the physical chip pins. */
+    S2_REG32(0x400051dcu) = 0u;
+    for (uint32_t off = 0x0d0u; off <= 0x148u; off += 4u) S2_REG32(0x40005000u + off) = 0x00010060u;
+    S2_REG32(0x4000514cu) = 0x00020065u;
+    for (uint32_t off = 0x1b8u; off <= 0x1d8u; off += 4u) S2_REG32(0x40005000u + off) = 0x00010060u;
+    S2_REG32(0x40005138u) = 0x00020018u;
+    S2_REG32(0x4000513cu) = 0x0002001du;
+    S2_REG32(0x40005140u) = 0x00020018u;
+    S2_REG32(0x40005144u) = 0x0002001au;
+    S2_REG32(0x40005150u) = 0x00010100u; S2_REG32(0x40005154u) = 0x00010063u;
+    S2_REG32(0x40005158u) = 0x000100c0u; S2_REG32(0x4000515cu) = 0x000100c6u;
+    S2_REG32(0x40005160u) = 0x00010100u; S2_REG32(0x40005164u) = 0x00010063u;
+    S2_REG32(0x40005168u) = 0x000100c0u; S2_REG32(0x4000516cu) = 0x000100c6u;
+    S2_REG32(0x40005170u) = 0x00010100u; S2_REG32(0x40005174u) = 0x000100c0u;
+    S2_REG32(0x40005178u) = 0x000100c6u; S2_REG32(0x4000517cu) = 0x00010063u;
+    for (uint32_t off = 0x180u; off <= 0x1b4u; off += 4u) S2_REG32(0x40005000u + off) = 0x00010063u;
+    S2_REG32(0x40005198u) = 0x00010062u; S2_REG32(0x400051a0u) = 0x00010062u;
+    S2_REG32(0x400051a8u) = 0x00010062u; S2_REG32(0x400051b0u) = 0x00010062u;
+    cm7_dsb();
+
     rf_gpio_set(32u, 1);
     rf_gpio_set(36u, 1);
     rfic_delay_us(5000u);

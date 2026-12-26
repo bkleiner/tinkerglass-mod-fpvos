@@ -75,7 +75,9 @@ Additionally, L1C maintains a **100 ms sliding-window TX duty-cycle guard** (`fp
 
 ## 4. Cold-switching RFC sequence, TX resonator, and TX LPF
 
-### Cold-switching order (`service/ar8030_tx.c`, `include/fpvos_tx_sched.h`)
+### Cold-switching order & RF GPIO IOMUX (`dsp/m7/l1c/rfic.c`, `service/ar8030_tx.c`, `include/fpvos_tx_sched.h`)
+
+During cold boot (`rfic_hw_power_reset()`), L1C zeroes all three RF GPIO banks (`0x5200c810/c814/c818 = 0`) before enabling output drivers (`0x5200c868/c86c/c870 = 0`) and programming the full stock RF GPIO & RFIC pad IOMUX table (`0x400050d0..0x400051dc`) so external FEM PA, RX LNA, and SPDT control signals actually reach the physical Sparrow2 pins after hardware reset without power-on glitches.
 
 To protect the external 5.8 GHz SPDT antenna switch (RF GPIO Bank 2, `0x5200c818`) and FEM PA/LNA (RF GPIO Bank 1, `0x5200c814`) from hot-switching transients or simultaneous TX+RX contention, `ar8030_s2_build_rfc_tx_prog_ex()` enforces the stock cold-switching order:
 
@@ -148,4 +150,4 @@ Because every step below keeps the goggles unmodified (no dummy loads or externa
 
 - `tx-safe audit`: **5/5 PASS (`errors=0`)** — auto-detected `region=0 (cc=US)` from `cp_nvram.bin +0x52`, validated real `pwr.bin` + `rf_nvram.bin` + `amt.bin` (`blobs=0x7`), live `scp.img` sensors `PA0=54°C / PA1=52°C / Die=53.6°C`, forbidden-channel lockouts (`5725`/`5845 MHz`), RX-only/OOB rejections, 4-antenna × 3-channel solver matrix, and PA-OFF internal loopback TX cal (**IRR 28.9 → 76.6 dB, LO −40.9 → −63.0 dBc**).
 - `tx-safe solve`: verified `--region=ce` hard-clamps a `+24.0 dBm` request down to `eff=+12.5 dBm` (`idx=45, rfic=0x41`), while `--region=fcc` solves `eff=+24.0 dBm` (`idx=22, rfic=0xc2`, capped by `pwr.bin` `+29.0 dBm`).
-- `join --live-tx --width=auto:20 --quad --seconds=10` (paired air unit on CH 15, `+12.5 dBm` default): PA-OFF TX cal converged (**IRR 29.1 → 67.6 dB, LO −43.7 → −69.3 dBc**), **1,772/1,772** cold-switching uplink replies fired (`misses=0, late=0, wd=0, duty_rej=0`), 20 MHz MCS 10 (14.7 Mbps) decoded **572/572** 1080p60 pictures with 0 drops/errors, `PA=54/52°C Die=53.6°C` unchanged, and stock O4 restored cleanly on exit.
+- `join --live-tx --width=auto:20 --quad --seconds=15` (paired air unit on CH 15, `+12.5 dBm` default, full stock RF GPIO IOMUX active): PA-OFF TX cal converged (**IRR 30.4 → 66.5 dB, LO −39.5 → −53.9 dBc**), **2,656/2,656** cold-switching uplink replies fired (`misses=0, late=0, wd=0, duty_rej=0`), 20 MHz MCS 10 (17.9 Mbps) decoded **3,794/3,794** halves and **865/865** 1080p60 pictures with 0 drops/errors, `PA=54/52°C Die=53.6°C`, and stock O4 restored cleanly on exit.
