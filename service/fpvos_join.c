@@ -16,7 +16,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "fpvos_tx_cal.h"
+#include "fpvos_tx_pwr.h"
 #include "fpvos_tx_sched.h"
+#include "fpvos_tx_tpc.h"
 #include "ar8030_burst.h"
 #include "ar8030_tx.h"
 #include "fpvos_ground.h"
@@ -105,6 +108,12 @@ typedef struct {
     int              use_bins;
     uint32_t         gain_ant, gain_down, gain_bench, gain_tlm[4], comb_tlm, comb_tlm2, comb_excl;
     int              comb_ants;  /* 1 (--no-both), 2, or 4 (--quad) */
+    struct fpvos_tx_tpc tpc;     /* closed-loop dynamic TX power control (when --tx-power=auto) */
+    uint8_t          tx_ant;     /* active 5.8 GHz TX antenna (0 or 2) */
+    uint32_t         tx_tlm_w[4]; /* live L1C solved_word0/1, temps_word, flags from duplex slots */
+    uint32_t         rx_pwr_peak[4]; /* atomic peak burst power per antenna over TPC window */
+    int              txpwr_req;  /* under a_mu: send S2_DUPLEX_OP_TXPWR */
+    uint32_t         txpwr_packed;
     pthread_mutex_t  au_mu;
     pthread_cond_t   au_cv;
     pthread_mutex_t  rx_mu;         /* guards rx (push_slot vs rhythm/stat reads) */
@@ -837,10 +846,21 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     memcpy(&c->comb_tlm, slot + S2_FIQ_COMB_OFF, sizeof c->comb_tlm);
     memcpy(&c->comb_tlm2, slot + S2_FIQ_COMB2_OFF, sizeof c->comb_tlm2);
     memcpy(&c->comb_excl, slot + S2_FIQ_COMB_EXCL_OFF, sizeof c->comb_excl);
+    memcpy(c->tx_tlm_w, slot + S2_FIQ_TXPWR0_OFF, sizeof c->tx_tlm_w);
     jp_frame(slot);
     jp_gap();
     uint32_t len;
     memcpy(&len, slot + 28u, 4u);
+    if (!wide) {
+        const uint32_t n_pwr = (len == S2_FIQ_BURST_BYTES) ? 2u : 4u;
+        for (uint32_t a = 0u; a < n_pwr; a++) {
+            uint32_t pw = 0u;
+            memcpy(&pw, slot + 48u + 4u * a, 4u);
+            if (pw > __atomic_load_n(&c->rx_pwr_peak[a], __ATOMIC_RELAXED)) {
+                __atomic_store_n(&c->rx_pwr_peak[a], pw, __ATOMIC_RELAXED);
+            }
+        }
+    }
     uint32_t say;
     memcpy(&say, slot + S2_FIQ_SAY_OFF, sizeof say);
     c->say_done = say & 0xffffu;
@@ -1149,6 +1169,15 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
         c->last_pkt_us = now;
         return 1;
     }
+    if (c->txpwr_req) {
+        c->txpwr_req = 0;
+        pk->op = S2_DUPLEX_OP_TXPWR;
+        pk->a0 = c->txpwr_packed;
+        pk->a1 = 0u;
+        pthread_mutex_unlock(&c->a_mu);
+        c->last_pkt_us = now;
+        return 1;
+    }
     if (c->anchor_req) {
         c->anchor_req = 0;
         pk->op = S2_DUPLEX_OP_ANCHOR;
@@ -1237,7 +1266,8 @@ static void join_fill_args(int argc, char **argv, int *ok, const char **assets, 
         else if (!strcmp(a, "--no-rx-mute")) fe->rx_mute = 0u; /* ant 0/1 */
         else if (i == 2 && !strcmp(a, "--session")) { /* handled by cmd_join */ }
         else if (!strcmp(a, "--free-run") || !strcmp(a, "--no-seek") || !strcmp(a, "--no-both") || !strncmp(a, "--width=", 8) || !strncmp(a, "--video=", 8) || !strcmp(a, "--free-panel") ||
-                 !strcmp(a, "--quad")) { /* handled by cmd_join */ }
+                 !strcmp(a, "--quad") || !strncmp(a, "--region=", 9) || !strncmp(a, "--tx-power=", 11) || !strncmp(a, "--tx-cap=", 9) ||
+                 !strncmp(a, "--tx-min=", 9) || !strncmp(a, "--tx-rms=", 9) || !strcmp(a, "--no-tx-cal")) { /* handled by cmd_join */ }
         else {
             fprintf(stderr, "join: unknown option %s\n", a);
             *ok = 0;
@@ -1266,6 +1296,9 @@ typedef struct {
     uint64_t           last_coded[2]; /* blocks, failed blocks */
     uint64_t           last_lk;
     uint64_t           last_osd, osd_bytes, osd_blocks, osd_bad; /* at the last values for DJI's OSD */
+    uint64_t           t_tpc, tpc_blocks, tpc_bad, tpc_miss;
+    uint32_t           tpc_wide_miss;
+    uint8_t            tpc_falls;
     ar8030_picture_mode mode_told;    /* what the log says last */
     uint64_t           mode_t;        /* last request for another, and how many */
     uint32_t           mode_asks;
@@ -1352,8 +1385,8 @@ static void *join_ctl_worker(void *arg) {
         pthread_mutex_unlock(&c->a_mu);
     }
     uint64_t t_status = join_now_us(), t_anchor = t_status;
-    k->last_osd = k->video_t0 = t_status;
-    k->falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
+    k->last_osd = k->video_t0 = k->t_tpc = t_status;
+    k->falls = k->tpc_falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
     {
         fpvos_rx_stats st; /* this thread starts anew every epoch, the counters go on */
         pthread_mutex_lock(&c->rx_mu);
@@ -1361,6 +1394,9 @@ static void *join_ctl_worker(void *arg) {
         pthread_mutex_unlock(&c->rx_mu);
         k->osd_bytes = st.video_bytes;
         for (int i = 0; i < FPVOS_RATE_STATS; i++) { k->osd_blocks += st.coded_blocks[i]; k->osd_bad += st.coded_bad[i]; }
+        k->tpc_blocks = k->osd_blocks;
+        k->tpc_bad    = k->osd_bad;
+        k->tpc_miss   = st.bursts_missing;
     }
     while (!k->stop && !g_stop) {
         usleep(50000);
@@ -1580,6 +1616,78 @@ static void *join_ctl_worker(void *arg) {
             }
         }
 
+        if (c->live_tx && c->tpc.enabled && now - k->t_tpc >= 200000u) {
+            k->t_tpc = now;
+            fpvos_rx_stats ts;
+            pthread_mutex_lock(&c->rx_mu);
+            fpvos_rx_get_stats(c->rx, &ts);
+            pthread_mutex_unlock(&c->rx_mu);
+            uint64_t blks = 0u, bads = 0u;
+            for (int i = 0; i < FPVOS_RATE_STATS; i++) { blks += ts.coded_blocks[i]; bads += ts.coded_bad[i]; }
+            const uint64_t d_blk = blks - k->tpc_blocks, d_bad = bads - k->tpc_bad;
+            const uint32_t d_miss = (uint32_t)(ts.bursts_missing - k->tpc_miss);
+            k->tpc_blocks = blks;
+            k->tpc_bad    = bads;
+            k->tpc_miss   = ts.bursts_missing;
+            const uint32_t wide_m = (c->burst_us && now < c->burst_us + WIDTH_GONE_US)
+                                  ? (c->burst_head[9] & 0xffffu) : 0u;
+            const uint32_t d_wmiss = (wide_m > k->tpc_wide_miss) ? (wide_m - k->tpc_wide_miss) : 0u;
+            k->tpc_wide_miss = wide_m;
+            const uint8_t cur_falls = __atomic_load_n(&c->falls, __ATOMIC_RELAXED);
+            const uint32_t d_falls = (uint32_t)(uint8_t)(cur_falls - k->tpc_falls);
+            k->tpc_falls = cur_falls;
+
+            const uint32_t n_ant = (c->comb_ants == 4) ? 4u : 2u;
+            uint32_t ref_ant = 0xffu;
+            if (c->tx_ant < n_ant && (c->gain_tlm[c->tx_ant] & 0x80000000u)) {
+                ref_ant = c->tx_ant;
+            } else {
+                uint32_t best_down = 0xffu;
+                for (uint32_t a = 0u; a < n_ant; a++) {
+                    if (!(c->gain_tlm[a] & 0x80000000u)) continue;
+                    uint32_t d = (c->gain_tlm[a] >> 24) & 0x7fu;
+                    if (d < best_down) { best_down = d; ref_ant = a; }
+                }
+            }
+            uint32_t peak_pwr[4];
+            for (uint32_t a = 0u; a < 4u; a++) {
+                peak_pwr[a] = __atomic_exchange_n(&c->rx_pwr_peak[a], 0u, __ATOMIC_RELAXED);
+            }
+            const int in_wide = (c->burst_us && now < c->burst_us + WIDTH_GONE_US) ? 1 : 0;
+            struct fpvos_tx_tpc_in ti;
+            memset(&ti, 0, sizeof ti);
+            ti.now_us           = now;
+            ti.linked           = !login;
+            ti.gain_valid       = (ref_ant < 4u) ? 1 : 0;
+            ti.atten_step       = (ref_ant < 4u) ? ((c->gain_tlm[ref_ant] >> 24) & 0x7fu) : 0u;
+            ti.rx_power         = (ref_ant < 4u && (!in_wide || ref_ant < 2u)) ? peak_pwr[ref_ant] : 0u;
+            ti.air_dbm_hdb      = (ts.air.count && ts.air.dbm > 0.0f) ? (int32_t)llround((double)ts.air.dbm * 2.0) : 0;
+            ti.extra_margin_hdb = (ref_ant < 4u && ref_ant != c->tx_ant) ? 8 : 0;
+            ti.quality          = d_blk ? fpvos_rate_quality(d_blk, d_bad) : (login ? 0 : 100);
+            ti.missed_bursts    = d_miss + d_wmiss;
+            ti.rate_falls       = d_falls;
+            ti.reg_cap_hdb      = c->tx_tlm_w[1] ? (int32_t)(int8_t)(c->tx_tlm_w[1] & 0xffu) : 0;
+            ti.thermal_throttle = (int)((c->tx_tlm_w[3] >> 1) & 1u);
+
+            const int32_t prev_hdb = c->tpc.cur_hdb;
+            struct fpvos_tx_tpc_out to;
+            fpvos_tx_tpc_step(&c->tpc, &ti, &to);
+            if (to.changed) {
+                uint32_t packed = ((uint32_t)c->tx_ant & 0x0fu)
+                                | (2u << 4)
+                                | (((uint32_t)(uint8_t)(int8_t)to.req_pwr_hdb) << 16);
+                pthread_mutex_lock(&c->a_mu);
+                c->txpwr_packed = packed;
+                c->txpwr_req    = 1;
+                pthread_mutex_unlock(&c->a_mu);
+                printf("join: tpc: %+.1f -> %+.1f dBm (why=%s pl=%.1fdB air=%.1fdBm atten=-%udB q=%d%%)\n",
+                       0.5 * prev_hdb, 0.5 * to.req_pwr_hdb, fpvos_tpc_reason_str(to.reason),
+                       0.5 * to.est_pl_hdb, 0.5 * (ti.air_dbm_hdb ? ti.air_dbm_hdb : FPVOS_TPC_DEFAULT_AIR_HDB),
+                       2u * ti.atten_step, ti.quality);
+                fflush(stdout);
+            }
+        }
+
         if (now - t_status >= 1000000u) {
             t_status = now;
             fpvos_rx_stats st;
@@ -1671,8 +1779,15 @@ static void *join_ctl_worker(void *arg) {
                 snprintf(sstr, sizeof sstr, "%u/%u",
                          (c->comb_tlm & 0xffffu) * 100u >> 15, (c->comb_tlm >> 16) * 100u >> 15);
             }
+            char txstr[72] = "";
+            if (c->live_tx && c->tx_tlm_w[0]) {
+                snprintf(txstr, sizeof txstr, " tx=%+.1fdBm(i%u/0x%02x) PA=%d/%dC",
+                         0.5 * (int8_t)((c->tx_tlm_w[1] >> 8) & 0xffu),
+                         c->tx_tlm_w[0] & 0xffu, (c->tx_tlm_w[0] >> 8) & 0xffu,
+                         (int8_t)(c->tx_tlm_w[2] & 0xffu), (int8_t)((c->tx_tlm_w[2] >> 8) & 0xffu));
+            }
             printf("join: t=%3llus %s seq=%u | fire=%u miss=%u late=%u wd=%u wait=%u slots=%u/%u | "
-                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=%s sum=%s bad=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu passes=%.1f base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu mended=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u falls=%u air=%s\n",
+                   "ul=%.1f au=%u bcn=%u peer=%08x mac=%u %s T=%.2fus rms=%.2fus ovf=%u logins=%u bursts=%llu/%llu miss=%llu vbytes=%llu shown=%u vdrop=%u verr=%u peak=%.0f gain=%s sum=%s bad=%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu,%llu/%llu passes=%.1f base=%llu/%llu,%llu/%llu gaps=%llu late=%llu again=%llu mended=%llu bins=%llu words=%llu/%llu track=%u%s link=%dkbps/%d%% ask=%u falls=%u air=%s%s\n",
                    (unsigned long long)((now - k->t0) / 1000000u), login ? "LOGIN" : "LINK",
                    t.consume_seq, t.fires, t.misses, t.late, t.wd_trips, t.last_wait,
                    t.slot_state[0], t.slot_state[1], c->ul_meas_us, aus, c->beacons, c->ap_peer, c->mac_pkts,
@@ -1692,7 +1807,7 @@ static void *join_ctl_worker(void *arg) {
                    (unsigned long long)st.mac_missing, (unsigned long long)st.mac_late, (unsigned long long)st.mac_resent, (unsigned long long)st.mac_mended,
                    (unsigned long long)st.slots_bins, (unsigned long long)st.slots_words, (unsigned long long)st.slots_ok,
                    c->track & ~S2_FIQ_TRACK_REPLIES, c->track & S2_FIQ_TRACK_REPLIES ? "+replies" : "",
-                   kbps, quality, c->rate.requests, k->falls, astr);
+                   kbps, quality, c->rate.requests, k->falls, astr, txstr);
             join_latency_status(c);
             if (st.slots_wide) {
                 uint32_t h[16];
@@ -1777,7 +1892,11 @@ static int join_seek(join_ctx *c, uint32_t sel, int tries, int *err, uint32_t *s
  * TXDFE or the RFIC TX chain; slots are still refilled so the whole timing/refill path runs. */
 int cmd_join(int argc, char **argv) {
     const char *assets = NULL;
-    int bind = 0, live = 0, ok = 1;
+    const char *reg_str = "auto";
+    int bind = 0, live = 0, ok = 1, do_tx_cal = 1, tx_pwr_auto = 1;
+    double tx_pwr_dbm = 0.5 * (double)TG_S2DSP_TX_PWR_DEFAULT_CAP_HDB;
+    double tx_min_dbm = 0.5 * (double)FPVOS_TPC_MIN_HDB;
+    double tx_cap_dbm = 0.5 * (double)TG_S2DSP_TX_PWR_MAX_CAP_HDB;
     uint8_t ch = (uint8_t)TG_FPVOS_OPEN8030_DEFAULT_CHANNEL;
     uint8_t gain = AR8030_S2_TX_GAIN_SAFE_MAX;
     uint32_t ant = 1u, secs = 0u;
@@ -1823,6 +1942,30 @@ int cmd_join(int argc, char **argv) {
         else if (!strcmp(argv[i], "--free-panel")) c->free_panel = 1;
         else if (!strcmp(argv[i], "--no-both")) comb_ants = 1;
         else if (!strcmp(argv[i], "--quad")) comb_ants = 4;
+        else if (!strncmp(argv[i], "--region=", 9)) reg_str = argv[i] + 9;
+        else if (!strncmp(argv[i], "--tx-power=", 11)) {
+            if (!strcmp(argv[i] + 11, "auto")) {
+                tx_pwr_auto = 1;
+            } else {
+                tx_pwr_auto = 0;
+                tx_pwr_dbm = atof(argv[i] + 11);
+            }
+        }
+        else if (!strncmp(argv[i], "--tx-min=", 9)) tx_min_dbm = atof(argv[i] + 9);
+        else if (!strncmp(argv[i], "--tx-cap=", 9)) tx_cap_dbm = atof(argv[i] + 9);
+        else if (!strncmp(argv[i], "--tx-rms=", 9)) {
+            float rms = (float)atof(argv[i] + 9);
+            if (rms >= 20.0f && rms <= 2000.0f) c->tx_rms = rms;
+            else ok = 0;
+        }
+        else if (!strcmp(argv[i], "--no-tx-cal")) do_tx_cal = 0;
+    }
+    uint32_t reg_blk = FPVOS_TX_REGION_CE;
+    int reg_auto = 1;
+    char reg_cc[4] = { 0 };
+    if (fpvos_tx_parse_region(reg_str, &reg_blk, &reg_auto, reg_cc) != 0) {
+        fprintf(stderr, "join: invalid --region=%s (use auto|ce|fcc|0..14)\n", reg_str);
+        ok = 0;
     }
     c->comb_ants = comb_ants;
     c->secs = secs;
@@ -1882,8 +2025,9 @@ int cmd_join(int argc, char **argv) {
         fprintf(stderr, "usage: fpvos_view join --assets=DIR [--live-tx] [--bind] [--channel=N] [--seconds=N]\n"
                         "         [--mcs=-1|0|3|5|6|8|10|auto[:MAX]] [--width=5|10|20|40|auto:MAX] [--video=1280x720@90 [--free-panel]]\n"
                         "         [--ant=0..3|auto] [--no-both|--quad] [--no-seek] [--no-rx-mute] [--rx-off]\n"
-                        "         [--tx-gain=0x00..0x15] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS] [--carrier-hz=HZ] [--slots=A,B]\n"
-                        "         [--free-run]\n");
+                        "         [--tx-gain=0x00..0x15] [--tx-power=auto|DBM] [--tx-min=DBM] [--tx-cap=DBM] [--region=auto|ce|fcc|0..14]\n"
+                        "         [--tx-rms=LSB] [--no-tx-cal] [--fem2=TX:RX] [--ul-us=US] [--latency=TICKS]\n"
+                        "         [--carrier-hz=HZ] [--slots=A,B] [--free-run]\n");
         free(c);
         return 2;
     }
@@ -1935,6 +2079,68 @@ int cmd_join(int argc, char **argv) {
     s2_rx_stats rst;
     memset(&rst, 0, sizeof rst);
     if ((tuned = loaded && s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) == 0)) {
+        if (live) {
+            if (!reg_auto && s2_bridge_tx_pwr_stage_region(reg_blk, 3000) != 0) {
+                fprintf(stderr, "join: refusing --live-tx: failed to stage pwr.bin region=%u\n", reg_blk);
+                tuned = 0;
+            }
+            int32_t cap_hdb = (int32_t)llround(tx_cap_dbm * 2.0);
+            if (cap_hdb < 0) cap_hdb = 0;
+            if (cap_hdb > TG_S2DSP_TX_PWR_MAX_CAP_HDB) cap_hdb = TG_S2DSP_TX_PWR_MAX_CAP_HDB;
+            struct fpvos_l1c_tx_tlm tx_tlm;
+            memset(&tx_tlm, 0, sizeof tx_tlm);
+            if (tuned && s2_bridge_tx_pwr_init(reg_blk, cap_hdb, &tx_tlm, 3000) != 0) {
+                fprintf(stderr, "join: refusing --live-tx: stock calibration/thermal gate failed (valid=0x%x temp_flags=0x%x)\n",
+                        tx_tlm.valid_mask, tx_tlm.temp_flags);
+                tuned = 0;
+            }
+            if (tuned && do_tx_cal) {
+                fpvos_tx_cal_result cres;
+                if (fpvos_tx_cal_run(2u, 0, 1, &cres) != 0) {
+                    fprintf(stderr, "join: warning: PA-OFF internal loopback TX IQMC/LO cal failed; using unity trims\n");
+                }
+                /* Restore normal RXDFE 15.36 MS/s RX mode after loopback capture. */
+                if (s2_bridge_tune_5g(freq_mhz, 0x104u, &rst, 5000) != 0) {
+                    fprintf(stderr, "join: post-cal re-tune %u MHz failed\n", freq_mhz);
+                    tuned = 0;
+                }
+            }
+            if (tuned) {
+                uint8_t tx_ant = (fe.fem_bank2_en && fe.fem_bank2_tx == 0x01u) ? 2u : 0u;
+                c->tx_ant = tx_ant;
+                int32_t start_hdb = (int32_t)llround(tx_pwr_dbm * 2.0);
+                if (start_hdb < FPVOS_TX_MIN_PWR_HDB) start_hdb = FPVOS_TX_MIN_PWR_HDB;
+                if (start_hdb > cap_hdb) start_hdb = cap_hdb;
+                int32_t min_hdb = (int32_t)llround(tx_min_dbm * 2.0);
+                fpvos_tx_tpc_init(&c->tpc, tx_pwr_auto, min_hdb, cap_hdb, start_hdb);
+                if (s2_bridge_tx_pwr_set(open8030_channel_freq_khz(ch), tx_ant, 2u, 0u, 0u,
+                                         (int8_t)c->tpc.cur_hdb, 0u, 0, &tx_tlm, 2000) != 0 ||
+                    tx_tlm.reject_mask != 0u) {
+                    char rbuf[128];
+                    fpvos_tx_fmt_reject(tx_tlm.reject_mask, rbuf, sizeof rbuf);
+                    fprintf(stderr, "join: refusing --live-tx: stock TX power solver rejected (%s)\n", rbuf);
+                    tuned = 0;
+                } else {
+                    int32_t reg_cap = (int8_t)(tx_tlm.solved_word1 & 0xffu);
+                    if (reg_cap > FPVOS_TX_MIN_PWR_HDB && reg_cap < c->tpc.eff_cap_hdb) {
+                        c->tpc.eff_cap_hdb = reg_cap;
+                        if (c->tpc.cur_hdb > reg_cap) c->tpc.cur_hdb = reg_cap;
+                    }
+                    printf("join: TX power solved (%s) region=%u(%s) ant=%u req=%+.1fdBm cap=%+.1fdBm -> "
+                           "regcap=%+.1fdBm eff=%+.1fdBm idx=%u rfic=0x%02x dig=0x%02x PA=%d/%dC Die=%.1fC\n",
+                           c->tpc.enabled ? "TPC auto" : "fixed",
+                           reg_blk, reg_cc, tx_ant, 0.5 * c->tpc.cur_hdb, 0.5 * cap_hdb,
+                           0.5 * reg_cap,
+                           0.5 * (int8_t)((tx_tlm.solved_word1 >> 8) & 0xffu),
+                           tx_tlm.solved_word0 & 0xffu, (tx_tlm.solved_word0 >> 8) & 0xffu,
+                           (tx_tlm.solved_word0 >> 16) & 0xffu,
+                           (int8_t)(tx_tlm.temps_word & 0xffu), (int8_t)((tx_tlm.temps_word >> 8) & 0xffu),
+                           0.1 * (int16_t)((tx_tlm.temps_word >> 16) & 0xffffu));
+                }
+            }
+        }
+    }
+    if (tuned) {
         fpvos_rx_config rcfg;
         memset(&rcfg, 0, sizeof rcfg);
         const int own_dsp = fpvos_dsp_image_load() == 0;
@@ -2209,6 +2415,17 @@ int cmd_join(int argc, char **argv) {
                              ls.rfc_last_dcnt, ls.rfc_sample[0], ls.rfc_sample[1], ls.rfc_sample[2],
                              ls.rfc_sample[3], ls.ap_tx_ok, ls.ap_tx_err);
             printf("\n");
+        }
+        if (live) {
+            struct fpvos_l1c_tx_tlm tx_fin;
+            if (s2_bridge_tx_pwr_query(&tx_fin, 1000) == 0 && tx_fin.magic == FPVOS_L1C_TX_TLM_MAGIC) {
+                printf("join: tx-safety final PA=%d/%dC Die=%.1fC tflags=0x%x duty_rej=%u duty_ticks=%u idx=%u rfic=0x%02x dig=0x%02x\n",
+                       (int8_t)(tx_fin.temps_word & 0xffu), (int8_t)((tx_fin.temps_word >> 8) & 0xffu),
+                       0.1 * (int16_t)((tx_fin.temps_word >> 16) & 0xffffu),
+                       tx_fin.temp_flags & 0xffu, tx_fin.temp_flags >> 8, tx_fin.duty_ticks,
+                       tx_fin.solved_word0 & 0xffu, (tx_fin.solved_word0 >> 8) & 0xffu,
+                       (tx_fin.solved_word0 >> 16) & 0xffu);
+            }
         }
         rc = stream_ok || g_stop ? 0 : 1;
     }

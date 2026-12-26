@@ -183,15 +183,15 @@ static inline uint32_t fpvos_sched_hold(uint32_t lat_total, uint32_t w, uint32_t
     return c + 1u;
 }
 
-/* LIVE-program safety gate (AP CMD_SCHED_CTL): RFC FIFO words are either 16-bit RFIC SPI
- * words (reg<<8|val; 0x7c selects the bank) or 32-bit MIPI RFFE pairs (0x01U000RR followed by
- * an 8-bit value). Only bank 0 may be written, and only the 5G TX chain registers: gain
- * 0x17/0x3f within the bench clamp 0x00..0x15, 0x16/0x3e in {0x0f, 0x6b, 0x7b}, enable 0x10/0x38 in
- * {0x00, 0x07}. Anything else (RX chain registers, other banks, broadcast 0x78) is rejected,
- * and the program must end with both 5G TX chains off. */
+/* LIVE-program safety gate (AP CMD_SCHED_CTL & L1C TX fire): RFC FIFO words are either
+ * 16-bit RFIC SPI words (reg<<8|val; 0x7c selects the bank) or 32-bit MIPI RFFE pairs
+ * (0x01U000RR followed by an 8-bit value). Only bank 0 may be written, and only the 5G TX
+ * chain registers: gain 0x17/0x3f <= max_gain, 0x16/0x3e in {0x0f, 0x6b, 0x7b}, enable
+ * 0x10/0x38 in {0x00, 0x07}. Anything else is rejected, and the program must end with both
+ * 5G TX chains off and RX restored. */
 #define FPVOS_SCHED_TX_GAIN_MAX 0x15u
 
-static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
+static inline int fpvos_sched_spi_safe_ex(const uint32_t *spi, uint32_t n, uint8_t max_gain) {
     uint32_t bank = 0u, tx_on = 0u, bcast = 0u, rx_off = 0u;
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t w = spi[i];
@@ -229,7 +229,7 @@ static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
         }
         if (bank != 0u || bcast != 0u) return 0;
         if (reg == 0x17u || reg == 0x3fu) {
-            if (val > FPVOS_SCHED_TX_GAIN_MAX) return 0;
+            if (val > (uint32_t)max_gain) return 0;
         } else if (reg == 0x16u || reg == 0x3eu) {
             if (val != 0x0fu && val != 0x6bu && val != 0x7bu) return 0;
         } else if (reg == 0x11u || reg == 0x39u) {
@@ -251,6 +251,65 @@ static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
         }
     }
     return tx_on == 0u && rx_off == 0u && bcast == 0u && bank == 0u;
+}
+
+static inline int fpvos_sched_spi_safe(const uint32_t *spi, uint32_t n) {
+    return fpvos_sched_spi_safe_ex(spi, n, FPVOS_SCHED_TX_GAIN_MAX);
+}
+
+/* Patch every Bank-0 5.8 GHz TX gain write (0x17 / 0x3f) in a validated SPI FIFO buffer
+ * to L1C's solved RFIC gain code. Returns number of gain words patched. */
+static inline uint32_t fpvos_sched_spi_patch_gain(uint32_t *spi, uint32_t n, uint8_t gain_code) {
+    uint32_t bank = 0u, bcast = 0u, patched = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t w = spi[i];
+        if (w > 0xffffu) { i++; continue; }
+        if (w == 0x0780u) continue;
+        uint32_t reg = w >> 8, val = w & 0xffu;
+        if (reg == 0x7cu) { bank = val; continue; }
+        if (reg == 0x78u) { bcast = val; continue; }
+        if (bank == 0u && bcast == 0u && (reg == 0x17u || reg == 0x3fu)) {
+            spi[i] = (reg << 8) | (uint32_t)gain_code;
+            patched++;
+        }
+    }
+    return patched;
+}
+
+/* RFC descriptor cold-switching & hardware-timed PA-OFF safety validator:
+ *   - No FEM#0 TX (0x14) simultaneously with FEM#0 RX (0x08), nor FEM#1 TX (0xa0) with FEM#1 RX (0x40).
+ *   - No SPDT Bank 2 switch (0x2a / 0x21) while FEM Bank 1 PA is ON (cold-switching invariant).
+ *   - Every FEM TX PA assertion must end with FEM PA OFF at end of descriptor list.
+ *   - Every TXDFE start (0x3001xxxx) must be paired with TXDFE stop (0x3000xxxx), with
+ *     active burst duration <= max_burst_ticks. */
+static inline int fpvos_sched_desc_safe(const uint32_t *desc, uint32_t n, uint32_t max_burst_ticks) {
+    if (!desc || n < 5u || n > 32u) return 0;
+    uint32_t pa_on = 0u, txdfe_on = 0u, active_ticks = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t w = desc[i];
+        uint32_t op = w >> 24;
+        if (op == 0x29u) {
+            uint32_t val = (w >> 16) & 0xffu;
+            uint32_t f0 = (val >> 2) & 0x07u; /* FEM#0 bits [4:2]: 0x5=TX, 0x2/0x6=RX, 0x0=OFF */
+            uint32_t f1 = (val >> 5) & 0x07u; /* FEM#1 bits [7:5]: 0x5=TX, 0x2/0x6=RX, 0x0=OFF */
+            /* Reject any invalid TX+RX simultaneous state (bit 0=CTX with bit 1=CRX). */
+            if (((f0 & 1u) && (f0 & 2u)) || ((f1 & 1u) && (f1 & 2u))) return 0;
+            pa_on = ((f0 == 5u) ? 1u : 0u) | ((f1 == 5u) ? 2u : 0u);
+        } else if (op == 0x2au || op == 0x21u) {
+            if (pa_on != 0u) return 0; /* cold-switching violation: SPDT moved while PA ON */
+        } else if ((w & 0xff030000u) == 0x30010000u) {
+            txdfe_on = 1u;
+            active_ticks = 0u;
+        } else if ((w & 0xff030000u) == 0x30000000u) {
+            txdfe_on = 0u;
+        } else if (txdfe_on) {
+            if ((w >> 16) == 0u || (w & 0xff800000u) == 0x38800000u) {
+                active_ticks += (w & 0xffffu);
+                if (active_ticks > max_burst_ticks) return 0;
+            }
+        }
+    }
+    return pa_on == 0u && txdfe_on == 0u;
 }
 
 /* A slot's 36-word TXDFE descriptor must DMA exactly that slot: qword offset (words 33/34)

@@ -16,6 +16,7 @@
 
 #include "fpvos_burst.h"
 #include "fpvos_bins_sched.h"
+#include "fpvos_l1c_lite.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -113,7 +114,7 @@ int s2_bridge_tx_stage(const void *iq_ci16, size_t n_samples, int timeout_ms);
 /* On USB such a slot is short: up to these words, then the telemetry and the last word */
 #define S2_WIRE_WORDS        3072u
 #define S2_WIRE_WORDS_TLM    2752u
-#define S2_WIRE_TLM_BYTES    128u
+#define S2_WIRE_TLM_BYTES    144u
 #define S2_FIQ_RAW2_BYTES    44800u      /* payload of a slot at 11.2 MS/s: the radio's rate once our DSP image runs */
 #define S2_FIQ_DDC_BYTES     22400u      /* payload of a slot our DSP image has resampled (ar8030_slot_ddc) */
 #define S2_FIQ_MAX_FRAMES    4096u       /* max continuous frames per CMD_STREAM_FIQ call */
@@ -195,6 +196,10 @@ int s2_bridge_stream_fiq(uint32_t ant_select, uint32_t n_frames,
 #define S2_FIQ_RXGAIN2_OFF   61616u /* 2 words, antennas 2 and 3 (same format as S2_FIQ_RXGAIN_OFF) */
 #define S2_FIQ_COMB2_OFF     61624u /* 1 word: how much of ant 2 and (<<16) of ant 3 was in the last burst's sum; 2^15 = 1 */
 #define S2_FIQ_COMB_EXCL_OFF 61628u /* 1 word: 4-bit clipping-excluded antenna mask */
+#define S2_FIQ_TXPWR0_OFF    61632u /* 1 word: L1C tx_tlm.solved_word0 (idx | rfic_gain<<8 | dig_gain<<16) */
+#define S2_FIQ_TXPWR1_OFF    61636u /* 1 word: L1C tx_tlm.solved_word1 (reg_cap | eff_target<<8 | amt_trim<<16 | tcomp<<24) */
+#define S2_FIQ_TXTEMP_OFF    61640u /* 1 word: L1C tx_tlm.temps_word (pa0_c | pa1_c<<8 | die_d10<<16) */
+#define S2_FIQ_TXFLAG_OFF    61644u /* 1 word: (temp_flags&0xff) | ((reject_mask&0xff)<<8) | ((duty_rej&0xffff)<<16) */
 #define S2_FIQ_DXPROF_OFF    61568u /* 8 AP duplex profiling words: the last two are idle ms and frames */
 #define S2_FIQ_RATE_OFF      61568u /* 1 word, the first of them: FPVOS_RATE_REPORT */
 #define S2_FIQ_WIDTH_OFF     61572u /* 1 word, the second: FPVOS_WIDTH_REPORT */
@@ -267,6 +272,7 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_FIQ_WIDE_PACKED   0x20u
 #define S2_DUPLEX_OP_TURN    7u /* a1 = len: what the DSP is to do and its table (FPVOS_ORDER_*) */
 #define S2_DUPLEX_OP_BINS    8u /* a0 = block, a1 = where in it symbol 0's window lies (samples / 4096, signed); a0 = 0: samples */
+#define S2_DUPLEX_OP_TXPWR   11u /* a0 = packed TX power query (ant|mode|mimo|papr|req_hdb|lpf), a1 = freq_khz (0 = current) */
 #define S2_DUPLEX_OP_END     5u /* sent by s2_bridge_stream_duplex on stop: AP leaves the stream */
 
 typedef struct {
@@ -292,6 +298,28 @@ int s2_radio_load_volatile(const s2_load_plan *plan, const volatile int *stop_fl
 /* Reset Sparrow2 and restart DJI's stock dji_sdrs_agent (restores stock O4).
  * wait != 0 waits for the stock 2ca3:1020 USB device to re-enumerate. */
 int s2_radio_stock(int wait);
+
+/* Auto-detect regulatory region block from on-device cp_nvram.bin / system properties,
+ * falling back safely to FPVOS_TX_REGION_CE (1, +12.5 dBm). Writes 2-char ISO code if cc_out != NULL. */
+uint32_t s2_detect_region_block(char cc_out[4]);
+
+/* Stage active 8 KiB pwr.bin region block into volatile SHARERAM 0x73000000 via CMD_WRITE_SHM. */
+int s2_bridge_tx_pwr_stage_region(uint32_t region_blk, int timeout_ms);
+
+/* Stock-faithful L1C TX power solver, thermal telemetry, TXDFE IQMC/DC cal, and PA-OFF loopback RPCs. */
+int s2_bridge_tx_pwr_query(struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_pwr_init(uint32_t region_blk, int32_t user_cap_hdb,
+                          struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_pwr_set(uint32_t freq_khz, uint8_t ant_idx, uint8_t pwr_mode,
+                         uint8_t mimo_2tx, uint8_t papr_hdb, int8_t req_pwr_hdb,
+                         uint8_t lpf_sel, int dry_run,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_cal_set(uint8_t lane, uint8_t flags, int16_t c_phase, uint16_t g_q,
+                         int16_t dc_i, int16_t dc_q, int rx_dcoc_mode,
+                         struct fpvos_l1c_tx_tlm *out, int timeout_ms);
+int s2_bridge_tx_loopback(uint8_t lane, uint8_t tx_gain, int fast_retrigger, int do_stop,
+                          int rx_dcoc_byp, int dma_mode, int16_t cw_khz, uint16_t cw_amp,
+                          int32_t rx_gain_db, struct fpvos_l1c_tx_tlm *out, int timeout_ms);
 
 #ifdef __cplusplus
 }

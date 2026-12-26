@@ -233,6 +233,15 @@ static void test_txdfe_flush_rfc_and_safety(void) {
     CHECK(offsetof(struct fpvos_l1c_mbox, rx_power) == 0xb0u);
     CHECK(offsetof(struct fpvos_l1c_mbox, door2_en) == 0xc0u);
     CHECK(sizeof(struct fpvos_l1c_mbox) <= 0x100u);
+    CHECK(sizeof(struct fpvos_l1c_tx_tlm) == 64u);
+    CHECK(FPVOS_L1C_TX_TLM_GLOBAL == 0x71200100u);
+    /* Calibrated L1C safety gate accepts solved RFIC gain > 0x15 up to 0x6f, still enforcing TX-off tail */
+    uint32_t solved_spi[64];
+    memcpy(solved_spi, prog.spi_words, prog.spi_count * 4u);
+    CHECK(fpvos_sched_spi_patch_gain(solved_spi, prog.spi_count, 0x55u) >= 1u);
+    CHECK(fpvos_l1c_tx_safety_check(solved_spi, prog.spi_count, prog.desc_count, b_ticks) == 0);
+    CHECK(fpvos_l1c_tx_safety_check_ex(solved_spi, prog.spi_count, prog.desc_words, prog.desc_count, b_ticks, 0x55u) == 1);
+    CHECK(fpvos_l1c_tx_safety_check_ex(solved_spi, prog.spi_count, prog.desc_words, prog.desc_count, b_ticks, 0x54u) == 0);
 
     /* RXDFE d[34] +6 dB/step saturating shifter, Door 2 planar 16-bit helpers, & HW power mask */
     CHECK(fpvos_l1c_rxdfe_d34(0u) == 0x80000400u);

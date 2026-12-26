@@ -381,14 +381,15 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
         for (size_t i = 0u; i < 8u; i++) out->spi_words[fifo_n++] = k_rx_mute_on[i];
     }
 
-    /* Hardware-bounded RFC slot microcode (Goggles 3 Band-4 5.8 GHz -> TXDFE 0/1, lanes 0..1):
-     *   0. Two leading WAIT words (desc_words[2..3]) = delay from program start to pre-slot
-     *   1. TX-on RFIC SPI burst + FEM switch to TX
-     *   2. Synchronized TXDFE/1 start strobe + TX gate ON (+2,700 ticks = 22.0 us)
-     *   3. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE/1 stop strobe
-     *   4. TX gate OFF (+490 ticks = 4.0 us) + FEM switch back to RX
-     *   5. Unconditional RFIC TX-off SPI burst (both 5G TX chains off, RX registers untouched)
-     * With rx_mute: ant 0/1 off between 2 and 3, on again after 5. */
+    /* Hardware-bounded RFC slot microcode with stock cold-switching order:
+     *   0. Four leading WAIT words (desc_words[2..5]) = delay from program start to pre-slot
+     *   1. RFIC TX-on SPI burst (while FEM PA is still OFF/RX)
+     *   2. Cold-switch: FEM#0 OFF -> +2.0 us SPDT switch (Bank 2) -> +4.1 us FEM PA ON (Bank 1)
+     *   3. Synchronized TXDFE/2 start strobe + TX gate ON (+2,700 ticks = 22.0 us)
+     *   4. Split 16-bit hardware wait = burst_ticks (<= 2.000 ms @ 122.88 MHz) + TXDFE/2 stop strobe
+     *   5. Unconditional RFIC TX-off SPI burst (both 5G TX chains off BEFORE FEM leaves TX!)
+     *   6. +4.5 us FEM PA OFF -> +2.0 us SPDT cold-switch back -> FEM RX LNA restore
+     * With rx_mute: ant 0/1 off between 3 and 4, on again after 6. */
     uint32_t tx_mask_sh = ((uint32_t)cm) << (18u + AR8030_S2_TXDFE_5G_LANE);
     uint16_t d = 0u;
     out->desc_words[d++] = 0x383c0028u;
@@ -400,25 +401,43 @@ int ar8030_s2_build_rfc_tx_prog_ex(uint8_t spi_port, uint8_t chain_mask,
     out->desc_words[d++] = 0x00000001u;
     out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_on, off_spi_on);
     int has_fem1 = (fe && fe->fem_bank1_en) ? 1 : 0;
-    if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_tx << 16);
     int has_fem2 = (fe && fe->fem_bank2_en) ? 1 : 0;
-    if (has_fem2) out->desc_words[d++] = 0x2a000001u | ((uint32_t)fe->fem_bank2_tx << 16);
+    uint8_t fem1_off = (uint8_t)(has_fem1 ? (fe->fem_bank1_rx & ~0x1cu) : 0u);
+    if (has_fem1 && has_fem2) {
+        /* Cold-switch: drop FEM#0 LNA/PA -> wait 2.0 us -> switch SPDT -> wait 4.1 us -> PA ON. */
+        out->desc_words[d++] = 0x29000001u | ((uint32_t)fem1_off << 16);
+        out->desc_words[d++] = 0x2a0000fau | ((uint32_t)fe->fem_bank2_tx << 16);
+        out->desc_words[d++] = 0x290001f8u | ((uint32_t)fe->fem_bank1_tx << 16);
+    } else if (has_fem1) {
+        out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_tx << 16);
+    } else if (has_fem2) {
+        out->desc_words[d++] = 0x2a000001u | ((uint32_t)fe->fem_bank2_tx << 16);
+    }
     out->desc_words[d++] = 0x38800001u | tx_mask_sh;
     out->desc_words[d++] = 0x30010000u | tx_mask_sh | 0x0a8cu;
     if (mute) out->desc_words[d++] = rfc_spi_cmd(AR8030_S2_RX_5G_SPI_PORT, 4u, off_mute);
     uint32_t rem = burst_ticks;
     while (rem > 0xffffu) {
-        if (d + 12u >= AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+        if (d + 14u >= AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
         out->desc_words[d++] = 0x0000ffffu; /* pure wait (stock FUN_7301bdde) */
         rem -= 0xffffu;
     }
     if (rem == 0u) rem = 1u;
-    if (d + 10u + (has_fem1 ? 1u : 0u) + (has_fem2 ? 1u : 0u) + (mute ? 2u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
+    uint16_t post_fem_words = (uint16_t)((has_fem1 && has_fem2) ? 3u : ((has_fem1 || has_fem2) ? 1u : 0u));
+    if (d + 7u + post_fem_words + (mute ? 2u : 0u) > AR8030_S2_RFC_MAX_DESC_WORDS) return -6;
     out->desc_words[d++] = 0x38800000u | tx_mask_sh | rem; /* remainder on the TX gate (stock FUN_7301bdde) */
     out->desc_words[d++] = 0x300001eau | tx_mask_sh;
-    if (has_fem1) out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_rx << 16);
-    if (has_fem2) out->desc_words[d++] = 0x2a000001u | ((uint32_t)fe->fem_bank2_rx << 16);
-    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx); /* TX off */
+    out->desc_words[d++] = rfc_spi_cmd(spi_port, (uint16_t)n_rx, off_spi_rx); /* RFIC TX off FIRST */
+    if (has_fem1 && has_fem2) {
+        /* +4.5 us after TX-off: drop PA -> +2.0 us cold-switch SPDT back -> restore FEM RX. */
+        out->desc_words[d++] = 0x29000229u | ((uint32_t)fem1_off << 16);
+        out->desc_words[d++] = 0x2a0000fau | ((uint32_t)fe->fem_bank2_rx << 16);
+        out->desc_words[d++] = 0x29000001u | ((uint32_t)fe->fem_bank1_rx << 16);
+    } else if (has_fem1) {
+        out->desc_words[d++] = 0x29000229u | ((uint32_t)fe->fem_bank1_rx << 16);
+    } else if (has_fem2) {
+        out->desc_words[d++] = 0x2a0000fau | ((uint32_t)fe->fem_bank2_rx << 16);
+    }
     if (mute) {
         out->desc_words[d++] = AR8030_S2_RFC_SPI_WORD_TICKS * (uint32_t)n_rx;
         out->desc_words[d++] = rfc_spi_cmd(AR8030_S2_RX_5G_SPI_PORT, 8u, off_unmute);
@@ -566,13 +585,15 @@ int ar8030_s2_build_txdfe_desc(uint32_t shareram_addr, uint32_t n_samples,
     desc_out[16] = 0x0080u | (0x0fu << 16) |
                    (1u << 9) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
                    (1u << 27) | (1u << 28) | (1u << 29) | (1u << 31);
-    desc_out[17] = 0x0008u | (1u << 31);
-    desc_out[19] = (1u << 28);
-    desc_out[21] = 0x01ffu | (10u << 10) | (0x000fu << 15);
-    desc_out[22] = (0x01ffu << 10) | (1u << 31);
-    desc_out[24] = (0x03ffu << 10) | (10u << 22);
-    desc_out[25] = (0x01ffu << 20);
-    desc_out[26] = 0x0800u | (3u << 28); /* matches g3_l1c FUN_00018f88 (+0xd0=0x800, +0xd2=0, +0xd4=3) */
+    /* Stock DPD/CFR-bypass defaults + neutral 1-tap IQMC/DC fields (patched in L1C txdfe2_submit_ring). */
+    desc_out[17] = 0x98000000u;
+    desc_out[19] = 0x1fba0000u;
+    desc_out[20] = 0x10100101u;
+    desc_out[21] = 0x202029ffu;
+    desc_out[22] = 0x8007fc00u;
+    desc_out[24] = 0x028ffc00u;
+    desc_out[25] = 0x0007fc00u; /* I-path center tap 0x1ff @ bits[19:10] */
+    desc_out[26] = 0x0800u | (3u << 28); /* neutral Q-path amplitude 0x800, mode=3 (bypass) */
     desc_out[28] = (1u << 24) | (1u << 25) | (1u << 29) | 0x00800800u; /* report_en=0 (FUN_000181a4) */
     desc_out[29] = 0x0030u;
     desc_out[30] = 0x000cu;

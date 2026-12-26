@@ -264,11 +264,36 @@ static void test_gates(void) {
         }
         CHECK(port0 == 2u);
         CHECK(off_at == start + 1u);                             /* after the start strobe: on-air time unchanged */
-        CHECK(stop > off_at && tx_off_at > stop && on_at == tx_off_at + 2u);
+        const uint32_t post_fem = (v & 2u) ? 3u : 1u;            /* cold-switch: PA-off -> SPDT -> FEM-RX */
+        CHECK(stop > off_at && tx_off_at > stop && on_at == tx_off_at + post_fem + 2u);
         CHECK(b.desc_words[on_at + 1u] == 0x0000000au);          /* then the stock tail */
+        CHECK(fpvos_sched_desc_safe(a.desc_words, a.desc_count, AR8030_S2_MAX_TX_BURST_TICKS));
+        CHECK(fpvos_sched_desc_safe(b.desc_words, b.desc_count, AR8030_S2_MAX_TX_BURST_TICKS));
         CHECK(n == a.desc_count && memcmp(left, a.desc_words, n * 4u) == 0);
         CHECK(memcmp(a.spi_words, b.spi_words, a.spi_count * 4u) == 0);
         CHECK(ar8030_s2_build_rfc_tx_prog_ex(0u, 1u, 0x15u, 0x20u, burst, &fo, &b) != 0); /* port 0 transmits */
+    }
+    /* Cold-switching & descriptor safety validator negative tests */
+    {
+        /* Hot-switching SPDT while FEM#0 PA is ON (0x57) must be rejected */
+        uint32_t hot_sw[9] = { 0x383c0028u, 0x27u, 0x29570001u, 0x2a0100fau, 0x294b0001u, 0xau, 0x10000000u, 1u, 1u };
+        CHECK(!fpvos_sched_desc_safe(hot_sw, 9u, AR8030_S2_MAX_TX_BURST_TICKS));
+        /* Simultaneous FEM#0 TX+RX bits (0x5f -> f0=7 -> CTX+CRX) must be rejected */
+        uint32_t txrx[8] = { 0x383c0028u, 0x27u, 0x295f0001u, 0x294b0001u, 0xau, 0x10000000u, 1u, 1u };
+        CHECK(!fpvos_sched_desc_safe(txrx, 8u, AR8030_S2_MAX_TX_BURST_TICKS));
+        /* PA left ON at end of descriptor list must be rejected */
+        uint32_t pa_on[7] = { 0x383c0028u, 0x27u, 0x29570001u, 0xau, 0x10000000u, 1u, 1u };
+        CHECK(!fpvos_sched_desc_safe(pa_on, 7u, AR8030_S2_MAX_TX_BURST_TICKS));
+        /* Burst duration exceeding max_burst_ticks must be rejected */
+        uint32_t long_b[9] = { 0x383c0028u, 0x27u, 0x30110a8cu, 0x0000ffffu, 0x301001eau, 0xau, 0x10000000u, 1u, 1u };
+        CHECK(fpvos_sched_desc_safe(long_b, 9u, 70000u));
+        CHECK(!fpvos_sched_desc_safe(long_b, 9u, 60000u));
+        /* L1C authoritative gain patch updates Bank-0 0x17/0x3f only */
+        uint32_t spi_p[8] = { 0x0780u, 0x7c00u, 0x1715u, 0x160fu, 0x1007u, 0x166bu, 0x1000u, 0x160fu };
+        CHECK(fpvos_sched_spi_patch_gain(spi_p, 8u, 0x52u) == 1u);
+        CHECK(spi_p[2] == 0x1752u);
+        CHECK(!fpvos_sched_spi_safe(spi_p, 8u));                  /* host cap 0x15 still rejects 0x52 */
+        CHECK(fpvos_sched_spi_safe_ex(spi_p, 8u, 0x52u));         /* L1C solved cap accepts 0x52 */
     }
     /* stock's second enable variant: exact words only, still must end off */
     uint32_t aux_ok[11] = { 0x0780u, 0x7c00u, 0x1715u, 0x160fu, 0x1007u, 0x7c03u, 0x7291u, 0x7c00u, 0x167bu, 0x1000u, 0x160fu };
