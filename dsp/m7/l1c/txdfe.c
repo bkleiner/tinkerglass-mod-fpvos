@@ -202,6 +202,10 @@ static enum fpvos_l1c_status tx_pwr_set(uint32_t freq_khz, uint32_t packed_q, ui
         return (sol.reject_mask == 0u) ? FPVOS_L1C_OK : FPVOS_L1C_TX_REJECTED;
     }
 
+    int need_rf_cal = (!g_tx_pwr_solved ||
+                       g_tx_query.freq_khz != q.freq_khz ||
+                       g_tx_sol.tx_lane != sol.tx_lane ||
+                       g_tx_lpf_mult != lpf_mult);
     g_tx_query    = q;
     g_tx_sol      = sol;
     g_tx_lpf_mult = lpf_mult;
@@ -211,7 +215,10 @@ static enum fpvos_l1c_status tx_pwr_set(uint32_t freq_khz, uint32_t packed_q, ui
         return FPVOS_L1C_TX_REJECTED;
     }
 
-    enum fpvos_l1c_status st = rfic_apply_tx_rf_cal(sol.tx_lane, &sol, lpf_mult, &g_tx_lpf_cap);
+    enum fpvos_l1c_status st = FPVOS_L1C_OK;
+    if (need_rf_cal) {
+        st = rfic_apply_tx_rf_cal(sol.tx_lane, &sol, lpf_mult, &g_tx_lpf_cap);
+    }
     g_tx_pwr_solved = (st == FPVOS_L1C_OK) ? 1u : 0u;
     tx_publish_tlm(tlm);
     return st;

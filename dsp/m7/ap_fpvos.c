@@ -127,6 +127,7 @@
 #define DUPLEX_OP_BINS      8u
 #define DUPLEX_OP_SAY       9u
 #define DUPLEX_OP_WIDE      10u /* FPVOS_BURST_ORDER_SHIFT; bench: a0 = 1: 22.4 MS/s, 2: 44.8, in pieces of one ring; 0: back; | WIDE_QUAD, WIDE_PACKED */
+#define DUPLEX_OP_TXPWR     11u /* a0 = packed TX power query, a1 = freq_khz (0 = current) */
 #define DUPLEX_MAX_CHUNK    16384u
 #define DUPLEX_CONTINUOUS   0xffffffffu
 #define DUPLEX_RX_ARM       17408u /* 17 x 1024 B >= 16 B hdr + 16384 B payload */
@@ -502,6 +503,7 @@ enum { CARRY_NOT, CARRY_LAST, CARRY_SEEN, CARRY_PLACE, CARRY_REPLY }; /* 5 MHz: 
 static uint32_t         g_aside, g_halves; /* tries next to the place, TRACK_PLACED: no more; half symbols it was too early */
 static int32_t          g_aside_by; /* how far from the place they are by now */
 static uint32_t         g_carry, g_carry_tx, g_carry_frac, g_says, g_rate_seq; /* told so often; the L1C has been told the ring's rate */
+static uint32_t         g_txpwr_due, g_txpwr_packed, g_txpwr_freq, g_txpwr_seq;
 #define BURST_SHIFT(mhz) g_burst_shift[(mhz) == 40u ? 2u : (mhz) == 20u ? 1u : 0u]
 
 static void duplex_reset(void) {
@@ -513,6 +515,7 @@ static void duplex_reset(void) {
     g_bins.on = g_bins.run = g_bins.renew = g_bins_words = g_tab_new = g_ul_known = 0u;
     g_seek_on = g_seek_new = g_muted = 0u;
     g_burst_go = g_carry = g_says = g_rate_seq = 0u;
+    g_txpwr_due = g_txpwr_seq = 0u;
     g_seek.good = 0;
     g_lite_pwr[0] = g_lite_pwr[1] = g_lite_pwr[2] = g_lite_pwr[3] = 0u;
     for (uint32_t i = 0u; i < 8u; i++) g_dx_prof[i] = 0u;
@@ -524,6 +527,18 @@ static void duplex_reset(void) {
 static uint32_t g_bench;                /* FPVOS_RXGAIN_BLIND, _MUTE, _SHIFT, _NO_AGAIN, _NO_SWAY, _NO_BEND */
 static uint32_t g_rxg_on, g_rxg_fix, g_rxg_base[4], g_rxg_err, g_rxg_tlm[4], g_rxg_due;
 static fpvos_rx_gain g_rxg[4];
+
+static void txpwr_keep(void) {
+    const volatile struct fpvos_l1c_mbox *mb =
+        (const volatile struct fpvos_l1c_mbox *)(uintptr_t)TG_S2DSP_L1C_DTCM_GLOBAL;
+    if (g_txpwr_seq) {
+        if (mb->rsp_seq != g_txpwr_seq) return;
+        g_txpwr_seq = 0u;
+    }
+    if (!g_txpwr_due || g_rate_seq || mb->req_seq != mb->rsp_seq) return;
+    g_txpwr_due = 0u;
+    g_txpwr_seq = l1c_lite_post(FPVOS_L1C_CMD_TX_PWR_SET, g_txpwr_freq, g_txpwr_packed, 0u);
+}
 
 /* The gains due; and once the L1C has set them (`bad`: not) */
 static uint32_t rxgain_lite_steps(uint32_t n_ant) {
@@ -581,7 +596,7 @@ static void rxgain_keep(void) {
     for (uint32_t a = 0u; g_rxg_fix == RXGAIN_AUTO && g_rxg_on && a < n_ant; a++) {
         if (fpvos_rx_gain_ms(&g_rxg[a], g_lite_pwr[a])) g_rxg_due = 1u;
     }
-    if (!g_rxg_due || g_rxg_err >= 16u) return;
+    if (!g_rxg_due || g_rxg_err >= 16u || g_txpwr_seq) return;
     const uint32_t now = bb_now();
     if (!fpvos_sched_spi0_free(now, SCHED->next_tx, SCHED->period_q8, SCHED->burst_ticks)) return;
     if (g_bins_words && g_bins.on && g_track.taken && !g_track.missed && !fpvos_track_pause(&g_bins, g_block_lin, now)) return;
@@ -747,7 +762,7 @@ static uint32_t ring_next(uint32_t base, uint32_t *end_bb28) {
 #define DSP_UNTOUCHED       0x80008000u
 #define WIRE_WORDS          3072u
 #define WIRE_WORDS_TLM      2752u
-_Static_assert(64u + FPVOS_WORDS_END + 16u <= WIRE_WORDS_TLM && WIRE_WORDS_TLM + 132u <= WIRE_WORDS, "short slot");
+_Static_assert(64u + FPVOS_WORDS_END + 16u <= WIRE_WORDS_TLM && WIRE_WORDS_TLM + 148u <= WIRE_WORDS, "short slot");
 #define TRACK_SURE          32u
 #define TRACK_ANCHOR        128u
 #define TRACK_OFF           (3 * FPVOS_BINS_ONE)  /* the prefix leaves 16 samples either way */
@@ -1385,6 +1400,17 @@ static void stream_tlm(uint32_t at) {
     tw[29] = g_rxg_tlm[3];
     tw[30] = g_comb_tlm2;
     tw[31] = g_comb.excl;
+    const volatile struct fpvos_l1c_tx_tlm *tt =
+        (const volatile struct fpvos_l1c_tx_tlm *)(uintptr_t)FPVOS_L1C_TX_TLM_GLOBAL;
+    if (tt->magic == FPVOS_L1C_TX_TLM_MAGIC) {
+        tw[32] = tt->solved_word0;
+        tw[33] = tt->solved_word1;
+        tw[34] = tt->temps_word;
+        tw[35] = (tt->temp_flags & 0xffu) | ((tt->reject_mask & 0xffu) << 8) |
+                 (((tt->temp_flags >> 8) & 0xffffu) << 16);
+    } else {
+        tw[32] = tw[33] = tw[34] = tw[35] = 0u;
+    }
 }
 
 static void apply_turn_words(const volatile uint32_t *v, uint32_t nwords, uint32_t *off_bytes, uint32_t done) {
@@ -1622,6 +1648,11 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
                 g_wide_four_want = h.a0 & WIDE_QUAD ? WIDE_QUAD : h.a0 & WIDE_PACKED ? WIDE_PACKED : 0u;
                 g_wide_lpf = h.a1;
             }
+            (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
+        } else if (h.cmd == DUPLEX_OP_TXPWR) {
+            g_txpwr_packed = h.a0;
+            g_txpwr_freq   = h.a1;
+            g_txpwr_due    = 1u;
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_END) {
             g_duplex_end = 1u;
@@ -1883,6 +1914,10 @@ static void burst_off(uint32_t base, uint32_t ant) {
         g_b.gain_seq = 0u;
         g_rxg_due = 1u;
     }
+    if (g_txpwr_seq) {
+        (void)l1c_lite_wait(g_txpwr_seq);
+        g_txpwr_seq = 0u;
+    }
     sched_stop();
     g_make = 0u;
     /* It has to be done with its job to take the next. And if it must be reset after all: with its DMA under way it takes the bus with it,
@@ -1958,6 +1993,10 @@ static void burst_on(uint32_t base, uint32_t ant) {
     iq_ring_stop(base);
     g_burst_mhz = mhz;
     burst_ants(g_comb_want == 2u ? 4u : 2u);
+    if (g_txpwr_seq) {
+        (void)l1c_lite_wait(g_txpwr_seq);
+        g_txpwr_seq = 0u;
+    }
     const uint32_t rate = l1c_lite_post(FPVOS_L1C_CMD_SET_RATE, burst_rate(mhz), burst_capture(), 0u); /* at the same time as: */
     dsp_other(DSP_MB_MAGIC ^ FPVOS_BURST_MAGIC);
     if (l1c_lite_wait(rate) != FPVOS_L1C_OK || g_dsp_state != DSP_RUNS || !burst_captures() || burst_clock(base) != 0) {
@@ -2010,6 +2049,10 @@ static void burst_change(uint32_t base, uint32_t ant) {
         (void)l1c_lite_wait(g_b.gain_seq);
         g_b.gain_seq = 0u;
         g_rxg_due = 1u;
+    }
+    if (g_txpwr_seq) {
+        (void)l1c_lite_wait(g_txpwr_seq);
+        g_txpwr_seq = 0u;
     }
     sched_stop();
     iq_ring_stop(base);
@@ -2306,7 +2349,7 @@ static void burst_gain_set(void) {
         g_b.gain_seq = 0u;
         g_b.quiet_p = 0u; /* another noise */
     }
-    if (!g_rxg_due || g_rxg_err >= 16u || g_b.state < BURST_QUIET) return;
+    if (!g_rxg_due || g_rxg_err >= 16u || g_b.state < BURST_QUIET || g_txpwr_seq) return;
     uint32_t next = t->at;
     if (g_b.state != BURST_QUIET) {
         if (burst_us_to(fpvos_wide_add(&t->s, t->at, (int32_t)(16u * FPVOS_WIDE_SYMS * t->s.symbol))) > -10) return;
@@ -2327,6 +2370,7 @@ static uint32_t burst_step(void) {
     }
     if (g_b.silent * 100u * 122880u >= (g_b.gap ? BURST_GAP_BB : BURST_LOST_BB)) return 1u;
     burst_gain_set();
+    if (!g_b.gain_seq) txpwr_keep();
     burst_again();
     if (BURST_DSP(DSP_MB + 4u) != 0u) return g_b.job && bb_since(g_b.job_bb) > BURST_JOB_MAX_BB;
     const uint32_t was = g_b.job;
@@ -2968,6 +3012,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
                 volatile uint32_t *tw = (volatile uint32_t *)(uintptr_t)(
                     wire == WIRE_WORDS ? b0 + WIRE_WORDS_TLM : (wire == FIQ_CHUNK_BYTES ? b0 : b1) + (FIQ_TLM_OFF - FIQ_CHUNK_BYTES));
                 if (!g_wide) rxgain_keep();
+                txpwr_keep();
                 stream_tlm((uint32_t)(uintptr_t)tw);
             }
 
