@@ -103,9 +103,10 @@
 #define FPVOS_TX_LPF_MULT_33M     0x079e0u /* ~33 MHz */
 #define FPVOS_TX_LPF_MULT_40M     0x06180u /* ~40 MHz */
 
-/* Sliding-window TX duty-cycle guard (100 x 1 ms buckets, max 35 ms = 35% @ 122.88 MHz) */
+/* Sliding-window TX duty-cycle guard (100 x 1 ms buckets, max 50 ms = 50% @ 122.88 MHz;
+ * accommodates 40 MHz TDD 4.234 ms cycle with 1.895 ms UL replies = 44.7% duty). */
 #define FPVOS_TX_DUTY_WIN_MS      100u
-#define FPVOS_TX_DUTY_MAX_TICKS   (35u * 122880u) /* 4,300,800 ticks */
+#define FPVOS_TX_DUTY_MAX_TICKS   (50u * 122880u) /* 6,144,000 ticks */
 
 /* TXDFE volatile 1-tap IQMC + TX DC/LO-leakage calibration flags */
 #define FPVOS_TX_CAL_IQMC_EN      (1u << 0)

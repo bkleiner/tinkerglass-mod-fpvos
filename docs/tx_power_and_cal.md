@@ -69,7 +69,7 @@ L1C polls these sensors at 10 Hz (`dsp/m7/l1c_fpvos.c`) and re-checks them befor
 | `PA0 ≥ 80 °C` or `PA1 ≥ 80 °C` or `Die ≥ 90.0 °C` | Automatic `-6.0 dB` thermal throttle + live gain re-solve |
 | `PA0 ≥ 85 °C` or `PA1 ≥ 85 °C` or `Die ≥ 95.0 °C` | Hard TX lockout: disables TX scheduler, writes `RF_GPIO_BANK1 = 0x00` (all FEM PAs off), powers down TXDFE |
 
-Additionally, L1C maintains a **100 ms sliding-window TX duty-cycle guard** (`fpvos_tx_duty_*`, `TG_S2DSP_TX_DUTY_MAX_TICKS = 4,300,800` ticks = 35% of 100 ms at 122.88 MHz). Normal fpvOS uplink replies (~1.67 ms every 5.63 ms ≈ 29.6% max, ~18% typical) stay well under the ceiling; any scheduling bug or burst flood attempting >35% duty is blocked in L1C before RFC arming. On `HardFault_Handler`, L1C unconditionally zeros `RF_GPIO_BANK1` and powers down TXDFE before halting.
+Additionally, L1C maintains a **100 ms sliding-window TX duty-cycle guard** (`fpvos_tx_duty_*`, `TG_S2DSP_TX_DUTY_MAX_TICKS = 6,144,000` ticks = 50% of 100 ms at 122.88 MHz). Normal fpvOS uplink replies (~1.90 ms every 5.63 ms ≈ 33.6% at 5–20 MHz, and every 4.23 ms ≈ 44.7% at 40 MHz) stay under the ceiling; any scheduling bug or burst flood attempting >50% duty is blocked in L1C before RFC arming. On `HardFault_Handler`, L1C unconditionally zeros `RF_GPIO_BANK1` and powers down TXDFE before halting.
 
 ---
 

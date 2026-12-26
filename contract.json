@@ -157,7 +157,7 @@
     "tx_pwr_default_cap_hdb": 25,
     "tx_pwr_max_cap_hdb": 62,
     "tx_duty_window_ms": 100,
-    "tx_duty_max_ticks": 4300800,
+    "tx_duty_max_ticks": 6144000,
     "tx_cold_sw_ticks": 250,
     "tx_pa_pre_ticks": 504,
     "tx_pa_post_ticks": 553

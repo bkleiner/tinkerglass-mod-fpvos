@@ -289,18 +289,28 @@ static void test_duty_cycle_region_and_txdfe_cal(void) {
     CHECK(fpvos_tx_region_from_cc("XX") == FPVOS_TX_REGION_CE); /* unknown -> conservative CE */
     CHECK(fpvos_tx_region_from_cc(NULL) == FPVOS_TX_REGION_CE);
 
-    /* 100 ms sliding-window duty-cycle guard (<= 35% = 4,300,800 ticks) */
+    /* 100 ms sliding-window duty-cycle guard (<= 50% = 6,144,000 ticks) */
     struct fpvos_tx_duty d;
     fpvos_tx_duty_reset(&d);
-    /* Typical fpvOS uplink: 204,800 ticks (~1.67 ms) every 6 ms -> ~28% duty -> always allowed */
+    /* Typical 5/10/20 MHz uplink: 232,887 ticks (~1.895 ms) every 5.63 ms (~33.6% duty) -> always allowed */
     for (uint32_t ms = 0u; ms < 300u; ms++) {
         fpvos_tx_duty_tick(&d);
         if ((ms % 6u) == 0u) {
-            CHECK(fpvos_tx_duty_allow(&d, 204800u, TG_S2DSP_TX_DUTY_MAX_TICKS) == 1);
-            fpvos_tx_duty_record(&d, 204800u);
+            CHECK(fpvos_tx_duty_allow(&d, 232887u, TG_S2DSP_TX_DUTY_MAX_TICKS) == 1);
+            fpvos_tx_duty_record(&d, 232887u);
         }
     }
-    /* Burst flood (100% duty attempt: 122,880 ticks every 1 ms) must reject once > 35 ms */
+    /* 40 MHz TDD uplink: 232,887 ticks (~1.895 ms) every 4.234 ms (~44.7% duty) -> always allowed */
+    fpvos_tx_duty_reset(&d);
+    for (uint32_t ms = 0u, next_q10 = 0u; ms < 300u; ms++) {
+        fpvos_tx_duty_tick(&d);
+        if ((ms << 10) >= next_q10) {
+            CHECK(fpvos_tx_duty_allow(&d, 232887u, TG_S2DSP_TX_DUTY_MAX_TICKS) == 1);
+            fpvos_tx_duty_record(&d, 232887u);
+            next_q10 += 4336u; /* 4.234 ms * 1024 */
+        }
+    }
+    /* Burst flood (100% duty attempt: 122,880 ticks every 1 ms) must reject once > 50 ms */
     fpvos_tx_duty_reset(&d);
     uint32_t allowed = 0u, rejected = 0u;
     for (uint32_t ms = 0u; ms < 100u; ms++) {
@@ -312,7 +322,7 @@ static void test_duty_cycle_region_and_txdfe_cal(void) {
             rejected++;
         }
     }
-    CHECK(allowed == 35u && rejected == 65u);
+    CHECK(allowed == 50u && rejected == 50u);
     /* After 100 idle ticks, sliding window clears and TX is allowed again */
     for (uint32_t ms = 0u; ms < 100u; ms++) fpvos_tx_duty_tick(&d);
     CHECK(fpvos_tx_duty_allow(&d, 204800u, TG_S2DSP_TX_DUTY_MAX_TICKS) == 1);
