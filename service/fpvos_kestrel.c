@@ -905,8 +905,10 @@ static void ui_read_keys(fpvos_ui *ui, struct pollfd fd[2]) {
                     ui->back_down_us = 0u;
                     if (ui->back_exit_ready) {
                         ui->back_exit_ready = 0;
-                        printf("join: ui: Back held 4 s and released: Exit to DJI\n");
-                        on_ask(ui, KG_ASK_EXIT, 0);
+                        if (__atomic_load_n(&ui->fc_armed, __ATOMIC_RELAXED) != 1) {
+                            printf("join: ui: Back held 4 s and released: Exit to DJI\n");
+                            on_ask(ui, KG_ASK_EXIT, 0);
+                        }
                     }
                 }
             }

@@ -1904,6 +1904,7 @@ int fpvos_video_again(fpvos_video_out *v, int codec, int width, int height, int 
     atomic_store(&v->joins, 0u);
     atomic_store(&v->dec_dead, 0);
     atomic_store(&v->dec_gone, 0);
+    atomic_store(&v->err_frame, 0);
     v->dec = video_dec_start(&g_dec_calls, v, 1 + strips);
     if (!v->dec) {
         atomic_store(&v->dec_gone, 1);

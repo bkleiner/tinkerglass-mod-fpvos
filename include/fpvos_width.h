@@ -313,7 +313,9 @@ static inline int fpvos_width_step(fpvos_width *w, uint64_t now, const fpvos_wid
     if (s->mcs > 0 || ((s->mcs == 0 || enough) && 8u * bad <= n)) w->low_t0 = now;
     if (w->step && !w->fixed && now - w->low_t0 >= FPVOS_WIDTH_LOW_US) {
         fpvos_width_block(w, w->step, now);
-        fpvos_width_go(w, 0, 2u * bad > n ? 0 : 3, now, s); /* what holds at MCS -1 at 20 MHz is enough for MCS 3 at 5 */
+        /* Always enter 5 MHz at base rate MCS 0 (never MCS 3): base-rate bursts always arrive on 5 MHz even if
+         * the air unit has not yet heard the 5 MHz width order, preventing a 20 MHz / 5 MHz deaf blackout. */
+        fpvos_width_go(w, 0, 0, now, s);
         return 1;
     }
     const int was = w->seen_mcs;
