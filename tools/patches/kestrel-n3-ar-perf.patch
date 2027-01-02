@@ -1,5 +1,5 @@
 ﻿diff --git a/app/goggles_ar.cpp b/app/goggles_ar.cpp
-index ab8e4e1..43e93e4 100644
+index ab8e4e1..d856737 100644
 --- a/app/goggles_ar.cpp
 +++ b/app/goggles_ar.cpp
 @@ -11,6 +11,9 @@
@@ -77,16 +77,15 @@ index ab8e4e1..43e93e4 100644
  }
  
  // layer_ held, px_ there.
-@@ -545,7 +579,7 @@ void GogglesAr::run() {
-         const uint64_t began = monotonic_us();
+@@ -546,6 +580,7 @@ void GogglesAr::run() {
          auto all = std::make_shared<armod::Library>();
          all->load_builtin();
--        armod::ModScene::flat_triangles = 8000;
-+        armod::ModScene::flat_triangles = c_.screen_hz <= 60 ? 4000 : 8000;
+         armod::ModScene::flat_triangles = 8000;
++        armod::ModScene::low_ram = c_.screen_hz <= 60;
          std::error_code e;
          std::filesystem::create_directories(dir_, e);
          armod::Saves::instance().keep_in(dir_ + "/mod-saves");
-@@ -581,7 +615,7 @@ void GogglesAr::run() {
+@@ -581,7 +616,7 @@ void GogglesAr::run() {
                  period = gap[gap.size() / 2];
                  const uint64_t way = wait[wait.size() / 2];
                  const uint64_t lead = uint64_t(s_ ? s_->work_us : 12000) + kSpareUs + kFlipUs;
@@ -95,7 +94,7 @@ index ab8e4e1..43e93e4 100644
                  if (period < 4000 || period > 60000) any = draw = false;
                  else {
                      target = shots_.back().capture;
-@@ -606,6 +640,7 @@ void GogglesAr::run() {
+@@ -606,6 +641,7 @@ void GogglesAr::run() {
                          s_.reset();
                          words_.reset();
                          area_ = 0;
@@ -103,7 +102,7 @@ index ab8e4e1..43e93e4 100644
                      }
                  }
              }
-@@ -748,6 +783,14 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+@@ -748,6 +784,14 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
      const uint64_t began = monotonic_us();
      std::unique_lock<std::mutex> l(mu_);
      if (!s_) {
@@ -118,7 +117,7 @@ index ab8e4e1..43e93e4 100644
          using namespace hud::setting;
          s_ = std::make_unique<State>(c_.width, c_.height);
          State& a = *s_;
-@@ -767,7 +810,7 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+@@ -767,7 +811,7 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
          std::string reply, id;
          if (!last.empty()) a.s.command(0, "select " + last, &reply);
          a.s.take_course_change(&id);
@@ -127,7 +126,7 @@ index ab8e4e1..43e93e4 100644
      }
      State& a = *s_;
      // The scene in the pixels it is drawn in: half the screen's.
-@@ -819,6 +862,7 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+@@ -819,6 +863,7 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
          if (!px_) return;
          if (!owns_) {
              owns_ = true, whole_ = false;
@@ -135,7 +134,7 @@ index ab8e4e1..43e93e4 100644
              if (!words_) words_ = std::make_unique<Words>(assets_, c_.width, c_.height);
              words_->was.clear();
              dirty_.assign(1, kg_rect{ 0, 0, c_.width, c_.height });
-@@ -841,6 +885,41 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+@@ -841,6 +886,41 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
          a.told_us = done, a.drawn = a.late = 0, a.sum_ms = a.most_ms = 0;
      }
      if (done + kFlipUs < up) std::this_thread::sleep_for(std::chrono::microseconds(up - kFlipUs - done));
@@ -205,10 +204,28 @@ index 8b97345..c6fc0d8 100644
      std::vector<kg_rect> dirty_;
      std::unique_ptr<Words> words_;
 diff --git a/app/goggles_ui.cpp b/app/goggles_ui.cpp
-index 141721a..8611252 100644
+index 141721a..171722d 100644
 --- a/app/goggles_ui.cpp
 +++ b/app/goggles_ui.cpp
-@@ -302,7 +302,7 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
+@@ -60,6 +60,7 @@ using kestrel_ui::monotonic_us;
+ 
+ // DVR > Source, the one setting only the goggles have.
+ constexpr Setting<bool> goggles_rec_screen{"goggles_rec_screen", false};
++constexpr Setting<int>  goggles_rec_source{"goggles_rec_source", -1}; // 0: FPV, 1: SCREEN, 2: IQ
+ // Best Settings are kept by the screen: these goggles have the one.
+ const std::string kScreen = "goggles3";
+ 
+@@ -252,7 +253,8 @@ struct kg_goggles {
+     std::string air_info, air_modes, air_fov;
+     std::string air_seen;             // what the unit's state was last made from
+     kg_goggles_self self{-1, -100, -1};
+-    bool rec_on = false, rec_source_screen = false;
++    bool rec_on = false;
++    int  rec_source = 0;              // 0: FPV, 1: SCREEN, 2: IQ
+     std::string rec_failure;
+     Asked sync, fcc, picture;
+     int no_signal = 0;
+@@ -302,7 +304,7 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
        channels(config.channels, config.channels + (config.channels ? std::clamp(config.channel_count, 0, 64) : 0)),
        mcs(config.mcs, config.mcs + (config.mcs ? std::max(config.mcs_count, 0) : 0)),
        settings(settings_path), radio_model(settings), link(c), imu_reader(radio_model.imu()),
@@ -217,7 +234,17 @@ index 141721a..8611252 100644
        controls(radio_model.camera(), radio_model.encoder(), radio_model.air_radio(), radio_model.air_unit(), radio_model.radio(),
                 sky::menu_modes()),
        view(controller, config.width, config.height, assets), trick_library(fly_library()),
-@@ -360,7 +360,8 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
+@@ -322,7 +324,8 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
+     catch (const std::exception& e) { fprintf(stderr, "preferences: %s; starting with defaults\n", e.what()); }
+     show_hud = model.show_hud;
+     no_signal = settings.get(base::setting::no_signal);
+-    rec_source_screen = settings.get(goggles_rec_screen);
++    const int saved_src = settings.get(goggles_rec_source);
++    rec_source = (saved_src >= 0 && saved_src <= 2) ? saved_src : (settings.get(goggles_rec_screen) ? 1 : 0);
+     controller.apply_receiver = [this](const std::string& id, int value) { return apply(id, value); };
+     controller.save_preferences = [this](const UiPreferences& p) {
+         store_preferences(settings, p); show_hud = model.show_hud;
+@@ -360,7 +363,8 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
          const auto mods = ar ? ar->mods() : nullptr;
          const std::string* jpeg = mods ? ar_cover::bytes(*mods, name) : nullptr;
          if (!jpeg) return nullptr;
@@ -227,7 +254,41 @@ index 141721a..8611252 100644
      };
      ar_make(settings.get(goggles_ar_setting));
      link.now.max_mcs = -1; link.now.link_profile = 1; link.now.strips = 1;
-@@ -829,8 +830,9 @@ int kg_goggles::step() {
+@@ -550,8 +554,11 @@ std::string kg_goggles::apply(const std::string& id, int value) {
+     }
+     if (id == "dvr_source") {
+         if (rec_on) throw std::runtime_error("Stop recording first");
+-        rec_source_screen = value != 0; settings.set(goggles_rec_screen, rec_source_screen); settings.flush();
+-        return rec_source_screen ? "Source: the screen" : "Source: the FPV stream";
++        rec_source = (value >= 0 && value <= 2) ? value : 0;
++        settings.set(goggles_rec_source, rec_source);
++        settings.set(goggles_rec_screen, rec_source == 1);
++        settings.flush();
++        return rec_source == 2 ? "Source: IQ blackbox" : rec_source == 1 ? "Source: the screen" : "Source: the FPV stream";
+     }
+     if (id == "record") {
+         if (!rec_on && (self.card_free < 0 || !model.backend.media.video_fresh(now)))
+@@ -582,9 +589,16 @@ void kg_goggles::rows(uint64_t now) {
+     b.erase("calibrate_screen");
+     // Back opens it: the live tile and STATS. The card's recordings are not in it yet.
+     { auto& gallery = b["gallery"]; gallery = {}; gallery.known = gallery.enabled = gallery.action = true; }
+-    kestrel_ui::dvr_source_control(model.backend, true, rec_source_screen);
+-    b["dvr_source"].enabled = !rec_on;
+-    b["dvr_source"].choice_help[1] = "Records the screen - video and HUD, as you see them - with the goggles' own recorder.";
++    kestrel_ui::dvr_source_control(model.backend, true, rec_source == 1);
++    auto& ds = b["dvr_source"];
++    ds.enabled = !rec_on;
++    ds.choice_help[1] = "Records the screen - video and HUD, as you see them - with the goggles' own recorder.";
++    ds.choices.push_back({2, "IQ"});
++    ds.choice_help.push_back("Records per-burst modem telemetry and 4-antenna raw IQ snapshots to FPVOS_IQ/ with live video and HUD off.");
++    if (rec_source == 2) {
++        ds.value = 2;
++        ds.text = "IQ";
++    }
+     b["record"].reason = rec_failure.empty() ? "Starts or stops a recording of what Source says." : rec_failure;
+     if (self.card_free < 0) b["space"].reason = "No card in the goggles.";
+     if (auto fw = b.find("radio_firmware"); fw != b.end()) {
+@@ -829,8 +843,9 @@ int kg_goggles::step() {
      t.connected = state.link.active && state.link.state == gnd::kLinkUp;
      t.mcs = t.connected ? state.link.rx_mcs_val : -1;
      t.frequency_mhz = state.link.tx_freq;
@@ -239,7 +300,17 @@ index 141721a..8611252 100644
          constexpr float scale[] = {0, .5f, 1, 3}; bool moving = false;
          flight_controller.get_hud_offset(b.hud_dx, b.hud_dy, b.hud_bank, scale[model.dynamic], moving);
      } else { flight_controller.reset_hud_motion(); b.hud_dx = b.hud_dy = b.hud_bank = 0; }
-@@ -898,9 +900,13 @@ int kg_goggles::step() {
+@@ -862,7 +877,8 @@ int kg_goggles::step() {
+     }
+     b.media.playback_known = true;
+     b.media.recording_known = true; b.media.recording = rec_on; b.media.recording_id = rec_on ? "goggles" : "";
+-    b.media.recording_direct = rec_on && !rec_source_screen;
++    b.media.recording_direct = rec_on && rec_source == 0;
++    model.show_hud = show_hud && !(rec_on && rec_source == 2 && !model.menu_open);
+     // Every row's words again: a tenth of a second old at most, and at once after a press or a setting.
+     if (rows_soon > 0 || now - rows_at >= kRowsUs) { rows(now); rows_at = now; rows_soon -= rows_soon > 0; }
+ 
+@@ -898,9 +914,13 @@ int kg_goggles::step() {
      view.update(ui_now);
      model.show_hud = show_hud;
      const auto presented = display.presentations;
@@ -256,6 +327,15 @@ index 141721a..8611252 100644
      if (display.presentations != drawn) {
          drawn = display.presentations;
          const auto damage = display.take_damage();
+@@ -1095,7 +1115,7 @@ kg_goggles_state kg_goggles_get_state(const kg_goggles* g) {
+     s.wants_still = g->strip_open() && !m.backend.live_picture && m.backend.media.video_fresh(monotonic_us());
+     s.armed = g->controller.arm_state(monotonic_us());
+     s.hud_shown = g->show_hud && !g->shared;
+-    s.rec_source_screen = g->rec_source_screen;
++    s.rec_source_screen = g->rec_source; // 0: FPV, 1: SCREEN, 2: IQ
+     s.rec_on_arm = m.rec_on_arm;
+     s.rec_indicator = m.rec_indicator;
+     s.quiet_craft_battery = !g->sounds(kestrel_ui::kBeepCraftBattery);
 diff --git a/armod/library.cpp b/armod/library.cpp
 index 5bb2f57..7e23a2a 100644
 --- a/armod/library.cpp
@@ -394,7 +474,7 @@ index 9e2ba12..50f94e8 100644
      if (box == kAll) return no("no box on this kind of machine");
      if (file.empty() || access(file.c_str(), X_OK) != 0) return no("on this kind of computer a program is started from its own file: give the checker --program <file>");
 diff --git a/armod/program.hpp b/armod/program.hpp
-index 4f189c7..034f4d3 100644
+index 4f189c7..208c708 100644
 --- a/armod/program.hpp
 +++ b/armod/program.hpp
 @@ -19,6 +19,7 @@
@@ -405,6 +485,15 @@ index 4f189c7..034f4d3 100644
  #include <string>
  #include <vector>
  
+@@ -31,7 +32,7 @@ struct BoxLimits {
+     size_t most_line = 256u << 10;    // one line of its
+     size_t most_hello = 2048;         // but its hello: the events it has a function for, each named once
+     double hello_ms = 1500;           // to start and say what it answers to
+-    double answer_ms = 1;             // waited for, a picture: in flight its process shares the processors with the
++    double answer_ms = 4;             // waited for, a picture: 4 ms avoids false timeouts on 1.2 GHz N3 (33.3 ms 30fps budget)
+                                       // radio, the video and the tracker, and 4 ms cost the HUD every second picture
+     double late_s = 0.5;              // an answer owed for this long: it is ended
+     int most_owed = 64;               // or this many of them
 @@ -50,7 +51,10 @@ public:
      // The program (a static executable for this machine), started in its box. False: why.
      // file: where the checker read it from. Only a computer that is not Linux uses it: there is no
@@ -426,7 +515,7 @@ index 4f189c7..034f4d3 100644
  extern std::string mod_host_file;
  extern std::string mod_host_other;     // the tests': another program in its place, one that means harm
 diff --git a/armod/scene.cpp b/armod/scene.cpp
-index 301c085..e1fe430 100644
+index 301c085..37f8df4 100644
 --- a/armod/scene.cpp
 +++ b/armod/scene.cpp
 @@ -42,6 +42,14 @@ ModScene::~ModScene() {
@@ -451,7 +540,7 @@ index 301c085..e1fe430 100644
 -        im.w = (int)a;
 -        im.h = (int)b;
 -        im.rgba.assign(shared_->window, shared_->window + n);
-+        const bool cap_512 = flat_triangles <= 4000 && (a > 512 || b > 512);
++        const bool cap_512 = low_ram && (a > 512 || b > 512);
 +        if (cap_512) {
 +            // N3 SoftMesh renders at 960x540: 2x2 box-downsample >512px textures to save 75% texture RAM (up to 7 MiB per 1024px texture).
 +            int cw = (int)a, ch = (int)b;
@@ -503,25 +592,19 @@ index 301c085..e1fe430 100644
      m.done = true;
      return true;
  }
-@@ -575,10 +612,11 @@ const std::vector<ModScene::Placed>& ModScene::place(double t, const ar::Pen& pe
-             p.frame[1] = (int)c.first + std::min(a + 1, (int)last);
-             p.mix = (float)(x - a);
-         }
--        // The nearer, the shorter its edges have to be: no longer than a fifth of the way there.
-+        // The nearer, the shorter its edges have to be: no longer than a fifth of the way there (0.32 on N3 4k-tri budget).
-         const double near = std::max(0.5, p.dist - r);
-+        const double lod_k = most <= 4000 ? 0.32 : 0.2;
-         p.level = 0;
--        for (int q = 1; q < m.levels && m.edge[p.level] * p.size > (p.rising ? std::min(0.2 * near, 0.4 * front.soft) : 0.2 * near); q++) if (m.triangles[q]) p.level = q;
-+        for (int q = 1; q < m.levels && m.edge[p.level] * p.size > (p.rising ? std::min(lod_k * near, 0.4 * front.soft) : lod_k * near); q++) if (m.triangles[q]) p.level = q;
-         std::copy(i.tint, i.tint + 3, p.tint);
-         placed_.push_back(p);
-         return &placed_.back();
 diff --git a/armod/scene.hpp b/armod/scene.hpp
-index 2b3e0f4..9672db4 100644
+index 2b3e0f4..32a4761 100644
 --- a/armod/scene.hpp
 +++ b/armod/scene.hpp
-@@ -98,7 +98,7 @@ public:
+@@ -25,6 +25,7 @@ public:
+     static constexpr size_t kMostBytes = 64u << 20;        // of models and pictures, all together
+     static constexpr int kMostTriangles = 30000;           // a picture (measured: about 4 ms on the VRX Pro)
+     static inline int flat_triangles = 8000;               // with no graphics chip that can: the processor has other work (the checker's has not)
++    static inline bool low_ram = false;                    // cap 3D textures to 512x512 on low-RAM goggles (N3 450 MB)
+     static constexpr int kMostDraws = 150;                 // pieces of one material each (measured on the VRX Pro: 0.03 ms of the processor for each); things of one model are drawn in one
+     static constexpr double kShaderMs = 4;                 // what the mods' own shaders may take of a picture: what is over it is drawn without, the farthest first
+     static constexpr double kCarryS = 0.25;                // a list so late still moves on; after that things stand
+@@ -98,7 +99,7 @@ public:
      bool hidden() const { return hidden_; }
  
      // No model comes any more: they are sent to the graphics chip from now on.
