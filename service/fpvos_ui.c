@@ -634,8 +634,9 @@ static void ui_values(fpvos_ui *ui, const ar8030_osd_screen *screen, uint64_t no
     if (access(rec, F_OK) != 0) ui->rec_us = 0u;
     else if (!ui->rec_us) ui->rec_us = now;
     if (ui->rec_us) d.rec_s = (int)((now - ui->rec_us) / 1000000u);
+    const int src_now = ui->menu.want[FPVOS_ROW_SOURCE] != FPVOS_UI_MENU_UNSET ? (int)ui->menu.want[FPVOS_ROW_SOURCE] : ui->menu.source_default;
     d.rec_stream = ui->srec && fpvos_srec_active(ui->srec);
-    if (ui->srec) fpvos_srec_screen_rec(ui->srec, ui->rec_us != 0u && !d.rec_stream);
+    if (ui->srec) fpvos_srec_screen_rec(ui->srec, ui->rec_us != 0u && !d.rec_stream && src_now != 2);
     const char *why = ui->srec ? fpvos_srec_take_failure(ui->srec) : NULL;
     if (why) snprintf(ui->rec_why, sizeof ui->rec_why, "%s", why), ui->rec_failed_at = now;
     if (ui->rec_failed_at && now - ui->rec_failed_at < 5000000u) memcpy(d.rec_why, ui->rec_why, sizeof d.rec_why);
@@ -972,17 +973,24 @@ static void *ui_thread(void *arg) {
         else if (!sign_at) sign_at = now;
         fpvos_video_show_ui(ui->cfg.video, dji || (sign && now - sign_at >= 600000u) ? FPVOS_UI_SHOWN : FPVOS_UI_UNSEEN);
         const int theme = (int)on[FPVOS_ROW_THEME];
-        /* what the recorder takes, the camera's stream or the screen, and Record on Arm: the preload's to act on */
-        const int from = (on[FPVOS_ROW_SOURCE] != FPVOS_UI_MENU_UNSET ? on[FPVOS_ROW_SOURCE] : ui->menu.source_default) == 0 && ui->srec;
-        if (ui->srec) fpvos_srec_set_audio(ui->srec, on[FPVOS_ROW_AUDIO_REC] != 0);
+        /* what the recorder takes: 0 = FPV stream, 1 = SCREEN, 2 = IQ blackbox */
+        const int src = on[FPVOS_ROW_SOURCE] != FPVOS_UI_MENU_UNSET ? (int)on[FPVOS_ROW_SOURCE] : ui->menu.source_default;
+        const int iq_on = (src == 2);
+        const int from = (src != 1) && ui->srec;
+        const int iq_active = iq_on && ui->rec_us != 0u;
+        if (ui->srec) {
+            fpvos_srec_set_audio(ui->srec, on[FPVOS_ROW_AUDIO_REC] != 0);
+            fpvos_srec_set_suppressed(ui->srec, iq_on);
+        }
         /* the fpvOS HUD draws its own REC: DJI's sign only while that HUD is not drawn */
-        const int flags = from | (on[FPVOS_ROW_REC_ARM] == 1) << 1 | (on[FPVOS_ROW_HUD] && !dji) << 2 | sign << 3;
+        const int flags = from | (on[FPVOS_ROW_REC_ARM] == 1) << 1 | (on[FPVOS_ROW_HUD] && !dji && !iq_active) << 2 | sign << 3 | (iq_active ? 1 << 4 : 0);
         if (flags != flags_was) {
             flags_was = flags;
             ui_flag(ui, TG_FPVOS_REC_SOURCE_FILE, flags & 1);
             ui_flag(ui, TG_FPVOS_REC_ON_ARM_FILE, flags & 2);
             ui_flag(ui, TG_FPVOS_HUD_REC_FILE, flags & 4);
             ui_flag(ui, TG_FPVOS_REC_ONLY_FILE, flags & 8);
+            ui_flag(ui, TG_FPVOS_IQ_REC_FILE, flags & 16);
         }
         const int cancelling = ui->cancelling;
         pthread_mutex_unlock(&ui->st);
@@ -1241,6 +1249,7 @@ static void *ui_thread(void *arg) {
     pthread_mutex_unlock(&sc->mu);
     fpvos_video_claim_keys(ui->cfg.video, FPVOS_KEYS_NONE);
     ui_flag(ui, TG_FPVOS_REC_SOURCE_FILE, 0);
+    ui_flag(ui, TG_FPVOS_IQ_REC_FILE, 0);
     ui_flag(ui, TG_FPVOS_REC_ON_ARM_FILE, 0);
     ui_flag(ui, TG_FPVOS_HUD_REC_FILE, 0);
     ui_flag(ui, TG_FPVOS_REC_ONLY_FILE, 0);

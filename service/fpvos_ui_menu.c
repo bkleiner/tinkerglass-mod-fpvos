@@ -329,7 +329,7 @@ void fpvos_ui_menu_list(const fpvos_ui_menu *m, const fpvos_ui_menu_world *w, in
             add(c, v, v ? t : "OFF");
         }
         break;
-    case FPVOS_ROW_SOURCE: add(c, 0, "FPV"); add(c, 1, "SCREEN"); break;
+    case FPVOS_ROW_SOURCE: add(c, 0, "FPV"); add(c, 1, "SCREEN"); add(c, 2, "IQ"); break;
     case FPVOS_ROW_SYNC: add(c, 0, "OFF"); add(c, 1, "LEAD"); add(c, 2, "LEAD TIGHT"); break;
     case FPVOS_ROW_LICENCE: add(c, 0, "NO"); add(c, 1, "YES"); break;
     case FPVOS_ROW_AREA:

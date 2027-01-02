@@ -89,6 +89,7 @@ fpvos_srec *fpvos_srec_new(const char *r, const char *d, const char *m, uint64_t
 void fpvos_srec_au(fpvos_srec *r, const uint8_t *a, size_t len, int key, uint64_t t) { (void)r, (void)a, (void)len, (void)key, (void)t; }
 void fpvos_srec_audio(fpvos_srec *r, const uint8_t *data, size_t len, int port) { (void)r, (void)data, (void)len, (void)port; }
 void fpvos_srec_set_audio(fpvos_srec *r, int on) { (void)r, (void)on; }
+void fpvos_srec_set_suppressed(fpvos_srec *r, int on) { (void)r, (void)on; }
 int fpvos_srec_wants_audio(fpvos_srec *r) { (void)r; return 0; }
 void fpvos_srec_screen_rec(fpvos_srec *r, int active) { (void)r, (void)active; }
 void fpvos_srec_msp(fpvos_srec *r, uint16_t cmd, const uint8_t *p, size_t len) { (void)r, (void)cmd, (void)p, (void)len; }

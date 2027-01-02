@@ -121,7 +121,7 @@ struct fpvos_ui {
     uint64_t back_down_us, back_buzz_us; /* since when Back is held down, 0: not held; last continuous exit buzz */
     int bar_busy, dji, back_exit_ready;
     int picture_pct, picture_want, fcc; /* as the video and the radio were started with; as chosen */
-    int audio_rec, luma_on, ar_demo, demo_armed;
+    int audio_rec, iq_rec, iq_rec_source, luma_on, ar_demo, demo_armed;
     uint64_t demo_t0_us, demo_last_us, demo_hold_until;
     int pct, temp;
     int left, top, w, h, given; /* the drawings' place and size on the screen; one was taken */
@@ -398,6 +398,11 @@ static void ui_read_page(fpvos_ui *ui) {
     if (audio_on != ui->audio_rec) {
         ui->audio_rec = audio_on;
         fpvos_srec_set_audio(ui->srec, audio_on);
+    }
+    const int iq_on = *fpvos_setting_text(TG_FPVOS_IQ_REC_KEY, line, sizeof line) == '1';
+    if (iq_on != __atomic_load_n(&ui->iq_rec, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&ui->iq_rec, iq_on, __ATOMIC_RELAXED);
+        printf("join: ui: IQ blackbox recording %s\n", iq_on ? "ON" : "OFF");
     }
     const int demo_on = *fpvos_setting_text("ar_demo", line, sizeof line) == '1';
     if (demo_on != __atomic_load_n(&ui->ar_demo, __ATOMIC_RELAXED)) {
@@ -826,9 +831,10 @@ static void ui_values(fpvos_ui *ui, uint64_t now) {
     snprintf(rec, sizeof rec, "%s/fpvos/" TG_FPVOS_RECORDING_FILE, ui->cfg.run_root);
     if (access(rec, F_OK) != 0) ui->rec_us = 0u;
     else if (!ui->rec_us) ui->rec_us = now;
+    const int iq_on = __atomic_load_n(&ui->iq_rec_source, __ATOMIC_RELAXED) != 0 || __atomic_load_n(&ui->iq_rec, __ATOMIC_RELAXED) != 0;
     const int stream = ui->srec && fpvos_srec_active(ui->srec);
-    if (ui->srec) fpvos_srec_screen_rec(ui->srec, ui->rec_us != 0u && !stream);
-    const kg_goggles_recording r = { .recording = ui->rec_us != 0u, .source_screen = !stream, .failure = ui->srec ? fpvos_srec_take_failure(ui->srec) : NULL };
+    if (ui->srec) fpvos_srec_screen_rec(ui->srec, ui->rec_us != 0u && !stream && !iq_on);
+    const kg_goggles_recording r = { .recording = ui->rec_us != 0u, .source_screen = !stream && !iq_on, .failure = ui->srec ? fpvos_srec_take_failure(ui->srec) : NULL };
     kg_goggles_set_recording(ui->kg, &r);
     if (stream) ui_readings(ui, &screen, fresh, now);
 }
@@ -958,13 +964,20 @@ static void ui_follow(fpvos_ui *ui, const kg_goggles_state *s, uint64_t now) {
     if (!sign) sign_at = 0u;
     else if (!sign_at) sign_at = now;
     fpvos_video_show_ui(ui->cfg.video, ui->dji || (sign && now - sign_at >= REC_SIGN_US) ? FPVOS_UI_SHOWN : FPVOS_UI_UNSEEN);
-    const int flags = (!s->rec_source_screen && ui->srec) | (s->rec_on_arm != 0) << 1 | (s->hud_shown && !ui->dji) << 2 | sign << 3;
+    __atomic_store_n(&ui->iq_rec_source, s->rec_source_screen == 2, __ATOMIC_RELAXED);
+    const int iq_on = (s->rec_source_screen == 2) || (__atomic_load_n(&ui->iq_rec, __ATOMIC_RELAXED) != 0);
+    const int iq_active = iq_on && ui->rec_us != 0u;
+    if (ui->srec) fpvos_srec_set_suppressed(ui->srec, iq_on);
+    /* TG_FPVOS_REC_SOURCE_FILE = 1 for both FPV (0) and IQ (2) so DJI's .MOV screen recorder only runs for SCREEN (1). */
+    const int flags = ((s->rec_source_screen != 1 || iq_on) && ui->srec) | (s->rec_on_arm != 0) << 1 |
+                      (s->hud_shown && !ui->dji && !iq_active) << 2 | sign << 3 | (iq_active ? 1 << 4 : 0);
     if (flags != flags_was) {
         flags_was = flags;
         ui_flag(ui, TG_FPVOS_REC_SOURCE_FILE, flags & 1);
         ui_flag(ui, TG_FPVOS_REC_ON_ARM_FILE, flags & 2);
         ui_flag(ui, TG_FPVOS_HUD_REC_FILE, flags & 4);
         ui_flag(ui, TG_FPVOS_REC_ONLY_FILE, flags & 8);
+        ui_flag(ui, TG_FPVOS_IQ_REC_FILE, flags & 16);
     }
     /* Picture Size: the video starts anew with it; FCC Power: so does the radio, which reads it as it is loaded. Once the
      * menu is closed, the page is written, and not in flight, nor just after a link was lost in one. */
@@ -1193,6 +1206,7 @@ static void *ui_thread(void *arg) {
     if (__atomic_load_n(&ui->gone, __ATOMIC_ACQUIRE)) fpvos_video_show_ui(ui->cfg.video, FPVOS_UI_SHOWN);
     fpvos_video_claim_keys(ui->cfg.video, FPVOS_KEYS_NONE);
     ui_flag(ui, TG_FPVOS_REC_SOURCE_FILE, 0);
+    ui_flag(ui, TG_FPVOS_IQ_REC_FILE, 0);
     ui_flag(ui, TG_FPVOS_REC_ON_ARM_FILE, 0);
     ui_flag(ui, TG_FPVOS_HUD_REC_FILE, 0);
     ui_flag(ui, TG_FPVOS_REC_ONLY_FILE, 0);

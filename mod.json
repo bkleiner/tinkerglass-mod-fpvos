@@ -115,6 +115,7 @@
           "service/fpvos_osd_link.c",
           "service/fpvos_hud.c",
           "service/fpvos_streamrec.c",
+          "service/fpvos_iq_rec.c",
           "service/fpvos_ui_air.c",
           "service/fpvos_companion.c",
           "service/fpvos_kestrel.c"
@@ -365,6 +366,13 @@
       "default": true,
       "live": true,
       "help": "Record air-unit mic audio into FPV MP4 and SCREEN MOV when supported."
+    },
+    "iq_record": {
+      "type": "bool",
+      "label": "IQ blackbox recording",
+      "default": false,
+      "live": true,
+      "help": "Record per-burst modem telemetry and 4-antenna raw IQ snapshots to SD card (FPVOS_IQ/) instead of MP4/MOV DVR. Disables HUD/DVR during IQ capture while keeping live video."
     },
     "ar_demo": {
       "type": "bool",

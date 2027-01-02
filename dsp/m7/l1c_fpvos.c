@@ -668,6 +668,10 @@ void s2_l1c_sim_step(void)
             g_mbox.door2_wr0         = g_rx_door2_en ? g_rx_door2_wr0 : 0u;
         }
 
+        if (g_rx_door2_en && g_mbox.door2_wr0 && g_mbox.door2_wr0 != g_rx_door2_wr0) {
+            g_rx_door2_wr0 = g_mbox.door2_wr0;
+        }
+
         if (shm[0] == FIQ_MAGIC_WORD) rxdfe_publish_fiq1(shm, g_mbox.rx_power);
 
         /* 4. Timed TDD TX bursts (one-shot RFC1 or autonomous fpvos_sched). */
@@ -785,7 +789,11 @@ int main(void)
             }
 
             /* Optional FIQ1 ring publisher for non-ring bench commands (`tx-cal`). */
-            if (shm[0] == FIQ_MAGIC_WORD) rxdfe_publish_fiq1(shm, g_mbox.rx_power);
+            if (g_rx_door2_en && g_mbox.door2_wr0 && g_mbox.door2_wr0 != g_rx_door2_wr0) {
+            g_rx_door2_wr0 = g_mbox.door2_wr0;
+        }
+
+        if (shm[0] == FIQ_MAGIC_WORD) rxdfe_publish_fiq1(shm, g_mbox.rx_power);
 
             /* 4. Timed TDD TX bursts (one-shot RFC1 or autonomous fpvos_sched). */
             tx_poll_oneshot(&g_mbox);

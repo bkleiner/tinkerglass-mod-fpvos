@@ -161,10 +161,17 @@ jobs:
             service/fpvos_session.c test/fpvos_supervisor_test.c -o /tmp/fpvos_supervisor_test
           timeout 60 /tmp/fpvos_supervisor_test
           cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -Igen -Itinkerglass/device/sdk \
-            service/fpvos_join.c service/fpvos_session.c service/fpvos_osd_link.c service/fpvos_reply.c service/ar8030_tx.c \
+            service/fpvos_join.c service/fpvos_iq_rec.c service/fpvos_session.c service/fpvos_osd_link.c service/fpvos_reply.c service/ar8030_tx.c \
             service/ar8030_ldpc.c service/ar8030_osd.c service/ar8030_burst.c service/ar8030_rx_wide.c service/ar8030_dsp_rx.c \
             service/open8030_mac.c service/open8030_dev.c test/fpvos_relink_test.c -lm -lpthread -o /tmp/fpvos_relink_test
           timeout 60 /tmp/fpvos_relink_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -Igen \
+            service/fpvos_iq_rec.c test/fpvos_iq_rec_test.c -lm -lpthread -o /tmp/fpvos_iq_rec_test
+          /tmp/fpvos_iq_rec_test
+          rm -rf tmp_iq_rec_test
+          cc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -Igen \
+            test/fpvos_iq_replay.c service/ar8030_burst.c service/ar8030_rx_wide.c \
+            service/ar8030_dsp_rx.c service/ar8030_ldpc.c -lm -o /tmp/fpvos_iq_replay
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -Igen -Itinkerglass/device/sdk \
             test/fpvos_hud_test.c -lpthread -o /tmp/fpvos_hud_test
           timeout 60 /tmp/fpvos_hud_test

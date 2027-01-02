@@ -19,6 +19,7 @@
 #include "s2/s2_vfp_aeabi.h"
 #include "../../gen/tg_fpvos_contract.h"
 #include "../../include/fpvos_cp_mrc.h"
+#include "../../include/fpvos_iq_rec.h"
 
 _Static_assert((uint32_t)TG_S2DSP_CP_MRC_MAGIC == FPVOS_CP_MRC_MAGIC, "cp_mrc_magic mismatch");
 _Static_assert((uint32_t)TG_S2DSP_CP_CTRL_GLOBAL == FPVOS_CP_CTRL_GLOBAL, "cp_ctrl_global mismatch");
@@ -341,6 +342,30 @@ static void handle_header(uint32_t flags)
     if (hout.irc_active) g_ctrl.irc_used_cnt = g_ctrl.irc_used_cnt + 1u;
 }
 
+static void handle_iq_pack(void)
+{
+    const uint32_t t0 = cm7_cycles();
+    const uint32_t src = g_ctrl.req_iq_src;
+    const uint32_t ring_words = g_ctrl.req_iq_ring_words;
+    const uint32_t scan_start = g_ctrl.req_iq_scan_start;
+    const uint32_t scan_count = g_ctrl.req_iq_scan_count ? g_ctrl.req_iq_scan_count : g_ctrl.req_iq_count;
+    const uint32_t start = g_ctrl.req_iq_start;
+    const uint32_t count = g_ctrl.req_iq_count;
+    const uint32_t dst = g_ctrl.req_iq_dst;
+    uint32_t sh = 0u, pk = 0u;
+    if (ring_words && count && src && dst) {
+        fpvos_iq_pack_iq88_ring_ex(
+            S2_PHYS_PTR(const uint32_t, src),
+            ring_words, scan_start, scan_count, start, count,
+            S2_PHYS_PTR(uint8_t, dst),
+            &sh, &pk);
+    }
+    cm7_dsb();
+    g_ctrl.out_iq_shift = sh;
+    g_ctrl.out_iq_peak  = pk;
+    g_ctrl.out_iq_cyc   = (uint32_t)(cm7_cycles() - t0);
+}
+
 static void cp_clk_init_624(void)
 {
     /* Match stock cp_bllk SystemInit (0x399c -> 0xb8cc(1)): 1248 MHz / 2 = 624 MHz.
@@ -385,8 +410,9 @@ void s2_cp_sim_step(void)
     const uint32_t req = g_ctrl.req_seq;
     if (req != g_cp_sim_seen_seq) {
         const uint32_t flags = g_ctrl.req_flags;
-        if (flags & FPVOS_CP_REQ_RESET)       handle_reset();
-        else if (flags & FPVOS_CP_REQ_HEADER) handle_header(flags);
+        if (flags & FPVOS_CP_REQ_RESET)        handle_reset();
+        else if (flags & FPVOS_CP_REQ_HEADER)  handle_header(flags);
+        else if (flags & FPVOS_CP_REQ_IQ_PACK) handle_iq_pack();
         g_cp_sim_seen_seq = req;
         cm7_dsb();
         g_ctrl.ack_seq = g_cp_sim_seen_seq;
@@ -423,8 +449,9 @@ int main(void)
         const uint32_t req = g_ctrl.req_seq;
         if (req != seen_seq) {
             const uint32_t flags = g_ctrl.req_flags;
-            if (flags & FPVOS_CP_REQ_RESET)       handle_reset();
-            else if (flags & FPVOS_CP_REQ_HEADER) handle_header(flags);
+            if (flags & FPVOS_CP_REQ_RESET)        handle_reset();
+            else if (flags & FPVOS_CP_REQ_HEADER)  handle_header(flags);
+            else if (flags & FPVOS_CP_REQ_IQ_PACK) handle_iq_pack();
             seen_seq = req;
             cm7_dsb();
             g_ctrl.ack_seq = seen_seq;

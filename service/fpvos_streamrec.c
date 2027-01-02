@@ -105,7 +105,7 @@ struct fpvos_srec {
     const char *failure; /* refuse()'s, until the HUD takes it */
     int quit;
     int on, waiting;                            /* atomics, for the caller's thread */
-    int audio_want, audio_on, screen_want;      /* atomics: menu switch; active recording wants mic; SCREEN rec running */
+    int audio_want, audio_on, screen_want, suppressed; /* atomics: menu switch; active recording wants mic; SCREEN rec running; IQ mode */
 
     /* the writer thread's from here */
     int fd;
@@ -1330,7 +1330,7 @@ static void *writer(void *arg)
         if (dropped) printf("join: record: the card is too slow, %u pictures left out\n", dropped);
         if (!quit && now - looked >= POLL_US) {
             looked = now;
-            const int want = access(r->request, F_OK) == 0, on = __atomic_load_n(&r->on, __ATOMIC_ACQUIRE);
+            const int want = !__atomic_load_n(&r->suppressed, __ATOMIC_ACQUIRE) && access(r->request, F_OK) == 0, on = __atomic_load_n(&r->on, __ATOMIC_ACQUIRE);
             if (want && !on) {
                 if (!card_there(r->mount)) refuse(r, "no SD card");
                 else if (make_dirs(r->dir), !room(r)) refuse(r, "the SD card is full");
@@ -1502,6 +1502,12 @@ void fpvos_srec_set_audio(fpvos_srec *r, int on)
 {
     if (!r) return;
     __atomic_store_n(&r->audio_want, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+void fpvos_srec_set_suppressed(fpvos_srec *r, int on)
+{
+    if (!r) return;
+    __atomic_store_n(&r->suppressed, on ? 1 : 0, __ATOMIC_RELEASE);
 }
 
 void fpvos_srec_audio(fpvos_srec *r, const uint8_t *data, size_t len, int port)

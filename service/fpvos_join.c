@@ -44,6 +44,7 @@
 #include "fpvos_reply.h"
 #include "fpvos_osd_link.h"
 #include "fpvos_fall.h"
+#include "fpvos_iq_rec.h"
 #include "fpvos_hud.h"
 #include "fpvos_peek.h"
 #include "fpvos_rx.h"
@@ -234,6 +235,9 @@ typedef struct {
     FILE            *dump_f;
     uint32_t         dump_left, dump_cnt;
     const char      *ring_path;     /* FPVOS_JOIN_RING: keep the last ring_n raw FIQ slots in RAM */
+    fpvos_iq_rec    *iqrec;         /* IQ Blackbox SD-card recorder (rxlog + 4-ant snapshots) */
+    int              iq_rec_want;   /* __atomic: 1 while IQ Blackbox mode is active */
+    int              iq_rec_sent;   /* last state sent to AP via S2_DUPLEX_OP_IQ_REC */
     uint8_t         *iqring;
     uint32_t         ring_n, ring_head, ring_on;
     int              ring_bad;      /* FPVOS_JOIN_RING_BAD=N: record only once N % of a second's blocks fail */
@@ -987,8 +991,57 @@ static void join_width(join_ctx *c, uint64_t now, const fpvos_rx_stats *st, int 
     pthread_mutex_unlock(&c->s_mu);
 }
 
+/* Poll IQ Blackbox recording state (FPVOS_IQ_REC=1 or run/fpvos/iq_rec from UI). */
+static void join_iq_rec_poll(join_ctx *c) {
+    char flag[320];
+    int want = getenv("FPVOS_IQ_REC") != NULL && *getenv("FPVOS_IQ_REC") != '0';
+    if (!want && c->session) {
+        snprintf(flag, sizeof flag, "%s/fpvos/" TG_FPVOS_IQ_REC_FILE, fpvos_run_root());
+        want = access(flag, F_OK) == 0;
+    }
+    const int active = c->iqrec && fpvos_iq_rec_active(c->iqrec);
+    if (want && !active) {
+        const char *dir = getenv("FPVOS_IQ_REC_DIR");
+        if (!c->iqrec) c->iqrec = fpvos_iq_rec_new(dir, dir ? NULL : TG_FPVOS_CARD_MOUNT, 32u);
+        if (c->iqrec) {
+            const uint32_t flags = (c->comb_ants == 4 ? 1u : 0u) | (1u << 1) | (1u << 2) | (TG_S2DSP_BOARD_N3 ? 8u : 0u);
+            pthread_mutex_lock(&c->s_mu);
+            const uint32_t air_id = c->link.have_air
+                ? ((uint32_t)c->link.air[0] << 24 | (uint32_t)c->link.air[1] << 16 | (uint32_t)c->link.air[2] << 8 | c->link.air[3])
+                : 0u;
+            const uint32_t gnd_id = (uint32_t)c->link.ground[0] << 24 | (uint32_t)c->link.ground[1] << 16 |
+                                    (uint32_t)c->link.ground[2] << 8 | c->link.ground[3];
+            pthread_mutex_unlock(&c->s_mu);
+            if (fpvos_iq_rec_start(c->iqrec, air_id, gnd_id, flags, FPVOS_IQ_TRIG_DEFAULT,
+                                   TG_S2DSP_BOARD_N3 ? "zv300" : "zv902") == 0) {
+                fpvos_iq_rec_stats st;
+                fpvos_iq_rec_get_stats(c->iqrec, &st);
+                printf("join: iq_rec: started %s\n", st.path);
+                __atomic_store_n(&c->iq_rec_want, 1, __ATOMIC_RELEASE);
+            } else {
+                const char *why = fpvos_iq_rec_take_failure(c->iqrec);
+                printf("join: iq_rec: refused (%s)\n", why ? why : "error");
+                if (c->session) {
+                    char sreq[320];
+                    snprintf(sreq, sizeof sreq, "%s/fpvos/" TG_FPVOS_STREAM_REC_FILE, fpvos_run_root());
+                    (void)unlink(sreq);
+                }
+            }
+        }
+    } else if (!want && active) {
+        __atomic_store_n(&c->iq_rec_want, 0, __ATOMIC_RELEASE);
+        fpvos_iq_rec_stop(c->iqrec);
+        fpvos_iq_rec_stats st;
+        fpvos_iq_rec_get_stats(c->iqrec, &st);
+        printf("join: iq_rec: stopped (%llu rxlog, %llu snaps, %llu bytes, %llu dropped)\n",
+               (unsigned long long)st.rxlog_written, (unsigned long long)st.snaps_written,
+               (unsigned long long)st.bytes_written, (unsigned long long)st.dropped_bytes);
+    }
+}
+
 /* The setting, while the session runs */
 static void join_width_setting(join_ctx *c) {
+    join_iq_rec_poll(c);
     const int most = fpvos_setting_width();
     if ((!c->session && !getenv("FPVOS_AIR")) || c->widths.fixed || !c->widths.most || most == c->widths.most) return;
     printf("join: width: up to %d MHz from now on\n", most);
@@ -1628,12 +1681,87 @@ static void join_peek_slot(join_ctx *c, const uint8_t *slot) {
     __atomic_store_n(&c->peek.head, c->peek.head + 1u, __ATOMIC_RELEASE);
 }
 
+static void join_iq_rxlog_from_slot(join_ctx *c, const uint8_t *slot, uint64_t now_us) {
+    static const int8_t k_mcs[FPVOS_BURST_RATES + 1] = { -99, 6, 8, 3, 5, 0, -1, 10 };
+    const uint32_t *sw = (const uint32_t *)(const void *)slot;
+    const uint32_t *num = sw + 16u;
+    const uint32_t *h = num + FPVOS_BURST_HEAD;
+    const uint32_t rate = h[FPVOS_BURST_H_RATE];
+    const uint32_t pairs = h[FPVOS_BURST_H_PAIRS];
+    fpvos_iq_rxlog l;
+    memset(&l, 0, sizeof l);
+    l.seq      = sw[0];
+    l.bb_end   = sw[3];
+    l.mhz      = (uint8_t)(sw[6] & 0xffu);
+    l.channel  = c->on_air;
+    l.rate     = (uint8_t)(rate <= FPVOS_BURST_RATES ? rate : 0u);
+    l.mcs      = k_mcs[l.rate];
+    l.half     = (uint8_t)(h[FPVOS_BURST_H_HALF] & 1u);
+    l.pairs    = (uint8_t)(pairs <= FPVOS_BURST_PAIRS ? pairs : 0u);
+    l.overruns = (uint16_t)(sw[14] & 0xffffu);
+    l.missed   = (uint16_t)(sw[9] & 0xffffu);
+    l.cfo_step = (int32_t)sw[8];
+    l.sfo_q32  = __atomic_load_n(&c->sfo_q32, __ATOMIC_RELAXED);
+    l.bend_word = c->burst_bend;
+    l.rx_power[0] = sw[12];
+    l.rx_power[1] = sw[13];
+    l.snr_db   = (int8_t)((sw[15] >> 24) & 0xffu);
+    const uint32_t tpc = __atomic_load_n(&c->tpc_report, __ATOMIC_RELAXED);
+    l.tx_pwr_hdb = (int16_t)(tpc & 0xffu);
+    const uint32_t levels = __atomic_load_n(&c->ant_levels, __ATOMIC_RELAXED);
+    const uint32_t ant_div = __atomic_load_n(&c->ant_div, __ATOMIC_RELAXED);
+    l.ant_probe_active = (uint8_t)((ant_div >> 24) != 0u);
+    l.comb_excl_mask = (uint8_t)(c->comb_excl & 0x0fu);
+    for (int i = 0; i < 4; i++) {
+        l.gain_step[i] = (uint8_t)((c->gain_tlm[i] >> 24) & 0x7fu);
+        if ((c->gain_tlm[i] >> 23) & 1u) l.lna_bypass_mask |= (uint8_t)(1u << i);
+        l.ant_phys[i] = (uint8_t)((ant_div >> (4 * i)) & 0x0fu);
+        l.ant_dbm[i]  = (int8_t)((int)((levels >> (8 * i)) & 0xffu) - 128);
+        const uint32_t cw = i < 2 ? c->comb_tlm : c->comb_tlm2;
+        l.comb_w_q15[i] = (uint16_t)((cw >> (16 * (i & 1))) & 0xffffu);
+    }
+    if (l.rate && l.pairs) {
+        uint32_t took = 0u, fail = 0u;
+        for (uint32_t p = 0u; p < l.pairs; p++) {
+            took += fpvos_burst_took(h[FPVOS_BURST_H_FAILS + p]);
+            if (fpvos_burst_fails(h[FPVOS_BURST_H_FAILS + p])) fail++;
+        }
+        l.passes = (uint8_t)(took < 255u ? took : 255u);
+        l.failed_pairs = (uint8_t)fail;
+        const int32_t all = (int32_t)num[FPVOS_BURST_ALL];
+        if (all > 0) {
+            int fit = (int)((100ll * (int32_t)num[FPVOS_BURST_ALONG]) / all);
+            l.sym0_fit_pct = (uint8_t)(fit < 0 ? 0 : fit > 255 ? 255 : fit);
+        }
+        fpvos_wide_track wt;
+        memset(&wt, 0, sizeof wt);
+        if (fpvos_wide_shape_of(l.mhz, &wt.s) == 0) {
+            wt.at = sw[4];
+            l.late_q4 = fpvos_wide_late(&wt, num);
+            const double due = 16.0 * (wt.s.row / FPVOS_BURST_TONES) * (int32_t)num[FPVOS_BURST_DUE];
+            for (uint32_t s = 0u; s < FPVOS_BURST_HALF; s++) {
+                const uint32_t *p = num + FPVOS_BURST_SUMS + 4u * (s + (l.half ? FPVOS_BURST_HALF : 0u));
+                const double x = (int32_t)p[0], y = (int32_t)p[1];
+                const double by = (double)(1u << fpvos_eased(num, s + (l.half ? FPVOS_BURST_HALF : 0u)));
+                const double sz = due > 0.0 ? 64.0 * by * by * (x * x + y * y) / (due * due) : 0.0;
+                uint8_t q = 0u;
+                while (q < 15u && (q + 0.5) * (q + 0.5) < sz) q++;
+                l.pilot_size[s] = q;
+                l.pilot_angle[s] = (uint8_t)(((uint32_t)fpvos_angle((int32_t)p[0], (int32_t)p[1]) + 0x08000000u) >> 28);
+            }
+        }
+    }
+    fpvos_iq_rec_put_rxlog(c->iqrec, &l, now_us);
+}
+
 static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     join_ctx *c = (join_ctx *)ctx;
     uint32_t mark;
     memcpy(&mark, slot + 24u, 4u);
     const int wide = (mark & 0xff000000u) == S2_FIQ_WIDE; /* not for the receiver */
-    if (!wide) join_enqueue(c, slot);
+    const int iq_snap = (mark & 0xff000000u) == S2_FIQ_IQ_SNAP;
+    if (!wide && !iq_snap) join_enqueue(c, slot);
+    if (iq_snap && c->iqrec) fpvos_iq_rec_put_usb_slot(c->iqrec, slot, join_now_us());
     s2_sched_tlm_from_slot(slot, &c->tlm);
     c->tlm_valid = 1;
     memcpy(c->gain_tlm, slot + S2_FIQ_RXGAIN_OFF, 8u);
@@ -1679,7 +1807,26 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
     memcpy(&say, slot + S2_FIQ_KEYS_OFF, sizeof say);
     __atomic_store_n(&c->keys_report, say, __ATOMIC_RELAXED);
     if (c->say_step == SAY_NEWS && c->say_done) c->packet = (uint8_t)(say >> 16);
-    if (len == S2_FIQ_WORDS_BYTES) memcpy(&c->track, slot + S2_FIQ_WORDS_OFF + 12u, 4u);
+    if (len == S2_FIQ_WORDS_BYTES) {
+        memcpy(&c->track, slot + S2_FIQ_WORDS_OFF + 12u, 4u);
+        if (c->iqrec && fpvos_iq_rec_active(c->iqrec)) {
+            const uint32_t *sw = (const uint32_t *)(const void *)slot;
+            fpvos_iq_rxlog l5;
+            memset(&l5, 0, sizeof l5);
+            l5.seq     = sw[0];
+            l5.bb_end  = sw[3];
+            l5.mhz     = 5u;
+            l5.channel = c->on_air;
+            l5.mcs     = -99;
+            l5.cfo_step = (int32_t)sw[8];
+            const uint32_t levels = __atomic_load_n(&c->ant_levels, __ATOMIC_RELAXED);
+            for (int i = 0; i < 4; i++) {
+                l5.gain_step[i] = (uint8_t)((c->gain_tlm[i] >> 24) & 0x7fu);
+                l5.ant_dbm[i]   = (int8_t)((int)((levels >> (8 * i)) & 0xffu) - 128);
+            }
+            fpvos_iq_rec_put_rxlog(c->iqrec, &l5, join_now_us());
+        }
+    }
     if (len == S2_FIQ_BURST_BYTES) {
         memcpy(c->burst_head, slot, sizeof c->burst_head);
         memcpy(&c->burst_bend, slot + 64u + 4u * FPVOS_BURST_BEND, sizeof c->burst_bend);
@@ -1687,6 +1834,7 @@ static int join_fiq_cb(const uint8_t *slot, void *ctx) {
         join_gap_slot(c);
         join_fall_slot(c, slot);
         join_peek_slot(c, slot);
+        if (c->iqrec && fpvos_iq_rec_active(c->iqrec)) join_iq_rxlog_from_slot(c, slot, join_now_us());
     }
     if (__atomic_load_n(&c->ring_on, __ATOMIC_ACQUIRE) && len != S2_FIQ_BINS_BYTES && len != S2_FIQ_WORDS_BYTES &&
         len != S2_FIQ_SEEK_BYTES && len != S2_FIQ_BURST_BYTES && (c->probe_width < 20 || wide) &&
@@ -2035,6 +2183,16 @@ static int join_pull_cb(void *ctx, s2_duplex_pkt *pk) {
         pk->op = S2_DUPLEX_OP_RXGAIN;
         pk->a0 = c->gain_bench;
         pk->a1 = c->gain_down;
+        pthread_mutex_unlock(&c->a_mu);
+        c->last_pkt_us = now;
+        return 1;
+    }
+    const int iq_want = __atomic_load_n(&c->iq_rec_want, __ATOMIC_ACQUIRE);
+    if (iq_want != c->iq_rec_sent) {
+        c->iq_rec_sent = iq_want;
+        pk->op = S2_DUPLEX_OP_IQ_REC;
+        pk->a0 = (uint32_t)(iq_want != 0);
+        pk->a1 = FPVOS_IQ_TRIG_DEFAULT;
         pthread_mutex_unlock(&c->a_mu);
         c->last_pkt_us = now;
         return 1;
@@ -3091,6 +3249,7 @@ static void join_link_new(join_ctx *c, const join_ctx *fresh, const uint8_t grou
     c->audio_sent = -1;
     c->audio_run = 0;
     c->max_bw_sent = -1;
+    c->iq_rec_sent = 0;
     c->max_bw_run = 0;
     c->set.known = 0; /* what it was told stays, as over a new start (join_told()) */
     c->set.infos = 0u;
@@ -3310,6 +3469,7 @@ int cmd_join(int argc, char **argv) {
         }
     }
     g_jp_on = getenv("FPVOS_JOIN_PROF") != NULL;
+    join_iq_rec_poll(c);
 
     if (c->free_run && live && (secs == 0u || secs > 3u)) {
         fprintf(stderr, "join: --free-run with --live-tx requires --seconds=1..3 (bench scheduler test)\n");
@@ -3887,6 +4047,8 @@ again: /* here for every link of a session */
     }
     fpvos_ui_stop(c->ui); /* before the video closes */
     c->ui = NULL;
+    fpvos_iq_rec_free(c->iqrec);
+    c->iqrec = NULL;
     fpvos_hud_leave();
     /* First of all the stock radio: nothing that can go wrong below may leave ours running. */
     fprintf(stderr, "fpvos_view: restoring stock O4 radio...\n");

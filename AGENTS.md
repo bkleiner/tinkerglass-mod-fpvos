@@ -28,7 +28,7 @@
 | `service/` | Out-of-process `fpvos_view` binary (session supervisor, radio loader, Open8030 MAC, video/HUD, Kestrel UI & Companion) |
 | `dsp/` | Sparrow2 CEVA-XC DSP & Cortex-M7 bridge sources / assembler tooling |
 | `test/` | Host C unit tests (`cc -std=c11 -Wall -Wextra -Werror`), and the simulated link: the modem's own firmware on the PC (`fpvos_twin.sh`, Linux) |
-| `docs/` | `architecture.md` (how it works, air interface), `status.md` (state, how to run it, open items), `n3.md` (Goggles N3) and `tx_power_and_cal.md` (transmit power) |
+| `docs/` | `architecture.md` (how it works, air interface), `status.md` (state, how to run it, open items), `n3.md` (Goggles N3), `tx_power_and_cal.md` (transmit power), and `iq_analysis.md` (IQ Blackbox analysis, log correlation, and video reconstruction) |
 
 ## Verification before committing
 

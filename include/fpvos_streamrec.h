@@ -51,6 +51,9 @@ void fpvos_srec_readings(fpvos_srec *r, const fpvos_ui_hud_data *d, const fpvos_
 /* Enable or disable recording the air unit's microphone (takes effect at the next recording). */
 void fpvos_srec_set_audio(fpvos_srec *r, int on);
 
+/* Suppress MP4 stream recording (e.g. when DVR Source is IQ blackbox mode). */
+void fpvos_srec_set_suppressed(fpvos_srec *r, int on);
+
 /* One stock air-unit audio packet (8-byte header + G.726LE payload, from port 2 or port 3). Copied; never blocks. */
 void fpvos_srec_audio(fpvos_srec *r, const uint8_t *data, size_t len, int port);
 

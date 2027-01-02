@@ -278,6 +278,8 @@ void s2_sched_tlm_from_slot(const uint8_t slot[S2_FIQ_SLOT_BYTES], s2_sched_tlm 
 #define S2_RXGAIN_AUTO       0xffffffffu
 #define S2_DUPLEX_OP_WIDE    10u /* bench, our own L1C only: a0 = 1: one antenna at 22.4 MS/s, 4 ms at a time, 2: at 44.8, 2 ms at a
                                   * time, in 6 slots (S2_FIQ_WIDE in word 6); 0: back. a1: the analog filter's setting (FPVOS_L1C_LPF_MULT_*), 0: the rate's own */
+#define S2_DUPLEX_OP_IQ_REC  11u /* IQ Blackbox mode: a0 = 1 enable / 0 disable, a1 = FPVOS_IQ_TRIG_* mask */
+#define S2_FIQ_IQ_SNAP       0x51000000u /* IQ Blackbox 64 KiB snapshot chunk (fpvos_iq_rec.h) */
 #define S2_WIDE_QUAD         4u          /* | into a0: all four antennas at 16 bit, a ring each (the 0x52110000 capture): 2 ms at 22.4 MS/s, 1 ms at 44.8 */
 #define S2_WIDE_PACKED       8u          /* | into a0: all four at 8 bit, {I0, Q0 .. I3, Q3} a sample, through the ring as it is: 4 ms or 2 ms */
 #define S2_FIQ_WIDE          0x57000000u /* | part (0..5) << 8 | antenna; word 7 = bytes, 8 = the clock at the end, 9 = the next

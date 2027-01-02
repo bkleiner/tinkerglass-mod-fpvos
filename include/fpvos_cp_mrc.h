@@ -58,6 +58,7 @@
 /* CP request bitmask (written by AP before incrementing req_seq). */
 #define FPVOS_CP_REQ_RESET        (1u << 0) /* reset state for new width/session */
 #define FPVOS_CP_REQ_HEADER       (1u << 1) /* estimate H[a][k] from Y_head[3][4][tones] + build W_BUF */
+#define FPVOS_CP_REQ_IQ_PACK      (1u << 2) /* pack 1 antenna circular DOOR2 ring span -> 8+8-bit IQ88 */
 
 /* Mode flags in req_flags[31:16]. */
 #define FPVOS_CP_F_IRC            (1u << 16) /* enable 4x4 regularized MMSE-IRC (else diagonal inverse-noise MRC) */
@@ -155,6 +156,18 @@ struct fpvos_cp_ctrl {
     uint32_t out_spur;                  /* CP -> AP: d0 | (d1 << 16) in [13..431], 0 = off */
     uint32_t out_sym0_eo_q8;            /* CP -> AP: sym0 even/odd power ratio in Q8 (sat 0xffff) */
     uint32_t out_bad_tones;             /* CP -> AP: count of downweighted 8-tone groups */
+
+    /* IQ Blackbox 8+8-bit saturating packer job (FPVOS_CP_REQ_IQ_PACK; appended, preserves offsets). */
+    uint32_t req_iq_src;                /* SHARERAM base of this antenna's circular DOOR2 ring */
+    uint32_t req_iq_ring_words;         /* ring length in 32-bit ci16 samples (e.g. 71680) */
+    uint32_t req_iq_scan_start;         /* full-burst start index for uniform per-antenna peak scan */
+    uint32_t req_iq_scan_count;         /* full-burst sample count (e.g. 61440) */
+    uint32_t req_iq_start;              /* chunk start sample index in [0 .. ring_words - 1] */
+    uint32_t req_iq_count;              /* chunk samples to pack (e.g. 30720 -> 61440 B) */
+    uint32_t req_iq_dst;                /* SHARERAM destination (e.g. AP_BOUNCE_BASE + 64) */
+    uint32_t out_iq_shift;              /* shift used: int8 v -> int16 (v << shift) */
+    uint32_t out_iq_peak;               /* max(|I|, |Q|) before shift (16-bit scale) */
+    uint32_t out_iq_cyc;                /* DWT cycles spent packing */
 };
 
 /*

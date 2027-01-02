@@ -62,6 +62,9 @@
 #define TG_FPVOS_HUD_REC_FILE "hud_rec"
 #define TG_FPVOS_REC_ONLY_FILE "rec_only"
 #define TG_FPVOS_STREAM_REC_FILE "stream_rec"
+#define TG_FPVOS_IQ_REC_KEY "iq_record"
+#define TG_FPVOS_IQ_REC_FILE "iq_rec"
+#define TG_FPVOS_IQ_REC_DIR "/mnt/media_rw/sdcard0/FPVOS_IQ"
 #define TG_FPVOS_RECORD_MAX_BYTES 3758096384
 #define TG_FPVOS_CARD_MOUNT "/mnt/media_rw/sdcard0"
 #define TG_FPVOS_CARD_MEDIA_DIR "/mnt/media_rw/sdcard0/DCIM/100MEDIA"

@@ -31,6 +31,7 @@
 #include "../../include/fpvos_cp_mrc.h"
 #include "../../include/fpvos_ease.h"
 #include "../../include/fpvos_harq.h"
+#include "../../include/fpvos_iq_rec.h"
 #include "../../include/fpvos_l1c_lite.h"
 #include "../../include/fpvos_peek.h"
 #include "../../include/fpvos_reply_loop.h"
@@ -171,6 +172,20 @@
 #define DUPLEX_OP_BINS      8u
 #define DUPLEX_OP_SAY       9u
 #define DUPLEX_OP_WIDE      10u /* FPVOS_BURST_ORDER_SHIFT; bench: a0 = 1: 22.4 MS/s, 2: 44.8, in pieces of one ring; 0: back; | WIDE_QUAD, WIDE_PACKED */
+#define DUPLEX_OP_IQ_REC    11u /* IQ Blackbox mode: a0 = 1 enable / 0 disable, a1 = FPVOS_IQ_TRIG_* mask */
+#define FIQ_IQ_SNAP         0x51000000u
+
+static struct {
+    uint32_t on, trig_mask, pending_trig;
+    uint32_t snap_id, last_snap_ms;
+    uint32_t active, frozen;
+    uint32_t part, total;
+    uint32_t cp_busy, cp_seq, cp_part, cp_ping;
+    uint32_t ready, ready_part, ready_ping, ready_shift, ready_peak;
+    uint32_t start_word, ring_wr_end, bb_end, burst_at_q4;
+    uint32_t snap_trig, snap_cfo, snap_bend, snap_mcs, snap_mhz, snap_ants;
+    uint32_t burst_failed, burst_passes, burst_pairs;
+} g_iq;
 #define DUPLEX_MAX_CHUNK    16384u
 #define DUPLEX_CONTINUOUS   0xffffffffu
 #define DUPLEX_RX_ARM       17408u /* 17 x 1024 B >= 16 B hdr + 16384 B payload */
@@ -2222,6 +2237,11 @@ static uint32_t duplex_poll(uint32_t max_pkts) {
                 g_wide_lpf = h.a1;
             }
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
+        } else if (h.cmd == DUPLEX_OP_IQ_REC) {
+            g_iq.on = h.a0 != 0u ? 1u : 0u;
+            g_iq.trig_mask = h.a1 ? h.a1 : FPVOS_IQ_TRIG_DEFAULT;
+            if (!g_iq.on) g_iq.pending_trig = 0u;
+            (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
         } else if (h.cmd == DUPLEX_OP_END) {
             g_duplex_end = 1u;
             (void)s2_dwc3_bulk_rx_arm(&g_usb, DUPLEX_RX_ARM);
@@ -2785,6 +2805,211 @@ static uint32_t burst_reply_first(uint32_t *frac) {
     return fpvos_wide_reply(&t, g_b.after, frac);
 }
 
+/* ---- Zero-compromise IQ Blackbox gap-frozen 4-antenna snapshot engine ----
+ * Freezes DOOR2 right after symbol 26 finishes (during the 2.65 ms inter-burst dead gap),
+ * pipelines CP 8+8-bit IQ packing into AP_BOUNCE_BASE ping-pong slots with DWC3 USB3 zero-copy DMA,
+ * and re-arms DOOR2 >= 450 us before the next burst so zero bursts are lost on Goggles 3. */
+static int32_t burst_us_to(uint32_t at);
+
+static void iq_door2_unfreeze(void) {
+    if (!g_iq.frozen) return;
+    /* Re-arm DOOR2 with identical 4-lane long-ring config (mirrors rxdfe_door2_arm completely). */
+    const uint32_t ring = g_b.ring ? g_b.ring : (uint32_t)TG_S2DSP_RXDFE_DOOR2_RING_WORDS_LONG;
+    REG32(WIDE_DOOR2 + 0xd0u) = 0u;
+    REG32(WIDE_DOOR2 + 0x24u) = 0u;
+    REG32(WIDE_DOOR2 + 0xd8u) = 0u;
+    REG32(WIDE_DOOR2 + 0xdcu) = 0u;
+    REG32(WIDE_DOOR2 + 0x48u) = 0u;
+    for (uint32_t off = 0x4cu; off <= 0x88u; off += 4u) REG32(WIDE_DOOR2 + off) = 0u;
+    REG32(WIDE_DOOR2 + 0x8cu) = 0u;
+    for (uint32_t off = 0x90u; off <= 0xccu; off += 4u) REG32(WIDE_DOOR2 + off) = 0x0090u;
+    REG32(WIDE_DOOR2 + 0x18u) = 0x0fu;
+    REG32(WIDE_DOOR2 + 0x10u) = 0x0au;
+    REG32(WIDE_DOOR2 + 0x14u) = 0u;
+    for (uint32_t l = 0u; l < 4u; l++) {
+        REG32(WIDE_DOOR2 + 0x28u + 8u * l) = fpvos_l1c_door2_lane_addr_word(IQ_RING_BASE, l, DOOR2_LANE_STRIDE);
+        REG32(WIDE_DOOR2 + 0x2cu + 8u * l) = ring;
+    }
+    REG32(WIDE_DOOR2 + 0x24u) = fpvos_l1c_door2_ctl(0x0fu, FPVOS_L1C_DOOR2_BURST_20M);
+    REG32(WIDE_DOOR2 + 0xd0u) = 1u;
+    cm7_dsb();
+    cm7_isb();
+    const uint32_t wr0 = REG32(DOOR2_WR_CNT);
+    g_d2_wr0 = wr0;
+    volatile struct fpvos_l1c_mbox *mb = S2_PHYS_PTR(volatile struct fpvos_l1c_mbox, TG_S2DSP_L1C_DTCM_GLOBAL);
+    mb->door2_wr0 = wr0;
+    /* Wait up to 300 us for DOOR2's first DMA beat so g_b.place is measured on a running ring. */
+    const uint32_t t0 = bb_now();
+    while (REG32(DOOR2_WR_CNT) == wr0 && bb_since(t0) < 36864u) {
+        (void)s2_dwc3_poll(&g_usb);
+    }
+    /* Measure g_b.place over 16 samples (same max-phase rule as burst_clock()). */
+    uint32_t first = 0u;
+    int32_t most = 0;
+    for (uint32_t n = 0u; n < 16u; n++) {
+        const uint32_t c0 = REG32(DOOR2_WR_CNT) - wr0, now = burst_now(), off = c0 % ring;
+        const uint32_t p = (off + ring - now % ring) % ring;
+        if (n == 0u) first = p;
+        int32_t d = (int32_t)((p + ring - first) % ring);
+        if (d >= (int32_t)ring / 2) d -= (int32_t)ring;
+        if (d > most) most = d;
+    }
+    g_b.place = (first + ring + (uint32_t)(most + 1)) % ring & ~7u;
+    g_iq.frozen = 0u;
+}
+
+static void iq_snap_abort(void) {
+    if (g_iq.cp_busy) {
+        (void)cp_wait_ack(g_iq.cp_seq, 2u * 122880u);
+        g_iq.cp_busy = 0u;
+    }
+    g_iq.active = g_iq.ready = 0u;
+    iq_door2_unfreeze();
+}
+
+static void iq_snap_kick_cp(uint32_t part, uint32_t ping) {
+    const uint32_t ant = part / FPVOS_IQ_SLOTS_PER_ANT;
+    const uint32_t sub = part % FPVOS_IQ_SLOTS_PER_ANT;
+    const uint32_t start = (g_iq.start_word + sub * FPVOS_IQ_SLOT_SAMPLES) % g_b.ring;
+    CP_CTRL->req_iq_src        = IQ_RING_BASE + ant * DOOR2_LANE_STRIDE;
+    CP_CTRL->req_iq_ring_words = g_b.ring;
+    CP_CTRL->req_iq_scan_start = g_iq.start_word;
+    CP_CTRL->req_iq_scan_count = FPVOS_IQ_SNAP_SAMPLES;
+    CP_CTRL->req_iq_start      = start;
+    CP_CTRL->req_iq_count      = FPVOS_IQ_SLOT_SAMPLES;
+    CP_CTRL->req_iq_dst        = AP_BOUNCE_BASE + ping * FIQ_SLOT_BYTES + 64u;
+    CP_CTRL->req_flags         = FPVOS_CP_REQ_IQ_PACK;
+    cm7_dsb();
+    g_iq.cp_seq = CP_CTRL->req_seq + 1u;
+    CP_CTRL->req_seq = g_iq.cp_seq;
+    cm7_dsb();
+    g_iq.cp_busy = 1u;
+    g_iq.cp_part = part;
+    g_iq.cp_ping = ping;
+}
+
+static void iq_snap_begin(uint32_t trig);
+
+/* Evaluate triggers right after symbol 26 finishes; ONLY freeze DOOR2 when a trigger actually fires
+ * (never on normal healthy bursts, and never while an L1C gain/IQMC RPC is in flight). */
+static void iq_door2_check_and_freeze(void) {
+    if (!g_iq.on || g_iq.frozen || g_iq.active || g_b.ants != 4u || !g_b.cp_mrc ||
+        g_b.gain_seq != 0u || g_b.ring < FPVOS_IQ_SNAP_SAMPLES) return;
+    uint32_t trig = g_iq.pending_trig;
+    if (g_iq.burst_failed || g_b.asked) trig |= FPVOS_IQ_TRIG_FAIL;
+    if (g_b.carried) trig |= FPVOS_IQ_TRIG_WIDTH;
+    if (g_ant_inited && g_ant_sel.probing) trig |= FPVOS_IQ_TRIG_ANT_PROBE;
+    if (g_iq.burst_pairs && g_iq.burst_passes >= 4u * g_iq.burst_pairs) trig |= FPVOS_IQ_TRIG_HIGH_PASS;
+    const int32_t along = (int32_t)BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_ALONG);
+    const int32_t all = (int32_t)BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_ALL);
+    if (all > 0 && along * 100 < all * 85) trig |= FPVOS_IQ_TRIG_SYM0_DROP;
+    const uint32_t now_ms = ap_now_ms();
+    if (now_ms - g_iq.last_snap_ms >= 2000u) trig |= FPVOS_IQ_TRIG_PERIODIC;
+    trig &= g_iq.trig_mask;
+    const uint32_t cool = (trig & (FPVOS_IQ_TRIG_FAIL | FPVOS_IQ_TRIG_WIDTH)) ? 60u : 250u;
+    if (!trig || now_ms - g_iq.last_snap_ms < cool) return;
+    if (burst_us_to(fpvos_wide_add(&g_b.t.s, g_b.t.at, (int32_t)g_b.t.period)) < 1200) return;
+
+    g_iq.pending_trig = 0u;
+    REG32(WIDE_DOOR2 + 0xd0u) = 0u;
+    REG32(WIDE_DOOR2 + 0x24u) = 0u;
+    REG32(WIDE_DOOR2 + 0xd8u) = 1u;
+    REG32(WIDE_DOOR2 + 0xdcu) = 1u;
+    cm7_dsb();
+    g_iq.frozen = 1u;
+    g_iq.bb_end = REG32(BB_TIMER_0);
+    volatile struct fpvos_l1c_mbox *mb = S2_PHYS_PTR(volatile struct fpvos_l1c_mbox, TG_S2DSP_L1C_DTCM_GLOBAL);
+    const uint32_t wr_end = (REG32(DOOR2_WR_CNT) - mb->door2_wr0) % g_b.ring;
+    g_iq.ring_wr_end = wr_end;
+    g_iq.start_word = (wr_end + g_b.ring - FPVOS_IQ_SNAP_SAMPLES) % g_b.ring;
+    const uint32_t sym0_ring = ((g_b.t.at / 16u) + g_b.place) % g_b.ring;
+    const uint32_t sym0_off = (sym0_ring + g_b.ring - g_iq.start_word) % g_b.ring;
+    g_iq.burst_at_q4 = sym0_off * 16u + (g_b.t.at & 15u);
+    g_iq.snap_cfo = (uint32_t)g_b.t.step;
+    g_iq.snap_bend = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_BEND);
+    g_iq.snap_mhz = g_burst_mhz;
+    g_iq.snap_ants = g_b.ants;
+    g_iq.snap_mcs = BURST_DSP(FPVOS_BURST_AT_NUM + 4u * FPVOS_BURST_RATE);
+    iq_snap_begin(trig);
+}
+
+static void iq_snap_begin(uint32_t trig) {
+    if (!g_iq.frozen || g_iq.active) return;
+    g_iq.snap_id++;
+    g_iq.last_snap_ms = ap_now_ms();
+    g_iq.snap_trig = trig;
+    g_iq.active = 1u;
+    g_iq.part = 0u;
+    g_iq.total = g_iq.snap_ants * FPVOS_IQ_SLOTS_PER_ANT;
+    g_iq.cp_busy = g_iq.ready = 0u;
+    iq_snap_kick_cp(0u, 0u);
+}
+
+/* Non-blocking pipelined CP-pack + USB3 zero-copy DMA step. Never lets DOOR2 stay frozen past next burst - 450 us. */
+static void iq_snap_step(void) {
+    if (!g_iq.active) return;
+    if (burst_us_to(g_b.t.at) < 450) {
+        iq_snap_abort();
+        return;
+    }
+    if (g_iq.cp_busy && CP_CTRL->ack_seq == g_iq.cp_seq) {
+        g_iq.cp_busy = 0u;
+        g_iq.ready = 1u;
+        g_iq.ready_part = g_iq.cp_part;
+        g_iq.ready_ping = g_iq.cp_ping;
+        g_iq.ready_shift = CP_CTRL->out_iq_shift;
+        g_iq.ready_peak = CP_CTRL->out_iq_peak;
+        /* Pipeline next part into opposite ping slot while USB sends this one */
+        if (g_iq.cp_part + 1u < g_iq.total) {
+            iq_snap_kick_cp(g_iq.cp_part + 1u, g_iq.cp_ping ^ 1u);
+        }
+    }
+    if (g_iq.ready && !g_usb.ep1_in_busy) {
+        const uint32_t p = g_iq.ready_part;
+        const uint32_t b0 = AP_BOUNCE_BASE + g_iq.ready_ping * FIQ_SLOT_BYTES;
+        volatile uint32_t *h = S2_PHYS_PTR(volatile uint32_t, b0);
+        if (++g_rr_seq == 0u) g_rr_seq = 1u;
+        const uint32_t ant = p / FPVOS_IQ_SLOTS_PER_ANT;
+        const uint32_t gains = ((g_rxg_tlm[0] >> 24) & 0xffu) | (((g_rxg_tlm[1] >> 24) & 0xffu) << 8) |
+                               (((g_rxg_tlm[2] >> 24) & 0xffu) << 16) | (((g_rxg_tlm[3] >> 24) & 0xffu) << 24);
+        const uint32_t lna = ((g_rxg_tlm[0] >> 23) & 1u) | (((g_rxg_tlm[1] >> 23) & 1u) << 1) |
+                             (((g_rxg_tlm[2] >> 23) & 1u) << 2) | (((g_rxg_tlm[3] >> 23) & 1u) << 3);
+        const uint32_t phys = g_ant_inited ? fpvos_ant_sel_pack_status(&g_ant_sel) : 0x03020100u;
+        h[0]  = h[2] = g_rr_seq;
+        h[1]  = FIQ_MAGIC;
+        h[3]  = g_iq.bb_end;
+        h[4]  = g_iq.burst_at_q4;
+        h[5]  = g_iq.ring_wr_end;
+        h[6]  = FIQ_IQ_SNAP | (p << 8) | (g_iq.total << 16) | (ant << 4) | FPVOS_IQ_MHZ_TO_CODE(g_iq.snap_mhz);
+        h[7]  = FPVOS_IQ_SLOT_BYTES;
+        h[8]  = g_iq.snap_cfo;
+        h[9]  = (g_iq.snap_id & 0xffffu) | ((g_iq.snap_trig & 0xffffu) << 16);
+        h[10] = (g_iq.ready_shift & 0xffu) | ((g_iq.ready_peak & 0xffffu) << 16);
+        h[11] = gains;
+        h[12] = lna | ((g_b.cp_mrc ? 1u : 0u) << 4) | ((CP_CTRL->out_irc_active ? 1u : 0u) << 5) |
+                ((g_iq.snap_mcs & 0xffu) << 16) | ((hop_link_mhz() & 0xffu) << 24);
+        h[13] = phys;
+        h[14] = (uint32_t)((BURST_DSP(FPVOS_BURST_AT_LANES + 0u) / 4u & 0xffu) |
+                           ((BURST_DSP(FPVOS_BURST_AT_LANES + 4u) / 4u & 0xffu) << 8) |
+                           ((BURST_DSP(FPVOS_BURST_AT_LANES + 8u) / 4u & 0xffu) << 16) |
+                           ((BURST_DSP(FPVOS_BURST_AT_LANES + 12u) / 4u & 0xffu) << 24));
+        h[15] = g_iq.snap_bend;
+        stream_tlm(b0 + FIQ_TLM_OFF);
+        REG32(b0 + FIQ_SEQ_TAIL_OFF) = g_rr_seq;
+        cm7_dsb();
+        if (s2_dwc3_bulk_tx_start_zlp(&g_usb, b0, FIQ_SLOT_BYTES, 0) != 0) {
+            iq_snap_abort();
+            return;
+        }
+        g_iq.ready = 0u;
+        g_iq.part = p + 1u;
+        if (g_iq.part >= g_iq.total && !g_iq.cp_busy) {
+            g_iq.active = 0u;
+            iq_door2_unfreeze();
+        }
+    }
+}
+
 /* The next slot that is made, to the host. The USB has to be free. */
 static int burst_send(void) {
     const uint32_t b = BURST_OUT(g_b.sent);
@@ -2801,6 +3026,7 @@ static int burst_send(void) {
 
 /* Back to 5 MHz: the first program, its table, and the search, which starts the replies again */
 static AP_COLD void burst_off(uint32_t base, uint32_t ant) {
+    iq_snap_abort();
     harq_reset_all();
     const uint32_t from = g_burst_mhz, sure = burst_sure() && (g_burst_go & FPVOS_BURST_ORDER_LEAVE);
     uint32_t frac = 0u, tx = sure ? burst_reply_first(&frac) : 0u;
@@ -3011,6 +3237,7 @@ static uint32_t burst_leaves(void) {
 
 /* From one of 10, 20 and 40 MHz to another: the same program, samples at another rate */
 static AP_COLD void burst_change(uint32_t base, uint32_t ant) {
+    iq_snap_abort();
     const uint32_t to = burst_leaves(), from = g_burst_mhz, sure = burst_sure();
     uint32_t frac = 0u, tx = sure ? burst_reply_first(&frac) : 0u;
     const int32_t narrow = fpvos_wide_narrow(&g_b.t.s, g_b.t.step);
@@ -3146,6 +3373,12 @@ static void burst_next(int looked) {
     } else {
         fpvos_wide_next(t, 0);
     }
+    /* If Half 1 failed after symbol 26 (when DOOR2 was not frozen), arm pending_trig so the immediate next burst is captured. */
+    if (g_iq.on && !g_iq.frozen && !g_iq.active) {
+        if (looked <= 0 || g_iq.burst_failed) g_iq.pending_trig |= FPVOS_IQ_TRIG_FAIL;
+        else if (g_iq.burst_pairs && g_iq.burst_passes >= 4u * g_iq.burst_pairs) g_iq.pending_trig |= FPVOS_IQ_TRIG_HIGH_PASS;
+    }
+    g_iq.burst_failed = g_iq.burst_passes = g_iq.burst_pairs = 0u;
     if (t->missed > 0u) fpvos_loop_missed(&g_loop);
     g_b.state = BURST_QUIET;
     if (g_b.says >= 2u) {
@@ -3421,7 +3654,12 @@ static uint32_t burst_judge(uint32_t pairs) {
 #else
         (void)vecs;
 #endif
-        if (is == FPVOS_EARLY_FINE) continue;
+        if (is == FPVOS_EARLY_FINE) {
+            g_iq.burst_passes += fpvos_burst_took(word);
+            g_iq.burst_pairs++;
+            continue;
+        }
+        if (!cut) g_iq.burst_failed++;
         if (!g_b.half && !g_b.asked && (p + 1u < pairs || cut) && (!cut || fpvos_early_hopeless(rate, fpvos_burst_took(word), fpvos_early_least(word)))) {
             if (cut) g_early.guessed++;
             burst_ask();
@@ -3800,6 +4038,7 @@ static uint32_t burst_step(void) {
                 }
             }
             burst_rx_iqmc_sample();
+            iq_door2_check_and_freeze();
             if (g_b.k == 15u && !g_b.told0) { /* (pairs that have been looked at are done) */
                 g_b.half = 0u;
                 if (!g_b.early) g_b.pair = 0u;
@@ -3980,6 +4219,7 @@ static uint32_t burst_step(void) {
         /* 256 samples ahead of the burst still had 6 % of its power in it, 512 have none */
         const uint32_t x = burst_add(t->at / 16u, -(int32_t)(FPVOS_WIDE_TAKEN + 768u + t->s.before));
         if (burst_there(burst_add(x, (int32_t)FPVOS_WIDE_TAKEN))) {
+            if (g_iq.active || g_iq.frozen) iq_snap_abort();
             burst_measure(x);
             return 0u;
         }
@@ -4365,6 +4605,7 @@ static void handle_fpvs_cmd(const struct fpvs_req *req) {
                 continue;
             }
             if (g_burst_mhz) {
+                iq_snap_step();
                 const uint32_t end = burst_step();
                 if (end == 1u || g_burst_go == 0u) {
                     burst_off(dump, ant_sel);

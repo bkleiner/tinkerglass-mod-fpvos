@@ -1,0 +1,85 @@
+diff --git a/app/goggles_ui.cpp b/app/goggles_ui.cpp
+index 141721a..a3c64fc 100644
+--- a/app/goggles_ui.cpp
++++ b/app/goggles_ui.cpp
+@@ -60,6 +60,7 @@ using kestrel_ui::monotonic_us;
+ 
+ // DVR > Source, the one setting only the goggles have.
+ constexpr Setting<bool> goggles_rec_screen{"goggles_rec_screen", false};
++constexpr Setting<int>  goggles_rec_source{"goggles_rec_source", -1}; // 0: FPV, 1: SCREEN, 2: IQ
+ // Best Settings are kept by the screen: these goggles have the one.
+ const std::string kScreen = "goggles3";
+ 
+@@ -252,7 +253,8 @@ struct kg_goggles {
+     std::string air_info, air_modes, air_fov;
+     std::string air_seen;             // what the unit's state was last made from
+     kg_goggles_self self{-1, -100, -1};
+-    bool rec_on = false, rec_source_screen = false;
++    bool rec_on = false;
++    int  rec_source = 0;              // 0: FPV, 1: SCREEN, 2: IQ
+     std::string rec_failure;
+     Asked sync, fcc, picture;
+     int no_signal = 0;
+@@ -322,7 +324,8 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
+     catch (const std::exception& e) { fprintf(stderr, "preferences: %s; starting with defaults\n", e.what()); }
+     show_hud = model.show_hud;
+     no_signal = settings.get(base::setting::no_signal);
+-    rec_source_screen = settings.get(goggles_rec_screen);
++    const int saved_src = settings.get(goggles_rec_source);
++    rec_source = (saved_src >= 0 && saved_src <= 2) ? saved_src : (settings.get(goggles_rec_screen) ? 1 : 0);
+     controller.apply_receiver = [this](const std::string& id, int value) { return apply(id, value); };
+     controller.save_preferences = [this](const UiPreferences& p) {
+         store_preferences(settings, p); show_hud = model.show_hud;
+@@ -550,8 +553,11 @@ std::string kg_goggles::apply(const std::string& id, int value) {
+     }
+     if (id == "dvr_source") {
+         if (rec_on) throw std::runtime_error("Stop recording first");
+-        rec_source_screen = value != 0; settings.set(goggles_rec_screen, rec_source_screen); settings.flush();
+-        return rec_source_screen ? "Source: the screen" : "Source: the FPV stream";
++        rec_source = (value >= 0 && value <= 2) ? value : 0;
++        settings.set(goggles_rec_source, rec_source);
++        settings.set(goggles_rec_screen, rec_source == 1);
++        settings.flush();
++        return rec_source == 2 ? "Source: IQ blackbox" : rec_source == 1 ? "Source: the screen" : "Source: the FPV stream";
+     }
+     if (id == "record") {
+         if (!rec_on && (self.card_free < 0 || !model.backend.media.video_fresh(now)))
+@@ -582,9 +588,16 @@ void kg_goggles::rows(uint64_t now) {
+     b.erase("calibrate_screen");
+     // Back opens it: the live tile and STATS. The card's recordings are not in it yet.
+     { auto& gallery = b["gallery"]; gallery = {}; gallery.known = gallery.enabled = gallery.action = true; }
+-    kestrel_ui::dvr_source_control(model.backend, true, rec_source_screen);
+-    b["dvr_source"].enabled = !rec_on;
+-    b["dvr_source"].choice_help[1] = "Records the screen - video and HUD, as you see them - with the goggles' own recorder.";
++    kestrel_ui::dvr_source_control(model.backend, true, rec_source == 1);
++    auto& ds = b["dvr_source"];
++    ds.enabled = !rec_on;
++    ds.choice_help[1] = "Records the screen - video and HUD, as you see them - with the goggles' own recorder.";
++    ds.choices.push_back({2, "IQ"});
++    ds.choice_help.push_back("Records per-burst modem telemetry and 4-antenna raw IQ snapshots to FPVOS_IQ/ with live video and HUD off.");
++    if (rec_source == 2) {
++        ds.value = 2;
++        ds.text = "IQ";
++    }
+     b["record"].reason = rec_failure.empty() ? "Starts or stops a recording of what Source says." : rec_failure;
+     if (self.card_free < 0) b["space"].reason = "No card in the goggles.";
+     if (auto fw = b.find("radio_firmware"); fw != b.end()) {
+@@ -862,7 +875,8 @@ int kg_goggles::step() {
+     }
+     b.media.playback_known = true;
+     b.media.recording_known = true; b.media.recording = rec_on; b.media.recording_id = rec_on ? "goggles" : "";
+-    b.media.recording_direct = rec_on && !rec_source_screen;
++    b.media.recording_direct = rec_on && rec_source == 0;
++    model.show_hud = show_hud && !(rec_on && rec_source == 2 && !model.menu_open);
+     // Every row's words again: a tenth of a second old at most, and at once after a press or a setting.
+     if (rows_soon > 0 || now - rows_at >= kRowsUs) { rows(now); rows_at = now; rows_soon -= rows_soon > 0; }
+ 
+@@ -1095,7 +1109,7 @@ kg_goggles_state kg_goggles_get_state(const kg_goggles* g) {
+     s.wants_still = g->strip_open() && !m.backend.live_picture && m.backend.media.video_fresh(monotonic_us());
+     s.armed = g->controller.arm_state(monotonic_us());
+     s.hud_shown = g->show_hud && !g->shared;
+-    s.rec_source_screen = g->rec_source_screen;
++    s.rec_source_screen = g->rec_source; // 0: FPV, 1: SCREEN, 2: IQ
+     s.rec_on_arm = m.rec_on_arm;
+     s.rec_indicator = m.rec_indicator;
+     s.quiet_craft_battery = !g->sounds(kestrel_ui::kBeepCraftBattery);
