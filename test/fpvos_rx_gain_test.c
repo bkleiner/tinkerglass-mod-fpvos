@@ -81,6 +81,18 @@ int main(void) {
     g.quiet = 0u;
     assert(!fpvos_rx_gain_gone(&g, 300u, 0u) && fpvos_rx_gain_gone(&g, 300u, 0u) && g.wait && !fpvos_rx_gain_gone(&g, 300u, 0u) && g.down == 1u);
 
+    /* Sudden deep multipath fade (-18 dB from 68 dB -> 50 dB): fast-up recovers >= 8 dB within 50 ms without chatter */
+    memset(&g, 0, sizeof g);
+    run(&g, 68.0, 200u, 0.0);
+    const uint32_t down_before = g.down;
+    assert(down_before >= 9u);
+    run(&g, 50.0, 50u, 0.0);
+    assert(g.down + 4u <= down_before);
+    run(&g, 50.0, 250u, 0.0);
+    const uint32_t ch_after = g_changes;
+    run(&g, 50.0, 2000u, 0.0);
+    assert(g_changes == ch_after);
+
     /* The gain table's index ends at its last step */
     assert(fpvos_rx_gain_index(5u, 4u, FPVOS_GAIN_TABLE_STEPS) == 9u);
     assert(fpvos_rx_gain_index(40u, 10u, FPVOS_GAIN_TABLE_STEPS) == 43u);

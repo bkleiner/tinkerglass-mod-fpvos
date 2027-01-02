@@ -22,12 +22,15 @@
 #define FPVOS_GAIN_HIGH            200000u  /* 53.0 dB: strictly below ~54.5 dB / 277k compression knee */
 #define FPVOS_GAIN_TARGET          110000u  /* 50.4 dB: high-SNR linear sweet spot for 40 MHz MCS 10 */
 #define FPVOS_GAIN_LOW             25000u   /* 44.0 dB: 9.0 dB hysteresis, prevents gain chatter during turns */
+#define FPVOS_GAIN_DEEP            4000u    /* 36.0 dB: >14 dB below target (deep multipath fade) -> fast recovery */
 #define FPVOS_GAIN_CLIP_STEPS      6u
 #define FPVOS_GAIN_TABLE_STEPS     44u      /* Band 4 RFIC gain LUT entries (0x16..0x80) */
 #define FPVOS_GAIN_MAX_DOWN        38u      /* full near-field attenuation headroom across 44-step table */
 #define FPVOS_GAIN_LOOK            8u       /* ms */
 #define FPVOS_GAIN_PATIENCE        8u       /* looks in a row that were too quiet */
+#define FPVOS_GAIN_DEEP_PATIENCE   2u       /* looks in a row below DEEP (16 ms) before fast-up */
 #define FPVOS_GAIN_MAX_UP          2u       /* a step up too far costs more than a slow recovery */
+#define FPVOS_GAIN_DEEP_UP         4u       /* +8 dB recovery step during deep fades (< 4000) */
 
 /* Bench, in DUPLEX_OP_RXGAIN a0: what a wide link has to get over (join: FPVOS_GAP) */
 #define FPVOS_RXGAIN_BLIND         0x01000000u /* no burst is the air unit's; bits [7:0]: only so many, 0: until told otherwise */
@@ -83,9 +86,12 @@ FPVOS_RXGAIN_FN int fpvos_rx_gain_ms(fpvos_rx_gain *g, uint32_t power) {
         if (p > FPVOS_GAIN_CLIP) down += FPVOS_GAIN_CLIP_STEPS;
         else for (; p > FPVOS_GAIN_TARGET; p = p / 8u * 5u) down++;
     } else if (g->before < FPVOS_GAIN_LOW) {
-        if (++g->quiet < FPVOS_GAIN_PATIENCE) return 0;
+        const int deep = g->before < FPVOS_GAIN_DEEP;
+        const uint32_t need = deep ? FPVOS_GAIN_DEEP_PATIENCE : FPVOS_GAIN_PATIENCE;
+        if (++g->quiet < need) return 0;
         g->quiet = 0u;
-        down -= down < FPVOS_GAIN_MAX_UP ? down : FPVOS_GAIN_MAX_UP;
+        const uint32_t up = deep ? FPVOS_GAIN_DEEP_UP : FPVOS_GAIN_MAX_UP;
+        down -= down < up ? down : up;
     } else {
         g->quiet = 0u;
     }
