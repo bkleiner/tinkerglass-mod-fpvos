@@ -133,8 +133,8 @@ static int mcs(const link *l) { return k_fpvos_rate[l->is].mcs; }
 
 int main(void) {
     link l;
-    /* A strong signal: as far as the setting goes, and no further */
-    static const struct { int most, mhz, mcs, moves; } far[] = { { 5, 5, 10, 0 }, { 10, 10, 10, 1 }, { 20, 20, 10, 1 }, { 40, 40, 10, 2 } };
+    /* A strong signal: as far as the setting goes, and no further (Balanced caps 40 MHz at MCS 8) */
+    static const struct { int most, mhz, mcs, moves; } far[] = { { 5, 5, 10, 0 }, { 10, 10, 10, 1 }, { 20, 20, 10, 1 }, { 40, 40, 8, 2 } };
     for (int i = 0; i < 4; i++) {
         start(&l, far[i].most, 0, "auto", 45.0);
         run(&l, 18.0);
@@ -156,20 +156,24 @@ int main(void) {
         widest = l.s.mhz;
     }
     assert(widest == 40);
-    /* MCS 10: 40 MHz come first, and it only then, at a signal that is enough for it */
+    /* MCS 10: 40 MHz come first, and it only then (Quality profile), at a signal that is enough for it */
     start(&l, 40, 0, "auto", 45.0);
+    l.r.profile = FPVOS_PROFILE_QUALITY;
     run(&l, 60.0);
     assert(l.s.mhz == 40 && mcs(&l) == 10 && l.tens == 1 && l.tens20 == 0 && l.lost10 == 0.0);
-    /* Low latency caps 40 MHz at MCS 8 */
-    start(&l, 40, 0, "auto", 45.0);
-    l.r.profile = FPVOS_PROFILE_LOW;
-    run(&l, 60.0);
-    assert(l.s.mhz == 40 && mcs(&l) == 8 && l.tens == 0);
+    /* Balanced and Low latency cap 40 MHz at MCS 8 */
+    for (int p = FPVOS_PROFILE_BALANCED; p <= FPVOS_PROFILE_LOW; p++) {
+        start(&l, 40, 0, "auto", 45.0);
+        l.r.profile = p;
+        run(&l, 60.0);
+        assert(l.s.mhz == 40 && mcs(&l) == 8 && l.tens == 0);
+    }
     /* whatever the signal: few trials, and each costs little */
     int most = 0;
     double cost = 0.0;
     for (int width = 20; width <= 40; width += 20) for (double db = 20.0; db < 45.0; db += 0.25) {
         start(&l, width, 0, "auto", db);
+        if (width == 40) l.r.profile = FPVOS_PROFILE_QUALITY;
         run(&l, 300.0);
         if (l.tens > most) most = l.tens;
         if (l.lost10 > cost) cost = l.lost10;
@@ -178,16 +182,19 @@ int main(void) {
     /* in flight with MCS 8 taking >5 passes/half (>0.31/pair): MCS 10 is not tried; at nearby signal (~2.6 passes/half) it climbs and holds */
     for (int width = 20; width <= 40; width += 20) for (double o = 0.5; o < 9.3; o += 0.25) {
         start(&l, width, 0, "auto", k_from[5] + (width == 40 ? 9.0 : 6.0) + o);
+        if (width == 40) l.r.profile = FPVOS_PROFILE_QUALITY;
         run(&l, 300.0);
         assert(l.tens == 0);
     }
     for (int width = 20; width <= 40; width += 20) {
         start(&l, width, 0, "auto", k_from[5] + (width == 40 ? 9.0 : 6.0) + 9.8);
+        if (width == 40) l.r.profile = FPVOS_PROFILE_QUALITY;
         run(&l, 30.0);
         assert(l.s.mhz == width && mcs(&l) == 10 && l.tens == 1 && l.lost10 == 0.0);
     }
     /* it never holds, though MCS 8 takes no passes at all: 12 s without it, then 24, 48, 96, 120 ... */
     start(&l, 40, 0, "auto", 45.0);
+    l.r.profile = FPVOS_PROFILE_QUALITY;
     l.no10 = 1;
     run(&l, 300.0);
     printf("MCS 10 on a wide link: at most %d times in 5 minutes at any signal, %.0f half bursts lost; %d and %.0f if it never holds\n", most, cost, l.tens, l.lost10);
@@ -208,7 +215,7 @@ int main(void) {
     assert(100u * (l.s.bad - bad) <= l.s.halves - all);
     for (; l.db < 30.0; l.db += 0.1) run(&l, 0.2);
     run(&l, 10.0);
-    assert(l.s.mhz == 40 && mcs(&l) == 10 && l.moves <= 6);
+    assert(l.s.mhz == 40 && mcs(&l) == 8 && l.moves <= 6);
     /* It drops at once by 6 to 12 dB, wherever in a look: still 20 MHz, right again within 0.6 s, and back at MCS 8 3 s after it is */
     for (double by = 6.0; by <= 12.0; by += 2.0) {
         for (int i = 0; i < 8; i++) {

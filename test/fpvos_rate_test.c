@@ -229,11 +229,11 @@ int main(void) {
     begin(&r, "auto", 6, 6);
     assert(r.profile == FPVOS_PROFILE_BALANCED);
     for (int profile = FPVOS_PROFILE_BALANCED; profile <= FPVOS_PROFILE_QUALITY; profile++) {
-        r.profile = profile;                        /* MCS 10 at 40 MHz is only capped by Low latency */
+        r.profile = profile;                        /* automatic 40 MHz MCS 10 is reserved for Quality */
         r.at40 = 0;
         assert(fpvos_rate_top(&r) == 6);
         r.at40 = 1;
-        assert(fpvos_rate_top(&r) == (profile == FPVOS_PROFILE_LOW ? 5 : 6));
+        assert(fpvos_rate_top(&r) == (profile == FPVOS_PROFILE_QUALITY ? 6 : 5));
     }
     r.profile = FPVOS_PROFILE_LOW;
     run(&r, 3, 1);

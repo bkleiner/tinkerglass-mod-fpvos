@@ -55,8 +55,9 @@ void *memset(void *dst, int c, size_t n);
 
 /* The setting "Link profile", after fpvOS's own (Open8030's bb_config). LOW: one lost half burst less is enough for a step down, a rate that failed
  * is not tried again for 10 s, then twice as long up to 80 s (capped on a sustained clean link with plenty of reserve so a transient dip cannot
- * pin a clean link at a low rate for 40-80 s), no two steps up at once, and 40 MHz stays at MCS 8. QUALITY: one lost half burst more is put up with.
- * BALANCED and QUALITY both allow MCS 10 at 40 MHz now that the optimized LDPC kernel clears ~75+ passes per half burst. */
+ * pin a clean link at a low rate for 40-80 s), no two steps up at once, and 40 MHz stays at MCS 8. BALANCED also caps 40 MHz at MCS 8 (~28-30 Mbps
+ * capacity, 2x the 15 Mbps video cap) so PA-EVM-limited air units (e.g. Ascent Lite+ at 500 mW) do not suffer 100% half-1 decode failures at 40 MHz
+ * MCS 10 when flying overhead. QUALITY: one lost half burst more is put up with and allows automatic 40 MHz MCS 10. */
 #define FPVOS_PROFILE_BALANCED 0
 #define FPVOS_PROFILE_LOW      1
 #define FPVOS_RATE_LOW_FIRST      10000000u
@@ -155,7 +156,7 @@ static inline int fpvos_rate_ten(const fpvos_rate *r, int i) { return r->wide > 
 
 /* How high automatic goes */
 static inline int fpvos_rate_top(const fpvos_rate *r) {
-    return r->automatic && r->at40 && r->profile == FPVOS_PROFILE_LOW && k_fpvos_rate[r->max].mcs == 10 ? r->max - 1 : r->max;
+    return r->automatic && r->at40 && r->profile != FPVOS_PROFILE_QUALITY && k_fpvos_rate[r->max].mcs == 10 ? r->max - 1 : r->max;
 }
 
 static inline void fpvos_rate_go(fpvos_rate *r, int target, uint64_t now_us) {

@@ -411,7 +411,9 @@ static void test_rate(void) {
     }
     printf("rate: 40 MHz wanted %.1f s after 20\n", 0.05 * t);
     assert(l.width.step == 2 && l.go_new && l.go == (FPVOS_BURST_ORDER | 40u) && l.width_code == 5u);
-    assert(l.rate.at40 && l.rate.profile == FPVOS_PROFILE_BALANCED && fpvos_rate_top(&l.rate) == fpvos_rate_index(10)); /* Balanced & Quality allow MCS 10 at 40 MHz */
+    assert(l.rate.at40 && l.rate.profile == FPVOS_PROFILE_BALANCED && fpvos_rate_top(&l.rate) == fpvos_rate_index(8)); /* Balanced caps 40 MHz at MCS 8 */
+    l.rate.profile = FPVOS_PROFILE_QUALITY;
+    assert(fpvos_rate_top(&l.rate) == fpvos_rate_index(10)); /* Quality allows automatic 40 MHz MCS 10 */
     l.rate.profile = FPVOS_PROFILE_LOW;
     assert(fpvos_rate_top(&l.rate) == fpvos_rate_index(8)); /* Low latency caps 40 MHz at MCS 8 */
     l.rate.profile = FPVOS_PROFILE_BALANCED;
