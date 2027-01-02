@@ -1,8 +1,8 @@
-diff --git a/cmake/ar.cmake b/cmake/ar.cmake
-index 6a8f1b2..b4e9c31 100644
+﻿diff --git a/cmake/ar.cmake b/cmake/ar.cmake
+index 7ccbf7a..593da2f 100644
 --- a/cmake/ar.cmake
 +++ b/cmake/ar.cmake
-@@ -18,12 +18,13 @@ add_library(kg_luau STATIC ${_luau_srcs})
+@@ -17,12 +17,13 @@ add_library(kg_luau STATIC ${_luau_srcs})
  target_include_directories(kg_luau PUBLIC third_party/luau/VM/include third_party/luau/Compiler/include
      PRIVATE third_party/luau/VM/src third_party/luau/Ast/include third_party/luau/Bytecode/include
              third_party/luau/Common/include third_party/luau/Compiler/src)
@@ -32,24 +32,27 @@ index 6a8f1b2..b4e9c31 100644
      set_source_files_properties(armod/mod_host.cpp PROPERTIES OBJECT_DEPENDS ${PROJECT_BINARY_DIR}/kestrel-modhost)
      target_compile_definitions(${armod} PRIVATE MOD_HOST_ELF="${PROJECT_BINARY_DIR}/kestrel-modhost")
 diff --git a/cmake/embed_mods.cmake b/cmake/embed_mods.cmake
-index 1d4a7e8..9c2f5b1 100644
+index 3870b39..b0f2603 100644
 --- a/cmake/embed_mods.cmake
 +++ b/cmake/embed_mods.cmake
-@@ -9,6 +9,9 @@ foreach(f IN LISTS files)
+@@ -10,6 +10,12 @@ foreach(f IN LISTS files)
          continue()
      endif()
      set(mod "${CMAKE_MATCH_1}")
-+    if(EXCLUDE AND mod IN_LIST EXCLUDE)
-+        continue()
++    if(EXCLUDE)
++        list(FIND EXCLUDE "${mod}" _ex_idx)
++        if(NOT _ex_idx EQUAL -1)
++            continue()
++        endif()
 +    endif()
      set(name "${CMAKE_MATCH_2}")
      file(READ ${SRC}/${f} hex HEX)
      string(LENGTH "${hex}" len)
 diff --git a/tools/goggles_assets.py b/tools/goggles_assets.py
-index 9f4e2a1..c8a53d2 100644
+index 2449f58..4292b51 100644
 --- a/tools/goggles_assets.py
 +++ b/tools/goggles_assets.py
-@@ -34,6 +34,21 @@ def squeezed(pixels: bytes, w: int, h: int) -> bytes:
+@@ -38,6 +38,21 @@ def squeezed(pixels: bytes, w: int, h: int) -> bytes:
      return zlib.compress(b"".join(plane(pixels, w, h, c) for c in range(3)), 9)
  
  
@@ -71,7 +74,7 @@ index 9f4e2a1..c8a53d2 100644
  def scenes(data: bytes) -> bytes:
      magic, version, w, h, themes = struct.unpack_from("<4s4I", data)
      if magic != b"KUIB" or version != 1:
-@@ -41,11 +55,15 @@ def scenes(data: bytes) -> bytes:
+@@ -45,11 +60,15 @@ def scenes(data: bytes) -> bytes:
      size = w * h * 4
      if len(data) != 20 + themes * (32 + size):
          sys.exit("idle-scenes.kui: wrong length")
@@ -89,7 +92,7 @@ index 9f4e2a1..c8a53d2 100644
          for a, z in zip(at, pool.map(squeezed, pixels, [w] * themes, [h] * themes)):
              out += [data[a:a + 32], struct.pack("<I", len(z)), z]
 diff --git a/ui_lvgl/idle_scene.cpp b/ui_lvgl/idle_scene.cpp
-index 7a1c3d9..e4b28f0 100644
+index 8494361..2b0b48b 100644
 --- a/ui_lvgl/idle_scene.cpp
 +++ b/ui_lvgl/idle_scene.cpp
 @@ -133,9 +133,41 @@ void IdleScene::drop_image() {
@@ -135,7 +138,7 @@ index 7a1c3d9..e4b28f0 100644
      image_.header.magic = LV_IMAGE_HEADER_MAGIC;
      image_.header.cf = LV_COLOR_FORMAT_ARGB8888;
      image_.header.w = width_; image_.header.h = height_; image_.header.stride = width_ * 4;
-@@ -188,7 +217,7 @@ bool IdleScene::prepare(const Model& model, uint64_t now) {
+@@ -196,7 +228,7 @@ bool IdleScene::prepare(const Model& model, uint64_t now) {
      auto word = [&](int offset) { return uint32_t(header[offset]) | uint32_t(header[offset + 1]) << 8 |
          uint32_t(header[offset + 2]) << 16 | uint32_t(header[offset + 3]) << 24; };
      if (!file.read(reinterpret_cast<char*>(header), sizeof(header)) || std::memcmp(header, "KUIB", 4) ||

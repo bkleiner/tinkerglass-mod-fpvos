@@ -126,7 +126,8 @@ struct fpvos_ui {
     int pct, temp;
     int left, top, w, h, given; /* the drawings' place and size on the screen; one was taken */
     uint32_t *px;
-    uint32_t *ar_px[3];       /* when picture_pct < 100: per-buffer w x h for SoftMesh's lit_[3]/due_[3] tracking */
+    uint32_t *ar_px[3];       /* when picture_pct < 100: single w x h backing buffer in ar_px[0] (saves ~13 MB RAM on N3) */
+    int ar_ion_buf;           /* GFX1 ION ring buffer index acquired in on_layer() for on_layer_show() blit */
     unsigned ar_border_dirty; /* atomic 3-bit mask: which GFX1 ring buffers need border clear */
     fpvos_ink dirty;
 };
@@ -576,12 +577,13 @@ static int on_layer(void *ctx, uint32_t **argb) {
     uint32_t *unused = NULL;
     const int buf = fpvos_video_overlay_buffer(ui->cfg.video, &unused);
     if (buf < 0 || buf >= 3) return -1;
-    if (!ui->ar_px[buf]) {
-        ui->ar_px[buf] = calloc((size_t)ui->w * (size_t)ui->h, 4u);
-        if (!ui->ar_px[buf]) return -1;
+    if (!ui->ar_px[0]) {
+        ui->ar_px[0] = calloc((size_t)ui->w * (size_t)ui->h, 4u);
+        if (!ui->ar_px[0]) return -1;
     }
-    *argb = ui->ar_px[buf];
-    return buf;
+    ui->ar_ion_buf = buf;
+    *argb = ui->ar_px[0];
+    return 0; /* SoftMesh tracks single backing buffer 0; on_layer_show blits to ui->ar_ion_buf */
 }
 
 static int g_ar_dirty_y0, g_ar_dirty_y1 = FPVOS_INK_H;
@@ -601,10 +603,12 @@ static void on_layer_show(void *ctx, int buffer) {
         else (void)fpvos_video_overlay_flip_rows(ui->cfg.video, buffer, 0, 0); /* 0 dirty rows: skip full 8.3 MB dc cvac */
         return;
     }
-    if (buffer < 0 || buffer >= 3 || !ui->ar_px[buffer]) return;
-    const unsigned bit = 1u << (unsigned)buffer;
+    (void)buffer;
+    const int ion_buf = ui->ar_ion_buf;
+    if (ion_buf < 0 || ion_buf >= 3 || !ui->ar_px[0]) return;
+    const unsigned bit = 1u << (unsigned)ion_buf;
     const int clear_border = (__atomic_fetch_and(&ui->ar_border_dirty, ~bit, __ATOMIC_ACQ_REL) & bit) != 0u;
-    if (fpvos_video_overlay_blit_rows(ui->cfg.video, buffer, ui->ar_px[buffer], ui->left, ui->top, ui->w, ui->h, clear_border) != 0 && clear_border)
+    if (fpvos_video_overlay_blit_rows(ui->cfg.video, ion_buf, ui->ar_px[0], ui->left, ui->top, ui->w, ui->h, clear_border) != 0 && clear_border)
         __atomic_fetch_or(&ui->ar_border_dirty, bit, __ATOMIC_RELEASE); /* flip was rejected; retry border clear next time */
 }
 

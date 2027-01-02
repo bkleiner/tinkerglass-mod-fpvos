@@ -1,8 +1,18 @@
-diff --git a/app/goggles_ar.cpp b/app/goggles_ar.cpp
-index ab8e4e1..130c327 100644
+﻿diff --git a/app/goggles_ar.cpp b/app/goggles_ar.cpp
+index ab8e4e1..330002d 100644
 --- a/app/goggles_ar.cpp
 +++ b/app/goggles_ar.cpp
-@@ -33,6 +33,8 @@
+@@ -11,6 +11,9 @@
+ #include <map>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#if defined(__ANDROID__) || defined(__GLIBC__)
++#include <malloc.h>
++#endif
+ 
+ #include "ar/calib.hpp"
+ #include "ar/fc_gyro.hpp"
+@@ -33,6 +36,8 @@
  
  using kestrel_ui::monotonic_us;
  
@@ -11,16 +21,54 @@ index ab8e4e1..130c327 100644
  namespace {
  constexpr int kModSlot = armod::Library::kModSlot, kPlay = 10;
  const Setting<bool>* const kGames[kPlay] = { &hud::setting::ar_gates, &hud::setting::ar_popup, nullptr, &hud::setting::ar_coins, &hud::setting::ar_tower,
-@@ -244,7 +246,7 @@ struct GogglesAr::State : ArFollow {
+@@ -41,6 +46,35 @@ constexpr uint64_t kFlipUs = 5000;      // a layer's new picture is given this l
+ constexpr uint64_t kSpareUs = 6000;     // and begun so much before its work's usual time
+ constexpr double kLens = 134;           // the field of view of a camera whose lens the air unit does not name
+ constexpr int kThreads = 2;
++constexpr int kMinMemAvailMb = 16;      // flight-safety RAM floor: abort AR before Linux enters 0 MB direct-reclaim thrashing
++
++int mem_available_mb() {
++#ifdef __linux__
++    FILE* f = std::fopen("/proc/meminfo", "re");
++    if (!f) return -1;
++    char line[128];
++    int avail_kb = -1;
++    while (std::fgets(line, sizeof line, f)) {
++        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
++            long kb = 0;
++            if (std::sscanf(line + 13, "%ld", &kb) == 1) avail_kb = int(kb);
++            break;
++        }
++    }
++    std::fclose(f);
++    return avail_kb >= 0 ? avail_kb / 1024 : -1;
++#else
++    return -1;
++#endif
++}
++
++void purge_heap() {
++#if defined(__ANDROID__) && defined(M_PURGE)
++    mallopt(M_PURGE, 0);
++#elif defined(__GLIBC__)
++    malloc_trim(0);
++#endif
++}
+ 
+ int bit(unsigned g) { int i = 0; while (g > 1) { g >>= 1; i++; } return i; }
+ std::string hex(uint32_t v) { char b[12]; std::snprintf(b, sizeof b, "%08X", v); return b; }
+@@ -243,8 +277,8 @@ struct GogglesAr::State : ArFollow {
+     std::vector<base::FcAnswer> answers;
      // How it goes, for the log.
      double work_us = 12000;            // what a picture takes, the last ones more than those before
-     uint64_t told_us = 0;
+-    uint64_t told_us = 0;
 -    int drawn = 0, late = 0;
++    uint64_t told_us = 0, mem_check_us = 0;
 +    int drawn = 0, late = 0, overload = 0;
      double sum_ms = 0, most_ms = 0;
  };
  
-@@ -545,7 +547,7 @@ void GogglesAr::run() {
+@@ -545,7 +579,7 @@ void GogglesAr::run() {
          const uint64_t began = monotonic_us();
          auto all = std::make_shared<armod::Library>();
          all->load_builtin();
@@ -29,7 +77,7 @@ index ab8e4e1..130c327 100644
          std::error_code e;
          std::filesystem::create_directories(dir_, e);
          armod::Saves::instance().keep_in(dir_ + "/mod-saves");
-@@ -581,7 +583,7 @@ void GogglesAr::run() {
+@@ -581,7 +615,7 @@ void GogglesAr::run() {
                  period = gap[gap.size() / 2];
                  const uint64_t way = wait[wait.size() / 2];
                  const uint64_t lead = uint64_t(s_ ? s_->work_us : 12000) + kSpareUs + kFlipUs;
@@ -38,7 +86,30 @@ index ab8e4e1..130c327 100644
                  if (period < 4000 || period > 60000) any = draw = false;
                  else {
                      target = shots_.back().capture;
-@@ -841,6 +843,28 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+@@ -606,6 +640,7 @@ void GogglesAr::run() {
+                         s_.reset();
+                         words_.reset();
+                         area_ = 0;
++                        purge_heap();
+                     }
+                 }
+             }
+@@ -748,6 +783,14 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+     const uint64_t began = monotonic_us();
+     std::unique_lock<std::mutex> l(mu_);
+     if (!s_) {
++        const int avail_mb = mem_available_mb();
++        if (avail_mb >= 0 && avail_mb < kMinMemAvailMb) {
++            printf("ar: SAFETY ABORT: low memory (%d MB available < %d MB floor) - refusing AR start to protect radio/video\n",
++                   avail_mb, kMinMemAvailMb);
++            fflush(stdout);
++            power_ = false;
++            return;
++        }
+         using namespace hud::setting;
+         s_ = std::make_unique<State>(c_.width, c_.height);
+         State& a = *s_;
+@@ -841,6 +884,41 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
          a.told_us = done, a.drawn = a.late = 0, a.sum_ms = a.most_ms = 0;
      }
      if (done + kFlipUs < up) std::this_thread::sleep_for(std::chrono::microseconds(up - kFlipUs - done));
@@ -55,8 +126,21 @@ index ab8e4e1..130c327 100644
 +            c_.layer_show(c_.ctx, buffer);
 +        }
 +    }
-+    /* Flight-safety watchdog: if AR render sustains >40 ms or >20 ms past deadline for 10 frames,
-+     * abort the AR game cleanly so SoftMesh/modhost never starve the radio or video decoder. */
++    /* Flight-safety watchdog: if MemAvailable drops below kMinMemAvailMb or AR render sustains >40 ms / >20 ms late
++     * for 10 frames, abort AR cleanly so SoftMesh/modhost never starve radio/video or trigger kernel reclaim thrashing. */
++    if (done - a.mem_check_us >= 1000000) {
++        a.mem_check_us = done;
++        const int avail_mb = mem_available_mb();
++        if (avail_mb >= 0 && avail_mb < kMinMemAvailMb) {
++            printf("ar: SAFETY ABORT: low memory (%d MB available < %d MB floor) - stopping AR game to protect radio/video\n",
++                   avail_mb, kMinMemAvailMb);
++            fflush(stdout);
++            release();
++            std::lock_guard<std::mutex> ml(mu_);
++            power_ = false;
++            return;
++        }
++    }
 +    const double took_ms = took / 1000.0;
 +    if (took_ms > 40.0 || done > up + 20000) a.overload++;
 +    else if (took_ms < 25.0 && done <= up && a.overload > 0) a.overload--;
@@ -69,6 +153,32 @@ index ab8e4e1..130c327 100644
 +        power_ = false;
 +    }
  }
+diff --git a/app/goggles_ui.cpp b/app/goggles_ui.cpp
+index 141721a..ea2df0e 100644
+--- a/app/goggles_ui.cpp
++++ b/app/goggles_ui.cpp
+@@ -360,7 +360,8 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
+         const auto mods = ar ? ar->mods() : nullptr;
+         const std::string* jpeg = mods ? ar_cover::bytes(*mods, name) : nullptr;
+         if (!jpeg) return nullptr;
+-        return [mods, jpeg, small](int* w, int* h) { return ar_cover::unpack(*jpeg, small, w, h); };
++        const bool low_ram = c.screen_hz <= 60;
++        return [mods, jpeg, small = small || low_ram](int* w, int* h) { return ar_cover::unpack(*jpeg, small, w, h); };
+     };
+     ar_make(settings.get(goggles_ar_setting));
+     link.now.max_mcs = -1; link.now.link_profile = 1; link.now.strips = 1;
+@@ -829,8 +830,9 @@ int kg_goggles::step() {
+     t.connected = state.link.active && state.link.state == gnd::kLinkUp;
+     t.mcs = t.connected ? state.link.rx_mcs_val : -1;
+     t.frequency_mhz = state.link.tx_freq;
+-    flight_controller.set_motion_wanted(model.dynamic > 0 && t.link_valid(now));
+-    if (model.dynamic && t.link_valid(now) && b.media.video_fresh(now) && !model.menu_open) {
++    const bool ar_busy = ar && ar->wanted();
++    flight_controller.set_motion_wanted(model.dynamic > 0 && !ar_busy && t.link_valid(now));
++    if (model.dynamic && !ar_busy && t.link_valid(now) && b.media.video_fresh(now) && !model.menu_open) {
+         constexpr float scale[] = {0, .5f, 1, 3}; bool moving = false;
+         flight_controller.get_hud_offset(b.hud_dx, b.hud_dy, b.hud_bank, scale[model.dynamic], moving);
+     } else { flight_controller.reset_hud_motion(); b.hud_dx = b.hud_dy = b.hud_bank = 0; }
 diff --git a/armod/program.cpp b/armod/program.cpp
 index 9e2ba12..fbee284 100644
 --- a/armod/program.cpp
@@ -85,9 +195,18 @@ index 9e2ba12..fbee284 100644
              setrlimit(RLIMIT_CORE, &none);
              setrlimit(RLIMIT_FSIZE, &none);
 diff --git a/render/soft_mesh.cpp b/render/soft_mesh.cpp
-index b87dc83..14af122 100644
+index b87dc83..df4cf2b 100644
 --- a/render/soft_mesh.cpp
 +++ b/render/soft_mesh.cpp
+@@ -93,7 +93,7 @@ struct SoftMesh::Work {
+ 
+ SoftMesh::SoftMesh(int w, int h, int threads) : w_(std::min(w, kMostW) & ~1), h_(std::min(h, kMostH) & ~1), tiles_((w_ / 2 + kTile - 1) / kTile) {
+     for (int b = 0; b < kBuffers; b++) forget(b);
+-    tri_.reserve(8192);
++    tri_.reserve(4096);
+     for (int i = 1; i < threads; i++) thread_.emplace_back([this] { worker(); });
+ }
+ 
 @@ -305,6 +305,8 @@ int SoftMesh::draw(const scene3d::SoftTri* models, int n_models, const float* v,
      for (int i = 0; i + 2 < n; i += 3, v += 18) { Tri t; if (set(v, &t)) bin(t); }
      out_ = out, buffer_ = buffer;
@@ -152,3 +271,29 @@ index ec186cc..a9ee4f0 100644
  
      std::vector<std::thread> thread_;
      std::mutex mu_;
+diff --git a/ui_lvgl/view_ar.cpp b/ui_lvgl/view_ar.cpp
+index 853c7e2..376138c 100644
+--- a/ui_lvgl/view_ar.cpp
++++ b/ui_lvgl/view_ar.cpp
+@@ -2,6 +2,9 @@
+ // they do there; what is the same as in the frame before is not painted again.
+ #ifdef KESTREL_AR
+ #include "view.hpp"
++#if defined(__ANDROID__) || defined(__GLIBC__)
++#include <malloc.h>
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -155,6 +158,11 @@ void View::drop_covers() {
+     for (auto& [key, c] : cuts_) set_picture(c.pic, nullptr);
+     cuts_.clear();
+     covers_.clear();
++#if defined(__ANDROID__) && defined(M_PURGE)
++    mallopt(M_PURGE, 0);
++#elif defined(__GLIBC__)
++    malloc_trim(0);
++#endif
+ }
+ 
+ void View::draw_page(lv_layer_t* layer) {
