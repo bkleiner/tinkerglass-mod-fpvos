@@ -161,12 +161,14 @@ static uint64_t ui_now_us(void) {
 
 /* percent charged, from the last report dji_sys wrote to the system log. -1: not known */
 static int ui_goggles_battery(void) {
-    static char buf[256 * 1024 + 1];
+    enum { TAIL_SZ = 32 * 1024 };
+    char *buf = malloc(TAIL_SZ + 1u);
+    if (!buf) return -1;
     FILE *f = fopen(TG_PATH_BLACKBOX_LOG, "re");
-    if (!f) return -1;
+    if (!f) { free(buf); return -1; }
     size_t got = 0;
     if (fseek(f, 0, SEEK_END) == 0) {
-        const long n = ftell(f), take = n > (long)sizeof buf - 1 ? (long)sizeof buf - 1 : n;
+        const long n = ftell(f), take = n > TAIL_SZ ? TAIL_SZ : n;
         if (take > 0 && fseek(f, n - take, SEEK_SET) == 0) got = fread(buf, 1, (size_t)take, f);
     }
     fclose(f);
@@ -177,7 +179,9 @@ static int ui_goggles_battery(void) {
     const char *last = NULL;
     for (const char *q = strstr(buf, "real_soc:"); q; q = strstr(q + 1, "real_soc:")) last = q;
     int v = 0;
-    return last && sscanf(last, "real_soc:%d", &v) == 1 && v >= 0 && v <= 100 ? v : -1;
+    const int ok = last && sscanf(last, "real_soc:%d", &v) == 1 && v >= 0 && v <= 100;
+    free(buf);
+    return ok ? v : -1;
 }
 
 /* degrees C: the hottest of their processor chip's sensors (thousandths there) */
@@ -545,6 +549,13 @@ static void on_present(void *ctx, const uint32_t *argb, const kg_rect *changed, 
     int w, h;
     fpvos_picture_dims(FPVOS_INK_W, FPVOS_INK_H, ui->picture_pct, &w, &h);
     const int whole = w == FPVOS_INK_W && h == FPVOS_INK_H; /* the library keeps the whole picture: it goes from there, not by ours */
+    if (!whole && !ui->px) {
+        ui->px = calloc((size_t)FPVOS_INK_W * FPVOS_INK_H, 4u);
+        if (!ui->px) return;
+    } else if (whole && ui->px) {
+        free(ui->px);
+        ui->px = NULL;
+    }
     fpvos_ink_reset(&ui->dirty);
     for (int i = 0; i < n; i++) {
         const int x0 = changed[i].x < 0 ? 0 : changed[i].x, y0 = changed[i].y < 0 ? 0 : changed[i].y;
@@ -1210,7 +1221,6 @@ fpvos_ui *fpvos_ui_start(const fpvos_ui_cfg *cfg) {
     ui->air = ui->parser.air;
     ui->fc_armed = ui->pct = ui->ar_ask = -1;
     ui->temp = AR8030_NO_TEMP;
-    ui->px = calloc((size_t)FPVOS_INK_W * FPVOS_INK_H, 4u);
     if (fpvos_asset_dir(UI_ASSET, ui->assets, sizeof ui->assets) != 0) {
         printf("join: ui: no fonts: no fpvOS UI\n");
         ui_free(ui);
@@ -1233,7 +1243,7 @@ fpvos_ui *fpvos_ui_start(const fpvos_ui_cfg *cfg) {
     for (int i = 0; i < 2; i++) ui->key_fd[i] = open(dev[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     ui->keys_ok = ui->key_fd[0] >= 0 && ui->key_fd[1] >= 0;
     if (!ui->keys_ok) printf("join: ui: the buttons cannot be read: no menu\n");
-    if (!ui->px || layer != 0 || pthread_create(&ui->thread, NULL, ui_thread, ui) != 0) {
+    if (layer != 0 || pthread_create(&ui->thread, NULL, ui_thread, ui) != 0) {
         printf("join: ui: no screen layer: no fpvOS UI\n");
         ui_free(ui);
         return NULL;

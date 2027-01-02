@@ -1,5 +1,5 @@
 ﻿diff --git a/app/goggles_ar.cpp b/app/goggles_ar.cpp
-index ab8e4e1..330002d 100644
+index ab8e4e1..43e93e4 100644
 --- a/app/goggles_ar.cpp
 +++ b/app/goggles_ar.cpp
 @@ -11,6 +11,9 @@
@@ -68,6 +68,15 @@ index ab8e4e1..330002d 100644
      double sum_ms = 0, most_ms = 0;
  };
  
+@@ -484,7 +518,7 @@ void GogglesAr::present(const uint32_t* px, const kg_rect* changed, int n) {
+ 
+ void GogglesAr::release() {
+     std::lock_guard<std::mutex> l(layer_);
+-    if (owns_) owns_ = false, whole_ = true, dirty_.clear();   // (the UI's thread gives all of its own at its next turn)
++    if (owns_) { owns_ = false; owns_atomic_.store(false, std::memory_order_release); whole_ = true; dirty_.clear(); }   // (the UI's thread gives all of its own at its next turn)
+ }
+ 
+ // layer_ held, px_ there.
 @@ -545,7 +579,7 @@ void GogglesAr::run() {
          const uint64_t began = monotonic_us();
          auto all = std::make_shared<armod::Library>();
@@ -109,7 +118,24 @@ index ab8e4e1..330002d 100644
          using namespace hud::setting;
          s_ = std::make_unique<State>(c_.width, c_.height);
          State& a = *s_;
-@@ -841,6 +884,41 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+@@ -767,7 +810,7 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+         std::string reply, id;
+         if (!last.empty()) a.s.command(0, "select " + last, &reply);
+         a.s.take_course_change(&id);
+-        { std::lock_guard<std::mutex> k(layer_); owns_ = false; whole_ = true; }
++        { std::lock_guard<std::mutex> k(layer_); owns_ = false; owns_atomic_.store(false, std::memory_order_release); whole_ = true; }
+     }
+     State& a = *s_;
+     // The scene in the pixels it is drawn in: half the screen's.
+@@ -819,6 +862,7 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
+         if (!px_) return;
+         if (!owns_) {
+             owns_ = true, whole_ = false;
++            owns_atomic_.store(true, std::memory_order_release);
+             if (!words_) words_ = std::make_unique<Words>(assets_, c_.width, c_.height);
+             words_->was.clear();
+             dirty_.assign(1, kg_rect{ 0, 0, c_.width, c_.height });
+@@ -841,6 +885,41 @@ void GogglesAr::picture(uint64_t target, uint64_t up, bool draw) {
          a.told_us = done, a.drawn = a.late = 0, a.sum_ms = a.most_ms = 0;
      }
      if (done + kFlipUs < up) std::this_thread::sleep_for(std::chrono::microseconds(up - kFlipUs - done));
@@ -153,10 +179,44 @@ index ab8e4e1..330002d 100644
 +        power_ = false;
 +    }
  }
+diff --git a/app/goggles_ar.hpp b/app/goggles_ar.hpp
+index 8b97345..c6fc0d8 100644
+--- a/app/goggles_ar.hpp
++++ b/app/goggles_ar.hpp
+@@ -63,6 +63,12 @@ public:
+     std::shared_ptr<const armod::Library> mods() const;
+     bool wanted() const;                               // the air unit is to poll the flight controller for it
+     void corner(bool undo) { command(undo ? "area undo" : "area corner"); }
++    // Serialize LVGL drawing into the single direct framebuffer while SoftMesh/compose() reads px_.
++    template <class F> void with_layer(F&& fn) {
++        if (!owns_atomic_.load(std::memory_order_acquire)) { fn(); return; }
++        std::lock_guard<std::mutex> l(layer_);
++        fn();
++    }
+ 
+ private:
+     struct State;
+@@ -118,6 +124,7 @@ private:
+ 
+     std::mutex layer_;                                 // the screen's layer, and the HUD's picture
+     bool owns_ = false, whole_ = false;
++    std::atomic<bool> owns_atomic_{false};
+     const uint32_t* px_ = nullptr;
+     std::vector<kg_rect> dirty_;
+     std::unique_ptr<Words> words_;
 diff --git a/app/goggles_ui.cpp b/app/goggles_ui.cpp
-index 141721a..ea2df0e 100644
+index 141721a..8611252 100644
 --- a/app/goggles_ui.cpp
 +++ b/app/goggles_ui.cpp
+@@ -302,7 +302,7 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
+       channels(config.channels, config.channels + (config.channels ? std::clamp(config.channel_count, 0, 64) : 0)),
+       mcs(config.mcs, config.mcs + (config.mcs ? std::max(config.mcs_count, 0) : 0)),
+       settings(settings_path), radio_model(settings), link(c), imu_reader(radio_model.imu()),
+-      display(config.width, config.height, "", 0, 2), controller(model),
++      display(config.width, config.height, "", 0, 1), controller(model),
+       controls(radio_model.camera(), radio_model.encoder(), radio_model.air_radio(), radio_model.air_unit(), radio_model.radio(),
+                sky::menu_modes()),
+       view(controller, config.width, config.height, assets), trick_library(fly_library()),
 @@ -360,7 +360,8 @@ kg_goggles::kg_goggles(const kg_goggles_config& config)
          const auto mods = ar ? ar->mods() : nullptr;
          const std::string* jpeg = mods ? ar_cover::bytes(*mods, name) : nullptr;
@@ -179,10 +239,132 @@ index 141721a..ea2df0e 100644
          constexpr float scale[] = {0, .5f, 1, 3}; bool moving = false;
          flight_controller.get_hud_offset(b.hud_dx, b.hud_dy, b.hud_bank, scale[model.dynamic], moving);
      } else { flight_controller.reset_hud_motion(); b.hud_dx = b.hud_dy = b.hud_bank = 0; }
+@@ -898,9 +900,13 @@ int kg_goggles::step() {
+     view.update(ui_now);
+     model.show_hud = show_hud;
+     const auto presented = display.presentations;
+-    lv_timer_handler();
+-    if (display.presentations == presented && !lv_timer_get_paused(lv_display_get_refr_timer(display.lv_display())))
+-        lv_refr_now(display.lv_display());
++    auto draw_lvgl = [&] {
++        lv_timer_handler();
++        if (display.presentations == presented && !lv_timer_get_paused(lv_display_get_refr_timer(display.lv_display())))
++            lv_refr_now(display.lv_display());
++    };
++    if (ar) ar->with_layer(draw_lvgl);
++    else draw_lvgl();
+     if (display.presentations != drawn) {
+         drawn = display.presentations;
+         const auto damage = display.take_damage();
+diff --git a/armod/library.cpp b/armod/library.cpp
+index 5bb2f57..7e23a2a 100644
+--- a/armod/library.cpp
++++ b/armod/library.cpp
+@@ -140,11 +140,16 @@ bool Library::update(Mod* m, Package* pkg) {
+ 
+ void Library::load_builtin(const VmLimits& lim) {
+     std::map<std::string, std::vector<ZipFile>> by_mod;
++    std::map<std::string, std::map<std::string, std::pair<const uint8_t*, size_t>>> ro_by_mod;
+     std::vector<std::string> order;
+     for (int i = 0; i < kBuiltinFileCount; i++) {
+         const BuiltinFile& f = kBuiltinFiles[i];
+-        if (!by_mod.count(f.mod)) order.push_back(f.mod);
+-        by_mod[f.mod].push_back({ f.name, std::string((const char*)f.data, f.size) });
++        if (!by_mod.count(f.mod) && !ro_by_mod.count(f.mod)) order.push_back(f.mod);
++        if (std::strncmp(f.name, "assets/", 7) == 0) {
++            ro_by_mod[f.mod][f.name] = { f.data, f.size };
++        } else {
++            by_mod[f.mod].push_back({ f.name, std::string((const char*)f.data, f.size) });
++        }
+     }
+     std::vector<Mod> all;
+     for (const std::string& name : order) {
+@@ -152,6 +157,7 @@ void Library::load_builtin(const VmLimits& lim) {
+         std::string why;
+         Mod m;
+         if (make_package(std::move(by_mod[name]), PackageLimits(), pkg.get(), &why)) {
++            pkg->ro_assets = std::move(ro_by_mod[name]);
+             pkg->from = "built in: " + name;
+             m = make(pkg, true, lim);
+             for (size_t i = 0; i < sizeof(kSlots) / sizeof(*kSlots); i++)
+diff --git a/armod/mod_host.cpp b/armod/mod_host.cpp
+index 574838c..641fd55 100644
+--- a/armod/mod_host.cpp
++++ b/armod/mod_host.cpp
+@@ -14,8 +14,19 @@ std::string mod_host_elf() {
+     if (!mod_host_other.empty()) return mod_host_other;
+     return std::string((const char*)kestrel_mod_host, (size_t)(kestrel_mod_host_end - kestrel_mod_host));
+ }
++bool mod_host_elf_view(const uint8_t** data, size_t* size) {
++    if (!mod_host_other.empty()) {
++        *data = reinterpret_cast<const uint8_t*>(mod_host_other.data());
++        *size = mod_host_other.size();
++        return true;
++    }
++    *data = kestrel_mod_host;
++    *size = (size_t)(kestrel_mod_host_end - kestrel_mod_host);
++    return *size > 0;
++}
+ #else
+ std::string mod_host_elf() { return std::string(); }
++bool mod_host_elf_view(const uint8_t** data, size_t* size) { *data = nullptr; *size = 0; return false; }
+ #endif
+ 
+ }  // namespace armod
+diff --git a/armod/package.cpp b/armod/package.cpp
+index a3ff0a3..af1f66d 100644
+--- a/armod/package.cpp
++++ b/armod/package.cpp
+@@ -119,6 +119,7 @@ std::string Package::mark() const {
+     uint32_t c = 0;
+     std::map<std::string, uint32_t> all = left;
+     for (const auto& [name, text] : files) all[name] = crc32((const uint8_t*)text.data(), text.size());
++    for (const auto& [name, ro] : ro_assets) all[name] = (uint32_t)ro.second;
+     for (const auto& [name, crc] : all) {
+         c = crc32((const uint8_t*)name.data(), name.size()) ^ (c << 1 | c >> 31);
+         c = crc ^ (c << 1 | c >> 31);
+diff --git a/armod/package.hpp b/armod/package.hpp
+index 586260d..e30e4ee 100644
+--- a/armod/package.hpp
++++ b/armod/package.hpp
+@@ -129,6 +129,7 @@ struct Manifest {
+ struct Package {
+     Manifest m;
+     std::map<std::string, std::string> files;   // by name in the mod; "mod.json" among them
++    std::map<std::string, std::pair<const uint8_t*, size_t>> ro_assets; // built-in assets/* in .rodata (zero heap copy)
+     std::map<std::string, uint32_t> left;       // the files of its zip that were not read, with their CRC-32 (PackageLimits::assets_left)
+     std::string from;                           // where it was read from
+     std::string sum;                            // read from a zip: that zip's SHA-256 (what a release of it is named by); "": not worked out
 diff --git a/armod/program.cpp b/armod/program.cpp
-index 9e2ba12..fbee284 100644
+index 9e2ba12..50f94e8 100644
 --- a/armod/program.cpp
 +++ b/armod/program.cpp
+@@ -113,7 +113,7 @@ enum { kWallNames = 1, kWallNobody = 2, kWallCalls = 4, kWallMemory = 8 };
+ 
+ bool Process::possible() { return kArch != 0; }
+ 
+-bool Process::start(const std::string& elf, Box box, const BoxLimits& lim, std::string* why, const std::string& file) {
++bool Process::start(const uint8_t* elf, size_t elf_size, Box box, const BoxLimits& lim, std::string* why, const std::string& file) {
+     (void)file;
+     stop();
+     lim_ = lim;
+@@ -124,13 +124,13 @@ bool Process::start(const std::string& elf, Box box, const BoxLimits& lim, std::
+     hello_ = false;
+     auto no = [&](const std::string& w) { if (why) *why = w; why_ = w; return false; };
+     if (!kArch) return no("programs are not run on this kind of machine");
+-    if (elf.size() < 64 || std::memcmp(elf.data(), "\177ELF", 4)) return no("its program is not one for these goggles (not an ELF file)");
++    if (!elf || elf_size < 64 || std::memcmp(elf, "\177ELF", 4)) return no("its program is not one for these goggles (not an ELF file)");
+ 
+     // The program, in memory and nowhere else.
+     int mem = (int)syscall(SYS_memfd_create, "mod", 1u /* MFD_CLOEXEC */);
+     if (mem < 0) return no(std::string("no memory file for its program: ") + std::strerror(errno));
+-    for (size_t at = 0; at < elf.size();) {
+-        const ssize_t k = write(mem, elf.data() + at, elf.size() - at);
++    for (size_t at = 0; at < elf_size;) {
++        const ssize_t k = write(mem, elf + at, elf_size - at);
+         if (k <= 0) { close(mem); return no("no memory for its program"); }
+         at += (size_t)k;
+     }
 @@ -198,8 +198,8 @@ bool Process::start(const std::string& elf, Box box, const BoxLimits& lim, std::
  #ifdef __linux__
              if (elsewhere) syscall(SYS_sched_setaffinity, 0, sizeof cpus, &cpus);   // (none of them there: it stays where it is)
@@ -194,6 +376,273 @@ index 9e2ba12..fbee284 100644
              if (setrlimit(RLIMIT_AS, &as) < 0) fail_child("memory");
              setrlimit(RLIMIT_CORE, &none);
              setrlimit(RLIMIT_FSIZE, &none);
+@@ -268,7 +268,7 @@ int Process::memory(size_t n, const std::string* what, bool fixed) {
+ 
+ bool Process::possible() { return true; }
+ 
+-bool Process::start(const std::string& elf, Box box, const BoxLimits& lim, std::string* why, const std::string& file) {
++bool Process::start(const uint8_t* elf, size_t elf_size, Box box, const BoxLimits& lim, std::string* why, const std::string& file) {
+     stop();
+     lim_ = lim;
+     why_.clear();
+@@ -277,6 +277,7 @@ bool Process::start(const std::string& elf, Box box, const BoxLimits& lim, std::
+     head_ = 0;
+     hello_ = false;
+     (void)elf;
++    (void)elf_size;
+     auto no = [&](const std::string& w) { if (why) *why = w; why_ = w; return false; };
+     if (box == kAll) return no("no box on this kind of machine");
+     if (file.empty() || access(file.c_str(), X_OK) != 0) return no("on this kind of computer a program is started from its own file: give the checker --program <file>");
+diff --git a/armod/program.hpp b/armod/program.hpp
+index 4f189c7..034f4d3 100644
+--- a/armod/program.hpp
++++ b/armod/program.hpp
+@@ -19,6 +19,7 @@
+ // computer (the checker, the tests) the user may not be allowed to build some of them, and the
+ // program is the author's own: kCan puts up the ones it can and says which.
+ #include <cstddef>
++#include <cstdint>
+ #include <string>
+ #include <vector>
+ 
+@@ -50,7 +51,10 @@ public:
+     // The program (a static executable for this machine), started in its box. False: why.
+     // file: where the checker read it from. Only a computer that is not Linux uses it: there is no
+     // box there, and the author's own program is started from its own file.
+-    bool start(const std::string& elf, Box box, const BoxLimits& lim, std::string* why, const std::string& file = std::string());
++    bool start(const uint8_t* elf, size_t elf_size, Box box, const BoxLimits& lim, std::string* why, const std::string& file = std::string());
++    bool start(const std::string& elf, Box box, const BoxLimits& lim, std::string* why, const std::string& file = std::string()) {
++        return start(reinterpret_cast<const uint8_t*>(elf.data()), elf.size(), box, lim, why, file);
++    }
+     // What a mod's script is run by (modhost/), and what it has in common with the goggles beside its lines: the
+     // mod's files, to read (4), and the memory its models and its list of things go through (5). -1: none of that.
+     // zip: and its zip on the card, to read (6), where its models and pictures are left in it.
+@@ -113,6 +117,7 @@ struct Wire {
+ // The program every script of its own process is run by (modhost/), as it was built with the goggles' own. Empty:
+ // this build has none.
+ std::string mod_host_elf();
++bool mod_host_elf_view(const uint8_t** data, size_t* size);
+ // On a computer that is not Linux the checker is that program itself, when it is started with kModHostWord: its own file.
+ extern std::string mod_host_file;
+ extern std::string mod_host_other;     // the tests': another program in its place, one that means harm
+diff --git a/armod/scene.cpp b/armod/scene.cpp
+index 301c085..e1fe430 100644
+--- a/armod/scene.cpp
++++ b/armod/scene.cpp
+@@ -42,6 +42,14 @@ ModScene::~ModScene() {
+     if (fd_ >= 0) close(fd_);
+ }
+ 
++void ModScene::complete() {
++    complete_ = true;
++#if defined(__linux__) && defined(MADV_REMOVE)
++    // Punch a hole in the 4 MiB transfer window in fd 5 memfd so its shmem pages return to Linux MemFree immediately.
++    if (shared_) (void)madvise(shared_->window, sizeof(shared_->window), MADV_REMOVE);
++#endif
++}
++
+ bool ModScene::take_piece(const std::string& what, std::string* why) {
+     unsigned id = 0, k = 0, a = 0, b = 0, flags = 0;
+     int image = 0;
+@@ -55,11 +63,38 @@ bool ModScene::take_piece(const std::string& what, std::string* why) {
+         if (complete_ || m.mesh || m.done || k != m.image.size() || k >= (unsigned)wire::kMostImages) return fail(why, "a picture out of turn");
+         if (bytes_ + n > kMostBytes) return fail(why, "its models and pictures are over " + std::to_string(kMostBytes >> 20) + " MB together: smaller pictures help most");
+         Image im;
+-        im.w = (int)a;
+-        im.h = (int)b;
+-        im.rgba.assign(shared_->window, shared_->window + n);
++        const bool cap_512 = flat_triangles <= 4000 && (a > 512 || b > 512);
++        if (cap_512) {
++            // N3 SoftMesh renders at 960x540: 2x2 box-downsample >512px textures to save 75% texture RAM (up to 7 MiB per 1024px texture).
++            int cw = (int)a, ch = (int)b;
++            std::vector<uint8_t> cur(shared_->window, shared_->window + n);
++            while (cw > 512 || ch > 512) {
++                const int nw = std::max(1, cw / 2), nh = std::max(1, ch / 2);
++                std::vector<uint8_t> nxt((size_t)nw * nh * 4);
++                for (int y = 0; y < nh; y++) {
++                    for (int x = 0; x < nw; x++) {
++                        uint32_t s[4] = { 2, 2, 2, 2 };
++                        for (int k = 0; k < 4; k++) {
++                            const int sx = std::min(2 * x + (k & 1), cw - 1), sy = std::min(2 * y + (k >> 1), ch - 1);
++                            const uint8_t* p = &cur[((size_t)sy * cw + sx) * 4];
++                            for (int c = 0; c < 4; c++) s[c] += p[c];
++                        }
++                        uint8_t* o = &nxt[((size_t)y * nw + x) * 4];
++                        for (int c = 0; c < 4; c++) o[c] = (uint8_t)(s[c] >> 2);
++                    }
++                }
++                cur = std::move(nxt);
++                cw = nw; ch = nh;
++            }
++            im.w = cw; im.h = ch; im.rgba = std::move(cur);
++            bytes_ += im.rgba.size();
++        } else {
++            im.w = (int)a;
++            im.h = (int)b;
++            im.rgba.assign(shared_->window, shared_->window + n);
++            bytes_ += n;
++        }
+         m.image.push_back(std::move(im));
+-        bytes_ += n;
+         return true;
+     }
+     int n = 0;
+@@ -260,6 +295,7 @@ bool ModScene::finish(Model* to, std::string* why) {
+     for (size_t i = 0; i <= m.image.size(); i++) m.chip.push_back(std::make_shared<scene3d::Model>());
+     for (size_t i = 0; i < m.image.size(); i++) m.chip[i + 1]->texture = std::move(m.image[i]);
+     m.image.clear();
++#ifdef KESTREL_GLES
+     for (const Part& p : m.part) {
+         scene3d::Model& c = *m.chip[(size_t)(p.image + 1)];
+         const uint32_t from = (uint32_t)c.v.size(), first = (uint32_t)c.index.size();
+@@ -279,6 +315,7 @@ bool ModScene::finish(Model* to, std::string* why) {
+         for (uint32_t i : p.index) c.index.push_back(from + i);
+         m.range.push_back({ p.image + 1, first, (uint32_t)p.index.size(), from, from + (uint32_t)p.v.size() - 1 });
+     }
++#endif
+     m.done = true;
+     return true;
+ }
+@@ -575,10 +612,11 @@ const std::vector<ModScene::Placed>& ModScene::place(double t, const ar::Pen& pe
+             p.frame[1] = (int)c.first + std::min(a + 1, (int)last);
+             p.mix = (float)(x - a);
+         }
+-        // The nearer, the shorter its edges have to be: no longer than a fifth of the way there.
++        // The nearer, the shorter its edges have to be: no longer than a fifth of the way there (0.32 on N3 4k-tri budget).
+         const double near = std::max(0.5, p.dist - r);
++        const double lod_k = most <= 4000 ? 0.32 : 0.2;
+         p.level = 0;
+-        for (int q = 1; q < m.levels && m.edge[p.level] * p.size > (p.rising ? std::min(0.2 * near, 0.4 * front.soft) : 0.2 * near); q++) if (m.triangles[q]) p.level = q;
++        for (int q = 1; q < m.levels && m.edge[p.level] * p.size > (p.rising ? std::min(lod_k * near, 0.4 * front.soft) : lod_k * near); q++) if (m.triangles[q]) p.level = q;
+         std::copy(i.tint, i.tint + 3, p.tint);
+         placed_.push_back(p);
+         return &placed_.back();
+diff --git a/armod/scene.hpp b/armod/scene.hpp
+index 2b3e0f4..9672db4 100644
+--- a/armod/scene.hpp
++++ b/armod/scene.hpp
+@@ -98,7 +98,7 @@ public:
+     bool hidden() const { return hidden_; }
+ 
+     // No model comes any more: they are sent to the graphics chip from now on.
+-    void complete() { complete_ = true; }
++    void complete();
+     // In every picture, flown or not: with a stage (Pen::stage) as models of the chip's, else worked out here.
+     void draw(double t, const ar::Pen& pen, bool flying) const;
+     // What is drawn at t, seen by pen: the nearest first.
+diff --git a/armod/script_game.cpp b/armod/script_game.cpp
+index c89ed99..a3a7103 100644
+--- a/armod/script_game.cpp
++++ b/armod/script_game.cpp
+@@ -12,6 +12,9 @@
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#ifdef __linux__
++#include <sys/syscall.h>
++#endif
+ 
+ #include "ar/course.hpp"
+ #include "ar/scene.hpp"
+@@ -821,27 +824,56 @@ struct ScriptGame::Impl {
+     double held_since = -1;
+     static constexpr double kLoadS = 20, kHoldS = 5;
+ 
+-    static void add_file(std::string* all, const std::string& name, const std::string& data) {
+-        const uint32_t n[2] = { (uint32_t)name.size(), (uint32_t)data.size() };
+-        all->append((const char*)n, sizeof(n));
+-        *all += name;
+-        *all += data;
+-    }
+-    static std::string files_of(const Package& p) {
+-        std::string all;
+-        for (const auto& f : p.files) {
+-            if (f.first.compare(0, 4, "bin/") == 0 || f.first.compare(0, 7, "sounds/") == 0 || f.first.compare(0, 5, "cover") == 0) continue;
+-            add_file(&all, f.first, f.second);
++    static bool write_all_fd(int fd, const void* p, size_t n, off_t* at) {
++        const uint8_t* b = static_cast<const uint8_t*>(p);
++        while (n) {
++            const ssize_t k = ::pwrite(fd, b, n, *at);
++            if (k <= 0) return false;
++            b += k; n -= (size_t)k; *at += k;
+         }
+-        return all;
++        return true;
++    }
++    static bool write_entry_fd(int fd, const std::string& name, const void* data, size_t len, off_t* at) {
++        const uint32_t hdr[2] = { (uint32_t)name.size(), (uint32_t)len };
++        return write_all_fd(fd, hdr, sizeof(hdr), at) && write_all_fd(fd, name.data(), name.size(), at) && write_all_fd(fd, data, len, at);
++    }
++    static int files_memfd(const Package& p, const std::string* saved, size_t* out_size) {
++        size_t total = 0;
++        auto want = [](const std::string& k) {
++            return !(k.compare(0, 4, "bin/") == 0 || k.compare(0, 7, "sounds/") == 0 || k.compare(0, 5, "cover") == 0);
++        };
++        for (const auto& f : p.files) if (want(f.first)) total += 8 + f.first.size() + f.second.size();
++        for (const auto& f : p.ro_assets) if (want(f.first)) total += 8 + f.first.size() + f.second.second;
++        if (saved) total += 8 + 6 + saved->size();
++#ifdef __linux__
++        const int fd = (int)syscall(SYS_memfd_create, "mod", 1u | 2u /* MFD_CLOEXEC | MFD_ALLOW_SEALING */);
++        if (fd < 0) return -1;
++        bool ok = ::ftruncate(fd, (off_t)total) == 0;
++#else
++        const int fd = Process::memory(total, nullptr, false);
++        if (fd < 0) return -1;
++        bool ok = true;
++#endif
++        off_t at = 0;
++        for (const auto& f : p.files) if (ok && want(f.first)) ok = write_entry_fd(fd, f.first, f.second.data(), f.second.size(), &at);
++        for (const auto& f : p.ro_assets) if (ok && want(f.first)) ok = write_entry_fd(fd, f.first, f.second.first, f.second.second, &at);
++        if (ok && saved) ok = write_entry_fd(fd, "saved\n", saved->data(), saved->size(), &at);
++#ifdef __linux__
++        ok = ok && fcntl(fd, 1033, 1 | 2 | 4 | 8) == 0;   // F_ADD_SEALS: SEAL|SHRINK|GROW|WRITE
++#endif
++        if (!ok) { ::close(fd); return -1; }
++        *out_size = total;
++        return fd;
+     }
+     bool start_host(std::string* bridge) {
+         Vm& vm = g.vm_;
+         std::string why;
+-        const std::string elf = mod_host_elf();
+-        if (elf.empty() && mod_host_file.empty()) { vm.stop(Vm::kError, "this program was built without what runs such a mod"); return false; }
+-        std::string all = files_of(*g.pkg_);
+-        if (g.run_.saves) add_file(&all, "saved\n", g.run_.saves->get(g.pkg_->m.id).saved);   // (modhost/saved: no file of a mod can have that name)
++        const uint8_t* elf_data = nullptr;
++        size_t elf_size = 0;
++        const bool have_elf = mod_host_elf_view(&elf_data, &elf_size);
++        if (!have_elf && mod_host_file.empty()) { vm.stop(Vm::kError, "this program was built without what runs such a mod"); return false; }
++        const std::string saved_str = g.run_.saves ? g.run_.saves->get(g.pkg_->m.id).saved : std::string();
++        size_t all_size = 0;
+         scene.reset(new ModScene());
+         // Its models and pictures stay in its zip: its own process reads them from there.
+         int zip = -1;
+@@ -850,13 +882,14 @@ struct ScriptGame::Impl {
+             zip = ::open(g.pkg_->from.c_str(), O_RDONLY | O_CLOEXEC);
+             if (zip < 0 || fstat(zip, &zst) != 0) { if (zip >= 0) ::close(zip); vm.stop(Vm::kError, "its zip cannot be read any more: is the SD card in?"); return false; }
+         }
+-        const int files = Process::memory(all.size(), &all, true);
++        const int files = files_memfd(*g.pkg_, g.run_.saves ? &saved_str : nullptr, &all_size);
+         if (scene->memory() < 0 || files < 0) {
++            if (files >= 0) ::close(files);
+             if (zip >= 0) ::close(zip); vm.stop(Vm::kMemory, "no memory for it"); return false; }
+         BoxLimits box = g.run_.box;
+         box.memory = 192u << 20;            // (its scripts 64 MB, what it reads its files with, and what is in common)
+         proc.share({ files, scene->memory(), zip });
+-        const bool ok = proc.start(elf, g.run_.all_walls ? Process::kAll : Process::kCan, box, &why, mod_host_file);
++        const bool ok = proc.start(elf_data, elf_size, g.run_.all_walls ? Process::kAll : Process::kCan, box, &why, mod_host_file);
+         proc.share({});
+         ::close(files);
+         if (zip >= 0) ::close(zip);
+@@ -864,7 +897,7 @@ struct ScriptGame::Impl {
+         wait_left_ms = box.answer_ms;
+         // (its hello is not waited for: it looks through its zip on the card first, and this is the thread that draws.
+         // It is the first line of its that command() gets, within the time it has to load)
+-        if (!proc.send(fmt("H fpvos-host 1 %zu %zu %u %llu", all.size(), sizeof(wire::Shared), g.rng_.s, (unsigned long long)zst.st_size))) { vm.stop(Vm::kError, proc.why()); return false; }
++        if (!proc.send(fmt("H fpvos-host 1 %zu %zu %u %llu", all_size, sizeof(wire::Shared), g.rng_.s, (unsigned long long)zst.st_size))) { vm.stop(Vm::kError, proc.why()); return false; }
+         // (every event goes to it, but for those it says it has no function for)
+         *bridge = "local call = program.call\nlocal mode = {}\n";
+         std::vector<std::string> names(kHandlerNames, kHandlerNames + kHandlers);
 diff --git a/render/soft_mesh.cpp b/render/soft_mesh.cpp
 index b87dc83..df4cf2b 100644
 --- a/render/soft_mesh.cpp

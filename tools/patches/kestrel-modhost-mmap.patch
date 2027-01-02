@@ -1,8 +1,33 @@
-diff --git a/modhost/host.cpp b/modhost/host.cpp
-index d777123..9f35de2 100644
+﻿diff --git a/modhost/host.cpp b/modhost/host.cpp
+index d777123..ed02da5 100644
 --- a/modhost/host.cpp
 +++ b/modhost/host.cpp
-@@ -1902,7 +1902,7 @@ int run() {
+@@ -2,6 +2,9 @@
+ 
+ #include <sys/mman.h>
+ #include <unistd.h>
++#if defined(__GLIBC__)
++#include <malloc.h>
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -1819,6 +1822,14 @@ struct Host {
+         for (const auto& f : files) if (f.first.size() > 5 && f.first.substr(f.first.size() - 5) == ".luau" && f.second.find("scene.front") != std::string::npos) { say("Z front"); answer(); break; }
+         loading = false;
+         if (zip) { munmap((void*)zip, zip_n); zip = nullptr; packed.clear(); }   // (the card is not held on to)
++        // Assets (.glb/.png) are only allowed during load(); release them before flight and return freed pages to Linux.
++        for (auto it = files.begin(); it != files.end();) {
++            if (it->first.compare(0, 7, "assets/") == 0) it = files.erase(it);
++            else ++it;
++        }
++#if defined(__GLIBC__)
++        malloc_trim(0);
++#endif
+         if (!lua_istable(L, -1)) { vm.stop(Vm::kError, "main.luau: it must end with \"return mode\", the table that has its start, update, pass ... in it"); over(); }
+         std::string names = "K";
+         lua_pushnil(L);
+@@ -1902,10 +1913,11 @@ int run() {
      unsigned seed = 1;
      if (std::sscanf(hello.c_str(), "H fpvos-host 1 %llu %llu %u %llu", &files, &common, &seed, &zip) != 4 || common != sizeof(wire::Shared)) return 2;
      if (files) {
@@ -11,3 +36,7 @@ index d777123..9f35de2 100644
          if (p == MAP_FAILED) return 3;
          if (!read_files((const uint8_t*)p, (size_t)files, &h->files)) return 3;
          munmap(p, (size_t)files);
++        close(4);
+     }
+     void* m = mmap(nullptr, sizeof(wire::Shared), PROT_READ | PROT_WRITE, MAP_SHARED, 5, 0);
+     if (m == MAP_FAILED) return 4;
